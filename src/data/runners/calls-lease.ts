@@ -56,13 +56,13 @@ export async function leaseCall(db: Db, req: LeaseRequest): Promise<Lease | "lim
         .where((eb) => (req.started ? startedWorkAllows(db, eb, login, "remote_calls.id", "remote_calls.fallback_login")
           : eb.or([eb.not(manualOnlyExpr(eb, eb.val(login))), eb("parent_id", "is not", null), eb("picked_by", "=", login), eb("for_login", "is not", null)])))
         .where((eb) => eb.exists(schemaEb(eb).selectFrom("main.mcp_tokens as lt").select(eb.lit(1).as("one")).where("lt.id", "=", caller.tokenId).where("lt.kind", "=", "runner").where("lt.expires_at", ">", new Date(now).toISOString())))
-        .$if(caps.perLogin !== null, (b) => b.where((eb) => eb(leasedCountExpr(db, eb, eb.val(login)), "<", caps.perLogin!)))
+        .$if(caps.perRunner !== null, (b) => b.where((eb) => eb(leasedCountExpr(db, eb, eb.val(caller.tokenId)), "<", caps.perRunner!)))
         .$if(caps.interactive !== null, (b) => b.where((eb) => eb(interactiveCount(db, eb, login), "<", caps.interactive!)))
         .returning("attempt"));
       if (!r) {
         // Why: at a cap, or taken, withdrawn or no longer allowed (one read; the transaction rolls back and the run with it).
-        const n = (await q.get(q.k.selectNoFrom((eb) => [(leasedCountExpr(db, eb, eb.val(login)) as any).as("leased"), (interactiveCount(db, eb, login) as any).as("interactive")] as any))) as { leased: number; interactive: number };
-        const limited = (caps.perLogin !== null && Number(n.leased) >= caps.perLogin) || (caps.interactive !== null && Number(n.interactive) >= caps.interactive);
+        const n = (await q.get(q.k.selectNoFrom((eb) => [(leasedCountExpr(db, eb, eb.val(caller.tokenId)) as any).as("leased"), (interactiveCount(db, eb, login) as any).as("interactive")] as any))) as { leased: number; interactive: number };
+        const limited = (caps.perRunner !== null && Number(n.leased) >= caps.perRunner) || (caps.interactive !== null && Number(n.interactive) >= caps.interactive);
         throw new Missed(limited ? "limit" : null);
       }
       // The fast lane says nothing about the helper's other slots: only their claims mark it idle or busy.

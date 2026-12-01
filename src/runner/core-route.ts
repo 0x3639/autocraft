@@ -24,7 +24,7 @@ import { ensurePrompts } from "../data/prompts/index.ts";
 import { claudePromptOf } from "../prompts/index.ts";
 import { acceptedModels, tierOfModel } from "../remote/mode.ts";
 import type { Tier } from "../remote/protocol.ts";
-import { callsLeftOf, canWriteOf, freeSlotsOf, freshReady, isActive, settingsOf, takesCalls, tiersOf } from "../remote/view.ts";
+import { canWriteOf, freeSlotsOf, freshReady, isActive, settingsOf, takesCalls, tiersOf } from "../remote/view.ts";
 import { fixRedMainCovers } from "../remote/fix-red-main.ts";
 import { skipsIn, taskChoiceOf } from "../remote/my-tasks.ts";
 
@@ -123,8 +123,8 @@ function loginState(v: RouteView, login: string, repo: string, tiers: readonly T
     const used = (s.leasedByLogin.get(key)?.interactive ?? 0) + (v.interactivePending.get(key) ?? 0);
     return slots - used > 0 ? { ok: true, room: slots - used, idle: slots - used } : { ok: false, why: "busy" };
   }
-  const left = callsLeftOf(s, login), pending = v.pending.get(key) ?? 0;
-  const roomOf = (past: boolean) => Math.min(takers.reduce((n, r) => n + freeSlotsOf(r, { past }), 0), left) - pending;
+  const pending = v.pending.get(key) ?? 0;
+  const roomOf = (past: boolean) => takers.reduce((n, r) => n + freeSlotsOf(r, { past }), 0) - pending;
   const room = roomOf(person);
   return room > 0 ? { ok: true, room, idle: roomOf(false) } : { ok: false, why: "busy" };
 }

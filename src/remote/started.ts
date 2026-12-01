@@ -19,7 +19,7 @@ import { taskOfStep } from "./my-tasks.ts";
 import type { Tier } from "./protocol.ts";
 import type { RunnerRow, RunnerSnapshot } from "../data/runners/index.ts";
 import { scaled } from "./time-scale.ts";
-import { callsLeftOf, canWriteOf, freeSlotsOf, freshReady, isActive, loadView, LOGIN_ROOM_SLACK_MS, settingsOf, takersIn, tiersOf, type RemoteView, type Runner } from "./view.ts";
+import { canWriteOf, freeSlotsOf, freshReady, isActive, loadView, LOGIN_ROOM_SLACK_MS, settingsOf, takersIn, tiersOf, type RemoteView, type Runner } from "./view.ts";
 import { releaseSkip, skipsRunner, type Cand } from "./cands.ts";
 import { HARNESS_EFFORT, meetsEffort } from "./mode.ts";
 import type { HarnessId } from "./protocol.ts";
@@ -199,14 +199,14 @@ function claimsShared(v: RemoteView, r: Runner, c: PoolCall, canWrite: (login: s
 
 /**
  * Whether a shared runner has room for a call now: a fresh, ready runner, not cooling off, that would claim it (claimsShared) and
- * has a free slot under its user's Max calls at once; never `exceptToken` (the claiming runner). A call `picker` picked (a pick
+ * has a free slot under its own Max calls at once; never `exceptToken` (the claiming runner). A call `picker` picked (a pick
  * that counts) goes to that user's runners alone, so only theirs are room for it. The same rule core tasks bind by
  * (src/runner/core-route.ts routeTasks).
  */
 export function poolHasRoom(v: RemoteView, c: PoolCall, o: { exceptToken?: number | null; picker?: string | null } = {}): boolean {
   const canWrite = canWriteOf(v.snapshot);
   return takersIn(v).some((r) => r.tokenId !== o.exceptToken && (!o.picker || r.login.toLowerCase() === o.picker)
-    && claimsShared(v, r, c, canWrite) && freeSlotsOf(r.row) > 0 && callsLeftOf(v.snapshot, r.login) > 0);
+    && claimsShared(v, r, c, canWrite) && freeSlotsOf(r.row) > 0);
 }
 
 /**

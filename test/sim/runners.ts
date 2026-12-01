@@ -64,7 +64,7 @@ export function fakeRunners(state: SimState, pods: SimPods): SimRunners {
     // `slots` are its calls at once, and a real runner reports one more for its fast lane.
     const row = {
       token_id: r.tokenId, login: r.login, readiness: r.online ? "ready" : "paused", reason: r.online ? null : "offline", harness: "claude",
-      models: JSON.stringify({ top: "claude-opus-4-5", mid: "claude-sonnet-4-5", small: "claude-haiku-4-5" }), reserve: "{}", reported_at: clock.ms(), slots: r.slots + 1, busy: 0,
+      models: JSON.stringify({ top: "claude-opus-4-5", mid: "claude-sonnet-4-5", small: "claude-haiku-4-5" }), reserve: "{}", reported_at: clock.ms(), slots: r.slots + 1, busy: 0, max_calls: r.slots,
       idle_claim_at: r.online ? clock.ms() + 365 * 24 * 3_600_000 : null,
     };
     const { token_id: _t, ...set } = row;
@@ -150,7 +150,7 @@ export function fakeRunners(state: SimState, pods: SimPods): SimRunners {
       const kinds = r.optIn?.kinds, ticked = new Set(kinds?.map((k) => taskChoiceOf(k, null)) ?? []);
       if (ticked.has("review")) ticked.add("postmerge");
       const skipTasks = kinds ? CORE_TASK_CHOICES.filter((c) => !ticked.has(c)) : [];
-      await saveUserSettings(state.db, login, { repos, manualOnly: r.optIn === null, maxCalls: r.slots, skipTasks }, login);
+      await saveUserSettings(state.db, login, { repos, manualOnly: r.optIn === null, skipTasks }, login);
       await writeHelper(r);
       await send(state, { kind: "runner-changed", at: clock.now(), login, keys: keysOf(r) });
     },

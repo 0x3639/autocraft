@@ -18,6 +18,7 @@ import { MENTION_KEY, SLUGS_KEY, namesOf, parseSlugs } from "./github/slugs.ts";
 import { SIM_THRESHOLD } from "./dupes/scan.ts";
 import { featuresRepoOnlySqlite } from "./db/feature-repo-only.ts";
 import { sonarOptionalSqlite } from "./db/sonar-optional.ts";
+import { runnerMaxCallsSqlite } from "./db/runner-max-calls.ts";
 import { repoSwitchSqlite } from "./db/repo-switch.ts";
 import { switchOffUnapprovedSqlite } from "./db/switch-off-unapproved.ts";
 import { runsRecheckSqlite } from "./db/runs-recheck.ts";
@@ -615,6 +616,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["remote_calls", "fallback_login", "TEXT COLLATE NOCASE"],
   // Whether the Task Runner runs an interactive lane, as its status reports it (HelperStatus.interactiveLane); NULL: not reported.
   ["remote_helpers", "interactive_lane", "INTEGER"],
+  // The Task Runner's Max calls at once (1 to 64; NULL: DEFAULT_MAX_CALLS), set on the Connect page (src/remote/max-calls.ts).
+  ["remote_helpers", "max_calls", "INTEGER"],
   // Each writer's latest review of a PR, from the mirror's sync or the landing's live read, and the last failed live read.
   ["review_gates", "reviews", "TEXT"],
   ["review_gates", "failed_at", "TEXT"],
@@ -853,6 +856,8 @@ function migrateValues(db: DatabaseSync): void {
   // The owner directions and their proposals, replaced by owner statements.
   db.exec("DROP TABLE IF EXISTS main.repo_directions; DROP TABLE IF EXISTS main.direction_proposals");
   db.prepare("DELETE FROM main.settings WHERE key = 'direction_proposals_since'").run();
+  // A user's Max calls at once becomes each of their Task Runners' own.
+  runnerMaxCallsSqlite(db);
   // Jev usage saved without a cost is priced from its input tokens.
   const JEV_UNPRICED = "model LIKE 'jev%' AND cost_usd IS NULL AND input_tokens IS NOT NULL";
   if (db.prepare(`SELECT 1 FROM main.token_usage WHERE ${JEV_UNPRICED} LIMIT 1`).get()) {

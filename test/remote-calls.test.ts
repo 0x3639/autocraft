@@ -19,6 +19,7 @@ import { awaitCall, bundleOf, claimableCalls, claimCall, CLAIM_RETRY_S, enqueueC
 import { stampAlive } from "../src/remote/liveness.ts";
 import { clearCooloff } from "../src/remote/cooloff.ts";
 import * as userSettings from "../src/dash/api/user-settings.ts";
+import * as runnersApi from "../src/dash/api/runners.ts";
 import type { Req } from "../src/dash/types.ts";
 import { listHelpers, parseStatus, storeStatus } from "../src/remote/helpers.ts";
 import { remoteRoom } from "../src/remote/room.ts";
@@ -299,7 +300,7 @@ describe("user-local remote calls", async () => {
     await assert.rejects(userSettings.setSettings(db, req("bob", "maintainer", { reserve: { fiveHour: 95, weekly: 10 } })), /0 to 90/);
     await assert.rejects(userSettings.setSettings(db, req("eve", "viewer", { reserve: { fiveHour: 30, weekly: 30 } })), /viewers/);
     assert.ok(await db.prepare("SELECT 1 FROM audit WHERE action = 'usage-reserve' AND login = 'bob'").get());
-    assert.deepEqual(await claimCall(db, callers.bob!, claim(), canWrite), { lease: null, retryAfter: CLAIM_RETRY_S, reserve: { fiveHour: 35, weekly: 10 }, maxCalls: 4 }, "and the user's Max calls at once, 4 until set");
+    assert.deepEqual(await claimCall(db, callers.bob!, claim(), canWrite), { lease: null, retryAfter: CLAIM_RETRY_S, reserve: { fiveHour: 35, weekly: 10 }, maxCalls: 4 }, "and the runner's Max calls at once, 4 until set");
     assert.equal(await remoteRoom(db, 0), 0, "an idle helper that never reported ready");
     const status = { slots: 1, busy: 0, harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 35, weekly: 10 }, usage: { fiveHour: { usedPercent: 70, resetsAt: null }, weekly: null, at: new Date().toISOString() } };
     await storeStatus(db, callers.bob!.tokenId, "bob", parseStatus({ ...status, readiness: "ready" }));
@@ -612,21 +613,54 @@ describe("user-local remote calls", async () => {
     assert.equal((await claimCall(db, callers.bob!, both({ fastLane: true }), canWrite)).lease?.id, small, "the fast lane takes the small call, not the review");
     assert.deepEqual(await claimCall(db, callers.bob!, both({ fastLane: true }), canWrite), { lease: null, retryAfter: CLAIM_RETRY_S, reserve: { fiveHour: 35, weekly: 10 }, maxCalls: 4 }, "nothing else fits the fast lane");
 
-    await assert.rejects(userSettings.setSettings(db, req("bob", "maintainer", { maxCalls: 0 })), /1 to 64/);
-    await userSettings.setSettings(db, req("bob", "maintainer", { maxCalls: 2 }));
-    assert.equal((await userSettings.settings(db, req("bob", "maintainer"))).maxCalls, 2);
+    const bobMax = (maxCalls: unknown) => runnersApi.settings(db, req("bob", "maintainer", { id: callers.bob!.tokenId, maxCalls }));
+    await assert.rejects(bobMax(0), /1 to 64/);
+    await bobMax(2);
+    assert.equal((await runnersApi.list(db, req("bob", "maintainer"))).runners.find((r) => r.tokenId === callers.bob!.tokenId)!.maxCalls, 2);
     assert.ok(await db.prepare("SELECT 1 FROM audit WHERE action = 'max-calls' AND login = 'bob'").get());
     const refused = await claimCall(db, callers.bob!, both(), canWrite);
     assert.equal(refused.lease, null);
-    assert.match(("reason" in refused && refused.reason) || "", /limit of calls at once/, "two leases held: the review waits");
+    assert.match(("reason" in refused && refused.reason) || "", /its Max calls at once/, "two leases held: the review waits");
     const fix = await q("fixup.patch", "top", { parentId: lint });
     assert.equal((await claimCall(db, callers.bob!, both({ sessions: [lint] }), canWrite)).lease?.id, fix, "a follow-up of bob's own session, one past the limit");
     await q("fixup.patch", "top", { parentId: lint });
     assert.equal((await claimCall(db, callers.bob!, both({ sessions: [lint] }), canWrite)).lease, null, "but not two past it");
-    await assert.rejects(userSettings.setSettings(db, req("bob", "maintainer", { maxCalls: null })), /1 to 64/, "no setting means no limit");
-    await userSettings.setSettings(db, req("bob", "maintainer", { maxCalls: 64 }));
+    await assert.rejects(bobMax(null), /1 to 64/, "no setting means no limit");
+    await bobMax(64);
     assert.equal((await claimCall(db, callers.bob!, both(), canWrite)).lease?.id, opus, "a raised limit: the review");
     await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("state", "in", ["queued", "leased"]));
+  });
+
+  test("each Task Runner of one user has room and leases up to its own Max calls at once", async () => {
+    await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("state", "in", ["queued", "leased"]));
+    await db.run(db.k.insertInto("access").values({ login: "gwen", role: "maintainer" }));
+    const [two, five] = await mapSeq([2, 5], async (max) => {
+      const c: Caller = { tokenId: (await createToken(db, "gwen", `runner-${max}`, { kind: "runner" })).row.id, login: "gwen", role: "maintainer" };
+      await runnersApi.settings(db, req("gwen", "maintainer", { id: c.tokenId, maxCalls: max }));
+      return c;
+    });
+    const before = await remoteRoom(db, 0);
+    const status = { slots: 9, busy: 0, harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 }, usage: { fiveHour: { usedPercent: 10, resetsAt: null }, weekly: null, at: new Date().toISOString() }, readiness: "ready" };
+    for (const c of [two!, five!]) {
+      await storeStatus(db, c.tokenId, "gwen", parseStatus(status));
+      await markHelperIdle(db, c, { now: Date.now(), tiers: ["top"], repos: null });
+    }
+    await db.run(db.k.insertInto("repo_permissions").values({ login: "gwen", repo: "photocraft", permission: "write", checked_at: new Date().toISOString() }));
+    assert.equal(await remoteRoom(db, 0) - before, 7, "2 and 5, not one limit for the user");
+    for (let i = 0; i < 9; i++) {
+      await enqueueCall(db, { promptId: "fixup.patch", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", items: [{ repo: "photocraft", number: 1287 }], level: 0, maxAttempts: 1,
+        bundle: { promptId: "fixup.patch", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 60, maxTurns: null, stdin: "x", system: null, mounts: [], mcpServers: [], keepSession: false, hints: {} } });
+    }
+    const fill = async (c: Caller): Promise<{ leased: number; maxCalls: number | undefined }> => {
+      for (let leased = 0; ; leased++) {
+        const r = await claimCall(db, c, claim(), canWrite);
+        if (!r.lease) return { leased, maxCalls: r.maxCalls };
+      }
+    };
+    assert.deepEqual(await fill(two!), { leased: 2, maxCalls: 2 });
+    assert.deepEqual(await fill(five!), { leased: 5, maxCalls: 5 }, "the other runner's leases take none of this one's");
+    await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("state", "in", ["queued", "leased"]));
+    await db.run(db.k.deleteFrom("remote_helpers").where("login", "=", "gwen"));
   });
   test("an interactive call takes only an interactive slot and a pipeline call never does", async () => {
     await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("state", "in", ["queued", "leased"]));
@@ -635,7 +669,8 @@ describe("user-local remote calls", async () => {
     const both = (extra: Partial<Claim> = {}): Claim => ({ ...claim(), tiers: { top: "opus", small: "haiku" }, ...extra });
     await db.run(db.k.insertInto("access").values({ login: "opera", role: "operator" }));
     const op: Caller = { tokenId: (await createToken(db, "opera", "helper", { kind: "runner" })).row.id, login: "opera", role: "operator" };
-    await userSettings.setSettings(db, req("opera", "operator", { maxCalls: 1 }));
+    const operaMax = (maxCalls: number) => runnersApi.settings(db, req("opera", "operator", { id: op.tokenId, maxCalls }));
+    await operaMax(1);
     await q("lint.reference.haiku");
     assert.ok((await claimCall(db, op, both(), canWrite)).lease, "the lint call fills the pipeline slots");
     const lint = await q("lint.reference.haiku");
@@ -646,7 +681,7 @@ describe("user-local remote calls", async () => {
     assert.equal((await claimCall(db, op, both({ interactiveLane: true }), canWrite)).lease, null, "one interactive slot, held");
     await userSettings.setSettings(db, req("opera", "operator", { interactiveSlots: 2 }));
     assert.equal((await claimCall(db, op, both({ interactiveLane: true }), canWrite)).lease?.id, next, "a second slot takes the next one");
-    await userSettings.setSettings(db, req("opera", "operator", { maxCalls: 64 }));
+    await operaMax(64);
     await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("state", "=", "queued"));
     const old = await q("discord.issue-questions");
     assert.equal((await claimCall(db, op, both({ helperVersion: "1.3.9" }), canWrite)).lease?.id, old, "a helper older than the lane is offered it in an ordinary claim");

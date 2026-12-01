@@ -66,8 +66,7 @@ export const TASK_PROMPT_LIKE = "task.%";
  */
 export const TAKEABLE_BOUND_PROMPTS: readonly string[] = ["implement."];
 export const takeableBound = (promptId: string): boolean => TAKEABLE_BOUND_PROMPTS.some((p) => promptId.startsWith(p));
-/** `user_settings` key of a login's Max calls at once, its largest value, and its value without a row. */
-export const MAX_CALLS_KEY = "max_calls";
+/** A Task Runner's Max calls at once (remote_helpers.max_calls): its largest value, and its value when unset. */
 export const MAX_CALLS_MAX = 64;
 export const DEFAULT_MAX_CALLS = 4;
 /** `user_settings` keys of a login's Fix red main opt-in ("1") and the repos it covers (a JSON list; no row: every repo). */

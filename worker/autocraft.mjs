@@ -20,7 +20,7 @@
 //   autocraft service install | uninstall | status  runs `work` as a systemd user unit or launchd agent
 //   autocraft runner status | logs | pause | resume | reserve  readiness and plan usage, the service log, pausing, the usage reserve
 //   autocraft queue | calls | settings | repos ...  the server's tools as commands (MCP over HTTP); `call <tool>` reaches any tool
-//   autocraft work [--no-auto-update]  claims, runs and submits in a loop, up to the user's Max calls at once; updates itself when the server has a newer runner
+//   autocraft work [--no-auto-update]  claims, runs and submits in a loop, up to its Max calls at once; updates itself when the server has a newer runner
 //   autocraft claim                   claims one call; prints its lease id
 //   autocraft run [--detach] [<lease>]  runs a claimed lease (claims one when none is given)
 //   autocraft wait <lease>            waits for a detached run (at most 9 minutes)
@@ -42,7 +42,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.12.0";
+export const HELPER_VERSION = "1.13.0";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -4061,12 +4061,12 @@ const REVOKED_RETRY_MS = scaled(10 * 60_000);
 
 /**
  * `argv` without `--parallel N`, which services installed by runners before 1.12.0 still pass: the calls a runner runs at once
- * follow the user's Max calls at once. Says so when it drops one. @param {string[]} argv
+ * follow its Max calls at once. Says so when it drops one. @param {string[]} argv
  */
 function dropParallel(argv) {
   const i = argv.indexOf("--parallel");
   if (i < 0) return argv;
-  console.log("--parallel is ignored: the runner runs up to your Max calls at once (Connect page, or autocraft settings set --max-calls N)");
+  console.log("--parallel is ignored: the runner runs up to its Max calls at once (its row on the Connect page, or autocraft runners settings <runner> --max-calls N)");
   return [...argv.slice(0, i), ...argv.slice(i + 2)];
 }
 
@@ -4187,7 +4187,7 @@ async function cmdWork(argv) {
   // A hold of an earlier process (its pid may be ours now) ends with it.
   updateHelperStatus(({ hold, ...s }) => (hold && hold.pid !== process.pid && alive(hold.pid) ? { ...s, hold } : s));
   for (const id of await releaseOrphans()) console.log(`gave back lease ${id}: the helper process that ran it stopped`);
-  // The slots run up to the user's Max calls at once together, as the latest claim reply of any lane gave it (ClaimReply.maxCalls).
+  // The slots run up to this runner's Max calls at once together, as the latest claim reply of any lane gave it (ClaimReply.maxCalls).
   // One until a reply says, and with a server that leaves it out. A lowered limit lets running calls finish.
   let maxCalls = 1;
   const slotLimit = () => (exclusive.exclusive ? 1 : maxCalls);
@@ -5361,8 +5361,8 @@ export const CLI_COMMANDS = [
   { path: ["calls", "pick"], tool: "pick_model_call", args: ["id"], usage: "<id>", summary: "reserve a call for your own Task Runners", why: pickWhy, needs: N_MAINT, example: `autocraft calls pick 123` },
   { path: ["calls", "unpick"], tool: "unpick_model_call", args: ["id"], usage: "<id>", summary: "end a pick", why: pickWhy, needs: N_MAINT },
   { path: ["calls", "mine"], tool: "my_work", usage: "", summary: "today's calls on your machine, and your Task Runners", why: () => "needs one of your Task Runners reporting in, while the server is in the user-local inference mode", needs: N_LOCAL },
-  { path: ["settings"], tool: "my_settings", usage: "", summary: "your reserve, repos, calls at once, interactive slots, manual only and Fix red main", why: () => "only maintainers and operators have settings", needs: N_MAINT },
-  { path: ["settings", "set"], tool: "set_my_settings", usage: "[--reserve <5h> <weekly>] [--max-calls N] [--repos <a,b>|all] [--interactive-slots N] [--manual-only on|off] [--fix-red-main on|off] [--fix-red-main-repos <a,b>|all]", summary: "change them, as the Connect page does", why: () => "only maintainers and operators have settings", needs: N_MAINT, example: `autocraft settings set --max-calls 4 --manual-only off` },
+  { path: ["settings"], tool: "my_settings", usage: "", summary: "your reserve, repos, interactive slots, manual only and Fix red main", why: () => "only maintainers and operators have settings", needs: N_MAINT },
+  { path: ["settings", "set"], tool: "set_my_settings", usage: "[--reserve <5h> <weekly>] [--repos <a,b>|all] [--interactive-slots N] [--manual-only on|off] [--fix-red-main on|off] [--fix-red-main-repos <a,b>|all]", summary: "change them, as the Connect page does", why: () => "only maintainers and operators have settings", needs: N_MAINT, example: `autocraft settings set --manual-only off` },
   { path: ["workspace"], tool: "list_workspaces", usage: "[--repo R] [--all] [--all-users] [--limit N]", summary: "your live workspaces (--all adds ended ones; --all-users: an operator sees every user's, audited)", why: workspaceWhy, needs: N_WORKSPACE },
   { path: ["workspace", "base"], tool: "workspace_base", args: ["repo"], usage: "<repo>", summary: "the default-branch commit a workspace checks out by default", why: workspaceWhy, needs: N_WORKSPACE },
   { path: ["workspace", "open"], tool: "workspace_open", args: ["repo"], files: { "patch-file": "patch" }, usage: "<repo> [--base SHA] [--patch-file F] [--hours N] [--env ID]", summary: "open a workspace on a default-branch commit; --patch-file: a git diff against it, applied first", why: workspaceWhy, needs: N_WORKSPACE, example: `autocraft workspace open designcraft --hours 4` },
@@ -5405,8 +5405,9 @@ export const CLI_COMMANDS = [
   { path: ["stats"], tool: "stats", usage: "", summary: "items per state and repository, tasks running now, and the last 7 days of tasks" },
   { path: ["tokens"], tool: "list_tokens", usage: "", summary: "your MCP Connector tokens" },
   { path: ["tokens", "revoke"], tool: "revoke_token", args: ["id"], usage: "<id>", summary: "revoke one of your tokens (make one on the Connect page)" },
-  { path: ["runners"], tool: "list_runners", usage: "", summary: "your Task Runners: id, name, machine, readiness, last seen" },
+  { path: ["runners"], tool: "list_runners", usage: "", summary: "your Task Runners: id, name, machine, readiness, last seen, Max calls at once" },
   { path: ["runners", "rename"], tool: "rename_runner", args: ["id", "label"], usage: "<id> \"<name>\"", summary: "rename one", example: `autocraft runners rename 3 "laptop"` },
+  { path: ["runners", "settings"], tool: "set_runner_settings", args: ["runner"], usage: "<id|name> --max-calls N", summary: "set one's Max calls at once: the most calls it runs together (1 to 64)", example: `autocraft runners settings laptop --max-calls 6` },
   { path: ["runners", "revoke"], tool: "revoke_runner", args: ["id"], usage: "<id>", summary: "remove one: its credential ends" },
   { path: ["jobs"], tool: "list_jobs", usage: "[--state S] [--step S] [--limit N] [--cursor C]", summary: "pipeline jobs as on the Pipeline page", example: `autocraft jobs --state failed --limit 20` },
   { path: ["jobs", "cancel"], tool: "cancel_job", args: ["id"], usage: "<id>", summary: "cancel a pipeline job", why: repoWhy, needs: N_REPO, example: `autocraft jobs cancel 4711` },
@@ -5871,7 +5872,7 @@ const LOCAL_SETUP = [
 /** @type {readonly LocalCommand[]} */
 const LOCAL_TAIL = [
   { topic: "admin", path: ["call"], line: "call [<tool> [args] | --guide]", summary: "raw access to any server tool: alone it lists them; `call <tool> --help` shows its arguments; --guide prints the server's instructions", example: "autocraft call get_item --item designcraft#1557" },
-  { topic: "task", path: ["work"], line: "work [--no-auto-update]", summary: "claim, run and submit in a loop (what the service runs), up to your Max calls at once together (settings set --max-calls N); updates itself when the server has a newer runner" },
+  { topic: "task", path: ["work"], line: "work [--no-auto-update]", summary: "claim, run and submit in a loop (what the service runs), up to this runner's Max calls at once (runners settings <runner> --max-calls N); updates itself when the server has a newer runner" },
   { topic: "task", path: ["claim"], line: "claim", summary: "claim one call; prints its lease id" },
   { topic: "task", path: ["run"], line: "run [--detach] [<lease>]", summary: "run a claimed lease, or claim and run one" },
   { topic: "task", path: ["wait"], line: "wait <lease>", summary: "wait for a detached run (returns after at most 9 minutes)" },

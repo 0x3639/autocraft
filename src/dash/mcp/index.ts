@@ -489,7 +489,7 @@ export const WORK_READ_TOOLS = [
 export const RUNNER_TOOLS = [
   {
     name: "list_runners",
-    description: "Your user's Task Runners as on the Connect page: id, name, machine, readiness, last seen, harness, version, agent access, whether it sends commands, made and expiry.",
+    description: "Your user's Task Runners as on the Connect page: id, name, machine, readiness, last seen, harness, version, Max calls at once, agent access, whether it sends commands, made and expiry.",
     inputSchema: { type: "object", additionalProperties: false, properties: {} },
     annotations: { readOnlyHint: true },
   },
@@ -497,6 +497,15 @@ export const RUNNER_TOOLS = [
     name: "rename_runner",
     description: "Renames one of your user's Task Runners by its id from list_runners; an operator may rename anyone's.",
     inputSchema: { type: "object", additionalProperties: false, required: ["id", "label"], properties: { id: { type: "integer", minimum: 1 }, label: { type: "string", maxLength: runnersApi.RUNNER_LABEL_MAX } } },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: "set_runner_settings",
+    description: "Sets one of your user's Task Runners' own settings, as its row on the Connect page does: max_calls, its Max calls at once (the most calls that Task Runner runs together; 4 until set). Name the runner by its id or its name from list_runners.",
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["runner", "max_calls"],
+      properties: { runner: { type: "string", description: "The Task Runner's id or name, as list_runners shows them." }, max_calls: { type: "integer", minimum: 1, maximum: MAX_CALLS_MAX } },
+    },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
@@ -677,7 +686,6 @@ export const SETTINGS_TOOLS = [
         reserve_five_hour: { type: "integer", minimum: 0, maximum: 90, description: "Percent of the 5-hour plan window kept free." },
         reserve_weekly: { type: "integer", minimum: 0, maximum: 90, description: "Percent of the weekly plan window kept free." },
         repos: { type: "array", items: { type: "string" }, description: "Repos your Task Runners take calls from; [\"all\"] or an empty list takes every repo." },
-        max_calls: { type: "integer", minimum: 1, maximum: 64, description: "Max calls at once: the most calls your Task Runners run together (4 until set); each Task Runner runs up to this many." },
         interactive_slots: { type: "integer", minimum: 0, description: "Slots for interactive calls such as Discord replies." },
         manual_only: { type: "boolean", description: "Take only the calls you picked, calls for work you started or approved, and follow-ups of your own sessions." },
         fix_red_main: { type: "boolean", description: "Take Fix red main calls of fix_red_main_repos on repos where Fix red main is on, also under manual only; it adds no other work." },
@@ -1075,7 +1083,7 @@ async function myItems(env: McpEnv, raw: unknown): Promise<ToolResult> {
 function helpText(): ToolResult {
   const lines = listed().map((e) => `${e.usage}${e.kind === "skill" && e.answer ? " (answer to a plan only)" : ""}: ${t(e.does)} ${t(e.back)} Example: ${e.example}`);
   return { text: [t("Reply to go ahead with an open recommendation, or write what to do instead. AutoCraft waits for an unambiguous instruction."), ...lines, "",
-    "The other tools do what the dashboard's pages do: get_item, item_history, read_item and mark_notes_read for an item; my_items, search_items, list_repos, stats and list_merge_queue to find work; get_merge_report for a repository's merge report; set_repo_switch, set_fix_red_main, set_optional_check, set_build_feature, set_merge_settings, set_merge_dry_run, set_merge_check and resume_breaker for a repository's settings; list_jobs, cancel_job, list_tasks and cancel_task for pipeline jobs and build tasks; list_prompts, get_prompt, check_prompt and edit_prompt for prompts; my_settings and the model call tools for Task Runners; list_tokens, create_token and revoke_token for your user's tokens; list_runners, rename_runner and revoke_runner for their Task Runners. The tools your user's role and credential may not use are not listed."].join("\n") };
+    "The other tools do what the dashboard's pages do: get_item, item_history, read_item and mark_notes_read for an item; my_items, search_items, list_repos, stats and list_merge_queue to find work; get_merge_report for a repository's merge report; set_repo_switch, set_fix_red_main, set_optional_check, set_build_feature, set_merge_settings, set_merge_dry_run, set_merge_check and resume_breaker for a repository's settings; list_jobs, cancel_job, list_tasks and cancel_task for pipeline jobs and build tasks; list_prompts, get_prompt, check_prompt and edit_prompt for prompts; my_settings and the model call tools for Task Runners; list_tokens, create_token and revoke_token for your user's tokens; list_runners, rename_runner, set_runner_settings and revoke_runner for their Task Runners. The tools your user's role and credential may not use are not listed."].join("\n") };
 }
 
 async function setRepoSwitch(env: McpEnv, raw: unknown): Promise<ToolResult> {
@@ -1178,8 +1186,8 @@ async function pickModelCall(env: McpEnv, raw: unknown, pick: boolean): Promise<
   return { text: pick ? `Picked model call ${a.id as string}: your user's Task Runners take it next.` : `Ended the pick of model call ${a.id as string}.` };
 }
 
-const settingsText = (r: { reserve: { fiveHour: number; weekly: number }; repos: string[]; maxCalls: number; interactiveSlots: number; manualOnly: boolean; fixRedMain: boolean; fixRedMainRepos: string[] }): string =>
-  `reserve kept free: 5-hour ${r.reserve.fiveHour}%, weekly ${r.reserve.weekly}%\nrepos: ${r.repos.length ? r.repos.join(", ") : "all"}\nmax calls at once: ${r.maxCalls}\ninteractive slots: ${r.interactiveSlots}\nmanual only: ${r.manualOnly ? "on" : "off"}` +
+const settingsText = (r: { reserve: { fiveHour: number; weekly: number }; repos: string[]; interactiveSlots: number; manualOnly: boolean; fixRedMain: boolean; fixRedMainRepos: string[] }): string =>
+  `reserve kept free: 5-hour ${r.reserve.fiveHour}%, weekly ${r.reserve.weekly}%\nrepos: ${r.repos.length ? r.repos.join(", ") : "all"}\ninteractive slots: ${r.interactiveSlots}\nmanual only: ${r.manualOnly ? "on" : "off"}` +
   `\nfix red main: ${r.fixRedMain ? `on, ${r.fixRedMainRepos.length ? r.fixRedMainRepos.join(", ") : "all repos"}` : "off"}`;
 
 /** my_settings: GET /api/me/settings. */
@@ -1190,7 +1198,7 @@ async function mySettings(env: McpEnv, raw: unknown): Promise<ToolResult> {
 
 /** set_my_settings: PUT /api/me/settings, with its checks and audit rows. */
 async function setMySettings(env: McpEnv, raw: unknown): Promise<ToolResult> {
-  const a = args(raw, { reserve_five_hour: "reserve", reserve_weekly: "reserve", repos: "repos", max_calls: "count", interactive_slots: "count", manual_only: "flag", fix_red_main: "flag", fix_red_main_repos: "repos" });
+  const a = args(raw, { reserve_five_hour: "reserve", reserve_weekly: "reserve", repos: "repos", interactive_slots: "count", manual_only: "flag", fix_red_main: "flag", fix_red_main_repos: "repos" });
   const user = await env.user(true);
   const body: Record<string, unknown> = {};
   if (a.reserve_five_hour !== undefined || a.reserve_weekly !== undefined) {
@@ -1198,12 +1206,11 @@ async function setMySettings(env: McpEnv, raw: unknown): Promise<ToolResult> {
     body.reserve = { fiveHour: a.reserve_five_hour ?? was.fiveHour, weekly: a.reserve_weekly ?? was.weekly };
   }
   if (a.repos !== undefined) body.repos = (a.repos as unknown as string[]).includes("all") ? [] : a.repos;
-  if (a.max_calls !== undefined) body.maxCalls = a.max_calls;
   if (a.interactive_slots !== undefined) body.interactiveSlots = a.interactive_slots;
   if (a.manual_only !== undefined) body.manualOnly = a.manual_only;
   if (a.fix_red_main !== undefined) body.fixRedMain = a.fix_red_main;
   if (a.fix_red_main_repos !== undefined) body.fixRedMainRepos = (a.fix_red_main_repos as unknown as string[]).includes("all") ? [] : a.fix_red_main_repos;
-  if (!Object.keys(body).length) throw new BadArgs("send reserve_five_hour, reserve_weekly, repos, max_calls, interactive_slots, manual_only, fix_red_main or fix_red_main_repos");
+  if (!Object.keys(body).length) throw new BadArgs("send reserve_five_hour, reserve_weekly, repos, interactive_slots, manual_only, fix_red_main or fix_red_main_repos");
   const reply = await userSettings.setSettings(env.db, reqOf(user, { method: "PUT", json: body }));
   return { text: `Saved.\n${settingsText(reply)}` };
 }
@@ -1766,7 +1773,7 @@ async function cancelTaskTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
 const runnersText = (r: Awaited<ReturnType<typeof runnersApi.list>>): ToolResult =>
   show(`${r.runners.length} Task Runner${r.runners.length === 1 ? "" : "s"}.`, "task runners", r.runners.map((h) => ({
     id: h.tokenId, label: h.label, machine: h.machine ? `${h.machine.hostname} (${h.machine.platform} ${h.machine.arch})` : null, readiness: h.readiness, lastSeen: h.lastSeen,
-    harness: h.harness, version: h.helperVersion, agent: h.agent, answer: h.answer, createdAt: h.createdAt, expiresAt: h.expiresAt,
+    harness: h.harness, version: h.helperVersion, maxCalls: h.maxCalls, agent: h.agent, answer: h.answer, createdAt: h.createdAt, expiresAt: h.expiresAt,
   })));
 
 /** list_runners: GET /api/runners. */
@@ -1781,6 +1788,22 @@ async function renameRunner(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const a = args(raw, { id: "count", label: "text" }, ["id", "label"]);
   const r = await runnersApi.rename(env.db, reqOf(await env.user(true), { method: "POST", json: { id: a.id, label: a.label } }));
   return { text: `Renamed Task Runner ${a.id as number}.\n\n${runnersText(r).text}` };
+}
+
+/** set_runner_settings: POST /api/runners/settings, the runner named by its id or by its name (one of the user's runners, any case). */
+async function setRunnerSettings(env: McpEnv, raw: unknown): Promise<ToolResult> {
+  requireCommands(env);
+  const a = args(raw, { runner: "text", max_calls: "count" }, ["runner", "max_calls"]);
+  const user = await env.user(true);
+  const name = String(a.runner).trim();
+  const mine = (await runnersApi.list(env.db, reqOf(user))).runners;
+  const byId = /^\d{1,15}$/.test(name) ? mine.filter((h) => h.tokenId === Number(name)) : [];
+  const found = byId.length ? byId : mine.filter((h) => (h.label ?? "").toLowerCase() === name.toLowerCase());
+  if (!found.length) throw new BadArgs(`you have no Task Runner with the id or name ${JSON.stringify(name)}; list_runners shows them`);
+  if (found.length > 1) throw new BadArgs(`${found.length} of your Task Runners are named ${JSON.stringify(name)}: name it by its id (${found.map((h) => h.tokenId).join(", ")})`);
+  const id = found[0]!.tokenId;
+  const r = await runnersApi.settings(env.db, reqOf(user, { method: "POST", json: { id, maxCalls: a.max_calls } }));
+  return { text: `Task Runner ${id} runs up to ${a.max_calls as number} calls at once.\n\n${runnersText(r).text}` };
 }
 
 /** revoke_runner: POST /api/runners/revoke. */
@@ -1866,6 +1889,7 @@ async function callTool(env: McpEnv, name: unknown, raw: unknown): Promise<ToolR
       case "cancel_task": return await cancelTaskTool(env, raw);
       case "list_runners": return await listRunners(env, raw);
       case "rename_runner": return await renameRunner(env, raw);
+      case "set_runner_settings": return await setRunnerSettings(env, raw);
       case "revoke_runner": return await revokeRunner(env, raw);
       default: {
         const tool = typeof name === "string" ? aw.toolOf(name) : null;
@@ -1932,7 +1956,7 @@ export const external = (msg: Msg): boolean => msg.method === "tools/call" && (m
 export type McpServerDef = { name: string; title: string; instructions?: string; tools: readonly unknown[]; call: (name: unknown, args: unknown) => Promise<ToolResult> };
 
 /** Destructive tools of tokens and Task Runners: listed and allowed only to a credential that sends commands, like the cancel and settings tools. */
-const NEEDS_COMMANDS: ReadonlySet<string> = new Set(["revoke_token", "revoke_runner", "rename_runner"]);
+const NEEDS_COMMANDS: ReadonlySet<string> = new Set(["revoke_token", "revoke_runner", "rename_runner", "set_runner_settings"]);
 
 /** The reply to one JSON-RPC message for `server` (initialize, ping, tools/list, tools/call), or null for a notification or a response. */
 export async function mcpReply(server: McpServerDef, msg: Msg): Promise<Reply | null> {
@@ -1989,6 +2013,7 @@ export const TOOL_ROUTES: Readonly<Record<string, readonly string[]>> = {
   cancel_job: ["POST /api/pipeline/jobs/:id/cancel"],
   cancel_task: ["POST /api/tasks/:id/cancel"],
   rename_runner: ["POST /api/runners/rename"],
+  set_runner_settings: ["POST /api/runners/settings"],
   revoke_runner: ["POST /api/runners/revoke"],
   set_my_settings: ["PUT /api/me/settings"],
   pick_model_call: ["POST /api/model-queue/:id/pick"],
