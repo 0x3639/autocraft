@@ -8,7 +8,6 @@ import { isTier } from "./mode.ts";
 import { READINESS, type HarnessId, type HelperInfo, type HelperStatus, type Machine, type Readiness, type Tier, type UsageReading, type UsageWindow } from "./protocol.ts";
 import type { Db } from "../db/index.ts";
 import * as runners from "../data/runners/index.ts";
-import { MAX_CALLS_MAX } from "../data/runners/calls-shared.ts";
 import { readConfig, SETTINGS } from "../data/control/index.ts";
 
 /** A status this old no longer counts: one report interval and a minute of slack. */
@@ -16,7 +15,7 @@ export const STATUS_FRESH_MS = runners.STATUS_FRESH_MS;
 
 const HARNESSES: HarnessId[] = ["claude", "codex"];
 /** A runner at the highest Max calls at once reports its slots plus the fast lane, own lane and interactive lanes (worker MAC_MAX_SLOTS). */
-const SLOTS_MAX = MAX_CALLS_MAX + 6;
+const SLOTS_MAX = runners.MAX_CALLS_MAX + 6;
 const REASON_MAX = 300;
 
 const isoTime = (v: unknown): v is string => typeof v === "string" && v.length <= 40 && Number.isFinite(Date.parse(v));
