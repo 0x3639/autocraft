@@ -89,17 +89,13 @@ test("approved work binds to a shared runner first and to the approver's runner 
   // Both busy: the wait names the approver's runner and says the shared ones are busy too.
   const both = runnerRoute(v({ slots: 2, leased: 1 }, { slots: 2, leased: 1 }), { row: review.row, repo: "app", kind: "review" });
   assert.deepEqual([both.ready, both.first, both.shared], [false, "mira", true]);
-  // A review goes to a runner of the item's author, shared or the approver's, only when no other runner can take it now.
-  const authored = (view: RouteView, ...authors: string[]) => Object.fromEntries([...routeTasks(view, [{ ...review, authors: new Set(authors) }])].map(([id, r]) => [id, r.login]));
-  assert.deepEqual(authored(v(), "lee"), { 1: "mira" });
-  assert.deepEqual(authored(v({}, { slots: 2, leased: 1 }), "lee"), { 1: "lee" });
-  assert.deepEqual(authored(v(), "lee", "mira"), { 1: "lee" });
-  assert.equal(runnerRoute(v(), { row: review.row, repo: "app", kind: "review", authors: new Set(["lee", "mira"]) }).ready, true);
-  // A self-approved PR whose only runner is its author's: it takes the review, and while it cannot, the wait says it is the author's.
+  // A shared runner takes a review of its own user's PR first, like any other review.
+  assert.deepEqual(routed(v(), review), { 1: "lee" });
+  // A self-approved PR whose only runner is its author's takes the review there; when its slots are taken the wait names that runner as busy.
   const solo = (o: Partial<RunnerRow> = {}) => view([runner("mira", o)], set);
-  assert.deepEqual(authored(solo(), "mira"), { 1: "mira" });
-  const waits = runnerRoute(solo({ slots: 2, leased: 1 }), { row: review.row, repo: "app", kind: "review", authors: new Set(["mira"]) });
-  assert.deepEqual([waits.ready, waits.first, waits.why, waits.author], [false, "mira", "busy", true]);
+  assert.deepEqual(routed(solo(), review), { 1: "mira" });
+  const waits = runnerRoute(solo({ slots: 2, leased: 1 }), { row: review.row, repo: "app", kind: "review" });
+  assert.deepEqual([waits.ready, waits.first, waits.why], [false, "mira", "busy"]);
   // A task a person asked for goes to the shared runner first as well.
   assert.deepEqual(routed(v(), { task: task(2, "fix", { requestedBy: by("mira") }), row: row(2, auto) }), { 2: "lee" });
 });
@@ -156,11 +152,11 @@ test("a person's do goes to shared runners first: a question to another user's f
 
 test("one review's passes spread over the opted-in runners with room, and fall back to the review's runner on a tier it offers", () => {
   const review = task(1, "review");
-  const route = passRouter(view([runner("ana"), runner("ben")]), review, row(1, auto), new Set(), "ana");
+  const route = passRouter(view([runner("ana"), runner("ben")]), review, row(1, auto), "ana");
   const logins = Array.from({ length: 6 }, () => route("small")?.login);
   assert.deepEqual(new Set(logins), new Set(["ana", "ben"]), "each pass counts against the room of the next");
 
   // No opted-in runner has room: the pass queues for the review's own runner, on the smallest tier above its own it offers.
-  const busy = passRouter(view([runner("ana", { models: { top: "claude-opus-4", mid: "claude-sonnet-4" }, slots: 1, leased: 1 }), runner("cy")], { cy: { manualOnly: true } }), review, row(1, auto), new Set(), "ana");
+  const busy = passRouter(view([runner("ana", { models: { top: "claude-opus-4", mid: "claude-sonnet-4" }, slots: 1, leased: 1 }), runner("cy")], { cy: { manualOnly: true } }), review, row(1, auto), "ana");
   assert.deepEqual(busy("small"), { login: "ana", tier: "mid" });
 });
