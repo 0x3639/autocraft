@@ -98,12 +98,14 @@ export function validatePlan(p: RunPlan, c: PlanCheck): string | null {
   if (p.weight !== null && !(Number.isInteger(p.weight) && p.weight >= WEIGHT_MIN && p.weight <= WEIGHT_MAX)) return "weight out of range";
   if (p.answersQuestion && !(one?.rec)) return "no open question";
   const seen = new Set<SkillId>();
+  const order = sequenceProblem(p.skills);
+  if (order) return order;
   for (const s of p.skills) {
     const def = skillDef(s.skill);
     if (!def || !def.available) return `${s.skill} is not available`;
     if (seen.has(s.skill)) return `${s.skill} twice`;
     seen.add(s.skill);
-    if (!c.items.every((i) => def.applies.kinds.includes(i.kind))) return `${def.name} does not apply to this item`;
+    if (!c.items.every((i) => def.applies.kinds.includes(i.kind)) && !implementsFix(p.skills, s)) return `${def.name} does not apply to this item`;
     if (def.applies.needs === "held" && !c.items.every((i) => i.held)) return `${def.name}: not held`;
     if (s.skill === "hold" && c.items.every((i) => i.held)) return "already held";
     if (s.skill === "implement" && !c.items.every((i) => !i.live || i.planned)) return "already started";
@@ -121,6 +123,33 @@ export function validatePlan(p: RunPlan, c: PlanCheck): string | null {
   return null;
 }
 
+/**
+ * Where a step stands in the workflow: review, plan, implement, the fix-up of a pull request, the merge. A review may also follow a
+ * fix-up ("fix it, then review again"), before any merge. Steps with no place (hold, drop, weight, ask author and the rest) may stand
+ * anywhere.
+ */
+const STAGE: Partial<Record<SkillId, number>> = { review: 0, plan: 1, implement: 2, "fix-up": 3, fix: 3, merge: 5 };
+/** A bare fix-up after an implementation: the review and fix-up the implementation's pull request gets anyway. */
+const implementsFix = (steps: readonly PlanStep[], s: PlanStep): boolean =>
+  s.skill === "fix-up" && !s.instructions && !s.parts?.length && steps.findIndex((x) => x.skill === "implement") >= 0 && steps.indexOf(s) > steps.findIndex((x) => x.skill === "implement");
+
+/**
+ * Why the steps are no sequence the workflow has a meaning for, or null. Steps run in workflow order (STAGE), so a plan that asks
+ * for them in another order ("merge it, then review") or closes the item beside other work is not run: it would change what the
+ * person asked for.
+ */
+function sequenceProblem(steps: readonly PlanStep[]): string | null {
+  let at = -1;
+  for (const s of steps) {
+    const stage = s.skill === "review" && at >= 3 ? 4 : STAGE[s.skill];
+    if (stage === undefined) continue;
+    if (stage < at) return "steps out of order";
+    at = stage;
+  }
+  if (steps.some((s) => s.skill === "close") && steps.some((s) => STAGE[s.skill] !== undefined)) return "close beside other work";
+  return null;
+}
+
 /** Items in a written target (`photocraft#12`, a link). */
 function refsOf(s: string): ItemRef[] {
   const out: ItemRef[] = [];
@@ -130,9 +159,12 @@ function refsOf(s: string): ItemRef[] {
 }
 
 /**
- * The commands apply.ts runs for a plan. `review` beside `merge` is review and merge, `implement` beside it implement and merge, and
- * review before implement review and implement; plan is review and plan, and beside merge it carries the approval. A fix-up's instructions are free-form work beside the fix-up; a fix's (or a merge's)
- * are free-form work alone; an implementation's are its instructions. `repo`: the item's, for a duplicate written as a bare #n.
+ * The commands apply.ts runs for a plan. A sequence runs as the combined command it equals: `review` beside `merge` is review and
+ * merge, `implement` beside it implement and merge, and review before implement review and implement; plan is review and plan, and
+ * beside merge it carries the approval; plan before implement is implement, which plans first. Review before a fix-up is the
+ * fix-up, which has a full review find what to fix when nothing is listed, and a bare fix-up after an implementation is the review
+ * and fix-up of its pull request. A fix-up's instructions are free-form work beside the fix-up; a fix's (or a merge's) are free-form
+ * work alone; an implementation's are its instructions. `repo`: the item's, for a duplicate written as a bare #n.
  */
 export function planCommands(p: RunPlan, o: { repo: string } = { repo: "" }): Command[] {
   if (p.kind === "answer-yes") return [{ word: "yes" }, ...(p.weight == null ? [] : [{ word: "weight", weight: p.weight } as const])];
@@ -145,7 +177,7 @@ export function planCommands(p: RunPlan, o: { repo: string } = { repo: "" }): Co
   const doWork = (text: string | null | undefined): void => { if (text) out.push({ word: "do", instructions: text, form: "push" }); };
   for (const s of p.skills) {
     switch (s.skill) {
-      case "review": if (!has("merge") && !has("implement") && !has("plan")) out.push({ word: "review" }); break;
+      case "review": if (!has("merge") && !has("implement") && !has("plan") && !(has("fix-up") && order.indexOf("review") < order.indexOf("fix-up"))) out.push({ word: "review" }); break;
       case "merge": if (!has("implement") && !has("plan")) out.push({ word: "merge", fullReview: has("review") }); doWork(s.instructions); break;
       // Plan words are the changes to the issue's current plan; a plan without them reviews the issue first.
       case "plan":
@@ -156,6 +188,7 @@ export function planCommands(p: RunPlan, o: { repo: string } = { repo: "" }): Co
         out.push({ word: "implement", thenMerge: has("merge"), ...(has("review") && order.indexOf("review") < order.indexOf("implement") ? { reviewFirst: true as const } : {}), ...(s.instructions ? { instructions: s.instructions } : {}) });
         break;
       case "fix-up": case "fix":
+        if (implementsFix(p.skills, s)) break;
         if (s.parts?.length) out.push({ word: "fix", parts: [...s.parts] });
         else if (s.skill === "fix-up" || !s.instructions) out.push({ word: "fix", parts: null });
         doWork(s.instructions);

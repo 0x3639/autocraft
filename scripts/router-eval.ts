@@ -111,8 +111,14 @@ export function samePlan(got: EvalPlan, want: EvalPlan): boolean {
   if (got.kind !== want.kind) return false;
   if ((got.weight ?? null) !== (want.weight ?? null)) return false;
   if (want.kind !== "skills") return true;
-  // `plan` reviews the issue first when it has no review, so a review before a plan is the plan's own.
-  const strip = (s: EvalSkill[] = []): EvalSkill[] => s.filter((x, i, all) => x.skill !== "weight" && !(x.skill === "review" && all[i + 1]?.skill === "plan"));
+  // A sequence runs as the combined command it equals (planCommands): `plan` reviews the issue first when it has no review, so a
+  // review before a plan is the plan's own; a fix-up has a full review find what to fix; implement plans first, and its pull request
+  // is reviewed and fixed up.
+  const own = (x: EvalSkill, i: number, all: EvalSkill[]): boolean =>
+    (x.skill === "review" && (all[i + 1]?.skill === "plan" || (all[i + 1]?.skill === "fix-up" && !all[i + 1]!.parts))) ||
+    (x.skill === "plan" && all[i + 1]?.skill === "implement") ||
+    (x.skill === "fix-up" && !x.parts && !x.instructions && all.slice(0, i).some((y) => y.skill === "implement"));
+  const strip = (s: EvalSkill[] = []): EvalSkill[] => s.filter((x, i, all) => x.skill !== "weight" && !own(x, i, all));
   const a = strip(got.skills), b = strip(want.skills);
   return a.length === b.length && a.every((x, i) => {
     const y = b[i]!;

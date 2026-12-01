@@ -89,6 +89,15 @@ function mergesItem(clause: string): boolean {
   return false;
 }
 
+/**
+ * Whether a text speaks of merging the pull request at all ("leave the merge to me", "I'll land it"), whatever it says of it; a merge
+ * conflict, marker or commit, or merging the default branch in, is code.
+ */
+export function namesTheMerge(text: string): boolean {
+  const s = withoutCode(text);
+  return COLON_MERGE.test(s) || [...s.matchAll(MERGE_WORD)].some((m) => PROCESS_WORD.exec(s.slice(m.index))?.index === 0);
+}
+
 /** What a clause after an entry word's colon is about: the code, a wait for the merge, or the process in some other way. */
 function colonClause(clause: string): "code" | "waits" | "unclear" {
   const waits = COLON_WAIT.test(clause) || COLON_GATE.test(clause);
