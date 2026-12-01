@@ -89,7 +89,7 @@ test("a car's timed landing refusal shows on its members' wait until its time, t
   assert.ok(due.type === "merge" && due.hold.kind === "ci" && due.hold.detail.until === undefined);
 });
 
-test("an unknown mergeable state is requested once after a run of reads, then the branch is updated once", async () => {
+test("an unknown mergeable state is requested once after a run of reads, and the PR stays in the merge queue", async () => {
   const w = (current = await (await world()).repo());
   const read = (mergeable: string | null, head = "sha9"): PrChecks[] => [{ repo: "app", number: 9, head_oid: head, state: "OPEN", is_draft: false, overall: "success", checks: [], mergeable, maintainer_can_modify: true }];
   let due: number[] = [];
@@ -103,11 +103,9 @@ test("an unknown mergeable state is requested once after a run of reads, then th
   assert.ok((await stuckHeads(w.db, new Map([["app#9", "sha9"]]))).has("app#9"));
   assert.equal((await stuckHeads(w.db, new Map([["app#9", "sha10"]]))).size, 0, "a new head is not stuck");
 
-  const stuck = { ...MERGE, mergeable: "unknown" as const, mergeableStuck: true };
-  const first = next(facts({ merge: stuck }));
-  assert.ok(first.type === "start-task" && first.task.kind === "update", "the update gives GitHub a new head to compute");
-  const after = next(facts({ merge: stuck, tries: { update: { work: 1, nothingToDo: true } } as PrFacts["tries"] }));
-  assert.ok(after.type === "wait" && after.wait.kind === "github", "after one update it waits on GitHub, re-read every minute");
+  // The train builds its cars with git: GitHub's unknown state holds no PR out of the merge queue.
+  const unknown = next(facts({ merge: { ...MERGE, mergeable: "unknown" } }));
+  assert.equal(unknown.type, "merge", unknown.why);
 
   await noteUnknown(w.db, "app", read("MERGEABLE"), T1);
   assert.equal((await stuckHeads(w.db, new Map([["app#9", "sha9"]]))).size, 0, "a known state drops the mark");

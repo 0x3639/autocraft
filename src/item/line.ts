@@ -140,12 +140,13 @@ export function waitLine(wait: Wait, locale?: string): string {
 
 /** A PR in the merge queue: what the close rule waits for before a car takes it (CiWait `close`), when the train told it. */
 function queueSaid(close: CloseWait | undefined): Said {
-  if (!close) return said(t("Waiting in the merge queue for the next car; ends when a car takes it."), t("Waiting in the merge queue"));
+  const head = t("Waiting in the merge queue for the next car");
+  if (!close) return said(t("Waiting in the merge queue for the next car; ends when a car takes it."), head);
   const what = close.kind === "quiet" ? t("a quiet time after the last approval") : close.kind === "hold" ? t("the oldest PR's hold limit")
     : close.kind === "pace" ? t("the pace between cars") : close.kind === "value" ? t("enough PRs to be worth a car") : t("a running car to finish");
   return close.until
-    ? said(t("Waiting in the merge queue: the next car waits for {what}, until {until}; ends when a car takes it.", { what, until: when(close.until) }), t("Waiting in the merge queue"))
-    : said(t("Waiting in the merge queue: the next car waits for {what}; ends when a car takes it.", { what }), t("Waiting in the merge queue"));
+    ? said(t("Waiting in the merge queue for the next car; it waits for {what}, until {until}; ends when a car takes it.", { what, until: when(close.until) }), head)
+    : said(t("Waiting in the merge queue for the next car; it waits for {what}; ends when a car takes it.", { what }), head);
 }
 
 function waitSaid(wait: Wait): Said {
@@ -171,8 +172,8 @@ function waitSaid(wait: Wait): Said {
         ? queueSaid(d.close)
         : d.batch !== undefined
           ? d.total === 0
-            ? said(t("Waiting for CI on merge car {batch}{place} to report; ends when the checks settle.", { batch: d.batch, place: car ? ` (${car})` : "" }), t("Waiting for CI on merge car {batch}", { batch: d.batch }))
-            : said(t("Waiting for CI on merge car {batch}{place} ({running} of {total} checks running); ends when the checks settle.", { batch: d.batch, place: car ? `, ${car}` : "", running: d.running, total: d.total }), t("Waiting for CI on merge car {batch}", { batch: d.batch }))
+            ? said(t("Waiting for CI on merge car {batch}{place} to report; ends when the checks settle.", { batch: d.batch, place: car ? ` (${car})` : "" }), t("Waiting for CI on merge car {batch} to report", { batch: d.batch }))
+            : said(t("Waiting for CI on merge car {batch} ({place}{running} of {total} checks running); ends when the checks settle.", { batch: d.batch, place: car ? `${car}, ` : "", running: d.running, total: d.total }), t("Waiting for CI on merge car {batch}", { batch: d.batch }))
           : d.build
             ? said(t("Waiting for AutoCraft's build and test of {head} (the repo has no CI); ends when it finishes or the head changes.", { head }), t("Waiting for AutoCraft's build and test of {head}", { head }))
             : d.total === 0 && d.restart

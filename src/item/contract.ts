@@ -162,11 +162,11 @@ type WaitBase<K extends WaitKind, D> = { kind: K; ref: WaitRefs[K]; since: strin
  * head's failing `checks` are the default branch's, red at `sha` (CiFacts.onDefault); a `main-ci` event re-checks it. `redMainPr`:
  * the repo's red-main PR is open or opening. `close` (ref `queue:<repo>`): what the merge train's close rule waits for before a car
  * takes the PR (MergeEvent `car-place`). `car` (ref `batch:<id>`): the car is car `index` of `of` in the train, counting from the
- * bottom. The minutes of CI left stay out of the wait, so a car's CI running on does not move it.
+ * bottom, with about `minutesLeft` of CI left (rounded to 5; null before its CI started).
  */
 export type CiWait = WaitBase<"ci", {
   head: string; running: number; total: number; batch?: number; held?: string; until?: string; reruns?: number; reportBy?: string; restart?: true; build?: true;
-  main?: { sha: string; checks: string[]; redMainPr?: true }; close?: CloseWait; car?: { index: number; of: number };
+  main?: { sha: string; checks: string[]; redMainPr?: true }; close?: CloseWait; car?: { index: number; of: number; minutesLeft: number | null };
 }>;
 /** Why a runner wait waits: busy means every slot of a ready runner is in use. */
 /** `no-model`: the runner offers no accepted model of a tier the task needs. */
@@ -558,6 +558,11 @@ export type CiFacts = {
    * CI fix (src/task/ci-triage.ts). Absent or empty otherwise.
    */
   flakyTests?: string[];
+  /**
+   * Every failure is one of the repo's known flakes (src/merge/flakes.ts): `entries`, the failing tests and locations; `reruns`, the
+   * reruns at one head they get before the failure counts as real. Absent otherwise.
+   */
+  knownFlakes?: { entries: string[]; reruns: number };
   rerunsAtHead: number;
   /**
    * AutoCraft CI ended at the head without a verdict on the code (conclusion timed_out: its build could not run, or a networked
@@ -658,8 +663,7 @@ export type MergeFacts = {
   batch: { id: number; ref: string; rerun?: boolean; ci?: { running: number; total: number } } | null;
   /**
    * Where the train last placed the PR at its head (MergeEvent `car-place`), as the item's `ci` wait keeps it: the close rule's wait
-   * in the queue, or its car's place in the train while it is still in that car (`minutesLeft` only in the event's own step). Null:
-   * no place told yet.
+   * in the queue, or its car's place in the train while it is still in that car. Null: no place told yet.
    */
   place: CarPlace | null;
   /** From the mirror: GitHub says it can be merged now. */
@@ -1014,7 +1018,7 @@ export type View = {
    * `place` of `of` in the repo's merge queue. `batch`: the car the PR is in; `car`: that car's place in the train (CiWait `car`).
    * `landing` is never set: the batch-era check text reads it until the train's status replaces it.
    */
-  queue: { place: number; of: number; batch: number | null; car?: { index: number; of: number }; landing?: number } | null;
+  queue: { place: number; of: number; batch: number | null; car?: { index: number; of: number; minutesLeft: number | null }; landing?: number } | null;
   /** An issue's implementation PR; a PR's issue. */
   link: ItemKey | null;
   /** An issue's newest plan; older revisions stay with their tasks and in the history. Null for a PR and an issue never planned. */

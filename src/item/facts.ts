@@ -19,7 +19,7 @@ import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadItemAuthors, 
 import type { MainHeadSummary } from "../data/mirror/types.ts";
 import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig, REPO_SETTINGS, settingKey } from "../data/control/index.ts";
 import { endsMergeBreaker, mergeBreakerEnds, mergeBreakerKey, type BreakerEnds } from "./merge-breaker.ts";
-import { ACTIVE_BATCH, BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, countMerges, loadBatches, loadBatchMembership, loadFailedBatches, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRunApprovals, RUNS_DENIED, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
+import { BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, countMerges, loadBatches, loadBatchMembership, loadFailedBatches, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRunApprovals, RUNS_DENIED, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
 import type { CarPlace } from "../merge/train/events.ts";
 import { loadPermissions, permKey } from "../data/access/index.ts";
 import { BUILD_CHECK_STEP, ciRunKey, loadCiRunsAt, loadEnvs, loadTasks, loadStepTasks, loadWorkspaces, POD_STATES, type EnvRecord, type TaskRecord, type WorkspaceStateName } from "../data/build/index.ts";
@@ -32,6 +32,7 @@ import { optionalChecksOf } from "../optional-checks.ts";
 import { CI_CHECK_NAME, CI_RERUN_ID } from "../autoci/report.ts";
 import { repoHasNoCi, reposWithNoCi } from "../merge/no-ci.ts";
 import { mainMark } from "../merge/ci-state.ts";
+import { flakeConfig, knownFlakesIn, testsOf } from "../merge/flakes.ts";
 import { exec, fixupDir, Git } from "../github/git.ts";
 import { SHARED_NAME } from "../sandbox/command.ts";
 import { readTested, type TestedRead } from "../task/kinds/ci-fix.ts";
@@ -632,7 +633,7 @@ export function placeOf(row: ItemRow, head: string, car: number | null): CarPlac
   if (w?.kind !== "ci" || w.detail.head !== head) return null;
   if (car === null && w.ref.startsWith("queue:") && w.detail.close) return { in: "queue", wait: w.detail.close };
   const c = w.detail.car;
-  if (car !== null && w.ref === refs.batch(car) && c) return { in: "car", car, index: c.index, of: c.of, minutesLeft: null };
+  if (car !== null && w.ref === refs.batch(car) && c) return { in: "car", car, index: c.index, of: c.of, minutesLeft: c.minutesLeft };
   return null;
 }
 
@@ -773,13 +774,15 @@ async function noNew(db: Db, repo: string, head: string, failing: FailingTest[],
  * made: a network or runner error with no error in the code makes it transient, and failed tests nothing ties to the PR's changed
  * files (`prFiles`) are flaky. Nothing while no read of the head exists yet: the reading after it comes back here.
  */
-async function triageAt(db: Db, repo: string, sum: Pick<CiFacts, "head" | "state" | "running" | "failingChecks" | "transient">, prFiles: string[]): Promise<Partial<Pick<CiFacts, "transient" | "flakyTests">>> {
+async function triageAt(db: Db, repo: string, sum: Pick<CiFacts, "head" | "state" | "running" | "failingChecks" | "transient">, prFiles: string[]): Promise<Partial<Pick<CiFacts, "transient" | "flakyTests" | "knownFlakes">>> {
   if (sum.state !== "red" || sum.running > 0 || sum.transient) return {};
   const read = await knownHeadRead(db, repo, sum.head);
   if (!read) return {};
   if (infraOnly(read, sum.failingChecks)) return { transient: true };
   const flaky = unrelatedTests(read, sum.failingChecks, prFiles);
-  return flaky.length ? { flakyTests: flaky } : {};
+  const cfg = await flakeConfig(db, Date.now());
+  const known = cfg.reruns > 0 ? await knownFlakesIn(db, repo, testsOf(read, sum.failingChecks), cfg) : null;
+  return { ...(flaky.length ? { flakyTests: flaky } : {}), ...(known ? { knownFlakes: { entries: known.map((t) => t.id), reruns: cfg.reruns } } : {}) };
 }
 
 // ---- pure: live tasks ---------------------------------------------------------------------------------------------------------

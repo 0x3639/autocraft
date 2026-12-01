@@ -436,8 +436,16 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
           if (row.mergeStarted?.call.by === "batch" && row.mergeStarted.call.batch === m.batch) row.mergeStarted = null;
           break;
         // Out of the car, with the approval kept: the facts read the ejection (MergeFacts.ejected) and next() starts its ci-fix.
-        case "left-car": case "ejected":
+        case "ejected":
           if (row.mergeStarted?.call.by === "batch" && row.mergeStarted.call.batch === m.car) row.mergeStarted = null;
+          break;
+        // Back to the queue. An ejection the train found wrong no longer holds (outcome `wrong`): its ci-fix stops, unless a newer
+        // ejection holds the PR (an `ejected` in the same pass wins).
+        case "left-car":
+          if (row.mergeStarted?.call.by === "batch" && row.mergeStarted.call.batch === m.car) row.mergeStarted = null;
+          if (f?.kind === "pr" && !f.merge.ejected) {
+            for (const t of liveList(f)) if (t.kind === "ci-fix" && t.trigger.failedBatch) it.moves.push(cancelMove(t.id, event.at));
+          }
           break;
         // Read by this step's facts (withMergeEvent); the item's wait keeps the place.
         case "joined-car": case "car-place":
@@ -1090,7 +1098,7 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     }
     const changedAny = wrote || rowWritten || started || send.length > 0 || asked !== null;
     const refused = it.refused;
-    // A place the train tells again (the same car, or only its minutes of CI left) moves nothing and keeps no line.
+    // A place the train tells again (the same car, or only its minutes of CI left) keeps no line; only another wait does.
     const placeOnly = event?.kind === "merge-event" && event.event.kind === "car-place";
     const lineDue = moved || (event !== null && LINE_KINDS.includes(event.kind) && !placeOnly) || (event !== null && key !== null && changedAny) || refused !== null;
     let line: string | null = null;

@@ -73,9 +73,9 @@ test("a batch wait names its running checks and, once its one rerun was made, th
     return n.type === "merge" ? waitLine(n.hold) : "";
   };
   const running = hold({ id: 3, ref: "autocraft/batch-3", ci: { running: 2, total: 5 } });
-  assert.match(running, /batch 3/);
+  assert.match(running, /merge car 3/);
   assert.doesNotMatch(running, /to report/);
-  assert.match(hold({ id: 3, ref: "autocraft/batch-3", rerun: true, ci: { running: 0, total: 5 } }), /Rerunning batch 3/);
+  assert.match(hold({ id: 3, ref: "autocraft/batch-3", rerun: true, ci: { running: 0, total: 5 } }), /Rerunning merge car 3/);
   // No pod for the ci-fix: the wait names the environment whose health check fails, not a pod that is not ready.
   const n = next(facts({ ci: { ...red, noNewFailures: false }, finalCovered: true, pods: { workspace: false, build: true, unhealthy: "staging-pods" } }));
   assert.equal(n.type === "start-task" && n.hold !== "harness" && n.hold.kind, "pod", n.why);
