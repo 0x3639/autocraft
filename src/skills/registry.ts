@@ -8,7 +8,7 @@ import { tk } from "../i18n/index.ts";
 import { WEIGHT_NORMAL, WEIGHT_WORDS, type Control, type Entry, type WeightWord } from "../commands/parsed.ts";
 
 /** The command words the parser reads today (vocab.ts COMMANDS). */
-export type CommandWord = "review" | "fix-up" | "implement" | "plan" | "merge" | "drop" | "fix" | "ask-author" | "backlog" | "close" | "hold" | "resume" | "take" | "release" | "autorepin" | "ignore";
+export type CommandWord = "review" | "fix-up" | "implement" | "plan" | "merge" | "drop" | "fix" | "ask-author" | "backlog" | "close" | "hold" | "resume" | "take" | "release" | "autorepin" | "ignore" | "update";
 
 export type SkillId = CommandWord | "plan" | "weight";
 export type SequenceId = "review and merge" | "review and plan" | "review and plan and merge" | "review and implement" | "fix-up and merge" | "implement and merge";
@@ -29,7 +29,7 @@ export type Applies = { kinds: readonly ItemKind[]; needs?: "parts" | "held" | "
 export type Take = "instructions" | "parts" | "item" | "reason" | "words" | "weight";
 
 /** A task of a workflow, as the item's history and the confirmations name it. */
-export type Task = "review" | "plan" | "implement" | "fix-up" | "pre-merge check" | "ci" | "merge" | "close" | "post to author" | "wait for author" | "repin" | "answer" | "do";
+export type Task = "review" | "plan" | "implement" | "fix-up" | "pre-merge check" | "ci" | "merge" | "close" | "post to author" | "wait for author" | "repin" | "answer" | "do" | "update";
 
 /**
  * One task of an entry's workflow. `optional`: runs only when it is needed (a review when nothing was found yet, a fix-up when
@@ -229,6 +229,15 @@ export const SKILLS: readonly SkillDef[] = [
     example: "release",
     routerHint: "Clears everything started on the item (its goal, merge approval, hold and queued work) so it is not started again. People say: release it, reset this, forget what was started. Not close and not hold.",
     applies: { kinds: ANY }, takes: [], steps: [], approvesMerge: false, risk: "medium", who: STAFF, available: true,
+  },
+  {
+    kind: "skill", id: "update", word: "update", name: "update", usage: "update [: <instructions>]", aliases: ["update branch", "update the branch", "merge main", "merge master", "merge in main", "merge main in", "merge the default branch"], entry: null, more: true,
+    summary: tk("Merge the default branch into the pull request, then do what your words after the colon say."),
+    does: tk("Merges the default branch into the pull request's branch with a merge commit, so the author's commits stay as they are. A clean merge needs no model; a model resolves conflicts in the pull request's workspace. Your instructions after a colon run on the merged head, as fix does: update: move the builds into workspaces. When the branch cannot take the merge from AutoCraft (a fork that allows no edits by maintainers, or a merge that brings CI workflow changes to a fork), nothing is pushed, the instructions do not run, and the reply says why."),
+    back: tk("With instructions: a reply when the work is done. Without: never, unless the merge fails twice."),
+    example: "update: move the builds into workspaces",
+    routerHint: "Merges the default branch (main or master) into the pull request's branch, keeping the author's commits, with conflicts resolved by a model; then carries out the person's further instructions, if any, on the merged head. People say: merge main first, update the branch, bring it up to date with main, sync with master, merge main in and then rework the builds. Put the work asked for after the merge in its instructions. Not merge (which lands the pull request in the default branch).",
+    applies: { kinds: PR }, takes: ["instructions"], steps: [{ task: "update" }, { task: "do", optional: true, back: true }], approvesMerge: false, risk: "medium", who: STAFF, available: true,
   },
   {
     kind: "skill", id: "autorepin", word: "autorepin", name: "autorepin", usage: "autorepin <pull request> [via <branch>]", aliases: ["auto-repin", "auto repin"], entry: null, more: true,

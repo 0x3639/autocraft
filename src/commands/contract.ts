@@ -44,6 +44,11 @@ export type Command =
   /** `target`: the pull request as written; the item goes on without its text link to it (src/deps/links.ts). */
   | { word: "ignore"; target: string }
   | { word: "take" }
+  /**
+   * Merges the default branch into the pull request's branch (a `conflict` task: a clean merge needs no model); the commands
+   * after it in the same message wait for it and run on the merged head.
+   */
+  | { word: "update" }
   /** Clears the goal; the item is idle (design 7.1). */
   | { word: "release" };
 

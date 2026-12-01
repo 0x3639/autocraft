@@ -573,6 +573,7 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
       reviewEnds(row, task, result, false);
       const body = result.reply ?? (task.kind === "do" ? result.summary : null);
       if (body) postReply(it, task, result, body);
+      if (task.kind === "conflict" && task.requestedBy && result.landing) updateRefused(it, task, result, result.landing);
       break;
     }
     case "needs-decision": {
@@ -607,6 +608,20 @@ function cannotText(c: CannotBlock): string {
   if (c.rule !== "protected-file") return c.detail;
   const what = /\s/.test(c.detail) ? `The change needs a protected file (${c.detail})` : `The change needs ${c.detail}, a protected file`;
   return `${what}. CI workflows, build scripts, toolchain files, agent instructions, licence and ownership files are protected: only a person may change them. Change the file on GitHub yourself, or answer with instructions that avoid it.`;
+}
+
+/**
+ * A person's `update` that the branch cannot take from AutoCraft (its landing refusal): the work they asked for after it needs the
+ * merged head, so it is dropped rather than run on the old one, and the reply says why.
+ */
+function updateRefused(it: Intent, task: Task, result: TaskResult, landing: NonNullable<TaskResult["landing"]>): void {
+  const after = it.row.requests.filter((s) => s.trigger.afterUpdate);
+  it.row.requests = it.row.requests.filter((s) => !s.trigger.afterUpdate);
+  const why = landing.why === "fork-workflows" ? t("the branch is on the author's fork, and {detail}", { detail: landing.detail }) : landing.detail;
+  const body = after.length
+    ? t("The default branch was not merged into the pull request: {why}. The work asked for after the update did not run, as it needs the merged head. The author can merge the default branch into their branch; send the work again after that.", { why })
+    : t("The default branch was not merged into the pull request: {why}. The author can merge the default branch into their branch.", { why });
+  postReply(it, task, result, body);
 }
 
 /** A task's reply: a comment on the item, with the task's kind and model for the note line, and the same text on the surface that asked. */

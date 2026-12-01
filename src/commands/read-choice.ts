@@ -90,6 +90,7 @@ export function candidatesFor(items: readonly ChoiceItem[], message: string, o: 
       : "then it comes back with one recommendation; no merge yet.";
     add("fix as written", `Make the change the message describes, in its own words (a change no other choice names, or a part of the plan named in other words), ${then}`, { kind: "request", text });
     add("fix as written and merge", "Make the change the message describes, in its own words, then merge.", skills(["fix", { instructions: text }], "merge"));
+    add("update, then fix as written", "First merge the default branch (main or master) into the pull request's branch, keeping its commits, as the message asks; then make the rest of the change the message describes, in its own words, on the merged head. No merge of the pull request yet.", skills(["update", { instructions: text }]));
   }
   if (text && one?.planned) {
     add("change the plan", "Write the issue's plan again with the changes the message asks for, in its own words, and come back with it; nothing is implemented yet.", skills(["plan", { instructions: text }]));

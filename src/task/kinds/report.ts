@@ -47,13 +47,24 @@ export function commandsFrom(v: unknown, repo: string): Command[] | null {
 
 type Question = NonNullable<TaskResult["question"]>;
 
+/** A label's mark that the option is the recommended one ("Recommended: merge main first", "(recommended) …"). */
+export const RECOMMENDED = /^\(?recommended\)?\s*[:.\-–—]?\s*/i;
+
+/**
+ * `doOptions`: the options are the model's own next instructions, the recommended one first, as the do prompt asks: an option
+ * whose commands do not read is `do <label>`, and with nothing marked the first option is the recommendation.
+ */
+export type QuestionRead = { doOptions?: true };
+
 /**
  * The report's question, checked. Maintainers answer in words (owner, 11-24), so a question is read whenever it has text: given
- * as plain text it is a decision with no options; given with a recommendation and options whose commands all read as commands,
- * they are kept, so a later yes runs what they say; when any of them does not read, the question keeps its text and lists the
- * options' labels in it, and the maintainer answers in words. Null only when the question has no text.
+ * as plain text it is a decision with no options. An option's commands are its own, else its label read as plain commands, else
+ * (`doOptions`) `do <label>`. When every option reads, the options are kept, so a later yes runs what they say; otherwise the
+ * question lists the options' labels in its text and the maintainer answers in words. The recommendation, which a yes runs, is the
+ * report's own when it reads, else the option marked recommended (a `recommended` flag or a label that starts with Recommended),
+ * else (`doOptions`) the first option. Null only when the question has no text.
  */
-export function questionOf(r: SessionReport, repo: string): Question | null {
+export function questionOf(r: SessionReport, repo: string, o: QuestionRead = {}): Question | null {
   const raw: unknown = r.question;
   if (str(raw)) return { kind: "decision", text: raw.trim(), recommendation: [], options: [] };
   const q = raw as Record<string, unknown> | undefined;
@@ -61,21 +72,37 @@ export function questionOf(r: SessionReport, repo: string): Question | null {
   const text = str(q.text) ? q.text.trim() : str(q.question) ? q.question.trim() : null;
   if (!text) return null;
   const kind = q.kind === "author-work" ? "author-work" : "decision";
-  const recommendation = commandsFrom(q.recommendation, repo);
-  let readable = recommendation !== null;
+  const own = commandsFrom(q.recommendation, repo);
+  let readable = true;
   const labels: string[] = [];
   const options: Question["options"] = [];
-  for (const o of Array.isArray(q.options) ? q.options as unknown[] : []) {
-    const option = o && typeof o === "object" ? o as Record<string, unknown> : null;
-    const label = str(o) ? o.trim() : option && str(option.label) ? option.label.trim() : null;
-    if (!label) { readable = false; continue; }
+  let marked: Command[] | null = null;
+  let first: Command[] | null = null;
+  for (const [i, x] of (Array.isArray(q.options) ? q.options as unknown[] : []).entries()) {
+    const option = x && typeof x === "object" ? x as Record<string, unknown> : null;
+    const written = str(x) ? x.trim() : option && str(option.label) ? option.label.trim() : null;
+    if (!written) { readable = false; continue; }
+    const label = written.replace(RECOMMENDED, "") || written;
     labels.push(label);
-    const commands = option ? commandsFrom(option.commands, repo) : null;
-    if (commands === null) readable = false;
-    else options.push({ label, commands });
+    const commands = optionCommands(option?.commands, label, repo, o);
+    if (commands === null) { readable = false; continue; }
+    options.push({ label, commands });
+    if (i === 0) first = commands;
+    if (!marked && (option?.recommended === true || RECOMMENDED.test(written))) marked = commands;
   }
-  if (readable) return { kind, text, recommendation: recommendation ?? [], options };
-  return { kind, text: labels.length ? `${text}\n\n${labels.map((l) => `- ${l}`).join("\n")}` : text, recommendation: [], options: [] };
+  const recommendation = own?.length ? own : marked ?? (o.doOptions ? first : null) ?? own ?? [];
+  if (readable) return { kind, text, recommendation, options };
+  return { kind, text: labels.length ? `${text}\n\n${labels.map((l) => `- ${l}`).join("\n")}` : text, recommendation, options: [] };
+}
+
+/** An option's commands: its own when they read and run something, else its label's (see questionOf); null when none read. */
+function optionCommands(v: unknown, label: string, repo: string, o: QuestionRead): Command[] | null {
+  const own = commandsFrom(v, repo);
+  if (own?.length) return own;
+  const said = commandsFrom(label, repo);
+  if (said?.length) return said;
+  if (o.doOptions) return [{ word: "do", instructions: label, form: "push" }];
+  return own;
 }
 
 /** How much of an unread question's text the failed end's reason quotes. */

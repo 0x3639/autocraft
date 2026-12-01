@@ -245,7 +245,7 @@ export function commandsOf(p: Exclude<Parsed, { kind: "ambiguous" }>, o: { repo:
         break;
       }
       case "ignore": if (x.args) out.push({ word: "ignore", target: x.args }); break;
-      case "backlog": case "hold": case "resume": case "take": case "release": out.push({ word: x.word }); break;
+      case "backlog": case "hold": case "resume": case "take": case "release": case "update": out.push({ word: x.word }); break;
     }
   }
   const implement = out.find((c): c is Extract<Command, { word: "implement" }> => c.word === "implement");

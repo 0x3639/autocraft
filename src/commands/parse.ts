@@ -80,7 +80,7 @@ export function describe(parts: readonly CommandPart[], items: readonly ItemRef[
 const ambiguous = (understood: string, rest: string): Extract<Parsed, { kind: "ambiguous" }> => ({ kind: "ambiguous", understood, rest });
 
 /** The command words whose colon opens instructions. */
-const ENTRY = new Set(["review", "fix-up", "implement", "plan", "merge"]);
+const ENTRY = new Set(["review", "fix-up", "implement", "plan", "merge", "update"]);
 /** A no that refuses the command it follows ("merge: no"), or a time that puts it off ("merge: later"). */
 const REFUSES = /^(?:no|nope|nah|never|later|soon|tomorrow|tonight|eventually|someday|sometime)$/;
 /** Words a tail may open with before what decides it ("please wait", "just once CI is green"). */

@@ -164,6 +164,7 @@ export function planCommands(p: RunPlan, o: { repo: string } = { repo: "" }): Co
       case "ask-author": out.push({ word: "ask-author", ...(s.instructions ? { words: s.instructions } : {}) }); break;
       case "close": out.push(s.reason ? { word: "close", reason: s.reason.as === "duplicate" ? { as: "duplicate", of: { repo: s.reason.of.repo?.split("/").pop() ?? o.repo, number: s.reason.of.number } } : s.reason } : { word: "close" }); break;
       case "autorepin": out.push(s.target ? { word: "autorepin", target: s.target } : { word: "autorepin" }); break;
+      case "update": out.push({ word: "update" }); doWork(s.instructions); break;
       case "ignore": if (s.target) out.push({ word: "ignore", target: s.target }); break;
       case "hold": case "resume": case "backlog": case "take": case "release": out.push({ word: s.skill }); break;
       case "weight": break;

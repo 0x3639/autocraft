@@ -463,6 +463,47 @@ test("a do decision asked in plain text is a question, and structured options ar
   const structured = doKind.end(task, { outcome: "needs-decision", summary: "two wordings", question: { text, options } as unknown as SessionReport["question"] });
   assert.ok(structured.end === "outcome" && structured.outcome === "needs-decision");
   assert.deepEqual(structured.result?.question?.options.map((o) => o.label), ["A"]);
+
+  // Every option question carries its recommended option as the yes: the marked one, else the first; an option whose commands
+  // do not read is the label as the do's instruction.
+  const unread = [{ label: "Rework on the old head", commands: ["rework it"] }, { label: "Recommended: merge main first", commands: ["merge main first"] }];
+  const marked = doKind.end(task, { outcome: "needs-decision", summary: "merge first?", question: { text, options: unread } as unknown as SessionReport["question"] });
+  assert.ok(marked.end === "outcome" && marked.outcome === "needs-decision");
+  assert.deepEqual(marked.result?.question?.recommendation, [{ word: "do", instructions: "merge main first", form: "push" }]);
+  assert.deepEqual(marked.result?.question?.options.map((o) => o.label), ["Rework on the old head", "merge main first"]);
+  const update = [{ label: "Update first", commands: ["update: rework it"] }, { label: "Old head", commands: [{ word: "do", form: "push", instructions: "rework it" }] }];
+  const first = doKind.end(task, { outcome: "needs-decision", summary: "merge first?", question: { text, options: update } as unknown as SessionReport["question"] });
+  assert.ok(first.end === "outcome" && first.outcome === "needs-decision");
+  assert.deepEqual(first.result?.question?.recommendation, [{ word: "update" }, { word: "do", instructions: "rework it", form: "push" }]);
+});
+
+test("update queues the merge of the default branch before the work after it, and drops that work when the branch cannot take the merge", async () => {
+  const db = await testDb();
+  try {
+    const by = { login: "mira", at: at(1), via: "github" as const };
+    const applied = applyCommands(rowOf(1), [{ word: "update" }, { word: "do", instructions: "rework it", form: "push" }], by, { question: null, head: "h1", live: { pushing: null, readOnly: [] } });
+    assert.deepEqual(applied.tasks.map((t) => t.kind), ["conflict"], "the merge starts at once");
+    assert.deepEqual(applied.row.requests.map((t) => [t.kind, t.trigger.afterUpdate]), [["do", true]], "the work waits for it");
+
+    // Like next() check 5, the world starts a waiting request once nothing pushing is live.
+    const { s, deps } = world([applied.row], (f) => {
+      const request = f.row.requests[0];
+      if (!request || f.live.pushing) return { type: "done", state: "idle", why: "nothing asked" };
+      return { type: "start-task", task: request, hold: runnerWait("mira"), why: "asked" };
+    });
+    const merge = (await deps.insertTask!(db, applied.tasks[0]!, at(1)));
+    s.tasks.get(merge.id)!.state = "running";
+    const landing = { why: "fork-workflows" as const, detail: "merging main brings in CI workflow changes (.github/workflows/ci.yml), which GitHub lets no app push to a fork" };
+    s.runs.set(50, { id: 50, taskId: merge.id, try: 1, runner: { login: "mira", helper: null }, callId: null, workspaceId: null, claimedAt: at(2), endedAt: at(3), end: { end: "outcome", outcome: "nothing-to-do", result: { summary: "Nothing was pushed", landing } }, gate: [], turns: 0, cost: 0, transcript: null });
+    await reduceItem(db, { item: key(1), at: at(3), kind: "run-ended", taskId: merge.id, runId: 50 }, deps);
+
+    assert.deepEqual(s.rows.get(itemId(key(1)))!.requests, [], "the work asked after the update is dropped");
+    assert.ok(![...s.tasks.values()].some((t) => t.kind === "do"), "it never runs on the unmerged head");
+    const reply = s.effects.find((e) => e.kind === "comment");
+    assert.ok(reply && "body" in reply && /did not run/.test(reply.body) && /workflow/.test(reply.body), "the reply says what did not run and why");
+  } finally {
+    await db.close();
+  }
 });
 
 test("a run's end and a review move only what they prove", () => {

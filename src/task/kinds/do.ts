@@ -38,6 +38,7 @@ function prompt(input: SessionInput): string {
     `You are working for ${who}, a maintainer of ${task.item.repo}, on ${isPr(task) ? "pull request" : "issue"} ${ref}.`,
     `The tree in /work/src is ${isPr(task) ? `the pull request's head ${task.headAtStart!.slice(0, 12)}` : "the default branch"}.`,
     `Form: ${readOnly(task) ? "a question" : "a change"}.`,
+    ...(task.trigger.afterUpdate ? ["AutoCraft merged the default branch into the pull request before this task, as the maintainer asked: the head above holds that merge."] : []),
     "",
     `Instructions from ${who}:`,
     "<instructions>",
@@ -82,7 +83,7 @@ function end(task: Task, r: SessionReport): RunEnd {
     case "nothing-to-do":
       return { end: "outcome", outcome: "nothing-to-do", result: base };
     case "needs-decision": {
-      const question = questionOf(r, task.item.repo);
+      const question = questionOf(r, task.item.repo, { doOptions: true });
       if (!question) return unreadQuestionEnd(r, base);
       return { end: "outcome", outcome: "needs-decision", result: { ...base, question } };
     }

@@ -159,6 +159,9 @@ export function applicable(row: ItemRow, commands: Command[], linked: readonly L
       case "autorepin":
         if (row.kind === "issue") return no(t("{ref} is an issue; autorepin is for pull requests.", { ref }));
         break;
+      case "update":
+        if (row.kind === "issue") return no(t("{ref} is an issue; update is for pull requests.", { ref }));
+        break;
       case "ignore": {
         if (row.kind === "issue") return no(t("{ref} is an issue; ignore is for pull requests.", { ref }));
         if (!linkedNamed(linked, c.target).length) {
@@ -244,9 +247,12 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
     }
     pushingPlaced = true;
   };
+  /** An `update` earlier in the message: the pushing work after it runs on the merged head (TaskTrigger.afterUpdate). */
+  let updating = false;
+  const replyTo = { via: by.via, ...(o.replyRef ? { ref: o.replyRef } : {}) };
   const doSpec = (instruction: string | null, form: "push" | "read-only", preset?: "autorepin"): TaskSpec => ({
     item: row.item, kind: "do", scope: form, pushes: pushesOf("do", form), instruction,
-    trigger: { ...(preset ? { preset, ...repinOf(instruction, o.tracked) } : {}), replyTo: { via: by.via, ...(o.replyRef ? { ref: o.replyRef } : {}) } }, requestedBy: by, headAtStart: o.head,
+    trigger: { ...(preset ? { preset, ...repinOf(instruction, o.tracked) } : {}), ...(updating && form === "push" ? { afterUpdate: true as const } : {}), replyTo }, requestedBy: by, headAtStart: o.head,
   });
   const clearWork = (): void => {
     all = true;
@@ -402,6 +408,13 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
         } else placePushing(spec, c.instructions);
         break;
       }
+      case "update":
+        // The conflict kind is the whole merge of the default branch: nothing to do when the branch holds it, a clean merge pushed
+        // with no model, or conflicts a model resolves.
+        placePushing({ item: row.item, kind: "conflict", scope: null, pushes: pushesOf("conflict", null), instruction: null, trigger: { replyTo }, requestedBy: by, headAtStart: o.head },
+          t("update {ref} with its default branch", { ref: refText(row) }));
+        updating = true;
+        break;
       case "autorepin": {
         const target = "target" in c && typeof c.target === "string" ? c.target : null;
         if (repinTarget(target) !== "off") {

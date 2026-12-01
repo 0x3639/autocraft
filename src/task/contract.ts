@@ -83,6 +83,11 @@ export type TaskTrigger = {
    * (`pushTarget`), and a merge batch merges the PR's head with the resolved tree. Nothing is pushed to the PR's branch.
    */
   batchResolve?: true;
+  /**
+   * A person's `do` that came after `update` in the same message: it waits for the merge of the default branch and runs on the
+   * merged head. When the branch cannot take that merge, it is dropped with the merge (src/item/reduce.ts).
+   */
+  afterUpdate?: true;
   /** The surface and message a `do` reply goes back to. */
   replyTo?: { via: By["via"]; ref?: string };
 };
