@@ -25,9 +25,19 @@ const REPO = "app";
 const T0 = "2026-12-01T10:00:00.000Z";
 let n = 0;
 
-/** A local bare repository standing in for GitHub's `storytold/app`, and an exec that sends the cache's pushes there. */
+/** The box account `gh api user` answers with, for the rebuilt cars' merge commits. */
+const BOX_USER = JSON.stringify({ login: "box", id: 7, node_id: "U_box" });
+
+/**
+ * A local bare repository standing in for GitHub's `storytold/app`, and an exec that sends the cache's pushes there. The gh CLI
+ * never runs: `gh api user` answers as the box account and any other gh call fails the test.
+ */
 function remoteExec(remote: string): Exec {
   return async (cmd, args, opts) => {
+    if (cmd === "gh") {
+      if (args[0] === "api" && args[1] === "user") return { code: 0, stdout: BOX_USER, stderr: "" };
+      throw new Error(`unexpected gh call in the test: gh ${args.join(" ")}`);
+    }
     const out: string[] = [];
     for (let i = 0; i < args.length; i++) {
       // The cache's hardening forbids local transports; the stand-in remote is one.

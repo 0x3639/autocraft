@@ -768,7 +768,7 @@ export function claudeMcpProblem(raw, servers) {
 const claudeResume = (args, sessionId) => [...withoutResume(args), "--resume", sessionId];
 
 /** @type {Adapter} */
-const claudeAdapter = {
+export const claudeAdapter = {
   id: "claude",
   token: (cfg) => claudeCredential(cfg)?.claudeAiOauth?.accessToken ?? (cfg.claudeConfigDir || cfg.claudeAuth === "keychain" ? undefined : cfg.claudeToken),
   tokenFor(cfg, timeoutSeconds) {
@@ -1877,7 +1877,7 @@ function readJson(file) {
 const readClaudeCredentials = (dir) => readJson(join(dir, ".credentials.json"));
 
 /** @returns {Config} */
-const loadConfig = () => readJson(join(configDir(), "config.json")) ?? {};
+export const loadConfig = () => readJson(join(configDir(), "config.json")) ?? {};
 /** @param {Config} c */
 const saveConfig = (c) => writePrivate(join(configDir(), "config.json"), c);
 
@@ -3575,7 +3575,7 @@ function liveSender(lease) {
  * With `live`, each event line also goes to the live transcript.
  * @param {{ cmd: string, args: string[], env: Record<string, string>, cwd?: string }} c @param {TaskBundle} b @param {ReturnType<typeof heartbeats> | null} beat @param {AbortSignal | undefined} signal @param {Adapter} adapter @param {string} root @param {ReturnType<typeof liveSender> | null} [live]
  */
-function harness(c, b, beat, signal, adapter, root, live = null) {
+export function harness(c, b, beat, signal, adapter, root, live = null) {
   return new Promise((resolve) => {
     const group = process.platform === "darwin" && !!root;
     const p = spawn(c.cmd, c.args, { env: c.env, stdio: ["pipe", "pipe", "pipe"], ...(c.cwd && { cwd: c.cwd }), ...(group && { detached: true }) });
