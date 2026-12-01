@@ -49,11 +49,14 @@ export async function get(db: Db, req: Req): Promise<HomeResponse> {
   }
   const running: HomeResponse["running"] = [];
   let onRunners = 0;
+  const perRunner = new Map<string, number>();
   for (const t of live) {
     if (t.state !== "running") continue;
     const runner = runs.get(t.id)?.runner?.login ?? null;
     running.push({ taskId: t.id, item: t.item, kind: t.kind, runner: r.staff ? runner : null, since: runs.get(t.id)?.claimedAt ?? t.createdAt });
     if (runner !== null) onRunners++;
+    if (runner !== null && r.staff) perRunner.set(runner, (perRunner.get(runner) ?? 0) + 1);
   }
-  return { counts, inbox, notes, delayed, repos: [...byRepo.values()], running, runners: r.staff ? { connected, runs: onRunners } : { connected: 0, runs: 0 } };
+  return { counts, inbox, notes, delayed, repos: [...byRepo.values()], running,
+    runners: [...perRunner].map(([login, n]) => ({ login, runs: n })), runnerCount: r.staff ? { connected, runs: onRunners } : { connected: 0, runs: 0 } };
 }

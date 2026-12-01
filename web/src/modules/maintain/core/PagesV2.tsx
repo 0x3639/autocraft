@@ -23,7 +23,8 @@ const Empty = ({ text }: { text: string }) => <EmptyState className="px-0 py-0 t
 export function HomeV2View(_: ViewProps) {
   const { data: d, error } = useQuery("v2:home", (a) => a.v2.home());
   if (!d) return <Pending error={error} />;
-  const { connected, runs: calls } = d.runners;
+  // A server of the release before runnerCount sends only the logins with runs.
+  const { connected, runs: calls } = d.runnerCount ?? { connected: d.runners.length, runs: d.runners.reduce((n, r) => n + r.runs, 0) };
   const runnerLine = connected === 0
     ? t("0 Task Runners connected")
     : connected === 1 ? t("1 Task Runner running {n} calls", { n: calls }) : t("{count} Task Runners running {n} calls", { count: connected, n: calls });

@@ -572,6 +572,22 @@ describe("user-local remote calls", async () => {
     assert.equal((await claimCall(db, callers.bob!, claim(), canWrite)).lease, null, "the runner that gave it back skips it");
     assert.equal((await claimCall(db, second, claim(), canWrite)).lease?.id, id, "the same user's other runner takes it at once");
     await withdrawCall(db, id, "test over");
+    // The user picks a call one of their runners gave back: that runner leaves the pick to the user's other runner.
+    const kept = await db.get(db.k.selectFrom("remote_helpers").selectAll().where("token_id", "=", callers.bob!.tokenId));
+    const status = { slots: 1, busy: 0, harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 }, usage: { fiveHour: { usedPercent: 10, resetsAt: null }, weekly: null, at: new Date().toISOString() }, readiness: "ready" };
+    for (const c of [callers.bob!, second]) await storeStatus(db, c.tokenId, "bob", parseStatus(status));
+    const ask = askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db);
+    const given = (await leaseFor("bob"))!;
+    assert.equal(await releaseCall(db, given.secret, { reason: "the provider refused the run for its usage limit" }), true);
+    await db.run(db.k.updateTable("remote_calls").set({ picked_by: "bob", picked_at: Date.now(), pick_until: Date.now() + 600_000 }).where("id", "=", given.id));
+    dropQueueCache(db);
+    assert.equal((await claimCall(db, callers.bob!, claim(), canWrite)).lease, null);
+    assert.equal((await db.get(db.k.selectFrom("remote_calls").select("picked_by").where("id", "=", given.id)))!.picked_by, "bob", "the pick stays for the user's other runner");
+    const taken = (await claimCall(db, second, claim(), canWrite)).lease!;
+    assert.equal(taken.id, given.id);
+    await done(taken.secret, "on the other runner");
+    assert.equal((await ask)?.text, "on the other runner");
+    if (kept) await db.run(db.k.updateTable("remote_helpers").set(kept).where("token_id", "=", callers.bob!.tokenId));
     await db.run(db.k.deleteFrom("remote_helpers").where("token_id", "=", second.tokenId));
     await db.run(db.k.deleteFrom("mcp_tokens").where("id", "=", second.tokenId));
   });

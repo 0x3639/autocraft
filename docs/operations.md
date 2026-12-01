@@ -461,7 +461,7 @@ Ended calls are kept 24 hours for task status and follow-ups; the dashboard dele
 | Leases of the Task Runner end by expiry 3 times within 2 hours (at most once in 10 minutes and each call once in 2 hours; a lease that never had a heartbeat does not count, since its claim's reply was likely lost) | 6 hours |
 | The Task Runner sends 5 failed replies in a row within 30 minutes (an accepted reply ends the run) | 1 hour |
 
-While it lasts, the Task Runner's claims return no lease, a reason and the end time, it reports `cooled-off`, and the Connect page and the health checks show it as cooling off (audit `remote-cooloff`, with the credential id). Revoking or replacing the credential does not end it. An operator clears it with `autocraft-server remote cooloff clear <runner>` (the credential id, or its label when only one Task Runner has it), or every Task Runner of a login with `autocraft-server remote cooloff clear <login>` (audit `remote-cooloff-clear`).
+While it lasts, the Task Runner's claims return no lease, a reason and the end time, it reports `cooled-off`, and the Connect page and the health checks show it as cooling off (audit `remote-cooloff`, with the credential id). It binds that credential: a new credential (a new `autocraft login`) starts without one. An operator clears it with `autocraft-server remote cooloff clear id:<credential id>` (or the bare label, when only one Task Runner has it), or every Task Runner of a login with `autocraft-server remote cooloff clear login:<name>` (or the bare login). A bare number that is both a credential id and a login is refused (audit `remote-cooloff-clear`).
 
 ### Long polling
 

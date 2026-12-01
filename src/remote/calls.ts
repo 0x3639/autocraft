@@ -282,10 +282,12 @@ export const leaseTurnover = async (db: Db, login: string): Promise<string> => (
 const startedBy = (s: StartedCalls, r: Cand, login: string): boolean => r.forLogin === null && s.owners(r.refs).has(login.toLowerCase());
 
 /** What the claim order reads of the caller: Manual only, skipped tasks, item filter; whose calls are whose; whose picks count. */
-type OrderReads = { manual: boolean; skip: ReadonlySet<string>; items: ItemFilter; started: StartedCalls; pickers: ReadonlySet<string> };
+/** `pickRunners`: the login's runner tokens whose status is fresh and that are not cooling off (the runners a pick of the login counts for). */
+type OrderReads = { manual: boolean; skip: ReadonlySet<string>; items: ItemFilter; started: StartedCalls; pickers: ReadonlySet<string>; pickRunners: ReadonlySet<number> };
 const orderReadsOf = (v: RemoteView, login: string): OrderReads => {
-  const set = settingsOf(v.snapshot, login);
-  return { manual: set.manualOnly, skip: skipsIn(set.skipTasks), items: itemFilterIn(v.snapshot, login), started: startedOf(v), pickers: runners.pickerLoginsOf(v.snapshot, v.now) };
+  const set = settingsOf(v.snapshot, login), key = login.toLowerCase();
+  const pickRunners = new Set(v.snapshot.runners.filter((r) => r.login.toLowerCase() === key && r.reportedAt !== null && r.reportedAt >= v.now - runners.STATUS_FRESH_MS && !v.snapshot.cooled.has(r.tokenId)).map((r) => r.tokenId));
+  return { manual: set.manualOnly, skip: skipsIn(set.skipTasks), items: itemFilterIn(v.snapshot, login), started: startedOf(v), pickers: runners.pickerLoginsOf(v.snapshot, v.now), pickRunners };
 };
 
 /**
@@ -313,6 +315,10 @@ function claimOrderAll(q: ReturnType<typeof orderedOf>, reads: OrderReads, calle
   const login = caller.login.toLowerCase();
   const live = (r: Cand): boolean => r.seen_at >= nowMs - CALLER_STALE_MS;
   const released = (r: Cand): boolean => r.refusedToken === caller.tokenId || skipsRunner(releaseSkip(r, nowMs), caller);
+  // A pick ends when the caller's runner may not take the call and no other runner of the caller's may: a login-wide skip (rows of
+  // before the runner token), or this runner's skip or refusal while it is the login's only runner the pick counts for.
+  const otherRunner = [...reads.pickRunners].some((t) => t !== caller.tokenId);
+  const pickEnds = (r: Cand): boolean => released(r) && (!otherRunner || releaseSkip(r, nowMs)?.tokenId === null);
   const fits = (r: Cand): boolean => live(r) && !released(r) && tiers.has(r.tier) && (!repos || r.repos.every((x) => repos.has(x)));
   const fast = (r: Cand): boolean => !fastLane || fastLaneFits(r);
   const sessions = new Set(sessionIds);
@@ -332,7 +338,8 @@ function claimOrderAll(q: ReturnType<typeof orderedOf>, reads: OrderReads, calle
   const mine: Cand[] = [];
   for (const r of q.ordered) {
     if (r.forLogin !== null || r.pickedBy !== login || startedBy(started, r, login) || !counts(r)) continue;
-    if (released(r) || !roleFits(caller.role, r)) unpick.push(r.id);
+    if (pickEnds(r) || !roleFits(caller.role, r)) unpick.push(r.id);
+    else if (released(r)) continue;
     else if (live(r) && tiers.has(r.tier) && fast(r)) mine.push(r);
   }
   mine.sort((a, b) => a.pickedAt! - b.pickedAt! || a.id - b.id);
