@@ -20,7 +20,7 @@ import {
 import { adoptCall, ASK_PROMPT, loadCalls } from "../data/runners/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { awaitCall, withdrawCall, type Outcome as CallOutcome } from "../remote/calls.ts";
-import { queueWorkspaceCall } from "../build/workspace-call.ts";
+import { queueWorkspaceCall, type WorkspaceCallRequest } from "../build/workspace-call.ts";
 import { finishCallRun } from "../agents/runs.ts";
 import { GivenBackError, NoTakerError, StoppedError, WaitLimitError } from "../agents/call.ts";
 import { giveBackCheck } from "../runner/core-route.ts";
@@ -798,7 +798,7 @@ export const TURN_CALL = { maxTurns: 200 };
 /** The most a turn waits in the call queue for its Task Runner. */
 export const TURN_QUEUE_WAIT_MS = 30 * 60_000;
 /** The workspace tools a read-only session may call: everything but edit and write (the shell builds and tests). */
-const READ_ONLY_TOOLS = ["shell", "shell_status", "shell_kill", "read", "glob", "grep", "app_start", "app_stop", "screenshot", "fetch_dependencies"] as const;
+export const READ_ONLY_TOOLS = ["shell", "shell_status", "shell_kill", "read", "glob", "grep", "app_start", "app_stop", "screenshot", "fetch_dependencies"] as const;
 
 /** Reads a reply as the report: one JSON object with a known outcome and a summary. */
 export function parseReport(text: string): { report: SessionReport } | { error: string } {
@@ -830,21 +830,32 @@ export async function itemSessionPrompt(db: Db, task: Task): Promise<SessionProm
  * slots, on the interactive lane, src/runner/core-route.ts), continuing `resume` when given. A follow-up whose harness session its
  * helper no longer holds is sent once as a fresh call. A runner that takes no call, or a call that fails, is infra.
  */
-async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnReply> {
+/** The Task Runner login a turn runs on, and its lane: a person's own do task, or their question on another user's Interactive slots. */
+function turnLane(o: TurnRequest): { login: string; own: boolean; interactive: boolean } {
   const login = o.run.runner?.login;
   if (!login) throw new InfraError("runner", `run ${o.run.id} has no Task Runner`);
   const own = o.task.kind === "do" && o.task.requestedBy?.login.toLowerCase() === login.toLowerCase();
-  const interactive = o.task.kind === "do" && !o.task.pushes && !own;
-  const tier: Tier = tierOfModel(p.model);
+  return { login, own, interactive: o.task.kind === "do" && !o.task.pushes && !own };
+}
+
+/** The workspace call one turn queues (a follow-up of `parent` when given): prompt, model, limits, servers and tools. */
+export async function turnCallRequest(db: Db, p: SessionPrompt, o: TurnRequest, parent: string | null): Promise<WorkspaceCallRequest> {
+  const { login, own, interactive } = turnLane(o);
   const cfg = await readConfig(db, [SETTINGS.sessionIdleMinutes.name, SETTINGS.sessionCapMinutes.name]);
   const limits = { capSeconds: cfg.sessionCapMinutes * 60, idleSeconds: cfg.sessionIdleMinutes * 60 };
-  const queue = async (parent: string | null): Promise<number> => await checked(await queueWorkspaceCall(db, {
-    workspaceId: Number(o.workspace.id), promptId: interactive ? ASK_PROMPT : p.id, ...(interactive && { lane: "interactive" as const }), promptVersion: p.version, model: p.model, tier, effort: p.effort, stdin: o.prompt, system: p.system,
+  return {
+    workspaceId: Number(o.workspace.id), promptId: interactive ? ASK_PROMPT : p.id, ...(interactive && { lane: "interactive" as const }), promptVersion: p.version, model: p.model, tier: tierOfModel(p.model), effort: p.effort, stdin: o.prompt, system: p.system,
     timeoutSeconds: SESSION_LIMIT_DEFAULTS.fixedMinutes * 60, limits, maxTurns: TURN_CALL.maxTurns, items: [{ repo: o.task.item.repo, number: o.task.item.number }],
     servers: [ITEM_SERVER], keepSession: true, itemSession: true, forLogin: login, boundSlot: !own && !interactive, maxAttempts: 2,
     ...(parent !== null && { parentId: Number(parent) }), ...(o.readOnly && { tools: READ_ONLY_TOOLS }),
     ...(o.reference && { servers: [ITEM_SERVER, REFERENCE_SERVER], referenceRepo: o.task.item.repo }),
-  }));
+  };
+}
+
+async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnReply> {
+  const { login, interactive } = turnLane(o);
+  const tier: Tier = tierOfModel(p.model);
+  const queue = async (parent: string | null): Promise<number> => await checked(await queueWorkspaceCall(db, await turnCallRequest(db, p, o, parent)));
   // A cancel between the try's last check and this queue did not see the call: it is withdrawn here, and the try stops.
   const checked = async (id: number): Promise<number> => {
     if (await withdrawIfStopped(db, o.task.id, id)) throw new TaskStoppedError(o.task.id, (await loadTask(db, o.task.id))?.state ?? null);

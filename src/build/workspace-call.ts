@@ -67,29 +67,41 @@ export function workspaceClaudeArgs(r: Pick<WorkspaceCallRequest, "model" | "eff
 }
 
 /**
+ * The bundle a Task Runner receives for a workspace session call (without its call id), and the repo whose reference tools it
+ * gets. Throws for a server a workspace session may not have.
+ */
+export function workspaceCallBundle(r: WorkspaceCallRequest): { bundle: Omit<TaskBundle, "callId">; referenceRepo: string | null } {
+  const extra = [...new Set(r.servers ?? [])];
+  const bad = extra.find((s) => !extraServer(s));
+  if (bad) throw new BuildError(400, `a workspace session cannot have the ${bad} server`);
+  if (extra.includes(REFERENCE_SERVER) && !r.referenceRepo) throw new BuildError(400, "the reference server needs referenceRepo");
+  const servers = [WORKSPACE_SERVER, ...extra].sort();
+  return {
+    referenceRepo: r.referenceRepo && extra.includes(REFERENCE_SERVER) ? r.referenceRepo : null,
+    bundle: {
+      promptId: r.promptId, promptVersion: r.promptVersion, tier: r.tier, effort: r.effort, timeoutSeconds: r.timeoutSeconds, ...(r.limits && { capSeconds: r.limits.capSeconds, idleSeconds: r.limits.idleSeconds }), ...(r.itemSession && { itemSession: true }), maxTurns: r.maxTurns,
+      stdin: r.stdin, system: r.system ?? null, mounts: [], mcpServers: servers, keepSession: r.keepSession === true,
+      ...(r.parentId !== undefined && { resume: { parentCallId: r.parentId } }),
+      hints: { claude: { args: workspaceClaudeArgs(r, servers) } },
+    },
+  };
+}
+
+/**
  * Queues a remote call for a session in workspace `workspaceId` and binds the workspace to it, in one transaction, so no
  * Task Runner can lease the call before its tool calls have a workspace to go to. Refused while another call bound to the
  * workspace is queued or leased, unless it is the new call's parent. Returns the call id; the caller waits with
  * awaitCall, which serves the session's tool calls meanwhile.
  */
 export async function queueWorkspaceCall(db: Db, r: WorkspaceCallRequest): Promise<number> {
-  const extra = [...new Set(r.servers ?? [])];
-  const bad = extra.find((s) => !extraServer(s));
-  if (bad) throw new BuildError(400, `a workspace session cannot have the ${bad} server`);
-  if (extra.includes(REFERENCE_SERVER) && !r.referenceRepo) throw new BuildError(400, "the reference server needs referenceRepo");
-  const servers = [WORKSPACE_SERVER, ...extra].sort();
+  const { bundle, referenceRepo } = workspaceCallBundle(r);
   const level = r.level ?? await callLevel(db, r.items[0]);
   return await db.write(async () => {
     const id = await enqueueCall(db, {
       promptId: r.promptId, promptVersion: r.promptVersion, tier: r.tier, effort: r.effort, askedModel: r.model, items: r.items, level, maxAttempts: r.maxAttempts ?? 1,
-      ...(r.parentId !== undefined && { parentId: r.parentId }), ...(r.referenceRepo && extra.includes(REFERENCE_SERVER) && { referenceRepo: r.referenceRepo }),
+      ...(r.parentId !== undefined && { parentId: r.parentId }), ...(referenceRepo && { referenceRepo }),
       ...(r.forLogin !== undefined && { forLogin: r.forLogin, boundSlot: r.boundSlot === true }), ...(r.lane && { lane: r.lane }),
-      bundle: {
-        promptId: r.promptId, promptVersion: r.promptVersion, tier: r.tier, effort: r.effort, timeoutSeconds: r.timeoutSeconds, ...(r.limits && { capSeconds: r.limits.capSeconds, idleSeconds: r.limits.idleSeconds }), ...(r.itemSession && { itemSession: true }), maxTurns: r.maxTurns,
-        stdin: r.stdin, system: r.system ?? null, mounts: [], mcpServers: servers, keepSession: r.keepSession === true,
-        ...(r.parentId !== undefined && { resume: { parentCallId: r.parentId } }),
-        hints: { claude: { args: workspaceClaudeArgs(r, servers) } },
-      },
+      bundle,
     });
     // Bound after the enqueue: a resumed job adopts its earlier call, which is then the one bound already.
     await bindWorkspaceCall(db, r.workspaceId, id, r.parentId === undefined ? {} : { parentId: r.parentId }).catch((e: unknown) => {
