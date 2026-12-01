@@ -11,15 +11,16 @@
 // harness login is not about to refresh; and only while its free slots, less every lease it holds and the runs bound to it that
 // are about to make a call, leave room.
 import type { Db } from "../db/index.ts";
-import { AUTO_RULE, itemId, personOf, type ItemKey, type ItemRow, type RunnerFacts, type RunnerWhy, type Talk } from "../item/contract.ts";
-import { pushesOf, type Task, type TaskKind, type TaskScope } from "../task/contract.ts";
+import { AUTO_RULE, automatic, itemId, personOf, type ItemKey, type ItemRow, type RunnerFacts, type RunnerWhy, type Talk } from "../item/contract.ts";
+import { HARNESS_KINDS, pushesOf, type Task, type TaskKind, type TaskScope } from "../task/contract.ts";
 import { taskPromptId } from "../task/kinds/prompt-text.ts";
 import { loadPermissionDenials } from "../data/access/index.ts";
 import { countQueuedInteractive, loadRunnerSnapshot, STATUS_FRESH_MS, type UserSettings } from "../data/runners/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import type { RunnerRow, RunnerSnapshot } from "../data/runners/types.ts";
-import { liveRunLanes } from "../data/task/index.ts";
-import { loadItemRow } from "../data/item/index.ts";
+import { liveRunLanes, queuedTasks } from "../data/task/index.ts";
+import { loadItemRow, loadItemRows } from "../data/item/index.ts";
+import { loadTrackedRepos, readConfig } from "../data/control/index.ts";
 import { ensurePrompts } from "../data/prompts/index.ts";
 import { claudePromptOf } from "../prompts/index.ts";
 import { acceptedModels, tierOfModel } from "../remote/mode.ts";
@@ -33,7 +34,7 @@ const lower = (s: string) => s.toLowerCase();
 const person = (login: string | undefined | null): login is string => !!login && login !== AUTO_RULE;
 
 /** The person whose runner a task of the row goes to first: the approver, else the starter; never the automatic rule. */
-const firstLogin = (row: ItemRow): string | null => personOf(row);
+const firstLogin = (row: Pick<ItemRow, "approved" | "started">): string | null => personOf(row);
 
 /**
  * What the routing reads: the runners, the accepted model families, and the core runs each login holds that are about to make a
@@ -291,15 +292,17 @@ export function ruleTakesUp(r: RunnerFacts | undefined): boolean {
  * frees first) and `sharedAtLimit` when each such runner is held by its user's Max calls at once rather than by its slots; without
  * a person, full opted-in runners read `busy`, or `at-limit` when only Max calls at once holds them. `redMain`: the item is a red-main PR (the
  * row's mark when absent). `routeAs`: the kind whose opt-in routes a task next() starts of this kind (TaskTrigger.routeAs).
- * A null row is automatic work not yet taken up.
+ * `asker`: the person who asked for the task, whose work goes past background calls and counts for the item choice. A null row is
+ * automatic work not yet taken up.
  */
-export function runnerRoute(v: RouteView, o: { row: ItemRow | null; repo: string; kind: TaskKind; scope?: TaskScope | null; redMain?: boolean; routeAs?: TaskKind }): RunnerFacts {
+export function runnerRoute(v: RouteView, o: { row: ItemRow | null; repo: string; kind: TaskKind; scope?: TaskScope | null; redMain?: boolean; routeAs?: TaskKind; asker?: string | null }): RunnerFacts {
   const scope = o.scope ?? null, tiers = tiersFor(o.kind, scope);
   const first = o.row ? firstLogin(o.row) : null;
+  const asker = person(o.asker) ? o.asker : null;
   const as = o.routeAs ? { kind: o.routeAs, scope: null } : { kind: o.kind, scope };
-  const takers = loginsOf(v.snapshot).filter((l) => takesUnasked(settingsOf(v.snapshot, l), l, { repo: o.repo, ...as, row: o.row, redMain: o.redMain }));
-  // A person's item goes past background calls (loginState `person`), as routeTasks binds its tasks.
-  const states = takers.map((l) => loginState(v, l, o.repo, tiers, "slots", first !== null));
+  const takers = loginsOf(v.snapshot).filter((l) => takesUnasked(settingsOf(v.snapshot, l), l, { repo: o.repo, ...as, row: o.row, redMain: o.redMain, asker }));
+  // A person's work (their item, or a task they asked for) goes past background calls (loginState `person`), as routeTasks binds it.
+  const states = takers.map((l) => loginState(v, l, o.repo, tiers, "slots", first !== null || asker !== null));
   if (states.some((x) => x.ok)) return { first: null, ready: true };
   const fulls = states.flatMap((x) => (!x.ok && full(x.why) ? [x.why] : []));
   const atLimit = fulls.length > 0 && fulls.every((w) => w === "at-limit");
@@ -427,6 +430,71 @@ export function routeTasks(v: RouteView, tasks: readonly RouteCand[]): Map<numbe
 
 /** A queued task with its item's row, as routeTasks reads it. */
 export type RouteCand = { task: Task; row: ItemRow; /** A quiet pull request's. */ quiet?: boolean };
+
+/**
+ * The queued model tasks a routing pass considers, in claim order (heaviest item first, then the oldest task): none in its backoff,
+ * none a switch pauses (automatic work nobody asked for while the pipeline or the repo is off: src/item/facts.ts pausesOf), and a
+ * pushing task only on an item that works or waits for a runner. Each question on a pull request carries whether it is quiet
+ * (asksElsewhere).
+ */
+export async function queuedCands(db: Db, now: string): Promise<RouteCand[]> {
+  const queued = (await queuedTasks(db)).filter((t) => !HARNESS_KINDS.includes(t.kind) && !(t.notBefore !== null && t.notBefore > now));
+  if (!queued.length) return [];
+  const [rows, tracked, cfg] = await db.together(() => Promise.all([loadItemRows(db, queued.map((t) => t.item)), loadTrackedRepos(db), readConfig(db, ["pipeline_enabled"])]));
+  const switchedOff = (task: Task, row: ItemRow): boolean =>
+    automatic(row) && !(task.requestedBy && task.requestedBy.login !== AUTO_RULE) && (!cfg.pipelineEnabled || !(tracked.get(task.item.repo)?.on ?? false));
+  const cands = queued.flatMap((task) => {
+    const row = rows.get(itemId(task.item));
+    if (!row || switchedOff(task, row)) return [];
+    return !task.pushes || row.state === "working" || (row.state === "waiting" && row.wait?.kind === "runner") ? [{ task, row }] : [];
+  });
+  cands.sort((a, b) => b.row.weight - a.row.weight || a.task.id - b.task.id);
+  const asks = [...new Set(cands.flatMap(({ task, row }) => (task.kind === "do" && !task.pushes && row.kind === "pr" ? [itemId(task.item)] : [])))];
+  const quiet = asks.length ? await loadQuiet(db, asks) : new Set<string>();
+  return cands.map((c) => ({ ...c, quiet: quiet.has(itemId(c.task.item)) }));
+}
+
+/**
+ * The routing view as an item's facts read it: one routing pass over the queued tasks whose item works or waits for a runner as
+ * last reduced, in claim order (`order`: people's work first, then automatic work, each heaviest item first, as routeTasks binds),
+ * with the runner each was bound to. An item reads the runners' room after the claims of the tasks ahead of it only, so a task the
+ * pass binds reads room on its runner, and one it leaves out reads the hold that left it out (every slot in use, or Max calls at
+ * once reached), which its line names.
+ */
+export type AheadView = { view: RouteView; order: readonly { item: string; person: boolean; weight: number; route: Route | null }[] };
+
+/** One routing pass over the queued tasks (queuedCands), once per facts batch. Pure. */
+export function aheadOf(v: RouteView, cands: readonly RouteCand[]): AheadView {
+  const waiting = cands.filter(({ row }) => row.state === "working" || (row.state === "waiting" && row.wait?.kind === "runner"));
+  const routes = routeTasks({ ...v, pending: new Map(v.pending), interactivePending: new Map(v.interactivePending) }, waiting);
+  const entry = ({ task, row }: RouteCand, person: boolean) => ({ item: itemId(task.item), person, weight: row.weight, route: routes.get(task.id) ?? null });
+  const order = [
+    ...waiting.filter(({ task, row }) => personsTask(task, row)).map((c) => entry(c, true)),
+    ...waiting.filter(({ task, row }) => !personsTask(task, row)).map((c) => entry(c, false)),
+  ];
+  return { view: v, order };
+}
+
+/**
+ * The view one item's facts read (AheadView): the claims of the tasks ahead of the item's first queued task; for an item with no
+ * task in the pass, of every task that would bind before work of its row (people's work before automatic work, then heavier or
+ * as heavy). Pure.
+ */
+export function viewFor(a: AheadView, item: string, row: Pick<ItemRow, "approved" | "started" | "weight" | "requests">): RouteView {
+  const v: RouteView = { ...a.view, pending: new Map(a.view.pending), interactivePending: new Map(a.view.interactivePending) };
+  let at = a.order.findIndex((e) => e.item === item);
+  if (at < 0) {
+    const mine = firstLogin(row) !== null || row.requests.some((r) => person(r.requestedBy?.login));
+    at = a.order.filter((e) => (e.person && !mine) || (e.person === mine && e.weight >= row.weight)).length;
+  }
+  for (const { route } of a.order.slice(0, at)) {
+    if (!route) continue;
+    const key = lower(route.login);
+    if (route.interactive) v.interactivePending.set(key, (v.interactivePending.get(key) ?? 0) + 1);
+    else if (!route.ownLane) v.pending.set(key, (v.pending.get(key) ?? 0) + 1);
+  }
+  return v;
+}
 
 /**
  * One routing pass that binds only tasks a runner can claim now: routeTasks over the queued tasks in the order given, where a task

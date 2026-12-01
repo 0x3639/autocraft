@@ -12,13 +12,12 @@ import { queueStatusEffects } from "../prstatus/write.ts";
 import { queueMergeCheckEffects } from "../merge/check.ts";
 import { KINDS } from "../task/kinds/index.ts";
 import { HARNESS_KINDS, type InfraLayer, type KindModule, type RunEnd, type Task, type TaskKind, type TaskRun } from "../task/contract.ts";
-import { AUTO_RULE, itemId, refs, type Facts, type ItemKey, type ItemRow, type ItemEvent, type RecheckEvent, type RecheckKey } from "../item/contract.ts";
-import { loadQuiet } from "../data/security/index.ts";
+import { itemId, refs, type Facts, type ItemKey, type ItemRow, type ItemEvent, type RecheckEvent, type RecheckKey } from "../item/contract.ts";
 import { drainInbox, emit } from "../item/events.ts";
 import { inboxDue, releaseFailedInbox, unrepliedMessages } from "../data/item/index.ts";
 import { t } from "../i18n/index.ts";
 import { recheckItem, reduce, reduceItem } from "../item/reduce.ts";
-import { automatic, loadFacts, loadFactsMany, workspaceSlotFree } from "../item/facts.ts";
+import { loadFacts, loadFactsMany, workspaceSlotFree } from "../item/facts.ts";
 import { queuedHold } from "../item/next.ts";
 import { sweep } from "../item/sweep.ts";
 import { infraLayerOf } from "../effects/infra.ts";
@@ -32,11 +31,11 @@ import { infraWaitLayers, itemsInStates, loadItemRows, mergeQueueRepos, waitsDue
 import { overdueNotices } from "../item/notices.ts";
 import { dueEffects, insertEffects } from "../data/effects/index.ts";
 import { endedRunsOfRunningTasks, endRun, insertRun, liveRuns, loadTask, moveTask, queuedTasks } from "../data/task/index.ts";
-import { freshConfig, loadTrackedRepos, readConfig, SETTINGS, writeSetting } from "../data/control/index.ts";
+import { freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { activeBatchRepos } from "../data/merge/index.ts";
 import { loadLaneState, loadLiveJobs, saveLaneState, saveSweepMark } from "../data/jobs/index.ts";
 import { MESSAGE_PREFIX, READ_STEP } from "../commands/request.ts";
-import { loadRouteView, routeRunnable } from "./core-route.ts";
+import { loadRouteView, queuedCands, routeRunnable } from "./core-route.ts";
 import { Client, type Querier } from "../mirror.ts";
 import { ciReadWork, readCi } from "../item/ci-poll.ts";
 import { clearPassFaults, loadPassFaults, recordPassFault, type PassKind } from "./core-pass-faults.ts";
@@ -186,21 +185,8 @@ async function factsOf(db: Db, items: readonly ItemKey[], now: string): Promise<
  * read the same order over all queued tasks, so a job claims only what this order gives its task.
  */
 async function routedTasks(db: Db, now: string): Promise<Map<number, { task: Task; login: string }>> {
-  const queued = (await queuedTasks(db)).filter((t) => !HARNESS_KINDS.includes(t.kind) && !(t.notBefore !== null && t.notBefore > now));
-  if (!queued.length) return new Map();
-  const [rows, tracked, cfg] = await db.together(() => Promise.all([loadItemRows(db, queued.map((t) => t.item)), loadTrackedRepos(db), readConfig(db, ["pipeline_enabled"])]));
-  // The switches pause only automatic work nobody asked for (src/item/facts.ts pausesOf, queuedHold).
-  const switchedOff = (task: Task, row: ItemRow): boolean =>
-    automatic(row) && !(task.requestedBy && task.requestedBy.login !== AUTO_RULE) && (!cfg.pipelineEnabled || !(tracked.get(task.item.repo)?.on ?? false));
-  const cands = queued.flatMap((task) => {
-    const row = rows.get(itemId(task.item));
-    if (!row || switchedOff(task, row)) return [];
-    return !task.pushes || row.state === "working" || (row.state === "waiting" && row.wait?.kind === "runner") ? [{ task, row }] : [];
-  });
-  cands.sort((a, b) => b.row.weight - a.row.weight || a.task.id - b.task.id);
-  // A question on a quiet pull request runs only on its sender's own runner (core-route.ts asksElsewhere).
-  const asks = [...new Set(cands.flatMap(({ task, row }) => (task.kind === "do" && !task.pushes && row.kind === "pr" ? [itemId(task.item)] : [])))];
-  const quiet = asks.length ? await loadQuiet(db, asks) : new Set<string>();
+  const cands = await queuedCands(db, now);
+  if (!cands.length) return new Map();
   const nowMs = Date.parse(now);
   for (const [id, k] of runnableKept) if (nowMs - k.at >= RUNNABLE_KEEP_MS || nowMs < k.at) runnableKept.delete(id);
   const runnable = async (batch: readonly { task: Task }[]): Promise<Set<number>> => {
@@ -215,7 +201,7 @@ async function routedTasks(db: Db, now: string): Promise<Map<number, { task: Tas
     }
     return new Set(batch.flatMap(({ task }) => (runnableKept.get(task.id)?.yes ? [task.id] : [])));
   };
-  const routes = await routeRunnable(await loadRouteView(db, nowMs), cands.map((c) => ({ ...c, quiet: quiet.has(itemId(c.task.item)) })), runnable);
+  const routes = await routeRunnable(await loadRouteView(db, nowMs), cands, runnable);
   return new Map(cands.flatMap(({ task }) => { const r = routes.get(task.id); return r ? [[task.id, { task, login: r.login }] as const] : []; }));
 }
 
