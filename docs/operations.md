@@ -114,6 +114,8 @@ TypeScript on Node 24, run directly (type stripping, no build step): `node src/c
 
 The frontend is the React app in `web/`. Build it before serving: `pnpm -C web install && pnpm -C web build` (writes `web/dist`). Without a build the server answers app pages with a 503 that says so. `VITE_MOCK=1 pnpm -C web build` builds a mockup on fake data that runs without the server.
 
+A page whose code fails to load (a chunk of a build the server no longer has, or an access proxy answering with its sign-in page) reloads once; when it fails again within a minute, a bar with Reload shows instead. A missing file under `/assets/` is an uncached 404. Pages report uncaught browser errors and unhandled rejections (at most 20 per page load) to `POST /api/web-errors`, kept 30 days with the login, the page's path without its query, the build and the browser's user agent. `autocraft-server web-errors [--since 24h] [--limit N]` lists them grouped by message, with counts, the latest time and one stack.
+
 | Variable | Meaning |
 |---|---|
 | `AUTOCRAFT_BASE_URL` | Public origin of the dashboard, such as `https://dashboard.example.org` (no path). The OAuth App's callback URL must be exactly `<AUTOCRAFT_BASE_URL>/auth/callback`. Required unless dev auth is on. |
@@ -252,7 +254,7 @@ Requirements: Node 22 or later, `git` and `tar`, a signed-in harness (`claude` o
 
 1. Install the Task Runner and set up the machine:
    ```sh
-   mkdir -p ~/.local/bin && curl -fsSL <dashboard URL>/worker/autocraft.mjs -o ~/.local/bin/autocraft && chmod +x ~/.local/bin/autocraft && ~/.local/bin/autocraft setup <dashboard URL>
+   mkdir -p ~/.local/bin && curl -fsSL <dashboard URL>/mcp/autocraft.mjs -o ~/.local/bin/autocraft && chmod +x ~/.local/bin/autocraft && ~/.local/bin/autocraft setup <dashboard URL>
    ```
    `setup` looks at what the machine lacks and, one item at a time, prints the problem and the command that fixes it, and runs the command only when you answer yes (see [setup](#setup)). It ends with `doctor`.
 2. Log in: `setup` runs `autocraft login <dashboard URL>`; approve the code on the Connect page. The URL must be `https` (`http` only for localhost).
@@ -864,7 +866,7 @@ docker build -f deploy/container/Dockerfile -t autocraft .
 docker run -v data:/data -v config:/config -e AUTOCRAFT_BASE_URL=https://autocraft.example.com autocraft-server dashboard
 ```
 
-The image is built on Docker Hardened Images for Node 26 on Debian 13: the shell-less runtime variant receives a prepared file tree with `bash`, `dash` (`/bin/sh`), coreutils, grep, sed, tar, gzip, findutils, `script`, `git`, `bubblewrap`, `sqlite3`, `curl`, `zstd`, `tini`, pnpm, the production dependencies, the built `web/dist` and the Claude CLI (`--build-arg CLAUDE_CODE_VERSION=...`, default the version the systemd install runs). It runs as uid 10001. It contains `gh` (pinned by checksum; authenticate with the `GH_TOKEN` environment variable) but not `jev`; Jev is reached through Cloudflare Workers AI when `AUTOCRAFT_JEV_CLOUDFLARE_*` is set, and while it is neither, Haiku does Jev's work (the runner records the outage "not installed" and checks the `PATH` on every pass), and a derived image that adds `jev` restores it. `--build-arg SOURCE_COMMIT=<sha>` records the commit the dashboard shows (the image has no `.git`). `tini` is PID 1 and reaps the jobs' child processes.
+The image is built on Docker Hardened Images for Node 26 on Debian 13: the shell-less runtime variant receives a prepared file tree with `bash`, `dash` (`/bin/sh`), coreutils, grep, sed, tar, gzip, findutils, `script`, `git`, `bubblewrap`, `sqlite3`, `curl`, `zstd`, `tini`, pnpm, the production dependencies, the built `web/dist` and the Claude CLI (`--build-arg CLAUDE_CODE_VERSION=...`, default the version the systemd install runs). It runs as uid 10001. It contains `gh` (pinned by checksum; authenticate with the `GH_TOKEN` environment variable) but not `jev`; Jev is reached through Cloudflare Workers AI when `AUTOCRAFT_JEV_CLOUDFLARE_*` is set, and while it is neither, Haiku does Jev's work (the runner records the outage "not installed" and checks the `PATH` on every pass), and a derived image that adds `jev` restores it. `--build-arg SOURCE_COMMIT=<sha>` records the commit the dashboard shows (the image has no `.git`). `--build-arg PREVIOUS_IMAGE=<image>` names the image this one replaces: its hashed dashboard assets from builds of the last 7 days are kept beside the new build's (`scripts/carry-web-assets.ts`, dates in `web/assets-manifest.json`), so during and after a rollout every pod serves the chunks of every recent build. The default is the published `ghcr.io/storytold/autocraft:main`, which CI can pull because it logs in to ghcr before building. A build without access to it, or the first build into a new registry, passes `--build-arg PREVIOUS_IMAGE=no-previous-image` and gets only its own assets; `build-push.sh` passes the local `latest` when the machine has it and `no-previous-image` otherwise. `tini` is PID 1 and reaps the jobs' child processes.
 
 The first argument picks the process, exactly as the systemd units start them:
 
@@ -877,6 +879,8 @@ The first argument picks the process, exactly as the systemd units start them:
 | anything else | passed to the `autocraft` CLI, for example `pipeline status` | |
 
 Run one dashboard and one runner per database, on one host (SQLite). The runner and sync hold lock files holding a process id. A lock left by a crashed container is recognised as stale, but a process id check cannot see another container: two runners on one volume are not excluded. Run one replica with the Recreate strategy (or a StatefulSet with one replica).
+
+On SQLite each process reads through read-only connections beside its one writer connection, so reads never wait for a write; a checkpoint cannot pass a read that is still open, so under heavy writes the `-wal` file next to the database grows while reads run and keeps that size afterwards (SQLite reuses the space but does not shrink the file).
 
 ### Volumes
 
@@ -1137,6 +1141,7 @@ Settings (`envs add` and `envs set` options; `envs list` shows them):
 | `--arch` | `x86_64` | Architecture the pods run on, for claim matching. |
 | `--sccache-url` | none | Read-only WebDAV endpoint of the CI runners' compile cache (Compile cache above); `none` turns it off. |
 | `--crate-mirror` | none | ClusterIP of the crate mirror that `mirror` steps use (Crate mirror above). |
+| `--postgres-image` | none | Image of the Postgres server a `name@postgres` step runs beside (AutoCraft CI, Extra scripts and Postgres); only an environment with it takes such a task. |
 | `--display` | `no` | `yes` when the toolchain images carry Mesa software Vulkan (the `rust-stable` image does): the environment reports the `display` capability and its step containers get the software rendering environment (Rendering in build pods below). |
 | `--warm-writer` | `no` | The warm producer (Warm producer above); needs `--sccache-url`, `--cache-write-url`, `--writer-secret` and `--signing-secret`. |
 | `--cache-write-url` | none | Read-write WebDAV endpoint of the compile cache and warm store. |
@@ -1179,6 +1184,81 @@ What the cluster must provide:
 | Ingress to the runner | 8981 from the build namespace, if the runner's namespace denies by default. |
 
 The health check `worker:<env id>` fails when the runner is not in a cluster, the API does not answer, the service account lacks a permission (checked with SelfSubjectAccessReview every minute), no AutoCraft image is known, or a pod could not be created. It warns when a pod has waited more than 3 minutes to start and when no toolchain image is set.
+
+### Repository toolchains
+
+Each repo's build tasks, workspaces and fetch pods run in one toolchain image, chosen per repo (`src/build/toolchain-choice.ts`). The sync's default-branch poll reads the root files of each moved head with its dependency manifests and stores what they ask for (`build_state` rows `repo_toolchain:<repo>`):
+
+| Root files | Toolchain |
+|---|---|
+| `rust-toolchain.toml` or `rust-toolchain` naming a channel | `rust-stable`, also for a `nightly…` channel: `rust-nightly` (the image for nightly checks) is chosen only by the repo's toolchain setting, so the repo keeps its warm builds |
+| `Cargo.toml` (with or without a `package.json`) | `rust-stable` |
+| `package.json` and `pnpm-lock.yaml`, without `Cargo.toml` | `node-<major>`: the major of `engines.node`, else `.nvmrc`, else `.node-version`, else 24. Every `\|\|` alternative of a range is read (`>=18 <25`, `18 - 24`, `^20.9.0`, `20 \|\| 22 \|\| 24`); when any admits 24 the answer is 24, else the highest major admitted. |
+| `package.json` without `pnpm-lock.yaml` (npm, Yarn) | no Node build: only pnpm repos are supported for now |
+| none of these | no signal |
+
+A detected Rust toolchain counts only when an enabled environment that takes builds has an image for it (`--toolchain-image`, or a worker's `images`). A Node repo takes `node-24` when there is such an image, else the nearest `node-*` image; with none it has no build (it stays in `rust-stable`, which finds no `Cargo.toml`), and `envs toolchains` says so. With no signal and before the first read, the repo builds in `rust-stable`. Workspace pods and fetch pods choose among their own environment's images. An operator overrides the choice per repo:
+
+```
+autocraft-server envs toolchains [<repo>]          # toolchain, source (setting, detected, default) and why, per tracked repo
+autocraft-server envs toolchain <repo> node-24     # override (the repo setting `toolchain`, refused when no environment has an image for it); `auto` clears it
+```
+
+What follows from the toolchain:
+
+- Build tasks name it in `requires.toolchains`. A Node repo's build and test (no-CI gate builds, batch builds, `tasks enqueue-test --build`) is `fetch deps` (`pnpm fetch --frozen-lockfile` into a pnpm store on the task volume, network `fetch`; the repo's pnpmfile and every `.npmrc` are removed and `--ignore-pnpmfile --ignore-scripts --registry=https://registry.npmjs.org/` are flags). Before pnpm reaches the network a source check (`SOURCE_CHECK_JS` in `src/worker/node.ts`, run with node) reads every `package.json` and `pnpm-workspace.yaml` of the tree and then the `pnpm-lock.yaml`, parsed as YAML (a form it does not read, such as anchors, aliases or tags, is refused), and refuses, with exit code 4 and one `AUTOCRAFT-REFUSED` line per value: a dependency specifier, override, catalog entry, lockfile `resolution` (tarball, repo, url, directory, type) or importer specifier outside `https://registry.npmjs.org/`, `https://registry.yarnpkg.com/`, `github.com`, `codeload.github.com` and paths inside the repository; and a `pnpm-workspace.yaml` that sets `lockfileDir`, `sharedWorkspaceLockfile`, `registries`, a proxy or `strictSsl`. Every package scope the tree names, and `@jsr`, is pinned to the default registry with `--config.@scope:registry=https://registry.npmjs.org/`, which pnpm 11.28.10 takes over a scope's registry in `.npmrc` or `pnpm-workspace.yaml` (`--config.registries=` changes nothing there). The gate judges a refusal against the base: sources the change brought in go back to the session, named; sources the default branch already has end the try with a `cannot` question (`package-sources`) naming them. Checked with pnpm 11.28.10: a hostile `pnpm-workspace.yaml` (`pnpmfile`, `ignorePnpmfile: false`, `ignoreScripts: false`) ran its pnpmfile and a git-hosted dependency's `prepare` script without the flags and neither with them; `configDependencies` listed in the lockfile are downloaded from the registry during the fetch but run no script), then one offline step per `check`, `lint`, `build` and `test` script that the default branch's `package.json` defines, each `pnpm install --offline --frozen-lockfile` from the store and `pnpm run <script>` with `pnpm_config_pm_on_fail=ignore`, so pnpm never switches to the version a `packageManager` field names. The Rust lint and licence steps run only on Rust changes, in `rust-stable` for a Node repo.
+- Workspace pods and fetch pods use the toolchain's image; the workspace row records its toolchain (`workspaces.toolchain`), and an item session whose repo's toolchain changed since gets a new workspace instead of reusing its old one. A Node repo's workspace uses the plain layout (no CI paths, no warm target) and keeps pnpm's store and metadata cache on its volume (`/work/pnpm/store`, `/work/pnpm/cache`), with `pnpm_config_store_dir`, `pnpm_config_cache_dir`, `pnpm_config_offline=true` and `pnpm_config_pm_on_fail=ignore` set in the pod. At every seed (a new workspace, a reseed, a `workspace try` before its model call) a fetch pod with network `fetch` copies the tree without `node_modules` and `.git` to its own `/tmp`, removes the pnpmfile there and runs the same `pnpm fetch` as a build task into that store; the harness then runs `pnpm install --offline --frozen-lockfile` in the workspace pod, which has no network, and adds `node_modules` to the checkout's `.git/info/exclude`. `fetch_dependencies` does the same for a Node workspace; when a `package.json` differs from the base commit (or is new), the fetch pod first runs `pnpm install --lockfile-only` with the same flags and writes the resolved `pnpm-lock.yaml` back to the tree, so a session adds a package by editing package.json and calling the tool. A read-only session (a review) fetches `pnpm-lock.yaml` as the tree has it: no resolve, nothing written back. The gate checks the licence of each direct dependency the change adds to a `pnpm-lock.yaml`, fetched and installed in that lockfile's directory; an optional dependency for another platform, which the install leaves out on linux, is read from pnpm's metadata cache or skipped with a note in the step's output. A change of only a dependency's peer suffix is no dependency change. A `workspace try --workspace <id>` is refused when the workspace was made in another toolchain than the repo builds in.
+- The session's system prompt (`item.session`) takes the rules that differ by toolchain from one block (`TOOLCHAIN_RULES` in `src/prompts/tasks.ts`): Rust (offline cargo, `cargo fmt --check`, clippy) or Node (the repo's package.json scripts with `pnpm run`, no `@ts-ignore` or `eslint-disable`). In a repo whose toolchain is `node-*` the gate's mechanical step refuses those (and an `as any` cast in code, not in comments or string or template text) on added lines of JavaScript and TypeScript files as it refuses an added `allow` attribute; a Rust repo's gate reads none of the npm rules. The gate's lint step runs a Node repo's `check` and `lint` scripts in place of fmt and clippy, each to its end, on the change and on its base in two tasks queued together: a script that fails only on the change is refused; one that fails on the base too is refused only for the tsc or ESLint error lines the base does not have, matched by file and message.
+- Only `rust-stable` repos get warm builds.
+
+Build the Node image with `deploy/container/build-push.sh --toolchain node-24` (or the publish workflow's `node-24` choice) and register it with `envs set <env> --toolchain-image node-24=<ref>`.
+
+### AutoCraft CI
+
+AutoCraft can be a repo's CI: it runs the repo's build and test in its build pods and reports the result as a GitHub check run named `AutoCraft CI`, so the repo needs no GitHub Actions workflow (`src/autoci`). It is per repo and off by default:
+
+```
+autocraft-server ci [--repo R]        # which repos AutoCraft runs CI for
+autocraft-server ci R autocraft       # switch it on (setting ci:<repo>, audited as ci-setting); `off` switches it off; either re-plans the repo's working, waiting and asking items
+autocraft-server ci rerun R#N         # run it again at PR N's head; `R@default` at the default branch's head (audited as ci-rerun)
+autocraft-server ci R scripts test:pg:ci@postgres   # extra package.json scripts after the gate steps (setting ci_scripts:<repo>,
+                                      # audited as ci-scripts-setting); `none` clears them
+```
+
+A rerun of an ended run starts it afresh with a new check run; a rerun of a running one cancels its build task, queues a new one and keeps the check run. The pipeline reruns it the same way: a failed `AutoCraft CI` check counts as a failed run that `rerun-failed` reruns, and `restart-ci` (no check reported in time) also restarts the head's AutoCraft CI run.
+
+What runs:
+
+- Every new head of every open PR into the default branch, fork PRs included, and every new default-branch head. The runner's pass, every 15 s, finds them in the mirror (PR heads from the sync, the default branch's head from the main-CI poll).
+- One build task per head (step `autocraft-ci`): the repo's gate build in its toolchain (see Repository toolchains), the same plan as AutoCraft's own build and test. A build pod has no credentials and no network after its fetch step. The CI gate and the Node scripts are read at the default branch's head, never at the PR's commits. The source is the head itself, not its merge with the default branch.
+- A repo has at most 20 tasks queued or running at once, and AutoCraft CI at most 200 queued tasks in all (of the build queue's 500), so other build work still queues; other runs wait, the default branch's first, then oldest first. A run whose task cannot be queued leaves its repo's other runs for the next pass, and the pass goes on with the other repos; a full build queue stops it. A task whose pod was lost runs once more.
+- A newer head of a PR supersedes its older run: the task is cancelled and the check completes as cancelled. On the default branch the oldest older run is kept while no default-branch run has completed since it was queued; every other older run is superseded. So the branch always gets a completed result, also when it moves faster than a run lasts, and a newer head never waits for an older run.
+- A run whose head is not run any more for another reason (the repo's CI was switched off, the PR closed or no longer targets the default branch) has its task cancelled and its check completes as neutral.
+- The pass runs whether the pipeline is on or off and whatever the repo's switch says: it is the repo's CI, not automatic work.
+
+The check is written through the write wrapper with the app's installation token: in progress while the run waits or runs, with the running step and the log's tail, updated when the step changes and otherwise at most every 90 s while the log grows (at most 10 live updates per repo owner in one pass); then success, failure, cancelled or timed out, with a summary of each step, the failed step's log tail and annotations for `tsc` errors, failed node tests and rustc errors. A step that ran and failed is a failure, and so is a fetch the tree broke (its source check refused a package source or setting, or pnpm or cargo refused a stale lock file) and a step that timed out or ran out of memory on a run after the check's two reruns at its head. A build that could not run (a lost pod, no room before its deadline), an earlier timeout or out-of-memory, and a networked fetch that failed otherwise complete as timed out, which never starts a CI fix: the pipeline reruns the check twice at one head, then the PR waits (`backoff`, "AutoCraft CI could not run: <reason>") and the check runs again 1, 5, 15 and 60 minutes after its last end; past those the PR waits `infra` on the layer the runs failed on (the network for a failed fetch, else the pod layer) while that layer's health check fails, and the check runs once more when it passes; when it keeps ending so while the layer's health check passes, the approver is asked (`cannot`, "AutoCraft CI could not run at this head"), and a yes starts the series again. A check an operator cancelled is run again the same way. A build no environment can take (too large for any node) waits `infra` on the pod layer and runs again an hour after its end. A new head ends each wait. The default branch's check that ended without a verdict runs again on the same series, and past it the head stays red. Beside another check's real failure the PR gets its CI fix, which leaves AutoCraft CI out. `ci <repo> scripts name@postgres` is refused while no build environment has a postgres image. Only the check's creation and its completion leave audit rows (actions `ci-check`, `ci-check-end`; the completion is outside the bulk share of the write budget and is written before any live update); a live update of the output counts toward the write pacing like any other write (table `write_pace`, kept for the pacing window) and leaves an audit row only when it fails. A check run that a write made but whose answer was lost is found in the write's audit row and updated, so a head never gets a second one. A write that fails is sent again by a later pass after a backoff per run: 2 minutes, doubling with each failed write of that run, at most 30 minutes. After 5 failed writes a running run's check is left alone until the run ends, and the end goes out with a short output (its title and summary, no log text or annotations). The app needs the Checks: write permission: when GitHub refuses the app, health check `ci-check` names the repo until a write there goes through, and the repo's other runs wait for the next pass.
+
+Only a tracked public repo can switch it on: a build pod fetches the source as an anonymous tarball, which a private repo does not serve.
+
+Logs: the check's Details link is `<dashboard>/ci/<run id>/log`, the last 2 MB of the run's log as plain text, readable without sign-in (60 requests a minute per address); the item page's GitHub tab links to it too. A repo that is not public answers 404 there. The log is the build task's log, also on the task's page in full. An ended run's page carries an ETag and `cache-control: public, max-age=300`, answers 304 to a matching `If-None-Match`, and the last 8 served are kept in memory.
+
+Superseded runs are deleted 30 days after they ended.
+
+AutoCraft's readers of CI (the merge rule, the merge queue, items' CI state, main CI and "no new failures") count `AutoCraft CI` as a check like any other and leave out AutoCraft's merge check. A failed `AutoCraft CI` check has no workflow run: a CI fix reads the failed step's tail from the check's own output, and "no new failures" reads the failed step's whole log from the build. A build stops at its first failed step, so the steps after it never ran: a PR's `AutoCraft CI` failures count as the default branch's only at a default-branch head whose `AutoCraft CI` stopped at the same step. While AutoCraft CI is on for a repo, a default-branch head without its `AutoCraft CI` check counts as running (never as having no checks, nor green), so a red streak does not end while the head waits for it. A repo whose CI AutoCraft runs never counts as a repo with no CI.
+
+**Extra scripts and Postgres.** In a Node repo, `ci_scripts` lists package.json scripts that a run adds after the gate steps, each an offline step of its own named after the script (at most 10; not `check`, `lint`, `build`, `test` or `install`, which have steps already). The list is read when a run's task is queued. In a repo of another toolchain the scripts do not run. A script written `name@postgres` runs beside a Postgres server:
+
+- The server is a native sidecar in the step's pod (an init container with `restartPolicy: Always`), started right before the group's first such step, with the same restricted security context as the steps. A `postgres-wait` container then waits up to 120 s until it answers over TCP (`pg_isready`); if it does not, the build fails with "the Postgres service did not start" and the server's output in the task's log.
+- The server listens on 127.0.0.1 only and trusts local connections. Its data is on an emptyDir and goes with the pod; fsync and the WAL extras are off, as in `scripts/pg-test.sh`.
+- The step gets `DATABASE_URL=postgres://postgres@127.0.0.1:5432/postgres` and `PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE`. The user is the superuser, so a suite may create and drop its own databases.
+- The sidecar requests 500m CPU, 1 GiB memory and 1 GiB ephemeral storage (limits 4 CPUs, 4 GiB, 8 GiB). The launcher reserves this beside the step's own room for the whole task.
+- Only an environment with a Postgres image takes the task (capability `services: ["postgres"]`; tasks.ts adds the requirement from the plan). A Docker worker refuses a postgres step. Set the image per environment, pinned by digest, in Postgres 18 to match production:
+
+```
+autocraft-server envs set <id> --postgres-image postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+```
+
+AutoCraft's own suite on Postgres runs this way: `pnpm test:pg:ci` points `AUTOCRAFT_TEST_PG_URL` at `DATABASE_URL`, so `ci R scripts test:pg:ci@postgres` for AutoCraft's own repo adds it to its runs.
 
 ### Workspace tools
 

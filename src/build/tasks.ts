@@ -9,6 +9,7 @@ import {
   LOG_TAIL_BYTES, LOST_AFTER_MS, loadTaskSummary, MAX_CHUNK_BYTES, warmKeyOfRepo,
 } from "../data/build/index.ts";
 import type { ClaimInputs, ClaimPick, NewTask, TaskRecord, TaskState, Warm } from "../data/build/index.ts";
+import { WARM_TOOLCHAINS } from "../data/build/index.ts";
 import { readConfig, type Config } from "../data/control/index.ts";
 import { removeArtifactDirs } from "./artifacts.ts";
 import { BuildError, envSettings } from "./envs.ts";
@@ -72,10 +73,14 @@ export function parseRequires(v: unknown): Requires {
     else if ((k === "display" || k === "gpu") && typeof x === "boolean") out[k] = x;
     else if ((k === "minMemGb" || k === "minDiskGb") && typeof x === "number" && x >= 0 && x <= 1e7) out[k] = x;
     else if (k === "toolchains" && Array.isArray(x) && x.length <= 40 && x.every((t) => typeof t === "string" && /^[A-Za-z0-9][A-Za-z0-9._+-]{0,39}$/.test(t))) out.toolchains = x as string[];
+    else if (k === "services" && Array.isArray(x) && x.every((v) => v === "postgres")) out.services = [...new Set(x as string[])];
     else throw new BuildError(400, `requires.${k} is not valid`);
   }
   return out;
 }
+
+/** The longest argument a step may have: a Node fetch carries its source check (SOURCE_CHECK_JS) inline. */
+const CMD_ARG_MAX = 32_768;
 
 export function parsePlan(v: unknown): TaskStep[] {
   if (!Array.isArray(v) || v.length < 1 || v.length > 20) throw new BuildError(400, "plan must list 1 to 20 steps");
@@ -84,7 +89,7 @@ export function parsePlan(v: unknown): TaskStep[] {
     const where = `plan[${i}]`;
     if (!o || typeof o !== "object") throw new BuildError(400, `${where} must be an object`);
     if (typeof o.name !== "string" || !STEP_NAME_RE.test(o.name)) throw new BuildError(400, `${where}.name is not valid`);
-    if (!Array.isArray(o.cmd) || o.cmd.length < 1 || o.cmd.length > 64 || o.cmd.some((a) => typeof a !== "string" || a.length > 8192 || a.includes("\0"))) throw new BuildError(400, `${where}.cmd must be 1 to 64 strings`);
+    if (!Array.isArray(o.cmd) || o.cmd.length < 1 || o.cmd.length > 64 || o.cmd.some((a) => typeof a !== "string" || a.length > CMD_ARG_MAX || a.includes("\0"))) throw new BuildError(400, `${where}.cmd must be 1 to 64 strings`);
     if (o.network !== "fetch" && o.network !== "none" && o.network !== "mirror") throw new BuildError(400, `${where}.network must be fetch, none or mirror`);
     if (typeof o.timeoutSec !== "number" || !Number.isInteger(o.timeoutSec) || o.timeoutSec < 1 || o.timeoutSec > 7200) throw new BuildError(400, `${where}.timeoutSec must be 1 to 7200`);
     const step: TaskStep = { name: o.name, cmd: o.cmd as string[], network: o.network, timeoutSec: o.timeoutSec };
@@ -95,6 +100,10 @@ export function parsePlan(v: unknown): TaskStep[] {
     if (o.bare !== undefined) {
       if (typeof o.bare !== "boolean") throw new BuildError(400, `${where}.bare must be a boolean`);
       if (o.bare) step.bare = true;
+    }
+    if (o.postgres !== undefined) {
+      if (typeof o.postgres !== "boolean") throw new BuildError(400, `${where}.postgres must be a boolean`);
+      if (o.postgres) step.postgres = true;
     }
     return step;
   });
@@ -109,8 +118,12 @@ function checked(t: NewTask): NewTask {
   if (t.number != null && (!Number.isInteger(t.number) || t.number < 1)) throw new BuildError(400, "number is not valid");
   const priority = t.priority ?? 0;
   if (!Number.isInteger(priority) || priority < -100 || priority > 100) throw new BuildError(400, "priority must be -100 to 100");
+  const plan = parsePlan(t.plan);
+  const requires = parseRequires(t.requires);
+  // A step's service is a requirement of the task, so only an environment that provides it claims the task.
+  if (plan.some((s) => s.postgres) && !requires.services?.includes("postgres")) requires.services = [...(requires.services ?? []), "postgres"];
   return {
-    ...t, jobId: t.jobId ?? currentJobId(), priority, requires: parseRequires(t.requires), plan: parsePlan(t.plan),
+    ...t, jobId: t.jobId ?? currentJobId(), priority, requires, plan,
     ...(t.patch === undefined ? {} : { patch: parsePatch(t.patch) }), ...(t.warm === undefined ? {} : { warm: parseWarm(t.warm) }),
   };
 }
@@ -165,7 +178,7 @@ export async function pickTasks(
     // A warm writer's claim reads the warm facts of its toolchain image.
     const env = (await loadEnvs(db, { ids: [envId] }))[0];
     const s = env?.kind === "kubernetes" ? envSettings(env) : null;
-    if (s?.warmWriter) warm = { version: autocraftVersion(), rev: WARM_PRODUCER_REV, image: toolchainImage(s, ["rust-stable"]) };
+    if (s?.warmWriter) warm = { version: autocraftVersion(), rev: WARM_PRODUCER_REV, image: toolchainImage(s, [...WARM_TOOLCHAINS]) };
   }
   const read = o.inputs ?? await loadClaimInputs(db, envId, nowMs, warm);
   const config = o.config ?? await readConfig(db, claimConfigKeys(read));

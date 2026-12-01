@@ -22,12 +22,14 @@ import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_S
 import { endsMergeBreaker, mergeBreakerEnds, mergeBreakerKey, type BreakerEnds } from "./merge-breaker.ts";
 import { ACTIVE_BATCH, BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, countMerges, loadBatches, loadBatchMembership, loadFailedBatches, loadMainFailures, loadReleasedHeads, loadRunApprovals, RUNS_DENIED, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
 import { loadPermissions, loadUserTokenStatus, permKey } from "../data/access/index.ts";
-import { BUILD_CHECK_STEP, loadEnvs, loadStepTasks, loadWorkspaces, POD_STATES, type EnvRecord, type TaskRecord, type WorkspaceStateName } from "../data/build/index.ts";
+import { BUILD_CHECK_STEP, ciRunKey, loadCiRunsAt, loadEnvs, loadTasks, loadStepTasks, loadWorkspaces, POD_STATES, type EnvRecord, type TaskRecord, type WorkspaceStateName } from "../data/build/index.ts";
 import { readBuildTest, readKnownBuild, type BuildTestRead, type KnownBuildRead } from "../task/build-check.ts";
+import { buildManifestOf, repoToolchain } from "../build/toolchain-choice.ts";
 import type { MadePush } from "../data/control/types.ts";
 import { envSettings, sessionEnvProblem } from "../build/envs.ts";
 import { isOutsideAuthor, loadInsiders } from "../data/intake/index.ts";
 import { optionalChecksOf } from "../optional-checks.ts";
+import { CI_CHECK_NAME, CI_RERUN_ID } from "../autoci/report.ts";
 import { repoHasNoCi, reposWithNoCi } from "../merge/no-ci.ts";
 import { gitFreshness, type FreshnessRead } from "../merge/fresh.ts";
 import { mainMark } from "../merge/ci-state.ts";
@@ -192,11 +194,11 @@ const unreadOf = (key: string, triesSince: string | null) => {
 const knownBuildCache = new Map<string, boolean>();
 const KNOWN_BUILD_CACHE_MAX = 5_000;
 
-async function readKnownBuildInto(read: KnownBuildRead, repo: string, head: string): Promise<boolean | null> {
-  const key = `${repo}@${head}`;
+async function readKnownBuildInto(read: KnownBuildRead, repo: string, head: string, manifest: string): Promise<boolean | null> {
+  const key = `${repo}@${head}:${manifest}`;
   const hit = knownBuildCache.get(key);
   if (hit !== undefined) return hit;
-  const r = await read(repo, head).catch(() => null);
+  const r = await read(repo, head, manifest).catch(() => null);
   if (r === null) return null;
   if (knownBuildCache.size >= KNOWN_BUILD_CACHE_MAX) { const oldest = knownBuildCache.keys().next().value; if (oldest !== undefined) knownBuildCache.delete(oldest); }
   knownBuildCache.set(key, r);
@@ -270,7 +272,7 @@ export async function prefetchReads(db: Db, item: ItemKey, o: { deps?: Partial<F
   };
   const ci = await ciFacts(db, item, head, null, { readHead });
   // Whether a head in a repo with no CI has the build AutoCraft runs as its check (GitHub).
-  if (row.goal === "merge" && ci.total === 0 && (await repoHasNoCi(db, item.repo))) await readKnownBuildInto(deps.knownBuild, item.repo, head);
+  if (row.goal === "merge" && ci.total === 0 && (await repoHasNoCi(db, item.repo))) await readKnownBuildInto(deps.knownBuild, item.repo, head, buildManifestOf((await repoToolchain(db, item.repo)).toolchain));
   // What the tree CI tested holds (git, GitHub), for the update of a red head whose failures the default branch brought in.
   if (row.goal === "merge" && !row.redMain && ci.state === "red" && ci.noNewFailures === false) {
     const current = (await loadLatestMainHeads(db, [item.repo])).get(item.repo)?.head_sha ?? null;
@@ -523,9 +525,37 @@ export function ciSummary(o: { head: string; stored: StoredChecksRow | null; opt
     head: o.head, state, total: checks.length, running, failingChecks: failed.map((c) => c.name),
     // The mirror names the failing checks; test ids and locations come from the logs (src/mainci/no-new.ts).
     failing: failed.map((c) => ({ id: `check:${c.name}`, check: c.name })),
-    failingRunIds: [...new Set(failed.flatMap((c) => (c.run === undefined ? [] : [String(c.run)])))],
+    // A failed AutoCraft CI check has no workflow run: its marker makes a `rerun-failed` effect rerun it (src/autoci rerunCi).
+    failingRunIds: [...new Set(failed.flatMap((c) => (c.run !== undefined ? [String(c.run)] : c.name === CI_CHECK_NAME ? [CI_RERUN_ID] : [])))],
     transient: failed.length > 0 && failed.every((c) => c.conclusion !== undefined && TRANSIENT_CONCLUSIONS.has(c.conclusion)),
   };
+}
+
+/** Conclusions of an AutoCraft CI run that ended without a verdict on the code: its build could not run, or was cancelled. */
+const UNRUN_CONCLUSIONS: ReadonlySet<string> = new Set(["timed_out", "cancelled"]);
+
+/**
+ * AutoCraft CI's failing check at `head`, read against its run's row, which decides. `running`: the run went on after the check
+ * GitHub shows (a rerun restarted it, or its new end is not posted yet), so the check is pending, never rerun again. `unrun`
+ * (CiFacts.ownCiUnrun): the check and the run ended timed_out or cancelled, without a verdict on the code; `tries` counts the
+ * reruns at the head since the item's tries were last reset (`triesSince`, an answer), `noEnv` says its build failed before
+ * any step ran (no environment can take it), and `layer` is where it failed (the network for a failed fetch, else the pod layer),
+ * with whether that layer's health check passes now. Nothing when the check is not failing, or is on the repo's optional list.
+ */
+async function ownCiAt(db: Db, item: ItemKey, head: string, sum: Pick<CiFacts, "failingChecks">, checks: readonly StoredCheck[], o: { effects: readonly EffectRow[]; triesSince: string | null; healthy: (l: HealthLayer) => Promise<boolean> }): Promise<{ running?: true; unrun?: NonNullable<CiFacts["ownCiUnrun"]> }> {
+  const shown = checks.find((c) => c.name === CI_CHECK_NAME && c.state === "failure");
+  if (!sum.failingChecks.includes(CI_CHECK_NAME) || !shown) return {};
+  const at = { repo: item.repo, number: item.number, head };
+  const run = (await loadCiRunsAt(db, [at])).get(ciRunKey(at));
+  if (!run) return {};
+  if (run.state === "active" || (shown.conclusion !== undefined && run.conclusion !== null && run.conclusion !== shown.conclusion)) return { running: true };
+  if (run.superseded || run.conclusion === null || !UNRUN_CONCLUSIONS.has(run.conclusion) || !run.endedAt) return {};
+  const task = run.taskId === null ? undefined : (await loadTasks(db, [run.taskId])).get(run.taskId);
+  const reason = (run.summary ?? "").split("\n")[0]!.trim().replace(/\.$/, "").slice(0, 300) || "the build could not run";
+  const tries = o.effects.filter((e) => e.effect.kind === "rerun-failed" && e.effect.head === head && (o.triesSince === null || e.createdAt > o.triesSince)).length;
+  const bad = task?.results.find((r) => r.exitCode !== 0 || r.timedOut || r.oomKilled);
+  const layer = bad && !bad.oomKilled && task?.plan.find((p) => p.name === bad.step)?.network === "fetch" ? "network" : "pod";
+  return { unrun: { reason, at: run.endedAt, tries, layer, layerHealthy: await o.healthy(layer), ...(task?.state === "failed" && task.results.length === 0 ? { noEnv: true as const } : {}) } };
 }
 
 /** The stored check list (JSON text or parsed); none when unreadable. */
@@ -571,8 +601,10 @@ function restartAt(effects: readonly EffectRow[], head: string): NonNullable<CiF
   const skipped = (e: EffectRow): boolean => e.state === "done" && typeof (e.result as { skipped?: unknown } | null)?.skipped === "string";
   const last = [...sent].reverse().find((e) => !skipped(e));
   if (!last) return { sent: sent.length, last: null };
-  const r = last.result as { runs?: unknown; rerun?: unknown } | null;
-  return { sent: sent.length, last: { state: last.state, at: last.doneAt ?? last.createdAt, runs: typeof r?.runs === "number" ? r.runs : null, rerun: Array.isArray(r?.rerun) ? r.rerun.length : null, error: last.error } };
+  const r = last.result as { runs?: unknown; rerun?: unknown; ciRun?: unknown } | null;
+  // `ciRun`: the AutoCraft CI run the restart ran again, beside the workflow runs it reran.
+  const ci = typeof r?.ciRun === "number" ? 1 : 0;
+  return { sent: sent.length, last: { state: last.state, at: last.doneAt ?? last.createdAt, runs: typeof r?.runs === "number" ? r.runs : null, rerun: Array.isArray(r?.rerun) ? r.rerun.length + ci : null, error: last.error } };
 }
 
 /**
@@ -1239,11 +1271,14 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   const health = new Map<HealthLayer, Promise<boolean>>();
   const healthy = (l: HealthLayer): Promise<boolean> => health.get(l) ?? health.set(l, deps.layerHealthy(l, db)).get(l)!;
   const deferred = deps.readLater !== undefined && db.inTransaction();
+  const manifests = new Map<string, Promise<string>>();
+  const manifestOf = (repo: string): Promise<string> => manifests.get(repo) ?? manifests.set(repo, repoToolchain(db, repo).then((c) => buildManifestOf(c.toolchain))).get(repo)!;
   const knownBuildAt = async (repo: string, head: string): Promise<boolean | "unread"> => {
-    const hit = knownBuildCache.get(`${repo}@${head}`);
+    const manifest = await manifestOf(repo);
+    const hit = knownBuildCache.get(`${repo}@${head}:${manifest}`);
     if (hit !== undefined) return hit;
-    if (deferred) { deps.readLater!(`known-build:${repo}@${head}`, () => readKnownBuildInto(deps.knownBuild, repo, head)); return "unread"; }
-    return (await readKnownBuildInto(deps.knownBuild, repo, head)) ?? "unread";
+    if (deferred) { deps.readLater!(`known-build:${repo}@${head}:${manifest}`, () => readKnownBuildInto(deps.knownBuild, repo, head, manifest)); return "unread"; }
+    return (await readKnownBuildInto(deps.knownBuild, repo, head, manifest)) ?? "unread";
   };
 
   /**
@@ -1345,10 +1380,12 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const known = noCi.has(k.repo) && row.goal === "merge" && !parseStoredChecks(atHead?.checks).length ? await knownBuildAt(k.repo, head) : false;
     const build = known === "unread" ? UNREAD_BUILD
       : known ? await buildCheckOf(db, { head, builds: builds.get(key) ?? [], effects, made: madeHere, tasks }) : undefined;
-    const sum = build ? buildSummary(head, build) : withRerun(ciSummary({
+    const raw = build ? null : ciSummary({
       head, optional: optionalOf(k.repo), noCi: noCi.has(k.repo), approvedRunsPending: !!approval?.approved.length,
       stored: stored ? { head: stored.head_oid, overall: stored.overall, checks: parseStoredChecks(stored.checks) } : null,
-    }), rerunInFlight);
+    });
+    const own = raw && atHead ? await ownCiAt(db, k, head, raw, parseStoredChecks(atHead.checks), { effects, triesSince: row.triesSince, healthy }) : {};
+    const sum = raw ? withRerun(raw, rerunInFlight || own.running === true) : buildSummary(head, build!);
     const fails = mainFails.get(key);
     const redMain = isRedMain ? (fails ? failuresOf(fails.keys) : []) : null;
     const redMainChange = isRedMain ? redMainChangeOf(it, mainNows.get(k.repo) ?? null, fails ?? null, optionalOf(k.repo)) : undefined;
@@ -1361,6 +1398,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const ci: CiFacts = {
       ...sum,
       rerunsAtHead: reruns,
+      ...(own.unrun ? { ownCiUnrun: own.unrun } : {}),
       // Logs are read only once every check at the head ended (check 15 waits until then): GitHub serves no log of a run in progress.
       // A repo with no CI has no default-branch failures to compare with: a failed build and test is new.
       noNewFailures: sum.state !== "red" ? true : build ? false : sum.running > 0 ? "unknown" : await noNew(db, k.repo, head, sum.failing, sum.failingChecks, redMain, deps.readHead, deferred ? {
@@ -1426,7 +1464,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const facts: PrFacts = {
       ...base, kind: "pr",
       github: {
-        state: prState(it.state), draft: !!(atHead ? atHead.is_draft : it.is_draft), head, base: it.base_ref ?? "", defaultBranch, author,
+        state: prState(it.state), draft: !!(atHead ? atHead.is_draft : it.is_draft), head, base: it.base_ref ?? "", defaultBranch, defaultHead: latestMain.get(k.repo)?.head_sha ?? null, author,
         authorActiveAt: maxIso(pushedAt, commented), fork: isFork({ repo: k.repo, head_repo: it.head_repo }),
         maintainerCanModify: !!(atHead ? atHead.maintainer_can_modify : it.maintainer_can_modify),
       },
@@ -1548,13 +1586,16 @@ export async function ciFacts(db: Db, item: ItemKey, head: string, redMain: Fail
   const stored = checks.get(keyOf(item));
   const approval = approvals.get(headOf(item.repo, item.number, head));
   const { reruns, rerunInFlight, refused } = ciEffects(effects, head, stored?.head_oid === head ? stored.fetched_at : null);
-  const sum = withRerun(ciSummary({
+  const raw = ciSummary({
     head, optional: optionalOf(item.repo), noCi: noCi.has(item.repo), approvedRunsPending: !!approval?.approved.length,
     stored: stored ? { head: stored.head_oid, overall: stored.overall, checks: parseStoredChecks(stored.checks) } : null,
-  }), rerunInFlight);
+  });
+  const own = stored?.head_oid === head ? await ownCiAt(db, item, head, raw, parseStoredChecks(stored.checks), { effects, triesSince: null, healthy: (l) => (depsIn?.layerHealthy ?? realLayerHealthy)(l, db) }) : {};
+  const sum = withRerun(raw, rerunInFlight || own.running === true);
   const fork = forkRuns(approval, head);
   return {
     ...sum, rerunsAtHead: reruns,
+    ...(own.unrun ? { ownCiUnrun: own.unrun } : {}),
     noNewFailures: sum.state !== "red" ? true : sum.running > 0 ? "unknown" : await noNew(db, item.repo, head, sum.failing, sum.failingChecks, redMain, read),
     fresh: "unknown", forkRunsAwaiting: fork.awaiting, forkApprovalRefused: refused ?? fork.denied, touchesWorkflows: false,
   };

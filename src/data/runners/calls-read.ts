@@ -154,3 +154,22 @@ export async function loadRunHelperVersion(db: Db, runId: number): Promise<strin
     .where("c.state", "=", literal("leased")).where("c.run_id", "=", runId));
   return r?.helper_version ?? null;
 }
+
+/**
+ * The tools the latest call of agent run `runId` allows its session, from the `claude` arguments it was sent with
+ * (`--allowedTools`); null when the run has no call or its arguments name no tool list. 1 statement.
+ */
+export async function loadRunAllowedTools(db: Db, runId: number): Promise<string[] | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("main.remote_calls").select("bundle").where("run_id", "=", runId).orderBy("id", "desc").limit(1), { label: "runners.loadRunAllowedTools" });
+  if (!r) return null;
+  let args: unknown;
+  try {
+    args = (JSON.parse(r.bundle) as { hints?: { claude?: { args?: unknown } } }).hints?.claude?.args;
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(args)) return null;
+  const i = args.indexOf("--allowedTools");
+  return i >= 0 && typeof args[i + 1] === "string" ? (args[i + 1] as string).split(",") : null;
+}

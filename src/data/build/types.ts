@@ -31,6 +31,8 @@ export const LOG_TAIL_BYTES = 64 * 1024;
 export const WARM_STEP = "warm";
 /** AutoCraft's build and test in a repo with no CI (design Q5): a PR head's own task (no patch) and the gate's (the change as a patch). */
 export const BUILD_CHECK_STEP = "ci-build-test";
+/** The step of AutoCraft CI's build tasks (src/autoci): a repo's CI on a PR or default-branch head. */
+export const AUTOCRAFT_CI_STEP = "autocraft-ci";
 /** An environment is online when it called within this long. */
 export const ONLINE_MS = 60_000;
 /** A private task's wait while no confidential environment can take it. */
@@ -170,7 +172,8 @@ export type EndpointStatus = { ip: string; port: number; slice: string[] | null;
 export type WarmNote = { warm: string | null; warmCommit: string | null };
 
 /** `ciCheckout`: the repository works at the CI paths when it has a warm target (the caller knows whether it has a CI checkout path). */
-export type WorkspaceRequest = { repo: string; baseSha: string; envId: string; app?: string | null; limits?: { deadlineSec?: number }; owner: string | null; ciCheckout: boolean };
+/** `toolchain`: the image the workspace runs (src/build/toolchain-choice.ts), recorded on the row. */
+export type WorkspaceRequest = { repo: string; baseSha: string; envId: string; app?: string | null; limits?: { deadlineSec?: number }; owner: string | null; ciCheckout: boolean; toolchain: string };
 export type WorkspaceMove = { id: number; from: WorkspaceStateName[]; to: WorkspaceStateName; set?: Partial<Omit<WorkspaceRow, "id">> };
 export type WorkspaceSource = { ids: number[] } | { env: string; states: WorkspaceStateName[] } | { remoteCallIds: number[] } | { idsFrom: SelectQueryBuilder<any, any, { id: number }> };
 /** `running`: calls in `running` state within their deadline. `background`: the done shell, shell_status and shell_kill calls since the pod was created, with the bookkeeping of `result.acct`. */

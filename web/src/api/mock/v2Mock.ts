@@ -136,7 +136,7 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
       github: (repo, number) => {
         const r = rows.find((x) => x.item.repo === repo && x.item.number === number);
         return wait({ item: { repo, number }, url: r?.url ?? null, author: r?.author ?? null, body: GH_BODY, ci: r?.ci === "green" ? "3 checks passed" : null,
-          comments: Array.from({ length: Math.min(r?.comments ?? 0, 6) }, (_, i) => ({ id: `c${i}`, kind: "comment", author: i % 2 ? "mira" : r?.author ?? "lee", at: `2026-11-29T0${i}:10:00Z`, reviewState: null, body: GH_COMMENTS[i % GH_COMMENTS.length]! })) });
+          ciLog: r?.ci === "green" ? "/ci/41/log" : null, comments: Array.from({ length: Math.min(r?.comments ?? 0, 6) }, (_, i) => ({ id: `c${i}`, kind: "comment", author: i % 2 ? "mira" : r?.author ?? "lee", at: `2026-11-29T0${i}:10:00Z`, reviewState: null, body: GH_COMMENTS[i % GH_COMMENTS.length]! })) });
       },
       events: (repo, number, before) => {
         // One page of the newest entries, then the rest, so the earlier-entries button shows.

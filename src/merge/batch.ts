@@ -23,7 +23,7 @@ import { cloneTask, createTask, failureTail, getTask, MAX_PATCH_BYTES, TERMINAL,
 import { featureOn } from "../build/features.ts";
 import { outcomeOf } from "../build/outcome.ts";
 import { scrub } from "../runner/scrub.ts";
-import { rustPlan } from "../worker/rust.ts";
+import { buildTestPlanOf, repoToolchain } from "../build/toolchain-choice.ts";
 import { CLI_BY, type By } from "../github/guard.ts";
 import { guardRepo, liveOf, type GuardedRepo } from "../github/guard.ts";
 import { claimForWork } from "../github/claim.ts";
@@ -544,9 +544,10 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
         const patch = await git.diffText(base, tip);
         skipped = diffProblem(patch) && `the combined diff is ${diffProblem(patch)}`;
         if (!skipped) {
+          const tc = await repoToolchain(db, repo);
           taskId = await createTask(db, {
-            step: "merge-batch", repo, headSha: base, baseSha: base, requires: { os: "linux", toolchains: ["rust-stable"] },
-            plan: rustPlan({ cargoArgs: ["--workspace"] }), patch, warm: { key: warmKeyOf(repo), role: "use" },
+            step: "merge-batch", repo, headSha: base, baseSha: base, requires: { os: "linux", toolchains: [tc.toolchain] },
+            plan: buildTestPlanOf(tc), patch, warm: { key: warmKeyOf(repo), role: "use" },
           });
         }
       } catch (e) { skipped = `the build could not be queued: ${oneLine(String((e as Error).message ?? e), 120)}`; }
@@ -1311,14 +1312,15 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
   async function tipBuild(b: BatchView, members: BatchMember[]): Promise<{ ci: "success" | "pending"; note: string | null } | null> {
     if (b.build_state === "passed") return { ci: "success", note: null };
     if (!await git.haveCar(b)) return { ci: "pending", note: `${TIP_BUILD_NOTE}: the tip ${short(b.commit_sha)} is not in AutoCraft's clone yet` };
-    if (!await hasKnownBuild(git, b.commit_sha)) return { ci: "success", note: null };
+    const tc = await repoToolchain(db, repo);
+    if (!await hasKnownBuild(git, b.commit_sha, tc.toolchain)) return { ci: "success", note: null };
     const tries = b.build_tries ?? 0;
     const task = b.build_state === "pending" && b.task_id !== null ? await getTask(db, b.task_id) : null;
     const queue = async (again: number | null): Promise<{ ci: "pending"; note: string }> => {
       try {
         const id = again !== null ? await cloneTask(db, again) : await createTask(db, {
-          step: "merge-batch", repo, headSha: b.commit_sha, baseSha: rootOf(b), requires: { os: "linux", toolchains: ["rust-stable"] },
-          plan: rustPlan({ cargoArgs: ["--workspace"] }), warm: { key: warmKeyOf(repo), role: "use" },
+          step: "merge-batch", repo, headSha: b.commit_sha, baseSha: rootOf(b), requires: { os: "linux", toolchains: [tc.toolchain] },
+          plan: buildTestPlanOf(tc), warm: { key: warmKeyOf(repo), role: "use" },
         });
         await updateBatch(db, b.id, at(), { task_id: id, build_state: "pending", build_tries: again !== null ? tries + 1 : 1 });
         log(`  ${b.branch}: the repo has no CI; building and testing the batch tip in task #${id}`);

@@ -2,7 +2,7 @@
 // derives the next step from the facts; the reducer applies one event at a time. Types only, plus the constant tables
 // the design fixes. Every track codes against these shapes; a change goes through core-v2/contract-requests.md.
 import type { Command } from "../commands/contract.ts";
-import type { FindingClass, HealthLayer, InfraLayer, Placement, Plan, PlanSize, ReviewScope, Task, TaskKind, TaskSpec } from "../task/contract.ts";
+import { INFRA_BACKOFF_MS, type FindingClass, type HealthLayer, type InfraLayer, type Placement, type Plan, type PlanSize, type ReviewScope, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import type { BatchChange, MergeCall, MergeEvent } from "../merge/adapter.ts";
 
@@ -191,7 +191,9 @@ export type PausedWait =
 export type BackoffWait =
   | (WaitBase<"backoff", { taskId: number; infraFailures: number; layer?: InfraLayer; unread?: { head: string; error: string } }> & { ref: `task:${number}`; until: string })
   | (WaitBase<"backoff", { diff: { head: string; error: string } }> & { ref: `item:${ItemId}`; until: string })
-  | (WaitBase<"backoff", { merge: string }> & { ref: `item:${ItemId}`; until: string });
+  | (WaitBase<"backoff", { merge: string }> & { ref: `item:${ItemId}`; until: string })
+  /** AutoCraft CI could not run at the head (`ci`: why) after its reruns there: it runs again at `until` (next.ts check 17). */
+  | (WaitBase<"backoff", { ci: string }> & { ref: `item:${ItemId}`; until: string });
 export type InfraWait = WaitBase<"infra", { layer: HealthLayer; taskId?: number; error?: string }>;
 export type Wait = CiWait | RunnerWait | PodWait | GithubWait | AuthorWait | ItemWait | AccessWait | PausedWait | BackoffWait | InfraWait;
 
@@ -255,6 +257,17 @@ export const MERGE_CHECK_NAME = "AutoCraft merge";
 
 /** The one recheck interval of an infra wait (design 3.5). */
 export const INFRA_RECHECK_MS = 60 * 60_000;
+
+/** Reruns at once of AutoCraft CI that ended without a verdict at a head (next.ts check 17, src/autoci for the default branch). */
+export const OWN_CI_RERUNS = 2;
+/**
+ * When AutoCraft CI that ended without a verdict at a head runs again past its OWN_CI_RERUNS reruns there (next.ts check 17,
+ * src/autoci for the default branch): this long after its last end, one run per period. The effect retry series
+ * (src/task/contract.ts INFRA_BACKOFF_MS), then an hour. Past the last period a PR waits `infra` on the layer it failed on while
+ * that layer's health check fails, and runs once more when it passes; with the layer healthy it asks a person (`ci-unrun`). The
+ * default branch's head stays red.
+ */
+export const OWN_CI_BACKOFF_MS: readonly number[] = [...INFRA_BACKOFF_MS, INFRA_RECHECK_MS];
 /** How long an event a write transaction stored is left to that commit before the item step applies it (src/item/events.ts). */
 export const INBOX_LEASE_MS = 5 * 60_000;
 
@@ -277,10 +290,14 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  */
 /** `ci-silent`: no check reported at the head after the one restart of its workflow runs, or with no run to restart (design 5.1). */
 /**
+ * `ci-unrun`: AutoCraft CI ended at the head without a verdict on the code through all its reruns there (next.ts check 17,
+ * OWN_CI_BACKOFF_MS) while the health check of the layer it failed on passes, so AutoCraft cannot tell why.
+ */
+/**
  * `diff-unread`: neither GitHub nor git gave the PR's diff at the head DIFF_UNREAD_MAX times in a row (src/task/contract.ts), for
  * the review (its UnreadEnd) or the automatic rule's sensitive-content check.
  */
-export type CannotRule = "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "diff-unread";
+export type CannotRule = "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-unrun" | "diff-unread" | "package-sources";
 
 /**
  * A decision about the PR's dependency links (design 5.2). `upstream-closed`: a PR it waits on (LinkFacts.waitsOn) was closed
@@ -310,8 +327,9 @@ export type Cause =
   /**
    * `taskId`: the task whose end found it (`FailedEnd.cannot`); absent for a rule the merge facts found. `too-large`: a rule no
    * longer asked (a change too large to review, before every change was reviewed), kept so stored questions still read.
+   * `defaultHead`: on a PR's `package-sources`, the default branch's head when it was asked.
    */
-  | { kind: "cannot"; head: string | null; rule: CannotRule | "too-large"; detail?: string; taskId?: number };
+  | { kind: "cannot"; head: string | null; rule: CannotRule | "too-large"; detail?: string; taskId?: number; defaultHead?: string };
 
 export type QuestionOption = { label: string; commands: Command[] };
 export type QuestionState = "open" | "answered" | "withdrawn";
@@ -535,6 +553,14 @@ export type CiFacts = {
    */
   flakyTests?: string[];
   rerunsAtHead: number;
+  /**
+   * AutoCraft CI ended at the head without a verdict on the code (conclusion timed_out: its build could not run, or a networked
+   * fetch failed; or cancelled): why (`reason`, the run's summary), when its last run ended (`at`), its reruns at the head since
+   * the tries were last reset (`tries`), whether its build failed before any step ran because no environment can take it
+   * (`noEnv`), the layer it failed on (`layer`: the network for a failed fetch, else the pod layer) and whether that layer's
+   * health check passes now (`layerHealthy`). Check 17 reruns it and never starts a CI fix for it. Absent otherwise.
+   */
+  ownCiUnrun?: { reason: string; at: string; tries: number; noEnv?: true; layer: "pod" | "network"; layerHealthy: boolean };
   /** Every failing test also fails on the default branch at the CI's base or its current head (4.3); unknown while a log is unread. */
   noNewFailures: boolean | "unknown";
   /**
@@ -750,7 +776,8 @@ export type RepinFacts = { item: ItemKey; waits: string | null; on?: "github"; v
 export type PrFacts = FactsBase & {
   kind: "pr";
   /** `authorActiveAt`: the author's last push or comment on the item (check 6a). */
-  github: { state: "open" | "merged" | "closed"; draft: boolean; head: string; base: string; defaultBranch: string; author: string; authorActiveAt: string | null; fork: boolean; maintainerCanModify: boolean };
+  /** `defaultHead`: the default branch's latest head the mirror read; null before the first read. */
+  github: { state: "open" | "merged" | "closed"; draft: boolean; head: string; base: string; defaultBranch: string; defaultHead: string | null; author: string; authorActiveAt: string | null; fork: boolean; maintainerCanModify: boolean };
   /**
    * A red-main PR (design 4.4): the default branch's failing tests it exists to fix, derived from its branch (which names the
    * default-branch head it was cut from, src/item/red-main.ts) and the failures stored for that head. Null for any other PR.

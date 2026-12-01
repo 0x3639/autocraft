@@ -33,10 +33,12 @@ import { finishRegistration, githubAppRoutes, startRegistration } from "./github
 import { OrgSetup } from "./github-setup.ts";
 import { Vault } from "../../github/vault.ts";
 import { githubIdentity } from "../../github/identity.ts";
+import { installationTokenAt } from "../../github/install-token.ts";
 import { saveUserTokens } from "./user-tokens.ts";
 import { FakeProvider, WRITE_PERMISSIONS, GitHubProvider, oauthProviderFor, providerFor, type GithubUser, type Provider, type Tokens } from "./provider.ts";
 import { appPermission } from "../../remote/permission.ts";
 import { cachedWrite, createSession, deleteSession, KnownSessions, loadSession, loadSessionPermissions, makeUser, type CachedPermissions, PERM_READ_TTL, pruneExpired, SESSION_TTL, userForLogin, type Session } from "./sessions.ts";
+import { CI_LOG_PATH, ciLogPage } from "../../autoci/log-page.ts";
 import { loadVisibilityInputs } from "../../data/views/visibility.ts";
 import { readSettingsSnapshot, withSettingsSnapshot, type SettingsSnapshot } from "../../data/control/index.ts";
 import * as sessions from "../../data/access/index.ts";
@@ -83,7 +85,7 @@ const WORKSPACE_BODY_LIMIT = 12 * 1024 * 1024;
 const toolBodyLimit = (server: string): number => (server === WORKSPACE_SERVER ? WORKSPACE_BODY_LIMIT : TOOL_BODY_LIMIT);
 const HELPER_FILE = new URL("../../../worker/autocraft.mjs", import.meta.url);
 /** The routes answered without a dashboard session (a trailing slash: every path below it). */
-const SESSIONLESS = ["/auth/", "/mcp", "/api/remote/", `${ROUTES.mcp}/`, WEBHOOK_PATH];
+const SESSIONLESS = ["/auth/", "/mcp", ROUTES.helperMcp, "/api/remote/", `${ROUTES.mcp}/`, WEBHOOK_PATH];
 const PUBLIC_FILES = new Set(["/artcraft-mark.svg", "/artcraft-mark.png"]);
 const FILE_TYPES: Record<string, string> = {
   css: "text/css; charset=utf-8", js: "text/javascript; charset=utf-8", svg: "image/svg+xml",
@@ -263,12 +265,13 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   };
   const vault = new Vault(db, box, () => appProviderNow() ?? provider);
   const appDeps = { apiBase: opts.githubApi };
-  const routes = compile([...opts.routes, ...githubAppRoutes(config, appDeps)]);
+  const routes = compile([...opts.routes, ...githubAppRoutes(config, appDeps, opts.githubApi ? installationTokenAt(opts.githubApi) : undefined)]);
   const signinLimit = new RateLimiter(share(60), 10 * 60_000);
   // The public contributor verification: its own budgets, so its traffic never uses up the dashboard's sign-ins. A flow is a few
   // page requests and up to seven status polls.
   const verifyLimit = new RateLimiter(share(60), 10 * 60_000);
   const verifyStatusLimit = new RateLimiter(share(120), 10 * 60_000);
+  const ciLogLimit = new RateLimiter(share(60), 60_000);
   const verifyStarts = new TokenBucket(share(30), shareRate(0.5));
   const verifyDeps: VerifyDeps = { db, baseUrl: config.baseUrl, discord: () => discordOAuthFromEnv(), github: appProviderNow, keys: discordKeys, check: mergedCheck() };
   const writeLimitSession = new RateLimiter(share(60), 60_000);
@@ -697,7 +700,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       if (url.pathname.startsWith("/api/remote/")) return await handleRemoteHttp(req, res, url);
       if (url.pathname.startsWith(`${ROUTES.mcp}/`)) return await handleTaskMcp(req, res, url);
       // Public: the helper script, which a maintainer downloads before having any credential.
-      if (url.pathname === ROUTES.helper || url.pathname === ROUTES.legacyHelper) return await sendHelper(req, res);
+      if (url.pathname === ROUTES.helper || url.pathname === ROUTES.helperMcp || url.pathname === ROUTES.legacyHelper) return await sendHelper(req, res);
       if (url.pathname === WEBHOOK_PATH) return await handleWebhook(req, res);
       const method = req.method;
       // Public: contributor verification for Discord members who are not dashboard users; every path under /verify answers here.
@@ -719,6 +722,16 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
         if (out) return send(res, nonce, out.r, out.cookies);
       }
       if (method === "GET" && url.pathname === DISCORD_TERMS_PATH) return send(res, nonce, { html: discordTermsPage(nonce, await contactOf(db)) });
+      // Public: an AutoCraft CI run's full log, for a public repo only (src/autoci/log-page.ts), the "AutoCraft CI" check's link.
+      if ((method === "GET" || method === "HEAD") && CI_LOG_PATH.test(url.pathname)) {
+        const plain = { "content-type": "text/plain; charset=utf-8", "content-security-policy": "sandbox; default-src 'none'" };
+        if (!ciLogLimit.allow(clientIp(req))) return send(res, nonce, { status: 429, body: Buffer.from("Too many requests; wait a minute.\n"), headers: { ...plain, "retry-after": "60" } });
+        const match = req.headers["if-none-match"];
+        const page = await ciLogPage(db, url.pathname, typeof match === "string" ? { ifNoneMatch: match } : {});
+        // An ended run's log stays as it is until the run starts again: clients cache it a while and revalidate by its ETag.
+        const caching: Record<string, string> = page.etag ? { etag: page.etag, "cache-control": "public, max-age=300" } : {};
+        return send(res, nonce, { status: page.status, body: method === "HEAD" || page.status === 304 ? Buffer.alloc(0) : Buffer.from(page.text), headers: { ...plain, ...caching } });
+      }
       // Public: the favicon and the preview image, which sign-in pages and link-preview crawlers load without a session.
       if (method === "GET" && PUBLIC_FILES.has(url.pathname)) return await sendWeb(res, nonce, url.pathname);
       const cookieId = cookies.get(SESSION_COOKIE);
@@ -1117,9 +1130,15 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
 
   // The frontend's build output: hashed files under /assets/ are cached for a
   // year; any other path gets index.html, never cached, so a new build is
-  // picked up on the next load.
+  // picked up on the next load. A missing asset (a chunk of a build no image
+  // carries any more) is a plain uncached 404, so the page's dynamic import
+  // fails cleanly and the app reloads itself onto the current build.
   async function sendWeb(res: ServerResponse, nonce: string, pathname: string): Promise<void> {
     const notFound = () => send(res, nonce, errorPage(nonce, 404, "Not found", "No such file."));
+    const assetMissing = () => {
+      res.writeHead(404, secure({ "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" }, "default-src 'none'"));
+      res.end("Not found\n");
+    };
     const rel: string[] = [];
     for (const raw of pathname.split("/")) {
       let seg: string;
@@ -1135,7 +1154,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     const ext = rel.length ? /\.([a-z0-9]+)$/.exec(rel[rel.length - 1]!)?.[1] : undefined;
     if (rel[0] === "assets") {
       const data = ext && FILE_TYPES[ext] ? await readDist(rel) : null;
-      if (!data) return notFound();
+      if (!data) return assetMissing();
       return sendFile(res, FILE_TYPES[ext!]!, "private, max-age=31536000, immutable", "default-src 'none'", data);
     }
     if (rel.length === 1 && ext && FILE_TYPES[ext]) {

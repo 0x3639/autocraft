@@ -5,7 +5,7 @@
 // sandbox confined to the task directory, sends heartbeats and submits the reply. Planner, gates, GitHub writes and builds
 // stay on the server.
 //
-// One file, only `node:` imports, Node 22 or later. The dashboard serves it at /worker/autocraft.mjs.
+// One file, only `node:` imports, Node 22 or later. The dashboard serves it at /mcp/autocraft.mjs and /worker/autocraft.mjs.
 // The harness runs inside bubblewrap on Linux and WSL, inside sandbox-exec on macOS.
 //
 //   autocraft login <server-url> [--label X] [--no-wait] [--answer] [--no-agent]  makes a credential and has it approved on the dashboard
@@ -42,7 +42,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.7.0";
+export const HELPER_VERSION = "1.7.1";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -69,6 +69,7 @@ export const ROUTES = {
   mcp: "/mcp/task",
   loginStart: "/api/remote/login/start",
   loginPoll: "/api/remote/login/poll",
+  helperMcp: "/mcp/autocraft.mjs",
   helper: "/worker/autocraft.mjs",
   legacyHelper: "/worker/autocraft-task.mjs",
 };
@@ -4397,8 +4398,9 @@ async function cmdDoctor() {
   check(!!cfg.server && !!token, cfg.server ? `server ${cfg.server}${token ? ", credential stored" : ", no credential: run `autocraft login <server-url>`"}` : "not logged in: run `autocraft login <server-url>`");
   if (cfg.server) {
     try {
-      const res = await fetch(`${cfg.server}${ROUTES.helper}`, { method: "HEAD", signal: AbortSignal.timeout(15_000) });
-      check(res.ok, res.ok ? "server reachable" : `server answered HTTP ${res.status}`);
+      let res = await fetch(`${cfg.server}${ROUTES.helperMcp}`, { method: "HEAD", signal: AbortSignal.timeout(15_000) });
+      if (!res.ok || isHtml(res)) res = await fetch(`${cfg.server}${ROUTES.helper}`, { method: "HEAD", signal: AbortSignal.timeout(15_000) });
+      check(res.ok && !isHtml(res), res.ok && !isHtml(res) ? "server reachable" : isHtml(res) ? ACCESS_PROXY_MESSAGE : `server answered HTTP ${res.status}`);
     } catch (e) { check(false, `server unreachable: ${msg(e)}`); }
   }
   const tiers = Object.entries({ ...adapter.defaultTiers, ...cfg.tiers });
@@ -4861,9 +4863,12 @@ ${Object.entries(s.env).map(([k, v]) => `    <key>${k}</key>${x(v)}`).join("\n")
 
 const LINGER_HINT = "The service stops when you log out. To keep it running: loginctl enable-linger";
 
+/** This user's uid. os.userInfo() looks the user up in the passwd file, which a container's user may be missing from. */
+const myUid = () => process.getuid?.() ?? -1;
+
 /** True when systemd reports lingering off for this user; false when it is on or `loginctl` is missing or fails. */
 function lingerOff() {
-  const r = spawnSync("loginctl", ["show-user", userInfo().username, "--property=Linger", "--value"], { encoding: "utf8", timeout: 10_000 });
+  const r = spawnSync("loginctl", ["show-user", String(myUid()), "--property=Linger", "--value"], { encoding: "utf8", timeout: 10_000 });
   return r.status === 0 && r.stdout.trim() === "no";
 }
 
@@ -4874,7 +4879,7 @@ async function cmdService(argv) {
   if (!mac && process.platform !== "linux") throw new Error("service runs on Linux (a systemd user unit) and macOS (a launchd agent)");
   const file = mac ? launchdPlistFile(SERVICE_NAME) : systemdUnitFile(SERVICE_NAME);
   const log = join(cacheDir(), "service.log");
-  const job = `gui/${userInfo().uid}/${SERVICE_NAME}`;
+  const job = `gui/${myUid()}/${SERVICE_NAME}`;
   const logLine = mac ? `log: tail -f ${log}` : `log: journalctl --user -u ${SERVICE_NAME} -f`;
   if (action === "install") {
     parallelOf(rest);
@@ -4886,7 +4891,7 @@ async function cmdService(argv) {
       privateDir(cacheDir());
       writeFileSync(file, launchdPlist({ label: SERVICE_NAME, argv: run, env, log }), { mode: 0o644 });
       sys("/bin/launchctl", ["bootout", job]);
-      must("/bin/launchctl", ["bootstrap", `gui/${userInfo().uid}`, file]);
+      must("/bin/launchctl", ["bootstrap", `gui/${myUid()}`, file]);
     } else {
       writeFileSync(file, systemdUnit({ argv: run, env }), { mode: 0o644 });
       must("systemctl", ["--user", "daemon-reload"]);
@@ -4896,7 +4901,7 @@ async function cmdService(argv) {
     // The service of autocraft-task up to 1.2.0 would run a second `work` beside this one.
     const legacy = mac ? launchdPlistFile(LEGACY_SERVICE) : systemdUnitFile(LEGACY_SERVICE);
     if (existsSync(legacy)) {
-      if (mac) sys("/bin/launchctl", ["bootout", `gui/${userInfo().uid}/${LEGACY_SERVICE}`]);
+      if (mac) sys("/bin/launchctl", ["bootout", `gui/${myUid()}/${LEGACY_SERVICE}`]);
       else sys("systemctl", ["--user", "disable", "--now", LEGACY_SERVICE]);
       rmSync(legacy, { force: true });
       if (!mac) sys("systemctl", ["--user", "daemon-reload"]);
@@ -5074,7 +5079,7 @@ export function migrateLegacy(o = {}) {
     const inUnit = mac ? process.env.XPC_SERVICE_NAME === LEGACY_SERVICE
       : (() => { try { return /\/autocraft-task\.service(\/|$)/m.test(readFileSync(o.cgroup ?? "/proc/self/cgroup", "utf8")); } catch { return false; } })();
     const old = existsSync(oldFile) ? legacyService(oldFile, mac) : null;
-    const job = `gui/${userInfo().uid}/${LEGACY_SERVICE}`;
+    const job = `gui/${myUid()}/${LEGACY_SERVICE}`;
     // Run by hand while the old service holds no call: it stops first, so nothing uses the directories while they move.
     let stopped = false;
     if (old && o.manual && !inUnit) {
@@ -5120,7 +5125,7 @@ export function migrateLegacy(o = {}) {
         writeFileSync(newFile, mac ? launchdPlist({ label: SERVICE_NAME, argv, env: old.env, log: join(xdgCache(), RUNNER_DIR, "service.log") }) : systemdUnit({ argv, env: old.env }), { mode: 0o644 });
       }
       if (mac) {
-        must("/bin/launchctl", ["bootstrap", `gui/${userInfo().uid}`, newFile]);
+        must("/bin/launchctl", ["bootstrap", `gui/${myUid()}`, newFile]);
         rmSync(oldFile, { force: true });
         // Last: from inside the old agent this stops this process, so the lock goes first.
         unlock();
@@ -5149,7 +5154,7 @@ export function migrateLegacy(o = {}) {
       lines.push(`the ${SERVICE_NAME} service replaces ${LEGACY_SERVICE}: ${argv.slice(1).join(" ")}`);
     } else if (stopped) {
       // The directories could not move: the old service goes on as it was.
-      if (mac) sys("/bin/launchctl", ["bootstrap", `gui/${userInfo().uid}`, oldFile]); else sys("systemctl", ["--user", "start", LEGACY_SERVICE]);
+      if (mac) sys("/bin/launchctl", ["bootstrap", `gui/${myUid()}`, oldFile]); else sys("systemctl", ["--user", "start", LEGACY_SERVICE]);
     } else if (old && !inUnit && !o.manual) lines.push(`the ${LEGACY_SERVICE} service switches to ${SERVICE_NAME} at its next restart, or with \`autocraft migrate\``);
     // The agent token leaves config.json once no 1.2.0 service may still read it there (through the symlink).
     const cfg = loadConfig();
@@ -5709,12 +5714,28 @@ function groupHelp(group) {
 /** The command that replaces this runner; version refusals print it. */
 const UPDATE_COMMAND = `node ${realpathSync(fileURLToPath(import.meta.url))} update`;
 
-/** Downloads the server's current runner. A server from before the rename serves it only at its earlier path. @param {string} server */
+const ACCESS_PROXY_MESSAGE = "the server answered with a web page (a login page), not the Task Runner: the access proxy in front of the dashboard blocks this path; use <server>/mcp/autocraft.mjs";
+
+/** Whether a response is an HTML page, which is what an access proxy's login answers with. @param {Response} res */
+const isHtml = (res) => /html/i.test(res.headers.get("content-type") ?? "");
+
+/** Downloads the server's current runner from /mcp/autocraft.mjs (the path an access proxy lets through), then the earlier paths. @param {string} server */
 async function downloadHelper(server) {
-  let res = await fetch(`${server}${ROUTES.helper}`, { signal: AbortSignal.timeout(60_000) });
-  if (res.status === 404) res = await fetch(`${server}${ROUTES.legacyHelper}`, { signal: AbortSignal.timeout(60_000) });
+  let res = null;
+  let html = false;
+  for (const path of [ROUTES.helperMcp, ROUTES.helper, ROUTES.legacyHelper]) {
+    let r;
+    try { r = await fetch(`${server}${path}`, { signal: AbortSignal.timeout(60_000) }); } catch (e) { if (res) continue; throw e; }
+    if (r.ok && isHtml(r)) { html = true; continue; }
+    if (r.ok) { res = r; break; }
+    res ??= r;
+    if (r.status !== 404 && r.status !== 401 && r.status !== 403 && r.status < 500) break;
+  }
+  if (html && !res?.ok) throw new Error(ACCESS_PROXY_MESSAGE);
+  if (!res) throw new Error(`${server}: no download`);
   if (!res.ok) throw new Error(`${res.url}: HTTP ${res.status}`);
   const text = await res.text();
+  if (/^\s*<(!doctype|html)/i.test(text)) throw new Error(ACCESS_PROXY_MESSAGE);
   const version = /export const HELPER_VERSION = "([^"]+)"/.exec(text)?.[1];
   if (!version) throw new Error("the download is not an AutoCraft Task Runner");
   return { text, version };

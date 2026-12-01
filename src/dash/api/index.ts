@@ -32,6 +32,7 @@ import { health } from "./health.ts";
 import { downloads } from "./downloads.ts";
 import * as sim from "./similar.ts";
 import * as inference from "./inference.ts";
+import * as webErrors from "./web-errors.ts";
 import { localEmbedder, type Embedder } from "../../embed/model.ts";
 import { VectorIndex } from "../../embed/vectors.ts";
 import { mainCiRepos, summarize } from "../../mainci/index.ts";
@@ -226,6 +227,8 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     get("/api/account/discord", discord.account),
     post("/api/account/discord/unlink", discord.unlinkOwn),
     post("/api/account/discord/code", discord.linkCode),
+    // Every signed-in page reports its browser errors, whatever the role.
+    post("/api/web-errors", webErrors.report),
     { method: "PUT", pattern: "/api/admin/discord/contact", operator: true, handler: ok(discord.putContact) },
     { method: "PUT", pattern: "/api/admin/discord/react", operator: true, handler: ok(discord.putReact) },
     { method: "PUT", pattern: "/api/admin/discord/role-panel", operator: true, handler: ok(discord.putRolePanel) },

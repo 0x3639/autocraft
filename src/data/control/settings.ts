@@ -13,6 +13,7 @@ import { loadTrips } from "./trips.ts";
 import { DEFAULT_OPTIONAL_CHECKS } from "../../core/rules.ts";
 import { SESSION_LIMIT_DEFAULTS } from "../../task/contract.ts";
 import { parseExtCheckouts, parseGateWorkflow, type ExtCheckout } from "../../worker/ext-checkouts.ts";
+import { parseExtraScripts, type ExtraScript } from "../../worker/node.ts";
 import type { Config, ControlSnapshot, LiveConfig, RepoConfig, SettingDef, SettingKey, SettingPatch, SettingRow, SettingType } from "./types.ts";
 
 // ---- the registry ------------------------------------------------------------------------------------------------------
@@ -136,6 +137,12 @@ export const REPO_SETTINGS = {
   mergeCheck: reg("merge_check", "bool", false, { owner: "merge", scope: "repo" }, (r) => r === "on"),
   testRepo: reg("test_repo", "bool", false, { owner: "control", scope: "repo" }, (r) => r !== undefined),
   buildFeature: reg("build_feature", "bool", false, { owner: "build", scope: "repo", shown: false }, (r) => r === "on"),
+  /** The toolchain image the repo's builds and workspaces use, overriding the one detected at the default branch (src/build/toolchain-choice.ts). */
+  toolchain: reg<string | null>("toolchain", "text", null, { owner: "build", scope: "repo" }, (r) => (r !== undefined && /^[A-Za-z0-9][A-Za-z0-9._+-]{0,39}$/.test(r) ? r : null)),
+  /** Who runs the repo's CI: "autocraft" runs it in AutoCraft's build pods and reports the "AutoCraft CI" check (src/autoci); null: the repo's own CI. */
+  ci: reg<"autocraft" | null>("ci", "text", null, { owner: "build", scope: "repo" }, (r) => (r === "autocraft" ? "autocraft" : null)),
+  /** Extra package.json scripts AutoCraft CI runs after a Node repo's gate steps, as `name` or `name@postgres` in a comma list (src/autoci/scripts.ts). */
+  ciScripts: reg<ExtraScript[]>("ci_scripts", "text", [], { owner: "build", scope: "repo" }, (r) => { const v = parseExtraScripts(r ?? ""); return Array.isArray(v) ? v : []; }),
 };
 
 /** Every declared key: instance keys by property, repo keys by property. */
@@ -184,6 +191,9 @@ function repoConfig(get: Get, repo: string): RepoConfig {
     get mergeDryRun() { return at(REPO_SETTINGS.mergeDryRun) as boolean; },
     get mergeCheck() { return at(REPO_SETTINGS.mergeCheck) as boolean; },
     get testRepo() { return at(REPO_SETTINGS.testRepo) as boolean; },
+    get toolchain() { return at(REPO_SETTINGS.toolchain) as string | null; },
+    get ci() { return at(REPO_SETTINGS.ci) as "autocraft" | null; },
+    get ciScripts() { return at(REPO_SETTINGS.ciScripts) as ExtraScript[]; },
     buildFeature: (feature: string) => at(REPO_SETTINGS.buildFeature, `${feature}:`) as boolean,
   };
 }

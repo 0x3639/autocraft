@@ -76,8 +76,6 @@ const LEASE_TOUCH_MS = 60_000;
 const REQUEUE_CHECKPOINT_MS = 60_000;
 export const MAX_SOURCE_BYTES = 512 * 1024 ** 2;
 export const MAX_CHECKPOINT_BYTES = 5 * 1024 ** 2;
-/** The toolchain image workspace pods run. */
-export const WORKSPACE_TOOLCHAIN = "rust-stable";
 const CREATE_BACKOFF_MS = 60_000;
 const CHECKPOINT_FILE = "/work/.ws/checkpoint.diff";
 const RESUME_FILE = "/work/.ws/resume.diff";
@@ -293,19 +291,23 @@ async function giveUp(c: Ctx, w: WorkspaceRow, reason: string, kind: "capacity" 
 
 type Images = { appImage: string; toolchainImage: string };
 
-/** The images a workspace pod needs, or why the environment cannot start one. `defaultImage`: the runner's own (AUTOCRAFT_IMAGE). */
-export function workspaceImages(s: KubeSettings, defaultImage: string | null): Images | string {
+/**
+ * The images a workspace pod of a repo whose toolchain is `toolchain` (src/build/toolchain-choice.ts) needs, or why the
+ * environment cannot start one. `defaultImage`: the runner's own (AUTOCRAFT_IMAGE).
+ */
+export function workspaceImages(s: KubeSettings, defaultImage: string | null, toolchain: string): Images | string {
   const appImage = s.image ?? defaultImage;
-  const toolchainImage = s.toolchainImages[WORKSPACE_TOOLCHAIN];
+  const toolchainImage = s.toolchainImages[toolchain];
   if (!appImage) return "No AutoCraft image is known for workspace pods: set AUTOCRAFT_IMAGE on the runner or the environment's image";
-  if (!toolchainImage) return `The environment has no ${WORKSPACE_TOOLCHAIN} toolchain image for workspace pods`;
+  if (!toolchainImage) return `The environment has no ${toolchain} toolchain image for workspace pods`;
   return { appImage, toolchainImage };
 }
-const imagesOf = (c: Ctx): Images | string => workspaceImages(c.s, c.d.defaultImage);
+/** The images of the toolchain the workspace was made with: a resume runs the toolchain its volume was seeded in. */
+const imagesOf = (c: Ctx, w: Pick<WorkspaceRow, "toolchain">): Images | string => workspaceImages(c.s, c.d.defaultImage, w.toolchain);
 
 /** Starts a requested workspace. False when the environment should wait before the next create. */
 async function start(c: Ctx, w: WorkspaceRow): Promise<boolean> {
-  const images = imagesOf(c);
+  const images = imagesOf(c, w);
   if (typeof images === "string") {
     await giveUp(c, w, images);
     return true;
@@ -445,7 +447,7 @@ async function create(c: Ctx, row: WorkspaceRow, images: Images): Promise<boolea
       if (!conflict(e)) throw e;
     });
     effect("build-launch");
-    await c.api.createPod(ns, workspacePodSpec({ s: c.s, envId: c.env.id, id: w.id, ...images, limits: limitsOf(w), pod: w.pod ?? undefined, pvc: w.pvc ?? undefined, ci: ciLayoutOf(w) ?? undefined })).catch(async (e: unknown) => {
+    await c.api.createPod(ns, workspacePodSpec({ s: c.s, envId: c.env.id, id: w.id, ...images, toolchain: w.toolchain, limits: limitsOf(w), pod: w.pod ?? undefined, pvc: w.pvc ?? undefined, ci: ciLayoutOf(w) ?? undefined })).catch(async (e: unknown) => {
       if (!conflict(e)) throw e;
       const old = (await c.api.listPods(ns, workspaceSelector(w.id))).find((p) => p.metadata.name === w.pod);
       if (old?.metadata.deletionTimestamp) throw new PodDeleting();
@@ -526,7 +528,7 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[]): Promise<void> {
     // Not made, or gone before it started (a failed create, an old pod of the same name deleted meanwhile): create again.
     if (now - Date.parse(w.pod_created_at ?? w.state_at) < LIST_GRACE_MS) return;
     if (w.create_tries >= CREATE_TRIES) return giveUp(c, w, `The workspace pod could not be created in ${CREATE_TRIES} tries${w.error ? `: ${w.error}` : ""}`);
-    const images = imagesOf(c);
+    const images = imagesOf(c, w);
     if (typeof images === "string") return giveUp(c, w, images);
     await create(c, w, images);
     return;
