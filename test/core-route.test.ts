@@ -13,7 +13,7 @@ const runner = (login: string, o: Partial<RunnerRow> = {}): RunnerRow => ({
   tokenId: login.length * 100 + (o.tokenId ?? 0), login, role: "maintainer", label: null, machine: null, helperVersion: null, createdAt: T, expiresAt: "2027-01-01T00:00:00Z",
   canAgent: true, canAnswer: true, readiness: "ready", until: null, reason: null, harness: "claude", models: { top: "claude-opus-4", mid: "claude-sonnet-4", small: "claude-haiku-4" },
   reserve: null, usage: null, reportedAt: NOW - 10_000, slots: 4, busy: 0, lastError: null, idleClaimAt: NOW - 5_000, idleTiers: null, idleRepos: null, loginRenewsAt: null,
-  interactiveLane: true, leased: 0, ownLaneLeased: 0, beatAt: null, ...o,
+  interactiveLane: true, leased: 0, yielding: 0, ownLaneLeased: 0, beatAt: null, ...o,
 });
 const settings = (o: Partial<UserSettings> = {}): UserSettings => ({
   reserve: { fiveHour: 20, weekly: 20 }, repos: [], maxCalls: null, interactiveSlots: null, manualOnly: false, skipTasks: [], taskItems: "all", runnerPrivate: false,
@@ -69,6 +69,18 @@ test("slots count every lease and every task bound to the login that has no leas
   // Max calls at once caps it too.
   const capped = view([runner("mira")], { mira: { maxCalls: 1 } }, { mira: 1 });
   assert.deepEqual(routed(capped, { task: task(1, "review"), row: row(1) }), {});
+});
+
+test("a person's task goes past background calls on a runner's slots; automatic work waits for a free slot", () => {
+  // One slot beside the fast lane, held by a background call (a self-eval, a duplicate check), and a small call in the fast lane.
+  const v = () => view([runner("mira", { slots: 2, leased: 2, yielding: 2 })]);
+  const theirs = { task: task(1, "review"), row: row(1) };
+  const automatic = { task: task(2, "review"), row: row(2, auto) };
+  assert.deepEqual(routed(v(), theirs, automatic), { 1: "mira" });
+  assert.equal(runnerRoute(v(), { row: theirs.row, repo: "app", kind: "review" }).ready, true);
+  assert.deepEqual(routed(v(), automatic), {});
+  // Only the background calls give way: a slot held by a task's bound call does not.
+  assert.deepEqual(routed(view([runner("mira", { slots: 2, leased: 2, yielding: 1 })]), theirs), {});
 });
 
 test("approved work takes a shared runner before heavier automatic work", () => {

@@ -42,7 +42,7 @@ export function runnerRowOf(r: Credential): RunnerRow {
     reportedAt: reported, slots: r.slots === null ? null : Number(r.slots), busy: r.busy === null ? null : Number(r.busy), lastError: has ? r.last_error : null,
     idleClaimAt: r.idle_claim_at === null ? null : Number(r.idle_claim_at), idleTiers: json<Tier[] | null>(r.idle_tiers, null), idleRepos: json<string[] | null>(r.idle_repos, null),
     loginRenewsAt: r.login_renews_at === null ? null : Number(r.login_renews_at), interactiveLane: has && r.interactive_lane !== null ? Number(r.interactive_lane) === 1 : null,
-    leased: 0, ownLaneLeased: 0, beatAt: null,
+    leased: 0, yielding: 0, ownLaneLeased: 0, beatAt: null,
   };
 }
 

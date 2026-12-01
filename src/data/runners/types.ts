@@ -74,6 +74,12 @@ export type RunnerRow = {
   interactiveLane?: boolean | null;
   /** Leases outside the own lane. */
   leased: number; ownLaneLeased: number; beatAt: number | null;
+  /**
+   * Of `leased`, those of background calls: bound to nobody (no for_login, no fallback_login) and off the Interactive slots, such
+   * as classify, duplicates and the self-eval. A person's queued core task is bound past them: its call then ranks ahead of every
+   * such call at the runner's next claim (src/remote/calls.ts claimOrder), so a stream of short background calls cannot hold the slot.
+   */
+  yielding: number;
 };
 /** Rows of the workflow module's started-work load: live workflows and the PR each implement workflow works on. */
 export type StartedWork = {
