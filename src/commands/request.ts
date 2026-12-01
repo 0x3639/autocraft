@@ -54,8 +54,8 @@ export type RequestStore = {
   question(db: Db, id: number): Promise<Question | null>;
   questions(db: Db, item: ItemKey): Promise<Question[]>;
   quiet(db: Db, items: ItemKey[]): Promise<ReadonlySet<string>>;
-  /** Why the actor may not send commands on the repo, or null. */
-  refusal(db: Db, login: string, repo: string, canWrite: ((repo: string) => Promise<boolean>) | undefined): Promise<{ code: RefusedCode; line: string } | null>;
+  /** Why the actor may not send commands on the repo at the request's time `at`, or null. */
+  refusal(db: Db, login: string, repo: string, at: string, canWrite: ((repo: string) => Promise<boolean>) | undefined): Promise<{ code: RefusedCode; line: string } | null>;
   reduce(db: Db, event: ItemEvent): Promise<Reduced>;
   view(db: Db, item: ItemKey): Promise<View | null>;
   /**
@@ -122,9 +122,9 @@ const STORE: RequestStore = {
   question: loadQuestion,
   questions: questionsOf,
   quiet: async (db, items) => loadQuiet(db, items.map((i) => itemId(i))),
-  refusal: async (db, login, repo, canWrite) => {
+  refusal: async (db, login, repo, at, canWrite) => {
     const cached = async (r: string): Promise<boolean> =>
-      (await canActMany(db, [{ login, repo: r }], { identity: "app", mode: "cached", maxAgeMs: PERM_READ_TTL })).get(permKey(login, r))?.ok === true;
+      (await canActMany(db, [{ login, repo: r }], { identity: "app", mode: "cached", maxAgeMs: PERM_READ_TTL, now: Date.parse(at) })).get(permKey(login, r))?.ok === true;
     const why = await actRefusal(db, { login, canWrite: canWrite ?? cached }, repo);
     if (!why) return null;
     return { code: why === "no-login" ? "not-signed-in" : "no-write-access", line: refusalLines[why]!(login, repo) };
@@ -416,7 +416,7 @@ export async function request(db: Db, req: Request, o: RequestOptions = {}): Pro
     const key = { repo: repo ?? w.repo.split("/").pop()!, number: w.number };
     if (targets.some((x) => sameItem(x.key, key)) || results.some((x) => sameItem(x.item, key))) continue;
     if (!repo) { results.push({ item: key, ok: false, code: "not-tracked", line: t("AutoCraft does not track {repo}.", { repo: w.repo }) }); continue; }
-    const no = await s.refusal(db, login, repo, o.canWrite);
+    const no = await s.refusal(db, login, repo, now, o.canWrite);
     if (no) { results.push({ item: key, ok: false, ...no }); continue; }
     const facts = await s.facts(db, key, now);
     if (!facts) { results.push({ item: key, ok: false, code: "not-found", line: t("AutoCraft has no record of {ref}.", { ref: refOf(key) }) }); continue; }
@@ -533,7 +533,7 @@ async function noteOn(db: Db, req: Request, s: RequestStore, o: RequestOptions, 
   const repo = trackedRepo(tracked, items[0]!.repo);
   if (!repo) return refused("not-tracked", t("AutoCraft does not track {repo}.", { repo: items[0]!.repo }));
   const item = { repo, number: items[0]!.number };
-  const no = await s.refusal(db, by.login, repo, o.canWrite);
+  const no = await s.refusal(db, by.login, repo, by.at, o.canWrite);
   if (no) return refused(no.code, no.line);
   if (!await s.facts(db, item, by.at)) return refused("not-found", t("AutoCraft has no record of {ref}.", { ref: refOf(item) }));
   // A note reaches only people who may read the item: never a login outside AutoCraft or the repo, nor a viewer on a quiet item.

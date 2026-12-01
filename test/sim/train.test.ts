@@ -29,15 +29,27 @@ const who = { name: SIM_APP, email: "sim@example.invalid" };
 
 /**
  * A pass of the train's modules: an outside push rebuilds, a green car lands, and with the train empty the queue goes into one car.
- * `bad` lands a car whose run ended red, after recording its first PR as ejected at its head: both invariants must catch it.
+ * `bad` lands a car whose run ended red, its first PR ejected at its head after the guard: both invariants must catch it, unless
+ * `bad.release` sets the ejection aside, which (b) accepts as the guard does.
  */
-function testPass(bad: boolean): TrainPassRunner {
+function testPass(bad: { release: boolean } | null): TrainPassRunner {
   return async (p) => {
     const { db, repo, deps } = p;
     const now = deps.now();
     const queue: Waiting[] = (await queueOf(db, repo)).entries.map((e) => ({ item: e.item, head: e.head, approver: e.approver, queuedAt: now.toISOString(), rank: e.rank, redMain: e.redMain, resolution: e.resolution }));
     const git = new BatchGit(deps.exec, deps.root, repo);
-    const ctx: PassCtx = { db, repo, deps, ci: deps.ci!, git, params: await loadParams(db, repo, now), queue, now, emit: p.apply, log: p.log, dryRun: false };
+    // `bad`: the first member is ejected at its head once the landing passed its guard (another pass ejecting it meanwhile), so
+    // only the push invariant can catch its head reaching the default branch.
+    let ejected = false;
+    const emit: PassCtx["emit"] = async (e) => {
+      if (bad && !ejected && e.kind === "merge-started" && e.call.by === "batch") {
+        ejected = true;
+        await recordEjections(db, [{ repo, number: e.item.number, head: e.head, car: e.call.batch, at: now.toISOString(), source: "model", reason: "test" }]);
+        if (bad.release) await releaseEjection(db, "test", { repo, number: e.item.number, head: e.head }, e.call.batch, "test");
+      }
+      await p.apply(e);
+    };
+    const ctx: PassCtx = { db, repo, deps, ci: deps.ci!, git, params: await loadParams(db, repo, now), queue, now, emit, log: p.log, dryRun: false };
     let train = await loadTrain(db, repo);
     const main = (await deps.mainHead(repo, "main"))!;
     if (await isOutsidePush(ctx, train, main)) train = await handleOutside(ctx, train, main, { who });
@@ -46,13 +58,7 @@ function testPass(bad: boolean): TrainPassRunner {
       if (car.state !== "open") continue;
       const r = await ctx.ci.read(car);
       if (r.state === "green") landing.add(car.id);
-      else if (bad && r.state === "failed" && r.runs.every((x) => x.completedAt !== null)) {
-        const m = car.members[0]!;
-        await recordEjections(db, [{ repo, number: m.number, head: m.head, car: car.id, at: now.toISOString(), source: "model", reason: "test" }]);
-        // The landing guard refuses an ejected head; set aside, it passes the guard and only the push invariant can catch it.
-        await releaseEjection(db, "test", { repo, number: m.number, head: m.head }, car.id, "test");
-        landing.add(car.id);
-      }
+      else if (bad && r.state === "failed" && r.runs.every((x) => x.completedAt !== null)) landing.add(car.id);
     }
     const before = train.cars.length;
     train = await land(ctx, train, planLanding(train, landing, main));
@@ -67,7 +73,7 @@ function testPass(bad: boolean): TrainPassRunner {
   };
 }
 
-async function run(bad: boolean, act: (w: Sim, prs: ItemKey[]) => Promise<void>): Promise<{ w: Sim; prs: ItemKey[]; real: TrainMerge; core: string[] }> {
+async function run(bad: { release: boolean } | null, act: (w: Sim, prs: ItemKey[]) => Promise<void>): Promise<{ w: Sim; prs: ItemKey[]; real: TrainMerge; core: string[] }> {
   const t = await testDatabase("", "sqlite");
   const db = await t.open({ app: true });
   const w = simWorld(db, START);
@@ -91,7 +97,7 @@ async function run(bad: boolean, act: (w: Sim, prs: ItemKey[]) => Promise<void>)
 
 test("a car lands by the push with a lease after an outside push rebuilt it, and GitHub marks its PRs merged", async () => {
   const outside: string[] = [];
-  const { w, prs, real, core } = await run(false, async (s) => {
+  const { w, prs, real, core } = await run(null, async (s) => {
     // Once the first car's run is going, someone pushes to the default branch: the car is rebuilt on it.
     s.clock.at(s.clock.ms() + 14 * MIN, async () => { await s.github.mainMoves(REPO); outside.push(s.state.repos.get(REPO)!.mainHead); });
   });
@@ -112,9 +118,9 @@ test("a car lands by the push with a lease after an outside push rebuilt it, and
 });
 
 test("the fake push catches a landing on a red run and an ejected head reaching the default branch", async () => {
-  const { w } = await run(true, async (s, prs) => { s.github.pair(prs[0]!, prs[1]!, "semantic"); });
-  const checks = w.state.trainFindings.map((f) => f.check).sort();
-  assert.deepEqual(checks, ["a", "b"]);
+  const checks = async (release: boolean) => (await run({ release }, async (s, prs) => { s.github.pair(prs[0]!, prs[1]!, "semantic"); })).w.state.trainFindings.map((f) => f.check).sort();
+  assert.deepEqual(await checks(false), ["a", "b"]);
+  assert.deepEqual(await checks(true), ["a"], "an ejection set aside may reach the default branch");
 });
 
 test("a car held by a required check that never reports shows as a health warning that names the repo and the check", async () => {

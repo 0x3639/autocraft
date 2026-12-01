@@ -10,7 +10,7 @@ import { writeRedMainOpen, type RedMainGithub } from "../../src/item/red-main-pr
 import type { Surface } from "../../src/item/contract.ts";
 import { setRepoSwitches } from "../../src/data/control/repos.ts";
 import { setMainFixApproval } from "../../src/data/control/mainfix-approval.ts";
-import { saveMainFailures } from "../../src/data/merge/index.ts";
+import { loadEjectionsAt, loadReleasedHeads, saveMainFailures } from "../../src/data/merge/index.ts";
 import { reloadRepoOwners } from "../../src/repos.ts";
 import type { FakeGithub } from "./contract.ts";
 import { atSimTime } from "./clock.ts";
@@ -141,13 +141,17 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
   };
 
   /**
-   * Invariant (b): no head the train ejected (and has not found wrongly ejected) is reachable from the default branch, unless it is
-   * there as the parent of a later head of the same PR that landed (a fix pushed on top after the ejection; (a) checked its run).
+   * Invariant (b): no head the train ejected is reachable from the default branch, by the landing guard's rule (an ejection not
+   * found wrong and not set aside with `batch-again`), unless it is there as the parent of a later head of the same PR that landed
+   * (a fix pushed on top after the ejection; (a) checked its run).
    */
   const checkEjected = async (r: RepoSim): Promise<void> => {
-    const rows = await q.all(q.k.selectFrom("main.merge_ejections").select(["number", "head", "outcome"]).where("repo", "=", r.name));
-    for (const e of rows) {
-      if (e.outcome === "wrong" || !r.onMain.has(e.head)) continue;
+    const rows = await q.all(q.k.selectFrom("main.merge_ejections").select(["number", "head"]).where("repo", "=", r.name));
+    const reached = rows.filter((e) => r.onMain.has(e.head)).map((e) => ({ repo: r.name, number: Number(e.number), head: e.head }));
+    const ejected = await loadEjectionsAt(state.db, reached);
+    const released = await loadReleasedHeads(state.db, reached);
+    for (const [key, e] of ejected) {
+      if (released.has(key)) continue;
       const later = state.items.get(itemId({ repo: r.name, number: e.number }))?.head;
       if (later && later !== e.head && r.onMain.has(later) && reaches(state, later, e.head, r)) continue;
       if (state.trainFindings.some((f) => f.check === "b" && f.repo === r.name && f.detail.includes(e.head))) continue;
