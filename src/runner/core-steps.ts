@@ -35,7 +35,7 @@ import { freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/c
 import { activeBatchRepos } from "../data/merge/index.ts";
 import { loadLaneState, loadLiveJobs, saveLaneState, saveSweepMark } from "../data/jobs/index.ts";
 import { MESSAGE_PREFIX, READ_STEP } from "../commands/request.ts";
-import { loadRouteView, queuedCands, routeRunnable } from "./core-route.ts";
+import { keepAhead, loadRouteView, primeAhead, queuedCands, routeRunnable } from "./core-route.ts";
 import { Client, type Querier } from "../mirror.ts";
 import { ciReadWork, readCi } from "../item/ci-poll.ts";
 import { clearPassFaults, loadPassFaults, recordPassFault, type PassKind } from "./core-pass-faults.ts";
@@ -84,6 +84,8 @@ export const LAYER_PROBE_MS = 5 * 60_000;
  */
 export async function itemStep(db: Db, now: string, deps?: Partial<CoreDeps>, _o?: StepOptions): Promise<StepReport> {
   if (!(await coreOn(db))) return OFF;
+  // The facts of the items it reduces read the queue ahead of each (core-route.ts aheadFor): one pass, outside the writes.
+  await primeAhead(db, Date.parse(now)).catch((e: unknown) => console.error(`core: queue ahead not read for the item lines: ${e instanceof Error ? e.message : String(e)}`));
   const flips = await healthFlips(db, now, deps);
   // Events a commit stored and never applied (a crash, a failed reduce whose retry came due).
   const drained = await drainInbox(db, now);
@@ -201,7 +203,7 @@ async function routedTasks(db: Db, now: string): Promise<Map<number, { task: Tas
     }
     return new Set(batch.flatMap(({ task }) => (runnableKept.get(task.id)?.yes ? [task.id] : [])));
   };
-  const routes = await routeRunnable(await loadRouteView(db, nowMs), cands, runnable);
+  const routes = await routeRunnable(await loadRouteView(db, nowMs), cands, runnable, (ahead) => keepAhead(db, nowMs, ahead));
   return new Map(cands.flatMap(({ task }) => { const r = routes.get(task.id); return r ? [[task.id, { task, login: r.login }] as const] : []; }));
 }
 
@@ -260,7 +262,10 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
     else if (await lose(db, task, run, clock(), "the job that ran it ended")) lost++;
   }
 
-  for (const { task, login } of await claimable(db, now, o.taskId)) {
+  for (const { task: routed, login } of await claimable(db, now, o.taskId)) {
+    // The routing reads tasks without their instruction (queuedRouteCands): the run gets the whole task.
+    const task = await loadTask(db, routed.id);
+    if (!task) continue;
     try {
       const claimed = await claim(db, task, login, clock());
       if (claimed) work.push(claimed);

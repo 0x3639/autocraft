@@ -51,7 +51,7 @@ import { findCycle, linkIgnored, loadLinks, loadPrDeps, loadRepoDeps, loadWaitGr
 import { depsReadState, readsDeps, slugsOf, touchesManifests } from "../deps/policy.ts";
 import { layerHealthy } from "../effects/infra.ts";
 import { loadCoreHealth } from "../runner/core-health.ts";
-import { aheadOf, loadRouteView, ownRunner, queuedCands, runnerRoute, viewFor } from "../runner/core-route.ts";
+import { aheadFor, ownRunner, runnerRoute, viewFor } from "../runner/core-route.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { ownerOf } from "../owners.ts";
 import { isFork } from "../github/pushable.ts";
@@ -1158,7 +1158,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     loadPrMirror(db, prKeys), loadItems(db, issueKeys, "card"), loadItems(db, implKeys, "ref"), loadItems(db, upKeys, "ref"), loadChecks(db, prKeys), loadCommits(db, prKeys), loadFiles(db, prKeys),
     loadMadePushes(db, prKeys), loadRunApprovals(db, prKeys), loadBatchMembership(db, prKeys),
     loadPermissions(db, permPairs),
-    Promise.all([loadRouteView(db, nowMs), queuedCands(db, now)]).then(([v, cands]) => aheadOf(v, cands)),
+    aheadFor(db, nowMs),
     loadEnvs(db, { enabled: true, nowMs }),
     mergeLimit === null ? Promise.resolve(null) : countMerges(db, { since: limitSince }),
     Promise.all(present.map(async (k) => {

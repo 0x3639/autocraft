@@ -11,15 +11,15 @@
 // harness login is not about to refresh; and only while its free slots, less every lease it holds and the runs bound to it that
 // are about to make a call, leave room.
 import type { Db } from "../db/index.ts";
-import { AUTO_RULE, automatic, itemId, personOf, type ItemKey, type ItemRow, type RunnerFacts, type RunnerWhy, type Talk } from "../item/contract.ts";
+import { AUTO_RULE, automatic, itemId, personOf, type ItemKey, type ItemRow, type RouteRow, type RunnerFacts, type RunnerWhy, type Talk } from "../item/contract.ts";
 import { HARNESS_KINDS, pushesOf, type Task, type TaskKind, type TaskScope } from "../task/contract.ts";
 import { taskPromptId } from "../task/kinds/prompt-text.ts";
 import { loadPermissionDenials } from "../data/access/index.ts";
 import { countQueuedInteractive, loadRunnerSnapshot, STATUS_FRESH_MS, type UserSettings } from "../data/runners/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import type { RunnerRow, RunnerSnapshot } from "../data/runners/types.ts";
-import { liveRunLanes, queuedTasks } from "../data/task/index.ts";
-import { loadItemRow, loadItemRows } from "../data/item/index.ts";
+import { liveRunLanes, queuedRouteCands } from "../data/task/index.ts";
+import { loadItemRow } from "../data/item/index.ts";
 import { loadTrackedRepos, readConfig } from "../data/control/index.ts";
 import { ensurePrompts } from "../data/prompts/index.ts";
 import { claudePromptOf } from "../prompts/index.ts";
@@ -151,7 +151,7 @@ const full = (why: RunnerWhy | undefined): boolean => why === "busy" || why === 
  * says (owner, 11-28); a `do` passes `redMain: false`, as that opt-in covers main-fix work only. A null row is automatic work not
  * yet taken up. Pure.
  */
-function takesUnasked(st: UserSettings, login: string, o: { repo: string; kind: TaskKind; scope: TaskScope | null; row: ItemRow | null; redMain?: boolean; asker?: string | null }): boolean {
+function takesUnasked(st: UserSettings, login: string, o: { repo: string; kind: TaskKind; scope: TaskScope | null; row: RouteRow | null; redMain?: boolean; asker?: string | null }): boolean {
   if ((o.redMain ?? !!o.row?.redMain) && st.fixRedMain && fixRedMainCovers(st, [o.repo])) return true;
   if (st.manualOnly || (st.repos.length > 0 && !st.repos.includes(o.repo))) return false;
   const choice = o.kind === "do" ? (pushesOf(o.kind, o.scope) ? taskChoiceOf("fix", null) : null) : taskChoiceOf(o.kind, o.scope);
@@ -165,7 +165,7 @@ function takesUnasked(st: UserSettings, login: string, o: { repo: string; kind: 
 const loginsOf = (s: RunnerSnapshot): string[] => [...new Set(s.runners.filter(takesCalls).map((r) => r.login))].sort();
 
 /** Whether a user's runners take `asker`'s `do` of this form on the repo's item unasked (takesUnasked; the Fix red main opt-in does not count). */
-const takesDo = (v: RouteView, login: string, o: { repo: string; pushes: boolean; row: ItemRow | null; asker: string }): boolean =>
+const takesDo = (v: RouteView, login: string, o: { repo: string; pushes: boolean; row: RouteRow | null; asker: string }): boolean =>
   takesUnasked(settingsOf(v.snapshot, login), login, { repo: o.repo, kind: "do", scope: o.pushes ? "push" : "read-only", row: o.row, redMain: false, asker: o.asker });
 
 /**
@@ -173,7 +173,7 @@ const takesDo = (v: RouteView, login: string, o: { repo: string; pushes: boolean
  * settings take the question (takesDo: not Manual only, repos and items fit); `busy` when every such user has all their Interactive
  * slots in use; null when none could. Never the asker. Pure.
  */
-function interactiveRoute(v: RouteView, asker: string, repo: string, tiers: readonly Tier[], row: ItemRow | null): { login: string } | "busy" | null {
+function interactiveRoute(v: RouteView, asker: string, repo: string, tiers: readonly Tier[], row: RouteRow | null): { login: string } | "busy" | null {
   let best: { login: string; room: number } | null = null, busy = false;
   for (const login of loginsOf(v.snapshot)) {
     if (lower(login) === lower(asker) || !takesDo(v, login, { repo, pushes: false, row, asker })) continue;
@@ -203,7 +203,7 @@ function mostRoom(v: RouteView, logins: readonly string[], repo: string, tiers: 
 }
 
 /** The logins whose runners take `asker`'s pushing `do` on the repo unasked (takesDo: not Manual only, Fix-up work, repos and items fit). */
-const doPool = (v: RouteView, asker: string, repo: string, row: ItemRow | null): string[] =>
+const doPool = (v: RouteView, asker: string, repo: string, row: RouteRow | null): string[] =>
   loginsOf(v.snapshot).filter((l) => takesDo(v, l, { repo, pushes: true, row, asker }));
 
 /**
@@ -213,7 +213,7 @@ const doPool = (v: RouteView, asker: string, repo: string, row: ItemRow | null):
  * cannot take it and the shared ones are all busy. Any other kind: their own runner with room (the item's route covers the
  * shared runners). `quiet`: the item is a quiet pull request; `row`: the item's, for the shared runners' item choice.
  */
-export function ownRunner(v: RouteView, login: string, repo: string, kind: TaskKind, scope: TaskScope | null = null, o: { quiet?: boolean; row?: ItemRow | null } = {}): RunnerFacts {
+export function ownRunner(v: RouteView, login: string, repo: string, kind: TaskKind, scope: TaskScope | null = null, o: { quiet?: boolean; row?: RouteRow | null } = {}): RunnerFacts {
   const tiers = tiersFor(kind, scope);
   const st = loginState(v, login, repo, tiers, "slots", true);
   if (kind !== "do") return slotsOf(v, login, repo, tiers, true);
@@ -237,7 +237,7 @@ export function ownRunner(v: RouteView, login: string, repo: string, kind: TaskK
  * a change they ask for can run now (ownRunner). `ahead`: the interactive calls queued now; `row`: the item's, for the shared
  * runners' item choice. Pure.
  */
-export function talkOf(v: RouteView, login: string, repo: string, o: { quiet: boolean; ahead: number; row?: ItemRow | null }): Talk {
+export function talkOf(v: RouteView, login: string, repo: string, o: { quiet: boolean; ahead: number; row?: RouteRow | null }): Talk {
   const row = o.row ?? null;
   const changes = ownRunner(v, login, repo, "do", "push", { row }).ready;
   const tiers = tiersFor("do", "read-only");
@@ -295,7 +295,7 @@ export function ruleTakesUp(r: RunnerFacts | undefined): boolean {
  * `asker`: the person who asked for the task, whose work goes past background calls and counts for the item choice. A null row is
  * automatic work not yet taken up.
  */
-export function runnerRoute(v: RouteView, o: { row: ItemRow | null; repo: string; kind: TaskKind; scope?: TaskScope | null; redMain?: boolean; routeAs?: TaskKind; asker?: string | null }): RunnerFacts {
+export function runnerRoute(v: RouteView, o: { row: RouteRow | null; repo: string; kind: TaskKind; scope?: TaskScope | null; redMain?: boolean; routeAs?: TaskKind; asker?: string | null }): RunnerFacts {
   const scope = o.scope ?? null, tiers = tiersFor(o.kind, scope);
   const first = o.row ? firstLogin(o.row) : null;
   const asker = person(o.asker) ? o.asker : null;
@@ -338,7 +338,7 @@ const takeInteractive = (v: RouteView, login: string): Route => {
  * The person whose runner a task falls back to when no shared runner has room: who asked for it, else the approver or starter,
  A person's own `do` is not here: it goes by doRoute.
  */
-function ownRoute(v: RouteView, task: Task, row: ItemRow, tiers: readonly Tier[] = tiersFor(task.kind, task.scope)): Route | null {
+function ownRoute(v: RouteView, task: Task, row: RouteRow, tiers: readonly Tier[] = tiersFor(task.kind, task.scope)): Route | null {
   const repo = task.item.repo;
   const asked = person(task.requestedBy?.login) ? task.requestedBy!.login : null;
   for (const login of [asked, firstLogin(row)]) if (login && loginState(v, login, repo, tiers, "slots", true).ok) return take(v, login, false);
@@ -351,7 +351,7 @@ function ownRoute(v: RouteView, task: Task, row: ItemRow, tiers: readonly Tier[]
  * runner, in its own lane (no room). Null for a task that is no person's `do`, and `none` when none can take it now. Counts the
  * claim in `v`.
  */
-function doRoute(v: RouteView, task: Task, row: ItemRow, quiet: boolean): Route | "none" | null {
+function doRoute(v: RouteView, task: Task, row: RouteRow, quiet: boolean): Route | "none" | null {
   const asked = person(task.requestedBy?.login) ? task.requestedBy!.login : null;
   if (!asked || task.kind !== "do") return null;
   const repo = task.item.repo, tiers = tiersFor(task.kind, task.scope);
@@ -379,7 +379,7 @@ export function runLane(task: Pick<Task, "kind" | "pushes"> & { requestedBy: { l
 }
 
 /** Whether a task is a person's work: someone asked for it, or a person started or approved its item. */
-const personsTask = (task: Task, row: ItemRow): boolean => person(task.requestedBy?.login) || firstLogin(row) !== null;
+const personsTask = (task: Task, row: RouteRow): boolean => person(task.requestedBy?.login) || firstLogin(row) !== null;
 
 /**
  * The kind whose opt-in routes a task next() started (TaskTrigger.routeAs). An automatic autorepin a release before routeAs queued
@@ -395,7 +395,7 @@ function routeAsOf(task: Task): Exclude<TaskKind, "do"> | undefined {
  * past background calls (loginState `person`). A person's `do` goes by doRoute; a task next() started with a `routeAs` kind (the
  * automatic autorepin) goes to runners opted in to that kind. Counts the claim in `v`.
  */
-function optedInRoute(v: RouteView, task: Task, row: ItemRow, tiers: readonly Tier[] = tiersFor(task.kind, task.scope)): Route | null {
+function optedInRoute(v: RouteView, task: Task, row: RouteRow, tiers: readonly Tier[] = tiersFor(task.kind, task.scope)): Route | null {
   const routeAs = routeAsOf(task);
   if (task.kind === "do" && !routeAs) return null;
   const repo = task.item.repo;
@@ -429,7 +429,7 @@ export function routeTasks(v: RouteView, tasks: readonly RouteCand[]): Map<numbe
 }
 
 /** A queued task with its item's row, as routeTasks reads it. */
-export type RouteCand = { task: Task; row: ItemRow; /** A quiet pull request's. */ quiet?: boolean };
+export type RouteCand = { task: Task; row: RouteRow; /** A quiet pull request's. */ quiet?: boolean };
 
 /**
  * The queued model tasks a routing pass considers, in claim order (heaviest item first, then the oldest task): none in its backoff,
@@ -438,16 +438,12 @@ export type RouteCand = { task: Task; row: ItemRow; /** A quiet pull request's. 
  * (asksElsewhere).
  */
 export async function queuedCands(db: Db, now: string): Promise<RouteCand[]> {
-  const queued = (await queuedTasks(db)).filter((t) => !HARNESS_KINDS.includes(t.kind) && !(t.notBefore !== null && t.notBefore > now));
+  const queued = (await queuedRouteCands(db)).filter(({ task }) => !HARNESS_KINDS.includes(task.kind) && !(task.notBefore !== null && task.notBefore > now));
   if (!queued.length) return [];
-  const [rows, tracked, cfg] = await db.together(() => Promise.all([loadItemRows(db, queued.map((t) => t.item)), loadTrackedRepos(db), readConfig(db, ["pipeline_enabled"])]));
-  const switchedOff = (task: Task, row: ItemRow): boolean =>
+  const [tracked, cfg] = await db.together(() => Promise.all([loadTrackedRepos(db), readConfig(db, ["pipeline_enabled"])]));
+  const switchedOff = (task: Task, row: RouteRow): boolean =>
     automatic(row) && !(task.requestedBy && task.requestedBy.login !== AUTO_RULE) && (!cfg.pipelineEnabled || !(tracked.get(task.item.repo)?.on ?? false));
-  const cands = queued.flatMap((task) => {
-    const row = rows.get(itemId(task.item));
-    if (!row || switchedOff(task, row)) return [];
-    return !task.pushes || row.state === "working" || (row.state === "waiting" && row.wait?.kind === "runner") ? [{ task, row }] : [];
-  });
+  const cands = queued.filter(({ task, row }) => !switchedOff(task, row) && (!task.pushes || row.state === "working" || (row.state === "waiting" && row.wait?.kind === "runner")));
   cands.sort((a, b) => b.row.weight - a.row.weight || a.task.id - b.task.id);
   const asks = [...new Set(cands.flatMap(({ task, row }) => (task.kind === "do" && !task.pushes && row.kind === "pr" ? [itemId(task.item)] : [])))];
   const quiet = asks.length ? await loadQuiet(db, asks) : new Set<string>();
@@ -463,16 +459,50 @@ export async function queuedCands(db: Db, now: string): Promise<RouteCand[]> {
  */
 export type AheadView = { view: RouteView; order: readonly { item: string; person: boolean; weight: number; route: Route | null }[] };
 
-/** One routing pass over the queued tasks (queuedCands), once per facts batch. Pure. */
-export function aheadOf(v: RouteView, cands: readonly RouteCand[]): AheadView {
-  const waiting = cands.filter(({ row }) => row.state === "working" || (row.state === "waiting" && row.wait?.kind === "runner"));
-  const routes = routeTasks({ ...v, pending: new Map(v.pending), interactivePending: new Map(v.interactivePending) }, waiting);
+/** The AheadView of a routing pass's tasks (`cands`, in claim order) and the routes it bound. Pure. */
+function aheadFrom(v: RouteView, cands: readonly RouteCand[], routes: ReadonlyMap<number, Route>): AheadView {
   const entry = ({ task, row }: RouteCand, person: boolean) => ({ item: itemId(task.item), person, weight: row.weight, route: routes.get(task.id) ?? null });
   const order = [
-    ...waiting.filter(({ task, row }) => personsTask(task, row)).map((c) => entry(c, true)),
-    ...waiting.filter(({ task, row }) => !personsTask(task, row)).map((c) => entry(c, false)),
+    ...cands.filter(({ task, row }) => personsTask(task, row)).map((c) => entry(c, true)),
+    ...cands.filter(({ task, row }) => !personsTask(task, row)).map((c) => entry(c, false)),
   ];
-  return { view: v, order };
+  return { view: { ...v, pending: new Map(v.pending), interactivePending: new Map(v.interactivePending) }, order };
+}
+
+/** One routing pass over the queued tasks (queuedCands) whose item works or waits for a runner as last reduced. Pure. */
+export function aheadOf(v: RouteView, cands: readonly RouteCand[]): AheadView {
+  const waiting = cands.filter(({ row }) => row.state === "working" || (row.state === "waiting" && row.wait?.kind === "runner"));
+  return aheadFrom(v, waiting, routeTasks({ ...v, pending: new Map(v.pending), interactivePending: new Map(v.interactivePending) }, waiting));
+}
+
+/** How long a process's facts reuse the last routing pass (cachedAhead) instead of routing again. */
+export const AHEAD_KEEP_MS = 3_000;
+const aheadKept = new WeakMap<Db, { at: number; ahead: AheadView }>();
+
+/** Keeps a routing pass's AheadView for the facts this process loads within AHEAD_KEEP_MS. */
+export function keepAhead(db: Db, at: number, ahead: AheadView): void {
+  aheadKept.set(db, { at, ahead });
+}
+
+/** The AheadView kept within AHEAD_KEEP_MS before `now`, if any. */
+export function cachedAhead(db: Db, now: number): AheadView | null {
+  const k = aheadKept.get(db);
+  return k && now >= k.at && now - k.at < AHEAD_KEEP_MS ? k.ahead : null;
+}
+
+/**
+ * The AheadView an item's facts read: the one kept from this process's last routing pass, else the runners' room with no queue
+ * ahead (loadRouteView). Facts load inside the reducer's writes, so they never run a pass themselves; primeAhead runs one outside.
+ */
+export async function aheadFor(db: Db, nowMs: number): Promise<AheadView> {
+  return cachedAhead(db, nowMs) ?? { view: await loadRouteView(db, nowMs), order: [] };
+}
+
+/** Runs and keeps one pass over the queued tasks (aheadOf) unless one is kept; called outside any transaction. */
+export async function primeAhead(db: Db, nowMs: number): Promise<void> {
+  if (cachedAhead(db, nowMs)) return;
+  const [v, cands] = await Promise.all([loadRouteView(db, nowMs), queuedCands(db, new Date(nowMs).toISOString())]);
+  keepAhead(db, nowMs, aheadOf(v, cands));
 }
 
 /**
@@ -480,11 +510,11 @@ export function aheadOf(v: RouteView, cands: readonly RouteCand[]): AheadView {
  * task in the pass, of every task that would bind before work of its row (people's work before automatic work, then heavier or
  * as heavy). Pure.
  */
-export function viewFor(a: AheadView, item: string, row: Pick<ItemRow, "approved" | "started" | "weight" | "requests">): RouteView {
+export function viewFor(a: AheadView, item: string, row: Pick<ItemRow, "approved" | "started" | "weight"> & { requests?: ItemRow["requests"] }): RouteView {
   const v: RouteView = { ...a.view, pending: new Map(a.view.pending), interactivePending: new Map(a.view.interactivePending) };
   let at = a.order.findIndex((e) => e.item === item);
   if (at < 0) {
-    const mine = firstLogin(row) !== null || row.requests.some((r) => person(r.requestedBy?.login));
+    const mine = firstLogin(row) !== null || (row.requests ?? []).some((r) => person(r.requestedBy?.login));
     at = a.order.filter((e) => (e.person && !mine) || (e.person === mine && e.weight >= row.weight)).length;
   }
   for (const { route } of a.order.slice(0, at)) {
@@ -502,9 +532,9 @@ export function viewFor(a: AheadView, item: string, row: Pick<ItemRow, "approved
  * the tasks behind it get the room it would have held (the claim would refuse it). `runnable` answers for a batch of tasks which of
  * them wait for a runner; it is asked in claim order (people's work first, then automatic work) about the tasks the pass would bind
  * whose answer is not known, and as many next in line, so a batch stays a small multiple of the runners' free room, until every
- * bound task is known to wait for a runner. Counts the claims in `v`.
+ * bound task is known to wait for a runner. Counts the claims in `v`; `keep` gets the pass's AheadView, for the facts.
  */
-export async function routeRunnable<C extends RouteCand>(v: RouteView, tasks: readonly C[], runnable: (batch: readonly C[]) => Promise<ReadonlySet<number>>): Promise<Map<number, Route>> {
+export async function routeRunnable<C extends RouteCand>(v: RouteView, tasks: readonly C[], runnable: (batch: readonly C[]) => Promise<ReadonlySet<number>>, keep?: (ahead: AheadView) => void): Promise<Map<number, Route>> {
   const order = [...tasks.filter(({ task, row }) => personsTask(task, row)), ...tasks.filter(({ task, row }) => !personsTask(task, row))];
   const known = new Map<number, boolean>();
   for (;;) {
@@ -512,6 +542,7 @@ export async function routeRunnable<C extends RouteCand>(v: RouteView, tasks: re
     const routes = routeTasks(pass, order.filter(({ task }) => known.get(task.id) !== false));
     const unknown = order.filter(({ task }) => routes.has(task.id) && !known.has(task.id));
     if (!unknown.length) {
+      keep?.(aheadFrom(v, order.filter(({ task }) => known.get(task.id) !== false), routes));
       for (const [k, n] of pass.pending) v.pending.set(k, n);
       for (const [k, n] of pass.interactivePending) v.interactivePending.set(k, n);
       return routes;

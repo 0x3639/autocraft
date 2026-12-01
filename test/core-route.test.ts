@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { aheadOf, ownRunner, passRouter, pendingOf, routeRunnable, viewFor, routeTasks, runnerRoute, talkOf, type LiveRunLane, type RouteCand, type RouteView } from "../src/runner/core-route.ts";
+import { aheadOf, ownRunner, type AheadView, passRouter, pendingOf, routeRunnable, viewFor, routeTasks, runnerRoute, talkOf, type LiveRunLane, type RouteCand, type RouteView } from "../src/runner/core-route.ts";
 import { waitLine } from "../src/item/line.ts";
 import { takesEverything } from "../src/remote/interactive-slots.ts";
 import { rng, type Rng } from "./sim/generate.ts";
@@ -315,11 +315,14 @@ function randomWorld(seed: number): { v: RouteView; callless: RouteView; cands: 
  * src/item/next.ts taskRoute): a task the pass binds reads ready, and one it leaves out reads the hold, never ready.
  */
 function lineBreaks(v0: RouteView, cands: RouteCand[], runnable: ReadonlySet<number>): string[] {
-  const ahead = cands.filter(({ task }) => runnable.has(task.id)).map((c) => ({ ...c, row: { ...c.row, wait: { kind: "runner" as const, ref: "repo:x" as const, since: T, detail: { task: c.task.kind } } } }));
-  const a = aheadOf(v0, ahead);
-  const bound = routeTasks(copyView(v0), ahead);
+  const ahead = cands.filter(({ task }) => runnable.has(task.id)).map((c) => ({ ...c, row: { ...c.row, wait: { kind: "runner" as const } } }));
+  return linesOf(aheadOf(v0, ahead), ahead, routeTasks(copyView(v0), ahead));
+}
+
+/** Each task's line over an AheadView against whether the pass bound it. */
+function linesOf(a: AheadView, cands: readonly RouteCand[], bound: ReadonlyMap<number, unknown>): string[] {
   const out: string[] = [];
-  for (const { task, row, quiet } of ahead) {
+  for (const { task, row, quiet } of cands) {
     const vf = viewFor(a, itemId(task.item), row), repo = task.item.repo;
     const asker = task.requestedBy?.login;
     const ownRunners = asker ? { [asker]: ownRunner(vf, asker, repo, task.kind, task.scope, { quiet: quiet ?? false, row }) } : {};
@@ -337,7 +340,10 @@ test("after one routing pass no task waits for a runner while one that may take 
   for (let seed = 1; seed <= 400; seed++) {
     const { v, callless, cands, runnable } = randomWorld(seed);
     const v0 = copyView(v);
-    const routes = await passOf(v, cands, runnable);
+    let kept: AheadView | null = null;
+    const routes = await routeRunnable(v, cands, async (batch) => new Set(batch.flatMap(({ task }) => (runnable.has(task.id) ? [task.id] : []))), (a) => { kept = a; });
+    // The routing pass's own AheadView, which the facts reuse, gives each runnable task the same line.
+    for (const b of linesOf(kept!, cands.filter(({ task }) => runnable.has(task.id)), routes)) breaks.push(`seed ${seed} (kept): ${b}`);
     // Runs that wait for a pod or work between calls take no room: the pass binds as if they were not there.
     const without = await passOf(callless, cands, runnable);
     if (JSON.stringify([...routes]) !== JSON.stringify([...without])) breaks.push(`seed ${seed}: runs without a call change the routes`);
