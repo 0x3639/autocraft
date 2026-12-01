@@ -710,12 +710,13 @@ const settledOf = (h: MainHeadSummary): string | null => (["red", "green", "opti
  * Whether the failures of a PR's red head, which are new by the merge's reading, are the default branch's (design 4.3). A
  * failing check whose log names nothing to compare counts as the default branch's where that check failed there by name
  * (noNewFailures `byName`): it can be neither excused nor fixed by a CI fix.
- * - `fromDefault`: the current default head (`current`) is green, and an earlier red head's failures hold every failure of the
- *   PR, a head the tree CI tested at the PR head holds (`tested`): they came in with the default branch and left it since. None
- *   when the tested tree holds the current head too: the failures are the PR's.
- * - `onDefault`: the default branch is still red (its current head, or the newest settled one while the current one runs), and
- *   its failures there hold every failure of the PR: the item waits for the default branch to turn green. `newer` names the
- *   current head while its CI runs, when the tested tree is known not to hold it: the failures are an older head's.
+ * - `onDefault`: the newest default head whose CI ended (the current one, or the newest settled one while the current one runs)
+ *   is red and its failures there hold every failure of the PR: the item waits for the default branch to turn green. `newer`
+ *   names the current head while its CI runs, when the tested tree is known not to hold it: the failures are an older head's.
+ * - `fromDefault`: that newest ended head does not hold them (green, or red for other reasons), and an older red head's
+ *   failures hold every failure of the PR, a head the tree CI tested at the PR head holds (`tested`): they came in with the
+ *   default branch, which has fixed them since, whatever its newest head's state. None when the tested tree holds that newest
+ *   ended head or the current one too: the failures are the PR's.
  * Neither when a log is unread. `heads` caches the repo's stored default-branch heads for one load. A containment that cannot
  * be read, or that `later` defers past the transaction, counts as holding an earlier red head (a car tests the PR, while a ci-fix
  * cannot fix the default branch's failure) and not as holding the current one, except for `newer`, which needs it read.
@@ -737,28 +738,37 @@ async function fromDefault(db: Db, reads: RepoReads, item: ItemKey, head: string
   const rows = await reads.heads(repo);
   const now = rows.find((h) => h.head_sha === current);
   if (!now) return {};
-  const holds = async (base: string): Promise<boolean> => (await noNewFailures(db, repo, { head, base }, failing, null, nowMs, deps.readHead, { byName: true })) === true;
+  const compare = (base: string): Promise<boolean | "unknown"> => noNewFailures(db, repo, { head, base }, failing, null, nowMs, deps.readHead, { byName: true });
   const newestFirst = (a: MainHeadSummary, b: MainHeadSummary): number => (b.committed_at ?? b.first_seen_at).localeCompare(a.committed_at ?? a.first_seen_at);
-  if (!["green", "optional"].includes(settledOf(now) ?? "")) {
-    const settled = settledOf(now) ? now : rows.filter((h) => h.head_sha !== current && settledOf(h) !== null).sort(newestFirst)[0];
-    if (!settled || settledOf(settled) !== "red" || !(await holds(settled.head_sha))) return {};
-    const red = await reads.red(repo);
-    // Failures read from a log with no check named are the default branch's failing checks there.
-    const named = [...new Set(failing.flatMap((f) => (f.check ? [f.check] : [])))];
-    const checks = named.length ? named : checkNamesOf(settled.failing);
-    // A wait for the default branch names the checks it waits on; with none to name the failure is the PR's to fix.
-    if (!checks.length) return {};
-    // The branch moved past the red head and its CI runs: a PR CI did not test on the current head failed only the older one's.
-    const moved = settled.head_sha !== current ? await testedHolds(deps.tested, item, head, [current], later) : null;
-    const newer = moved !== null && !moved.has(current);
-    return { onDefault: { sha: settled.head_sha, checks, ...(newer ? { newer: current } : {}), ...(red.pr || red.opening ? { redMainPr: true as const } : {}) } };
+  // The newest head whose CI ended: the current one, or the newest settled one while the current one's CI runs.
+  const latest = settledOf(now) ? now : rows.filter((h) => h.head_sha !== current && settledOf(h) !== null).sort(newestFirst)[0];
+  if (!latest) return {};
+  if (settledOf(latest) === "red") {
+    const there = await compare(latest.head_sha);
+    if (there === "unknown") return {};
+    if (there) {
+      const red = await reads.red(repo);
+      // Failures read from a log with no check named are the default branch's failing checks there.
+      const named = [...new Set(failing.flatMap((f) => (f.check ? [f.check] : [])))];
+      const checks = named.length ? named : checkNamesOf(latest.failing);
+      // A wait for the default branch names the checks it waits on; with none to name the failure is the PR's to fix.
+      if (!checks.length) return {};
+      // The branch moved past the red head and its CI runs: a PR CI did not test on the current head failed only the older one's.
+      const moved = latest.head_sha !== current ? await testedHolds(deps.tested, item, head, [current], later) : null;
+      const newer = moved !== null && !moved.has(current);
+      return { onDefault: { sha: latest.head_sha, checks, ...(newer ? { newer: current } : {}), ...(red.pr || red.opening ? { redMainPr: true as const } : {}) } };
+    }
   }
-  const red = rows.filter((h) => h.head_sha !== current && settledOf(h) === "red").sort(newestFirst).slice(0, FROM_DEFAULT_HEADS);
+  // The newest ended run does not fail them (green, or red for other reasons): an older red head that failed them all had
+  // them, and the default branch has fixed them since.
+  const red = rows.filter((h) => h.head_sha !== current && h.head_sha !== latest.head_sha && settledOf(h) === "red" && newestFirst(latest, h) < 0)
+    .sort(newestFirst).slice(0, FROM_DEFAULT_HEADS);
   const matched: string[] = [];
-  for (const r of red) if (await holds(r.head_sha)) matched.push(r.head_sha);
+  for (const r of red) if ((await compare(r.head_sha)) === true) matched.push(r.head_sha);
   if (!matched.length) return {};
-  const held = await testedHolds(deps.tested, item, head, [...matched, current], later);
-  if (held?.has(current)) return {};
+  // A tested tree that holds the fixed head or the current one failed them there: they are the PR's.
+  const held = await testedHolds(deps.tested, item, head, [...new Set([...matched, latest.head_sha, current])], later);
+  if (held?.has(current) || held?.has(latest.head_sha)) return {};
   const sha = matched.find((s) => held === null || held.has(s));
   return sha ? { fromDefault: sha } : {};
 }
