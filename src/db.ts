@@ -299,6 +299,7 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["remote_calls", "pick_until", "INTEGER"],
   ["remote_calls", "no_taker_since", "INTEGER"],
   ["mcp_tokens", "can_agent", "INTEGER NOT NULL DEFAULT 0"],
+  ["mcp_tokens", "parent_id", "INTEGER"],
   ["runner_logins", "want_agent", "INTEGER NOT NULL DEFAULT 1"],
   ["runner_logins", "want_answer", "INTEGER NOT NULL DEFAULT 0"],
   ["github_commands", "ref_repo", "TEXT"],
