@@ -92,6 +92,7 @@ export const closeText = (to: CarryOpened, why: string): string =>
 export const movedOf = (row: ItemRow): Carried => ({
   goal: row.goal, fullReview: row.fullReview, afterReview: row.afterReview, started: row.started, approved: row.approved, acceptedHead: row.acceptedHead,
   seenHead: row.seenHead, weight: row.weight, parts: row.parts, requests: row.requests, updateFirst: row.updateFirst ?? null,
+  droppedWork: row.droppedWork ?? null,
 });
 
 /** The comment that closes a carrying PR the work does not stay on: it goes on in the carried PR `from`. */

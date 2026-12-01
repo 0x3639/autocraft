@@ -591,6 +591,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // The head a person's start and merge approval were given at (src/item/contract.ts By.head); a carry needs it at the carried head.
   ["item_state", "started_head", "TEXT"],
   ["item_state", "approved_head", "TEXT"],
+  // JSON DroppedWork[]: a person's asked work that did not run on an item approved for merge (src/item/contract.ts ItemRow.droppedWork).
+  ["item_state", "dropped_work", "TEXT"],
   // Whose fault a run's failure was: 'own' for AutoCraft's own (FaultEnd, FailedEnd.own), null otherwise.
   ["task_runs", "fault", "TEXT"],
   // The lane a call runs on: 'interactive' on its user's Interactive slots (CallLane), null in the ordinary slots.
