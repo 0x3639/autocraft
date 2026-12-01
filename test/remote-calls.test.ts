@@ -299,13 +299,13 @@ describe("user-local remote calls", async () => {
     await assert.rejects(userSettings.setSettings(db, req("bob", "maintainer", { reserve: { fiveHour: 95, weekly: 10 } })), /0 to 90/);
     await assert.rejects(userSettings.setSettings(db, req("eve", "viewer", { reserve: { fiveHour: 30, weekly: 30 } })), /viewers/);
     assert.ok(await db.prepare("SELECT 1 FROM audit WHERE action = 'usage-reserve' AND login = 'bob'").get());
-    assert.deepEqual(await claimCall(db, callers.bob!, claim(), canWrite), { lease: null, retryAfter: CLAIM_RETRY_S, reserve: { fiveHour: 35, weekly: 10 } });
+    assert.deepEqual(await claimCall(db, callers.bob!, claim(), canWrite), { lease: null, retryAfter: CLAIM_RETRY_S, reserve: { fiveHour: 35, weekly: 10 }, maxCalls: 4 }, "and the user's Max calls at once, 4 until set");
     assert.equal(await remoteRoom(db, 0), 0, "an idle helper that never reported ready");
     const status = { slots: 1, busy: 0, harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 35, weekly: 10 }, usage: { fiveHour: { usedPercent: 70, resetsAt: null }, weekly: null, at: new Date().toISOString() } };
     await storeStatus(db, callers.bob!.tokenId, "bob", parseStatus({ ...status, readiness: "ready" }));
     assert.equal(await remoteRoom(db, 0), 1);
     await storeStatus(db, callers.bob!.tokenId, "bob", parseStatus({ ...status, slots: 3, readiness: "ready" }));
-    assert.equal(await remoteRoom(db, 0), 2, "--parallel 2 and the fast lane: the fast lane is no room");
+    assert.equal(await remoteRoom(db, 0), 2, "two slots and the fast lane: the fast lane is no room");
     await storeStatus(db, callers.bob!.tokenId, "bob", parseStatus({ ...status, readiness: "quota-held", until: "2026-11-20T01:30:00.000Z", reason: "5-hour window 70% used" }));
     assert.equal(await remoteRoom(db, 0), 0, "held by its plan usage");
     const [h] = await listHelpers(db, "bob");
@@ -610,7 +610,7 @@ describe("user-local remote calls", async () => {
     const small = await q("classify.haiku", "small");
     assert.equal((await claimCall(db, callers.bob!, both(), canWrite)).lease?.id, lint, "the lint check before the older Opus review");
     assert.equal((await claimCall(db, callers.bob!, both({ fastLane: true }), canWrite)).lease?.id, small, "the fast lane takes the small call, not the review");
-    assert.deepEqual(await claimCall(db, callers.bob!, both({ fastLane: true }), canWrite), { lease: null, retryAfter: CLAIM_RETRY_S, reserve: { fiveHour: 35, weekly: 10 } }, "nothing else fits the fast lane");
+    assert.deepEqual(await claimCall(db, callers.bob!, both({ fastLane: true }), canWrite), { lease: null, retryAfter: CLAIM_RETRY_S, reserve: { fiveHour: 35, weekly: 10 }, maxCalls: 4 }, "nothing else fits the fast lane");
 
     await assert.rejects(userSettings.setSettings(db, req("bob", "maintainer", { maxCalls: 0 })), /1 to 64/);
     await userSettings.setSettings(db, req("bob", "maintainer", { maxCalls: 2 }));
@@ -623,8 +623,9 @@ describe("user-local remote calls", async () => {
     assert.equal((await claimCall(db, callers.bob!, both({ sessions: [lint] }), canWrite)).lease?.id, fix, "a follow-up of bob's own session, one past the limit");
     await q("fixup.patch", "top", { parentId: lint });
     assert.equal((await claimCall(db, callers.bob!, both({ sessions: [lint] }), canWrite)).lease, null, "but not two past it");
-    await userSettings.setSettings(db, req("bob", "maintainer", { maxCalls: null }));
-    assert.equal((await claimCall(db, callers.bob!, both(), canWrite)).lease?.id, opus, "no limit: the review");
+    await assert.rejects(userSettings.setSettings(db, req("bob", "maintainer", { maxCalls: null })), /1 to 64/, "no setting means no limit");
+    await userSettings.setSettings(db, req("bob", "maintainer", { maxCalls: 64 }));
+    assert.equal((await claimCall(db, callers.bob!, both(), canWrite)).lease?.id, opus, "a raised limit: the review");
     await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("state", "in", ["queued", "leased"]));
   });
   test("an interactive call takes only an interactive slot and a pipeline call never does", async () => {
@@ -645,7 +646,7 @@ describe("user-local remote calls", async () => {
     assert.equal((await claimCall(db, op, both({ interactiveLane: true }), canWrite)).lease, null, "one interactive slot, held");
     await userSettings.setSettings(db, req("opera", "operator", { interactiveSlots: 2 }));
     assert.equal((await claimCall(db, op, both({ interactiveLane: true }), canWrite)).lease?.id, next, "a second slot takes the next one");
-    await userSettings.setSettings(db, req("opera", "operator", { maxCalls: null }));
+    await userSettings.setSettings(db, req("opera", "operator", { maxCalls: 64 }));
     await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("state", "=", "queued"));
     const old = await q("discord.issue-questions");
     assert.equal((await claimCall(db, op, both({ helperVersion: "1.3.9" }), canWrite)).lease?.id, old, "a helper older than the lane is offered it in an ordinary claim");

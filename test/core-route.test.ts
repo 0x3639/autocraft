@@ -16,7 +16,7 @@ const runner = (login: string, o: Partial<RunnerRow> = {}): RunnerRow => ({
   interactiveLane: true, leased: 0, ownLaneLeased: 0, beatAt: null, ...o,
 });
 const settings = (o: Partial<UserSettings> = {}): UserSettings => ({
-  reserve: { fiveHour: 20, weekly: 20 }, repos: [], maxCalls: null, interactiveSlots: null, manualOnly: false, skipTasks: [], taskItems: "all", runnerPrivate: false,
+  reserve: { fiveHour: 20, weekly: 20 }, repos: [], maxCalls: 64, interactiveSlots: null, manualOnly: false, skipTasks: [], taskItems: "all", runnerPrivate: false,
   fixRedMain: false, fixRedMainRepos: [], ...o,
 });
 const view = (runners: RunnerRow[], set: Record<string, Partial<UserSettings>> = {}, pending: Record<string, number> = {}): RouteView => ({

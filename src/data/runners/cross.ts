@@ -7,7 +7,7 @@ import { ciEq, indexedBy, literal, ref, schemaEb, type Eb, type Ex } from "../..
 import { setRunProgress } from "../inference/index.ts";
 import { NOT_STARTED_STATES } from "../control/index.ts";
 import type { ItemRef } from "../../../web/src/api/types.ts";
-import { onInteractiveLane, TAKEABLE_BOUND_PROMPTS, MAX_CALLS_KEY, MAX_CALLS_MAX, STATUS_FRESH_MS, lostLeaseExpr, sha256hex } from "./calls-shared.ts";
+import { DEFAULT_MAX_CALLS, onInteractiveLane, TAKEABLE_BOUND_PROMPTS, MAX_CALLS_KEY, MAX_CALLS_MAX, STATUS_FRESH_MS, lostLeaseExpr, sha256hex } from "./calls-shared.ts";
 import type { LiveLease, Tier } from "./types.ts";
 import { expireLeases } from "./calls-expiry.ts";
 import { unlease } from "./calls-unlease.ts";
@@ -166,13 +166,15 @@ export function pickLapsedExpr(db: Db, eb: Eb, now: number): Expression<SqlBool>
   const w = schemaEb(eb) as any;
   const one = w.lit(1).as("one");
   const login = ref<string>("remote_calls.picked_by");
-  const max = w.cast(w.case().when("ps.key", "=", MAX_CALLS_KEY).then(w.ref("ps.value")).end(), "bigint");
+  // The picker's Max calls at once: its stored row, else DEFAULT_MAX_CALLS.
+  const value = w.cast(w.case().when("ps.key", "=", MAX_CALLS_KEY).then(w.ref("ps.value")).end(), "bigint");
+  const max = w.fn.coalesce(schemaEb(w).selectFrom("main.user_settings as ps").select(value.as("v")).where("ps.login", "=", login).where("ps.key", "=", MAX_CALLS_KEY)
+    .where(w.between(value, 1, MAX_CALLS_MAX)), w.lit(DEFAULT_MAX_CALLS));
   const picker = w.and([
     w.exists(schemaEb(w).selectFrom("main.remote_helpers as ph").innerJoin("main.mcp_tokens as pt", "pt.id", "ph.token_id").select(one)
       .where("ph.login", "=", login).where("pt.kind", "=", "runner").where("pt.expires_at", ">", new Date(now).toISOString()).where("ph.reported_at", ">=", now - STATUS_FRESH_MS)
       .where((e: any) => e.not(e.exists(schemaEb(e).selectFrom("main.remote_runner_cooloffs as pc").select(one).where("pc.token_id", "=", e.ref("ph.token_id")).where("pc.until", ">", now))))),
-    w.not(w.exists(schemaEb(w).selectFrom("main.user_settings as ps").select(one).where("ps.login", "=", login).where("ps.key", "=", MAX_CALLS_KEY)
-      .where(w.between(max, 1, MAX_CALLS_MAX)).where(w(leasedCountExpr(db, w, login), ">=", max)))),
+    w(leasedCountExpr(db, w, login), "<", max),
   ]);
   return w.or([w("pick_until", "<", now), w.not(picker)]);
 }

@@ -1,6 +1,6 @@
 // Room in the user-local model queue: how many more calls may be made now. Each helper whose last status is `ready` and
 // fresh (helpers.ts), and which is active (its last claim found nothing within IDLE_FRESH_MS, or it runs a lease that
-// heartbeats), is room for its free slots: its `--parallel` slots (the fast lane is not counted, see remoteRoom) less the
+// heartbeats), is room for its free slots: its user's Max calls at once (the fast lane is not counted, see remoteRoom) less the
 // leases its token holds. Only helpers that may take a call naming the caller's repos count (runnerTakes: the role rules, write
 // permission, My repos narrowed by the helper's own list). A user's helpers together count no more than the user's "Max calls
 // at once" leaves (max-calls.ts). The queued calls that rank at or above the caller's class in the claim order (claim-class.ts)
@@ -34,8 +34,8 @@ export const CALLER_STALE_MS = 2 * SEEN_EVERY_MS + scaled(15_000);
  * Room for calls of class `cls` that name `repos` (undefined: any repo, every helper counts; empty: no repo, which only
  * operators take) and are of `step` (only helpers whose users take its task count; undefined: every task). A helper's fast-lane slot takes only small-tier and gating calls, and the planner does not
  * know which calls it is about to make, so the fast lane is not room. The status names no fast lane: a helper reporting 2
- * or more slots is taken to run one (work adds it to `--parallel N`, except for a harness that runs one call at a time,
- * which reports 1, and on macOS at `--parallel 16`, which this undercounts by one). A lease in the fast lane is not told
+ * or more slots is taken to run one (work adds it to the user's Max calls at once, except for a harness that runs one call at
+ * a time, which reports 1). A lease in the fast lane is not told
  * apart from the others', so it also undercounts by one while it runs.
  *
  * Write permission is the cached one (repo_permissions, roomCanWrite): only a non-write permission confirmed within
@@ -154,8 +154,7 @@ export function roomOf(st: RoomState, cls: number, repos?: readonly string[], st
   for (const [login, { n, filtered }] of free) {
     let left = st.left.get(login);
     if (left === undefined) {
-      const max = settingsOf(st.v.snapshot, login).maxCalls;
-      left = max === null ? Infinity : Math.max(0, max - leasedIn(st.v.snapshot, login));
+      left = Math.max(0, settingsOf(st.v.snapshot, login).maxCalls - leasedIn(st.v.snapshot, login));
       st.left.set(login, left);
     }
     if (filtered) some += Math.min(n, left);
@@ -198,8 +197,7 @@ export function jobRoom(st: RoomState): JobRoom {
     base.set(key, (base.get(key) ?? 0) + Math.max(0, all - (all >= 2 ? 1 : 0) - h.leased));
   }
   for (const [login, n] of base) {
-    const max = settingsOf(st.v.snapshot, login).maxCalls;
-    base.set(login, max === null ? n : Math.min(n, Math.max(0, max - leasedIn(st.v.snapshot, login))));
+    base.set(login, Math.min(n, Math.max(0, settingsOf(st.v.snapshot, login).maxCalls - leasedIn(st.v.snapshot, login))));
   }
   /** The logins that would take calls `c`, and of them the owners of its started work. */
   const takers = (c: JobCalls & { prompt_id?: string }): { all: string[]; owners: ReadonlySet<string> } => {

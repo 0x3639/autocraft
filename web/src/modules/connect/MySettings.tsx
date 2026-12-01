@@ -75,7 +75,7 @@ export function MySettings({ runner = false }: { runner?: boolean }) {
     repoSaves.current.confirmed = data.repos;
     setTasks(data.tasks);
     taskSaves.current.confirmed = data.tasks;
-    setMaxCalls(data.maxCalls === null ? "" : String(data.maxCalls));
+    setMaxCalls(String(data.maxCalls));
     setSlots(String(data.interactiveSlots));
   }, [data]);
   if (!data || !vals) return error ? <ErrorLine error={error.message} className="mt-4" /> : null;
@@ -121,14 +121,14 @@ export function MySettings({ runner = false }: { runner?: boolean }) {
     if (body.reserve.fiveHour === data.reserve.fiveHour && body.reserve.weekly === data.reserve.weekly) return;
     saveRun("settings", () => api.me.settings.put(body));
   };
-  const validMax = (v: string) => v.trim() === "" || (/^\d+$/.test(v.trim()) && Number(v) >= 1 && Number(v) <= 64);
+  const validMax = (v: string) => /^\d+$/.test(v.trim()) && Number(v) >= 1 && Number(v) <= 64;
   const saveMax = (v: string) => {
     if (!validMax(v)) {
-      setProblem("Enter a whole number from 1 to 64, or leave it empty for no limit.");
+      setProblem("Enter a whole number from 1 to 64.");
       return;
     }
     setProblem(null);
-    const next = v.trim() === "" ? null : Number(v);
+    const next = Number(v);
     if (next === data.maxCalls) return;
     saveRun("max-calls", () => api.me.settings.put({ maxCalls: next }));
   };
@@ -290,7 +290,7 @@ export function MySettings({ runner = false }: { runner?: boolean }) {
         </section>
         <section aria-label={t("Limits")} className={sec}>
           <h2 className={h}>{t("Limits")}</h2>
-          {num(t("Calls at once"), maxCalls, setMaxCalls, saveMax, validMax(maxCalls), 1, 64, t("None"))}
+          {num(t("Calls at once"), maxCalls, setMaxCalls, saveMax, validMax(maxCalls), 1, 64)}
           {num(t("Keep of 5-hour quota (%)"), vals.fiveHour, (v) => setVals({ ...vals, fiveHour: v }), (v) => save({ ...vals, fiveHour: v }), valid(vals.fiveHour), 0, 90)}
           {num(t("Keep of weekly quota (%)"), vals.weekly, (v) => setVals({ ...vals, weekly: v }), (v) => save({ ...vals, weekly: v }), valid(vals.weekly), 0, 90)}
         </section>
@@ -344,7 +344,6 @@ export function MySettings({ runner = false }: { runner?: boolean }) {
             min={1}
             max={64}
             step={1}
-            placeholder="None"
             value={maxCalls}
             invalid={!validMax(maxCalls)}
             onChange={(e) => {

@@ -6,7 +6,7 @@ import type { ItemRef } from "../../../web/src/api/types.ts";
 import { loadCooloffs } from "./cooloffs.ts";
 import { goneCallExpr, loadLiveness } from "./calls-expiry.ts";
 import { loadQueueFor, loadQueueSignature } from "./calls-queue-load.ts";
-import { cachedQueue, onInteractiveSlots, dropQueueCache, lostLeaseExpr } from "./calls-shared.ts";
+import { cachedQueue, DEFAULT_MAX_CALLS, onInteractiveSlots, dropQueueCache, lostLeaseExpr } from "./calls-shared.ts";
 import { unlease } from "./calls-unlease.ts";
 import { loadRunnerRole } from "./cross.ts";
 import { loadRunnerSnapshot } from "./runner-snapshot.ts";
@@ -15,7 +15,7 @@ import { DEFAULT_RESERVE, loadUserSettings } from "./user-settings.ts";
 import type { ClaimCaller, ClaimFacts, LeaseSource, QueueSnapshot, RunnerSnapshot, UserSettings } from "./types.ts";
 
 /** A login with no stored settings. */
-const NO_SETTINGS: UserSettings = { reserve: { fiveHour: 20, weekly: 20 }, repos: [], maxCalls: null, interactiveSlots: null, manualOnly: false, skipTasks: [], taskItems: "all", runnerPrivate: false, fixRedMain: false, fixRedMainRepos: [] };
+const NO_SETTINGS: UserSettings = { reserve: { fiveHour: 20, weekly: 20 }, repos: [], maxCalls: DEFAULT_MAX_CALLS, interactiveSlots: null, manualOnly: false, skipTasks: [], taskItems: "all", runnerPrivate: false, fixRedMain: false, fixRedMainRepos: [] };
 
 /**
  * The facts of a claim: role and idle flag, the runner's cool-off, its user's settings, lease counts, queue signature, and, for the first try (`requestId`), the orphan lease of a

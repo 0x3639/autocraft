@@ -58,7 +58,7 @@ export type QueuedWait = { parentId: number | null; queuedMs: number; queuedSinc
 export type CallPoll = { call: PollRow | null; liveness: { alive: boolean; since: number }; lost: boolean; gone: boolean; parentLive: boolean; queued: QueuedWait | null };
 
 export type UserSettings = {
-  reserve: Reserve; repos: string[]; maxCalls: number | null; interactiveSlots: number | null; manualOnly: boolean;
+  reserve: Reserve; repos: string[]; /** Max calls at once: the most calls all the user's Task Runners run together (DEFAULT_MAX_CALLS without a row). */ maxCalls: number; interactiveSlots: number | null; manualOnly: boolean;
   skipTasks: string[]; taskItems: "all" | "started" | "mine"; runnerPrivate: boolean;
   /** Fix red main on the user's Task Runners (src/remote/fix-red-main.ts): main-fix calls of `fixRedMainRepos` (empty: every repo), Manual only or not. */
   fixRedMain: boolean; fixRedMainRepos: string[];
