@@ -1,0 +1,63 @@
+// A repo's merge train as people read it: its cars bottom first, each as car n of m with its members and the CI minutes left, and
+// the wait the close rule names for the PRs not in a car yet. Read by `merge queue` (src/merge/cli.ts), the dashboard's queue
+// (GET /api/v2/queue) and MCP list_merge_queue. Nothing here writes.
+import type { Db } from "../db/index.ts";
+import { loadTrain } from "../data/merge/index.ts";
+import { mergeQueueRows } from "../data/item/index.ts";
+import type { BatchState } from "../data/merge/types.ts";
+import type { MergeQueue } from "./adapter.ts";
+import { closeRule } from "./train/close.ts";
+import { loadMetrics } from "./train/metrics.ts";
+import { loadParams } from "./train/params.ts";
+import { minutesLeft } from "./train/status.ts";
+import type { Car, CloseWait, InFlight, Train, Waiting } from "./train/types.ts";
+
+/** A car in flight: `index` of `of`, bottom first. `minutesLeft`: about how much CI it has left, rounded up to 5; null before its CI started. */
+export type CarLine = {
+  id: number; branch: string; state: BatchState; index: number; of: number; below: number | null;
+  pr: number | null; members: number[]; minutesLeft: number | null; summary: string | null;
+};
+
+/** The train's cars as lines; the repo's CI time is read only when a car's CI runs. */
+export async function carLines(db: Db, train: Train, now: Date): Promise<CarLine[]> {
+  const ciMs = train.cars.some((c) => c.prAt) ? (await loadMetrics(db, train.repo, now)).ciMs : 0;
+  const of = train.cars.length;
+  return train.cars.map((c, i) => ({
+    id: c.id, branch: c.branch, state: c.state, index: i + 1, of, below: c.below, pr: c.pr?.number ?? null,
+    members: c.members.map((m) => m.number), minutesLeft: minutesLeft(c, ciMs, now), summary: c.summary,
+  }));
+}
+
+/**
+ * The close rule's wait for the queued PRs in no car, worked out now as the next pass would: null when nothing waits outside a car,
+ * `close: true` when the next pass closes a car.
+ */
+export async function closeWaitNow(db: Db, queue: MergeQueue, train: Train, now: Date): Promise<{ close: true } | { close: false; wait: CloseWait | null } | null> {
+  const inCar = new Set(train.cars.flatMap((c) => c.members.map((m) => m.number)));
+  const rows = new Map((await mergeQueueRows(db, queue.repo)).map((r) => [r.item.number, r] as const));
+  const waiting = queue.entries.filter((e) => !inCar.has(e.item.number)).map((e): Waiting => ({
+    item: e.item, head: e.head, approver: e.approver, queuedAt: rows.get(e.item.number)?.mergeQueued?.at ?? e.rank.startedAt, rank: e.rank, redMain: e.redMain, resolution: e.resolution,
+  }));
+  if (!waiting.length) return null;
+  const params = await loadParams(db, queue.repo, now);
+  const running = train.cars.filter((c): c is Car & { prAt: string } => c.prAt !== null);
+  const inFlight = running.map((c): InFlight => ({ car: c.id, startedAt: c.prAt, leftMs: Math.max(0, params.ciMs - (now.getTime() - Date.parse(c.prAt))) }));
+  const lastStartAt = running.reduce<string | null>((a, c) => (a === null || c.prAt > a ? c.prAt : a), null);
+  const d = closeRule({ now, waiting, inFlight, lastStartAt, params });
+  return d.close ? { close: true } : { close: false, wait: d.wait };
+}
+
+/** The close wait as words: `quiet time until 10:42`, `CI slots: 4 runs in flight`. */
+export function closeWaitText(w: { close: true } | { close: false; wait: CloseWait | null } | null): string {
+  if (w === null) return "no PR waits outside a car";
+  if (w.close) return "the next pass closes a car";
+  if (!w.wait) return "nothing waits";
+  const until = w.wait.until ? ` until ${w.wait.until.slice(11, 16)} UTC` : "";
+  switch (w.wait.kind) {
+    case "quiet": return `quiet time: approvals still arrive${until}`;
+    case "hold": return `hold limit of the oldest PR${until}`;
+    case "pace": return `pace between car starts${until}`;
+    case "value": return "value test: stacking on the running cars does not pay yet (checked each pass)";
+    case "slots": return "every CI slot is in use (a car ending frees one)";
+  }
+}

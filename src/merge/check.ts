@@ -15,7 +15,7 @@ import { pendingEffectItems } from "../data/effects/index.ts";
 import type { Effect, EffectRow } from "../effects/contract.ts";
 import { AUTO_RULE, itemId, MERGE_CHECK_NAME, type ItemKey, type View } from "../item/contract.ts";
 import { views } from "../item/view.ts";
-import { QUEUE_EXACT } from "../prstatus/status.ts";
+import { QUEUE_EXACT, type QueuePlace } from "../prstatus/status.ts";
 import { t } from "../i18n/index.ts";
 import { envVar } from "../env.ts";
 import { itemPath } from "../../web/src/lib/links.ts";
@@ -108,11 +108,17 @@ export async function reopenMergeCheck(db: Db, w: Writer, g: Guarded<"merge"> | 
 /** The check AutoCraft wants on an item now; `final`: no write after it (merged, closed, or the repo's check turned off). */
 export type WantedCheck = { head: string; status: MergeCheckStatus; text: string; final: boolean };
 
-/** The one line of an item in the queue: its place, its batch, or its current step. */
-export function queueText(v: Pick<View, "queue" | "headline" | "label">): string {
+/** The one line of an item in the queue: its car with the CI minutes left, its place, its batch, or its current step. */
+export function queueText(v: Pick<View, "headline" | "label"> & { queue: QueuePlace | null }): string {
+  const q = v.queue;
   // A direct merge held back while a car lands says so (its headline names the car), not its place in the line.
-  if (v.queue && v.queue.landing === undefined) return v.queue.batch !== null ? t("In merge batch {batch}", { batch: v.queue.batch }) : v.queue.place <= QUEUE_EXACT ? t("#{place} in line", { place: v.queue.place }) : t("In the merge queue");
-  return clip(v.headline || v.label);
+  if (!q || q.landing !== undefined) return clip(v.headline || v.label);
+  if (q.car) {
+    const car = t("Car {index} of {of} in the merge train", { index: q.car.index, of: q.car.of });
+    if (q.car.minutesLeft === null) return t("{car}: CI starts", { car });
+    return q.car.minutesLeft > 0 ? t("{car}: about {minutes} minutes of CI left", { car, minutes: q.car.minutesLeft }) : t("{car}: CI ends soon", { car });
+  }
+  return q.batch !== null ? t("In merge batch {batch}", { batch: q.batch }) : q.place <= QUEUE_EXACT ? t("#{place} in line", { place: q.place }) : t("In the merge queue");
 }
 
 /**
@@ -120,7 +126,7 @@ export function queueText(v: Pick<View, "queue" | "headline" | "label">): string
  * completed when it leaves the queue: success once merged, neutral with the reason otherwise. An item with no check posted yet
  * gets one only while it is in the queue of a repo whose check is on.
  */
-export function wantedCheck(o: { on: boolean; view: Pick<View, "state" | "label" | "headline" | "goal" | "people" | "queue"> | null; head: string; row: MergeCheckRow | null }): WantedCheck | null {
+export function wantedCheck(o: { on: boolean; view: (Pick<View, "state" | "label" | "headline" | "goal" | "people"> & { queue: QueuePlace | null }) | null; head: string; row: MergeCheckRow | null }): WantedCheck | null {
   const { view: v, row } = o;
   if (!v) return null;
   const open = row && !row.final ? row : null;

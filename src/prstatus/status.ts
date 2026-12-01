@@ -30,7 +30,17 @@ export function planSection(p: ViewPlan): string {
   return [`<details><summary>${head}</summary>`, "", ...lines, "", "</details>"].join("\n");
 }
 
-function queueLine(q: NonNullable<View["queue"]>): string {
+/**
+ * A PR's car in the merge train: car `index` of `of`, bottom first, and about how many minutes of CI it has left (rounded up to 5;
+ * null before its CI started). The view carries it as `View.queue.car` (src/item/view.ts, from the pass's `car-place` event).
+ */
+export type CarSpot = { index: number; of: number; minutesLeft: number | null };
+/** The view's place in the merge queue, with its car once it is in one. */
+export type QueuePlace = NonNullable<View["queue"]> & { car?: CarSpot };
+
+// The comment names the car, not the minutes left: it is edited when the PR moves to another car, not as CI runs.
+function queueLine(q: QueuePlace): string {
+  if (q.car) return t("In car {index} of {of} of the merge train.", { index: q.car.index, of: q.car.of });
   if (q.batch !== null) return t("In merge batch {batch}.", { batch: q.batch });
   return q.place <= QUEUE_EXACT ? t("Place {place} in the merge queue.", { place: q.place }) : t("In the merge queue.");
 }
