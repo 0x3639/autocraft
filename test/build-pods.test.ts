@@ -616,3 +616,34 @@ test("a running step's output reaches the task log while it runs, each line once
   assert.equal((await queued(id)).state, "done");
   assert.equal(await logOf(), "one\ntwo\nthree\nfour (unfinished)\nfive\nsix\nseven\neight", "each line once, the last one without its newline as written");
 });
+
+test("every pod of a task uses the AutoCraft image its first pod had, though a deploy moves the runner's image mid-task", async () => {
+  const d = await connectDb(":memory:");
+  watchRepoOwners(d);
+  await d.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1)");
+  await putRepos(d, { name: "app", visibility: "public" });
+  await createEnv(d, { id: "pods", label: "Pods", kind: "kubernetes", slots: 2, settings: { capacity: "fixed", toolchainImages: { "rust-stable": "rust-stable:test" } } }, "op");
+  const k = new FakeKube();
+  let image = "autocraft@sha256:old";
+  const run = () => launcherPass({ db: d, api: k, defaultImage: image, log: () => {}, now: () => clock }, new LauncherState());
+  const plan = [{ name: "fetch deps", cmd: ["cargo", "fetch"], network: "fetch" as const, timeoutSec: 600 }, { name: "build", cmd: ["cargo", "build"], network: "none" as const, timeoutSec: 600 }];
+  const id = await createTask(d, { step: "verify", repo: "app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan });
+  await run();
+  const appImages = (p: Pod) => [...(p.spec.initContainers ?? []), ...p.spec.containers].filter((c: { image: string }) => c.image.startsWith("autocraft")).map((c: { image: string }) => c.image);
+  assert.deepEqual(appImages(k.only(id)), ["autocraft@sha256:old"]);
+  image = "autocraft@sha256:new";
+  k.end(k.only(id));
+  await run();
+  assert.deepEqual(appImages(k.only(id)), ["autocraft@sha256:old"], "the source pod");
+  k.end(k.only(id), { source: { exitCode: 0, message: JSON.stringify({ ok: true, env: {}, mounts: [], packages: [], checkouts: [] }) } });
+  await run();
+  k.end(k.only(id));
+  await run();
+  const offline = k.only(id);
+  assert.equal(offline.metadata.labels!["craft.build/network"], "none");
+  assert.deepEqual(appImages(offline), ["autocraft@sha256:old"], "the later step pod's own AutoCraft containers");
+  const next = await createTask(d, { step: "verify", repo: "app", headSha: "c".repeat(40), requires: { os: "linux", toolchains: ["rust-stable"] }, plan });
+  await run();
+  assert.deepEqual(appImages(k.only(next)), ["autocraft@sha256:new"], "a task started after the deploy takes the new image");
+  await d.close();
+});

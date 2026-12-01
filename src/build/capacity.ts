@@ -213,3 +213,24 @@ export function feedbackCapacity(quota: Res | null, lastCreated: KPod | null): F
   const stop = lastCreated ? toCapPod(lastCreated).unschedulable : false;
   return { quota, stop, fit: (r) => !stop && (!quota || fits(quota, r)) };
 }
+
+/** A warm node keeps its place ahead of the others while it holds at most this many more build runs than the least busy node. */
+export const WARM_RUNS_SLACK = 1;
+
+/**
+ * The order a new run's node is tried in (Capacity.take's `prefer`): the warm nodes first, unless one holds more than
+ * WARM_RUNS_SLACK build runs above the least busy node, then the rest; within each, fewer build runs first (`runs`, every
+ * environment's runs placed there), then less CPU in use where the metrics API reports it for both (`cpuUse`, millicores),
+ * then the most free room. `avoid` is left out.
+ */
+export function placeOrder(nodes: readonly NodeFree[], warm: readonly string[], runs: ReadonlyMap<string, number>, cpuUse: ReadonlyMap<string, number> | null, avoid?: string | null): string[] {
+  const eligible = nodes.filter((n) => n.name !== avoid);
+  const count = (n: string) => runs.get(n) ?? 0;
+  const least = Math.min(...eligible.map((n) => count(n.name)));
+  const order = (a: NodeFree, b: NodeFree): number => {
+    const ua = cpuUse?.get(a.name), ub = cpuUse?.get(b.name);
+    return count(a.name) - count(b.name) || (ua !== undefined && ub !== undefined ? ua - ub : 0) || b.free.cpu - a.free.cpu || b.free.mem - a.free.mem || a.name.localeCompare(b.name);
+  };
+  const first = eligible.filter((n) => warm.includes(n.name) && count(n.name) <= least + WARM_RUNS_SLACK).sort(order);
+  return [...first, ...eligible.filter((n) => !first.includes(n)).sort(order)].map((n) => n.name);
+}
