@@ -369,12 +369,17 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["remote_calls", "lease_timeout_ms", "INTEGER"],
   // A run its helper stopped at its progress limits (TaskBundle.capSeconds, idleSeconds): JSON {limit, lastText}; the call failed without a retry.
   ["remote_calls", "stop", "TEXT"],
+  // The workspace whose tools a workspace session's call uses (src/build/workspace-call.ts): the session's own call, or a
+  // read-only sibling beside it (a review's specialist passes), which workspaces.remote_call_id does not name.
+  ["remote_calls", "workspace_id", "INTEGER"],
   // The turns of a task run whose call ended because its Task Runner's harness login had to be renewed (TurnCut `login`), summed per task against LOGIN_CUTS_MAX.
   ["task_runs", "login_cuts", "INTEGER NOT NULL DEFAULT 0"],
   // The turns of a task run whose call reported no cost (a turn its helper stopped); `cost` holds only the reported costs.
   ["task_runs", "cost_unreported", "INTEGER NOT NULL DEFAULT 0"],
   // The run's first model call (task_runs.call_id holds its latest), for the self-evaluation's start-gap detector.
   ["task_runs", "first_call_id", "TEXT"],
+  // JSON PassRecord: a try's passes plan and each pass's latest call (src/task/session.ts), so a resumed try or a continuation rebuilds the plan and adopts the calls.
+  ["task_runs", "pass_record", "TEXT"],
   // When a Task Runner's harness login renews, while its claims name less room on that login than a longer call needs; null after a claim with room.
   ["remote_helpers", "login_renews_at", "INTEGER"],
   // The login whose conversation message the reply that wrote the choices answered.
@@ -458,6 +463,7 @@ const BASE_INDEXES = [
   "CREATE INDEX IF NOT EXISTS main.agent_runs_refused ON agent_runs(id) WHERE refusal IS NOT NULL",
   "CREATE INDEX IF NOT EXISTS main.agent_runs_call ON agent_runs(call_id, id) WHERE call_id IS NOT NULL",
   "CREATE INDEX IF NOT EXISTS main.workspaces_call ON workspaces(remote_call_id) WHERE remote_call_id IS NOT NULL",
+  "CREATE INDEX IF NOT EXISTS main.remote_calls_workspace ON remote_calls(workspace_id) WHERE workspace_id IS NOT NULL",
   // The runner's agent server polls the queued calls of agent workspaces every second (src/build/agent-workspaces.ts).
   "CREATE INDEX IF NOT EXISTS main.workspace_calls_agent_queued ON workspace_calls(id) WHERE state = 'queued' AND agent_login IS NOT NULL",
   // Covers the claims' read of the queued remote calls (src/remote/calls.ts queuedCalls) and the room count, so neither walks the overflow pages of each row's bundle.

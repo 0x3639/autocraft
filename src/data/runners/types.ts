@@ -26,6 +26,8 @@ export type NewCall = {
   fallbackLogin?: string;
   /** The interactive lane for a call whose prompt does not put it there (CallLane); a follow-up keeps its parent's lane. */
   lane?: CallLane;
+  /** The workspace whose tools the call uses (remote_calls.workspace_id). */
+  workspaceId?: number;
 };
 export type CallSummary = {
   id: number; state: CallState; error: string | null; promptId: string; items: ItemRef[]; userLogin: string | null; ownLane: boolean;

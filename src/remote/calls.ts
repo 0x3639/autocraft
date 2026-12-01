@@ -108,6 +108,8 @@ export type NewCall = {
    * shared runner has room for it now (started.ts poolHasRoom), as for work they started or approved. Ignored with forLogin.
    */
   fallbackLogin?: string;
+  /** The workspace whose tools the call uses (src/build/workspace-call.ts). */
+  workspaceId?: number;
 };
 
 /**

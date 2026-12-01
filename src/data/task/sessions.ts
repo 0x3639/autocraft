@@ -3,7 +3,7 @@
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { ItemKey } from "../../item/contract.ts";
-import type { ItemSession, Outcome, SessionForm, TaskKind, TaskResult } from "../../task/contract.ts";
+import type { ItemSession, Outcome, PassRecord, SessionForm, TaskKind, TaskResult } from "../../task/contract.ts";
 import { STOPPED_LAYERS } from "./stops.ts";
 
 type Raw = Record<string, any>;
@@ -92,6 +92,18 @@ export async function noteRun(db: Db, runId: number, p: { callId?: string | null
     ...(p.addCostUnreported && { cost_unreported: eb("cost_unreported", "+", p.addCostUnreported) }),
     ...(p.addLoginCuts && { login_cuts: eb("login_cuts", "+", p.addLoginCuts) }),
   })).where("id", "=", runId).where("ended_at", "is", null)));
+}
+
+/** A run's passes record (task_runs.pass_record), null when it has none. 1 statement. */
+export async function loadPassRecord(db: Db, runId: number): Promise<PassRecord | null> {
+  const q = queryDb(db);
+  return parse<PassRecord>((await q.get(q.k.selectFrom("main.task_runs").select("pass_record").where("id", "=", runId)))?.pass_record);
+}
+
+/** Replaces a live run's passes record (null clears it). 1 statement. */
+export async function savePassRecord(db: Db, runId: number, record: PassRecord | null): Promise<void> {
+  const q = queryDb(db);
+  await db.write(async () => await q.run(q.k.updateTable("main.task_runs").set({ pass_record: record === null ? null : JSON.stringify(record) }).where("id", "=", runId).where("ended_at", "is", null)));
 }
 
 /** The turns of a task's runs cut by a renewal of their Task Runner's harness login (task_runs.login_cuts). 1 statement. */

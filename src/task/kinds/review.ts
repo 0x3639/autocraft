@@ -17,6 +17,7 @@ import { lintReview, stripReview } from "../review/lint.ts";
 import { classifyPostMerge } from "../review/classify.ts";
 import { findingClassOf } from "../review/blocking-ask.ts";
 import { runTask } from "../session.ts";
+import { reviewPasses } from "../review/variant.ts";
 
 export const FINDINGS_MAX = 30;
 export const OPTIONS_MAX = 4;
@@ -270,6 +271,8 @@ export const reviewKind: KindModule & { context: typeof reviewContext } = {
   context: reviewContext,
   lint: (db, task, report, o) => lintReview(db, task, report, o),
   strip: stripReview,
+  // A full review under a variant other than the baseline (setting review_variant) runs its passes first.
+  passes: async (db, c) => await reviewPasses(db, c, reviewKind),
   // A post-merge review's blocking findings without a class are classed before the reducer reads them.
   run: async (db, task, run, deps) => await classifyPostMerge(db, task, await runTask(db, task, run, reviewKind, deps.session)),
 };
