@@ -12,7 +12,7 @@ import { workspaceFreed } from "./core-events.ts";
 import { BuildError, envSettings } from "./envs.ts";
 import { KubeError, passingStatus, type ExecOptions, type ExecResult, type KubeApi } from "./kube-api.ts";
 import { ciCheckout } from "./pods.ts";
-import { isRustToolchain, repoToolchain } from "./toolchain-choice.ts";
+import { availableToolchains, isRustToolchain, repoToolchain } from "./toolchain-choice.ts";
 import { WS_POD_PATH } from "./workspace.ts";
 import { WS_CONTAINER, workspaceSelector, type WorkspaceLimits } from "./workspace-pods.ts";
 
@@ -63,7 +63,7 @@ const mapped = (e: unknown): never => {
 /** Records a `requested` workspace; the launcher creates its volume and pod when the environment has a free slot. */
 export async function createWorkspace(db: Db, r: WorkspaceRequest, now = Date.now()): Promise<number> {
   // A Rust repository with a warm target works at the CI paths, so its builds reuse the node's warm version (workspace-layout.ts).
-  const { toolchain } = await repoToolchain(db, r.repo);
+  const { toolchain } = await repoToolchain(db, r.repo, await availableToolchains(db, r.envId));
   const ci = isRustToolchain(toolchain) && ciCheckout(r.repo) !== null;
   const ids = await requestWorkspaces(db, [{ repo: r.repo, baseSha: r.baseSha, envId: r.envId, app: r.app, limits: r.limits, owner: r.owner, ciCheckout: ci, toolchain }], new Date(now).toISOString()).catch(mapped);
   return ids[0]!;

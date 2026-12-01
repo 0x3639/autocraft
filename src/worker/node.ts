@@ -25,6 +25,13 @@ const settings = (o: Record<string, string>): Record<string, string> =>
 const assignments = (o: Record<string, string>): string => Object.entries(settings(o)).map(([k, v]) => `${k}=${v}`).join(" ");
 
 /**
+ * The networked fetch's hardening, as settings and again as flags (pnpm 11 reads flags where older releases read variables):
+ * no lifecycle script, no pnpmfile, the public registry whatever .npmrc names, and no switch to another pnpm version.
+ */
+const FETCH_SETTINGS = { ignore_pnpmfile: "true", ignore_scripts: "true", pm_on_fail: "ignore", update_notifier: "false" };
+const FETCH_FLAGS = "--ignore-pnpmfile --ignore-scripts --registry=https://registry.npmjs.org/";
+
+/**
  * The networked fetch in `dir`, a copy of the tree the step may change: `pnpm fetch` reads only pnpm-lock.yaml and downloads
  * every package into the store; it runs no lifecycle script. The repository's pnpmfile is removed and ignored, so no
  * repository code runs with network access, and the environment is empty apart from the paths and those settings.
@@ -33,22 +40,26 @@ const assignments = (o: Record<string, string>): string => Object.entries(settin
 export const nodeFetchScript = (dir: string, dirs: PnpmDirs, virtualStore?: string): string => [
   `cd ${dir}`,
   "rm -f .pnpmfile.cjs .pnpmfile.mjs",
-  `exec env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp ${assignments({ ignore_pnpmfile: "true", ignore_scripts: "true", manage_package_manager_versions: "false", update_notifier: "false" })} pnpm fetch --frozen-lockfile ${flags(dirs)}${virtualStore ? ` --virtual-store-dir ${virtualStore}` : ""}`,
+  `exec env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/tmp ${assignments(FETCH_SETTINGS)} pnpm fetch --frozen-lockfile ${FETCH_FLAGS} ${flags(dirs)}${virtualStore ? ` --virtual-store-dir ${virtualStore}` : ""}`,
 ].join("\n");
 
 /** A build task's fetch: the step's source overlay is discarded after it, so the pnpmfile's removal changes nothing else. */
 export const NODE_FETCH_SCRIPT = nodeFetchScript("/src", BUILD_DIRS);
 
-/** node_modules from the store with no network; lifecycle scripts run, as in CI. */
+/** pnpm never switches to the version a `packageManager` field names (a download, which an offline step cannot do). */
+const NO_PM_SWITCH = { pm_on_fail: "ignore" };
+/** For a shell step that runs pnpm offline: exports NO_PM_SWITCH. */
+export const NODE_OFFLINE_EXPORTS = `export ${assignments(NO_PM_SWITCH)}`;
+/** node_modules from the store with no network; lifecycle scripts run, as in CI. Run it after NODE_OFFLINE_EXPORTS. */
 export const nodeInstall = (dirs: PnpmDirs): string => `pnpm install --offline --frozen-lockfile ${flags(dirs)}`;
-const runScript = (script: string): string => [`${nodeInstall(BUILD_DIRS)} || exit $?`, `exec pnpm run ${script}`].join("\n");
+const runScript = (script: string): string => [NODE_OFFLINE_EXPORTS, `${nodeInstall(BUILD_DIRS)} || exit $?`, `exec pnpm run ${script}`].join("\n");
 
 /**
  * The pnpm settings of a workspace pod of a Node repo: the store and cache on its volume, and offline, so the session's own
  * `pnpm install` takes the packages the harness fetched and never waits on a network the pod does not have.
  */
 export const nodeWorkspaceEnv = (): Record<string, string> =>
-  settings({ store_dir: WORKSPACE_PNPM_DIRS.store, cache_dir: WORKSPACE_PNPM_DIRS.cache, offline: "true", update_notifier: "false" });
+  settings({ store_dir: WORKSPACE_PNPM_DIRS.store, cache_dir: WORKSPACE_PNPM_DIRS.cache, offline: "true", update_notifier: "false", ...NO_PM_SWITCH });
 
 /**
  * Steps for a Node repo: `fetch deps` is the only step with network; each of the repo's gate scripts (NODE_GATE_SCRIPTS that
@@ -58,6 +69,6 @@ export function nodePlan(scripts: readonly string[], o: { fetchTimeoutSec?: numb
   const steps: TaskStep[] = [{ name: "fetch deps", cmd: ["sh", "-c", NODE_FETCH_SCRIPT], network: "fetch", timeoutSec: o.fetchTimeoutSec ?? 900 }];
   const run = NODE_GATE_SCRIPTS.filter((s) => scripts.includes(s));
   for (const s of run) steps.push({ name: s, cmd: ["sh", "-c", runScript(s)], network: "none", timeoutSec: o.stepTimeoutSec ?? 3600 });
-  if (!run.length) steps.push({ name: "install", cmd: ["sh", "-c", `exec ${nodeInstall(BUILD_DIRS)}`], network: "none", timeoutSec: o.stepTimeoutSec ?? 3600 });
+  if (!run.length) steps.push({ name: "install", cmd: ["sh", "-c", `${NODE_OFFLINE_EXPORTS}\nexec ${nodeInstall(BUILD_DIRS)}`], network: "none", timeoutSec: o.stepTimeoutSec ?? 3600 });
   return steps;
 }

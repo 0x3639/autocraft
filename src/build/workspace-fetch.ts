@@ -17,7 +17,7 @@ import { envSettings } from "./envs.ts";
 import { MIRROR_WAIT_CONTAINER, PULL_REASONS } from "./pods.ts";
 import { cutMiddle, seconds } from "./workspace-tool-specs.ts";
 import { ciLayoutOf, workspaceImages } from "./workspace-launch.ts";
-import { isNodeToolchain, nodeInstall, WORKSPACE_PNPM_DIRS } from "../worker/node.ts";
+import { isNodeToolchain, NODE_OFFLINE_EXPORTS, nodeInstall, WORKSPACE_PNPM_DIRS } from "../worker/node.ts";
 import {
   FETCH_CONTAINER, FETCH_DEADLINE_SEC, FETCH_LIMIT_SEC, FETCH_LOG_TAIL, FETCH_START_MS, fetchCommand, fetchPodName, fetchSelector, nodeFetchCommand, workspaceFetchPodSpec,
 } from "./workspace-pods.ts";
@@ -73,7 +73,7 @@ async function nodeDependencies(db: Db, api: KubeApi, workspaceId: number, row: 
   if (r.pod.status?.phase !== "Succeeded") return failed(nodeFetchFailure(r.pod, r.log, r.ms));
   const head = `pnpm fetch finished in ${seconds(r.ms)}.`;
   // node_modules goes in the repository's exclude file too, so the tree's diff never takes it for the session's change.
-  const install = ["sh", "-c", `cd "$1" || exit 2; ${EXCLUDE_NODE_MODULES}; exec timeout -k 10 ${NODE_INSTALL_LIMIT_SEC} ${nodeInstall(WORKSPACE_PNPM_DIRS)}`, "install", dir];
+  const install = ["sh", "-c", `cd "$1" || exit 2; ${EXCLUDE_NODE_MODULES}; ${NODE_OFFLINE_EXPORTS}; exec timeout -k 10 ${NODE_INSTALL_LIMIT_SEC} ${nodeInstall(WORKSPACE_PNPM_DIRS)}`, "install", dir];
   let x: ExecResult;
   try {
     x = await execInWorkspace(db, api, r.w.id, install, { maxOut: 256 * 1024, timeoutMs: (NODE_INSTALL_LIMIT_SEC + 30) * 1000 });

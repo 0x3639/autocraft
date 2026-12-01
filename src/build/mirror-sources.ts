@@ -26,7 +26,7 @@ import type { Querier } from "../mirror.ts";
 import { perAlias, type Answer, type Field } from "../github/aliased.ts";
 import { MIRROR_ALLOWLIST_CONFIGMAP, MIRROR_ALLOWLIST_DATA_KEY, MIRROR_DERIVED_CONFIGMAP, parseAllowlist } from "./caches.ts";
 import type { ConfigMapApi } from "./kube-api.ts";
-import { detectToolchain, TOOLCHAIN_FILES } from "./toolchain-choice.ts";
+import { detectToolchain, PRESENCE_FILES, TOOLCHAIN_FILES } from "./toolchain-choice.ts";
 
 export { MIRROR_DERIVED_CONFIGMAP };
 /** The runner compares the list with the ConfigMap at most this often. */
@@ -54,6 +54,7 @@ export const visibilityField = (repo: string): Field => {
 };
 
 const BLOB = "__typename ... on Blob { text isTruncated }";
+const PRESENT = "__typename ... on Blob { byteSize }";
 /** The dependency manifests (src/deps/reader.ts) and the toolchain files (src/build/toolchain-choice.ts) read with Cargo.lock, each under the alias `f<j>`. */
 const OTHER_FILES = [...new Set([...DEP_FILES, ...TOOLCHAIN_FILES])].filter((p) => p !== "Cargo.lock");
 const fileVar = (j: number): string => `x${String.fromCharCode(97 + j)}`;
@@ -62,7 +63,7 @@ const fileVar = (j: number): string => `x${String.fromCharCode(97 + j)}`;
 export const lockField = (owner: string, name: string, sha: string): Field => ({
   vars: { o: owner, n: name, e: `${sha}:Cargo.lock`, ...Object.fromEntries(OTHER_FILES.map((p, j) => [fileVar(j), `${sha}:${p}`])) },
   decl: `$o: String!, $n: String!, $e: String!${OTHER_FILES.map((_, j) => `, $${fileVar(j)}: String!`).join("")}`,
-  body: `repository(owner: $o, name: $n) { object(expression: $e) { ${BLOB} }${OTHER_FILES.map((_, j) => ` f${j}: object(expression: $${fileVar(j)}) { ${BLOB} }`).join("")} }`,
+  body: `repository(owner: $o, name: $n) { object(expression: $e) { ${BLOB} }${OTHER_FILES.map((_, j) => ` f${j}: object(expression: $${fileVar(j)}) { ${PRESENCE_FILES.includes(OTHER_FILES[j]!) ? PRESENT : BLOB} }`).join("")} }`,
 });
 
 type LockObject = { __typename?: string; text?: string | null; isTruncated?: boolean } | null | undefined;
@@ -84,7 +85,11 @@ export function depFiles(a: Answer): Map<string, string> | null {
   if ("error" in a || !a.node) return null;
   const node = a.node;
   const out = new Map<string, string>();
-  const put = (path: string, o: LockObject): void => { if (o?.__typename === "Blob" && typeof o.text === "string" && !o.isTruncated) out.set(path, o.text); };
+  const put = (path: string, o: LockObject): void => {
+    if (o?.__typename !== "Blob") return;
+    if (PRESENCE_FILES.includes(path)) out.set(path, "");
+    else if (typeof o.text === "string" && !o.isTruncated) out.set(path, o.text);
+  };
   put("Cargo.lock", node.object as LockObject);
   OTHER_FILES.forEach((p, j) => put(p, node[`f${j}`] as LockObject));
   return out;

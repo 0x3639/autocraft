@@ -13,7 +13,7 @@ import { updateSession } from "../data/task/index.ts";
 import { envSettings, listEnvs, sessionEnvProblem } from "../build/envs.ts";
 import { guardedApi, inClusterApi, type KubeApi } from "../build/kube-api.ts";
 import { DEPENDENCIES_CALL_MS, fetchDependencies } from "../build/workspace-fetch.ts";
-import { isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
+import { availableToolchains, isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { cargoLocksDiffer, READY_LIMIT_MS, SEED_LIMIT_MS, sourceArchive } from "../build/workspace-launch.ts";
 import {
   CALL_GRACE_MS, createWorkspace, describeHeader, endWorkspace, execWs, getWorkspace, ITEM_SESSION_WORKSPACE_OWNER, LIVE_STATES, MAX_CALL_OUTPUT, reseedWorkspace, RESUME_TRIES, resumeWorkspace,
@@ -104,7 +104,7 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
 
   const cur = session.workspaceId !== null ? await getWorkspace(db, Number(session.workspaceId)) : undefined;
   // A workspace made in another toolchain than the repo's now (its image, its dependencies) is not taken again.
-  const toolchain = cur ? (await repoToolchain(db, repo)).toolchain : null;
+  const toolchain = cur ? (await repoToolchain(db, repo, await availableToolchains(db, cur.env_id))).toolchain : null;
   const usable = !!cur && cur.repo === repo && cur.toolchain === toolchain && LIVE_STATES.includes(cur.state as WorkspaceStateName) && !(cur.state === "parked" && cur.resume_tries >= RESUME_TRIES);
   let id = usable ? cur!.id : await make(!cur ? null : cur.toolchain !== toolchain && cur.repo === repo ? `workspace ${cur.id} was made in ${cur.toolchain}, the repo builds in ${toolchain}` : `workspace ${cur.id} was ${cur.state}`);
   let seeded: { dependencies: DependencyFetch; upstreams?: UpstreamClones };
