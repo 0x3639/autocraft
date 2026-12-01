@@ -66,3 +66,21 @@ test("ask author keeps the person's words for the author, unless they speak abou
   assert.deepEqual(p.kind === "commands" && p.parts, [{ word: "ask-author", args: "wire the group editor into the tab bar" }]);
   assert.equal(parse("ask the author to rebase, then merge when they push").kind, "ambiguous");
 });
+
+test("politeness around a whole command keeps it an exact match; a leading no or a trailing for now only beside a hold", () => {
+  for (const hold of ["please stop", "hold please", "hold for now", "no, wait", "stop, thanks", "Please hold for now."]) {
+    assert.deepEqual(words(parse(hold)), ["hold"], hold);
+  }
+  for (const yes of ["yes please", "lgtm, thanks", "go ahead, thanks", "Yes, thank you!"]) assert.equal(parse(yes).kind, "yes", yes);
+  for (const merge of ["merge please", "merge, thanks", "please merge"]) assert.deepEqual(words(parse(merge)), ["merge"], merge);
+  for (const not of ["no, merge", "merge for now", "no, yes", "please merge it", "thanks"]) assert.equal(parse(not).kind, "ambiguous", not);
+});
+
+test("after a merge's colon, words that doubt or take it back leave the message to the router, and a bare yes or thanks adds nothing", () => {
+  for (const back of ["actually, don't — CI is flaky", "hmm, no", "cancel that", "wrong PR sorry", "not this one", "rename `cancel` first, but wait"]) {
+    assert.equal(parse(`merge: ${back}`).kind, "ambiguous", back);
+  }
+  for (const empty of ["ok", "thanks", "ok, thanks"]) assert.deepEqual(words(parse(`merge: ${empty}`)), ["merge"], empty);
+  // Inline code is the person's words about the code.
+  assert.deepEqual(words(parse("fix-up and merge: rename `dont_wait` to `eager`")), ["fix-up", "merge", "fix"]);
+});

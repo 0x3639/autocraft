@@ -14,15 +14,18 @@
 //   fix-up and merge: <words>         an entry word's colon: everything after it is the instructions, as written, command words
 //                                     included; commands go before the colon. A clause after it about the process counts
 //                                     (doubt.ts colonEnd): one that puts the merge off ("keep it open") is don't merge, any other
-//                                     runs nothing
+//                                     runs nothing; after a merge, words that doubt or take it back anywhere in the tail
+//                                     ("merge: cancel that") are the router's, and a tail of only yes or thanks adds nothing
+//   please stop / merge, thanks       politeness around the whole message (please, thanks); a leading no and a trailing
+//                                     "for now" only beside a hold ("no, wait", "hold for now")
 //
 // Quoted lines and code blocks are someone else's words and are not read.
 import { commentLines } from "../github/comment-lines.ts";
 import { parsePrRef } from "../task/kinds/repin-manifest.ts";
 import { parseBranch } from "../github/branch-name.ts";
-import { CONDITION, colonEnd, GUARD, HEDGE } from "./doubt.ts";
 import { COMMAND_TEXT_MAX, WEIGHT_MAX, WEIGHT_MIN, WEIGHT_WORDS, type CloseReason, type CommandPart, type ItemRef, type Parsed, type WeightWord } from "./parsed.ts";
-import { commandOf, HOLD_WORDS, weightWord, YES_WORDS } from "./vocab.ts";
+import { CONDITION, colonEnd, GUARD, HEDGE, MEANING_WORDS } from "./doubt.ts";
+import { commandOf, HOLD_WORDS, weightWord, YES_TRAILERS, YES_WORDS } from "./vocab.ts";
 
 export type ParseOptions = {
   /** The app's slug, and its mention name when set: a leading `@<slug>` (or `@<slug>[bot]`) is not part of the command. */
@@ -81,7 +84,43 @@ const ENTRY = new Set(["review", "fix-up", "implement", "merge"]);
 /** A no that refuses the command it follows ("merge: no"), or a time that puts it off ("merge: later"). */
 const REFUSES = /^(?:no|nope|nah|never|later|soon|tomorrow|tonight|eventually|someday|sometime)$/;
 /** Words a tail may open with before what decides it ("please wait", "just once CI is green"). */
-const TAIL_LEAD = new Set(["please", "pls", "just", "only", "ok", "okay", "so", "and", "then", "also"]);
+const TAIL_LEAD = new Set(["please", "pls", "just", "only", "so", "and", "then", "also"]);
+/**
+ * Words that take back or doubt a merge or close written before the colon ("merge: cancel that", "merge: wrong PR sorry"), beside
+ * GUARD and MEANING_WORDS. After such a head they make the message the router's, wherever they stand in the tail.
+ */
+const TAKES_BACK = /(?<![\w-])(?:cancel(?:led)?|wrong|sorry|oops|actually|hmm+|scratch|never\s*mind|nvm|ignore|undo|mistake|mistaken)(?![\w-])/i;
+
+const TRAILER_RE = new RegExp(String.raw`[\s,]*(?:${[...YES_TRAILERS, "pls"].map(escape).join("|")})[\s.!]*$`, "i");
+/** Politeness before or after a whole exact match: "please stop", "merge please", "yes, thanks". */
+const POLITE_LEAD = /^(?:please|pls)(?![\w-])[\s,]*/i;
+/** Around a hold only: "no, wait", "hold for now". */
+const HOLD_LEAD = /^(?:no|nope|oh)(?![\w-])[\s,]*/i;
+const HOLD_TRAIL = /[\s,]*for\s+now[\s.!]*$/i;
+
+/**
+ * The message without politeness around it, and whether what it took off is only said beside a hold; null when there was none.
+ * Only the whole message's ends count, so the rest is still an exact match or nothing.
+ */
+function withoutPoliteness(s: string): { core: string; holdOnly: boolean } | null {
+  const start = s.replace(/[\s.!]+$/, "");
+  let core = start;
+  let holdOnly = false;
+  for (let before = ""; before !== core;) {
+    before = core;
+    core = core.replace(POLITE_LEAD, "").replace(TRAILER_RE, "");
+    if (HOLD_LEAD.test(core)) { core = core.replace(HOLD_LEAD, ""); holdOnly = true; }
+    if (HOLD_TRAIL.test(core)) { core = core.replace(HOLD_TRAIL, ""); holdOnly = true; }
+  }
+  return core && core !== start ? { core, holdOnly } : null;
+}
+
+/** A tail that says nothing beyond yes or thanks ("merge: ok", "merge: thanks"): the command before the colon, with no instructions. */
+function emptyTail(tail: string): boolean {
+  let s = norm(tail.replace(/[,;.!]+/g, " "));
+  for (let before = ""; before !== s;) { before = s; s = s.replace(TRAILER_RE, "").trim(); }
+  return s === "" || YES_WORDS.includes(s);
+}
 /** Words that open a condition on the command, whatever follows them ("once dylan approves", "before the release"). */
 const LEADING_CONDITION = /^(?:once|when|whenever|after|until|till|before|as\s+soon\s+as|if|unless)(?![\w-])/i;
 
@@ -94,6 +133,8 @@ function instructionTail(words: string): boolean {
   if (!/\p{L}/u.test(plain) || HEDGE.test(plain)) return false;
   const lead = plain.toLowerCase().replace(/[,;.!]+/g, " ").split(/\s+/).filter(Boolean);
   while (lead.length && TAIL_LEAD.has(lead[0]!)) lead.shift();
+  // "ok" alone is a yes (emptyTail); before other words ("ok, wait") it is a lead-in.
+  if (lead.length > 1 && (lead[0] === "ok" || lead[0] === "okay")) lead.shift();
   const first = lead[0] ?? "";
   const rest = lead.join(" ");
   // "stop the exporter from resetting zoom" describes code; "stop" alone, or "wait for me", holds.
@@ -118,8 +159,16 @@ export function parse(text: string, opts: ParseOptions = {}): Parsed {
   }
   const colon = /^([^:\n]*?):(?!\/\/)([\s\S]*)$/.exec(s);
   if (colon) return colonForm(colon[1]!.trim(), colon[2]!.trim(), s, opts.repo);
-  const r = readList(s, opts.repo, opts.titles === true);
-  if (r.kind !== "read") return r.parsed;
+  let r = readList(s, opts.repo, opts.titles === true);
+  if (r.kind !== "read") {
+    // "please stop", "hold for now", "no, wait", "merge please", "lgtm, thanks": politeness around an exact match leaves it one;
+    // a leading no or a trailing "for now" only beside a hold.
+    const polite = withoutPoliteness(s);
+    const q = polite ? readList(polite.core, opts.repo, opts.titles === true) : null;
+    const holds = q?.kind === "read" && q.parts.length > 0 && !q.yes && q.parts.every((p) => p.word === "hold");
+    if (!q || q.kind !== "read" || (polite!.holdOnly && !holds)) return r.parsed;
+    r = q;
+  }
   if (!r.parts.length && r.yes) return { kind: "yes", ...(r.items.length ? { items: r.items } : {}), ...(r.weight === null ? {} : { weight: r.weight }) };
   if (!r.parts.length && r.weight === null) return ambiguous("", s);
   return { kind: "commands", items: r.items, parts: withWeight(r.parts, r.weight), ...(r.yes ? { yes: true } : {}) };
@@ -137,6 +186,12 @@ function colonForm(head: string, tail: string, whole: string, repo: string | und
     if (!r.parts.length && r.yes) return { kind: "yes", items, ...(r.weight === null ? {} : { weight: r.weight }) };
     return r.parts.length || r.weight !== null ? { kind: "commands", items, parts: withWeight(r.parts, r.weight) } : ambiguous("", whole);
   }
+  // A tail that is only a yes or thanks adds no instructions.
+  if (r.parts.length && !r.items.length && !r.yes && emptyTail(tail)) return { kind: "commands", items: [], parts: withWeight(r.parts, r.weight) };
+  // Beside a merge or close, words that doubt or take it back anywhere in the tail leave the whole message to the router.
+  const plainTail = tail.replace(/`[^`\n]*`/g, " ");
+  const final = r.parts.some((p) => p.word === "merge" || p.word === "close");
+  if (final && (GUARD.test(plainTail) || MEANING_WORDS.test(plainTail) || TAKES_BACK.test(plainTail))) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
   if (r.items.length || r.yes || !r.parts.some((p) => ENTRY.has(p.word)) || !instructionTail(tail)) {
     return ambiguous(r.parts.length ? describe(withWeight(r.parts, r.weight)) : "", tail);
   }
