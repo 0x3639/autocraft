@@ -245,8 +245,17 @@ test("the macOS profile denies by default, names the secrets before the narrow a
 
 test("the macOS profile opens Homebrew OpenSSL's configuration and CA bundle, not the rest of Homebrew's etc", () => {
   const p = helper.macProfile({ deny: [] });
-  const opened = [...p.matchAll(/\(regex #"([^"]+)"\)/g)].map((m) => new RegExp(m[1]!));
-  const reads = (f: string) => opened.some((r) => r.test(f));
+  // A rule is a line starting with "(" and the indented lines below it; only allow rules that grant file-read* open a path.
+  const rules: string[] = [];
+  for (const line of p.split("\n")) {
+    if (line.startsWith("(")) rules.push(line);
+    else if (/^\s/.test(line) && rules.length) rules[rules.length - 1] += `\n${line}`;
+  }
+  const allows = rules.filter((r) => /^\(allow\s+[^()]*\bfile-read\*/.test(r));
+  const regexes = allows.flatMap((r) => [...r.matchAll(/\(regex #"([^"]+)"\)/g)].map((m) => new RegExp(m[1]!)));
+  const subpaths = allows.flatMap((r) => [...r.matchAll(/\(subpath "((?:[^"\\]|\\.)*)"\)/g)].map((m) => m[1]!.replace(/\\(.)/g, "$1")));
+  assert.ok(regexes.length > 0 && subpaths.length > 0);
+  const reads = (f: string) => regexes.some((r) => r.test(f)) || subpaths.some((s) => f === s || f.startsWith(`${s}/`));
   for (const f of ["/opt/homebrew/etc/openssl@4/openssl.cnf", "/opt/homebrew/etc/openssl@3/cert.pem", "/usr/local/etc/openssl@3/certs/a.pem", "/opt/homebrew/etc/ca-certificates/cert.pem"]) assert.ok(reads(f), f);
   for (const f of ["/opt/homebrew/etc/openssl@4/private/key.pem", "/opt/homebrew/etc/redis.conf", "/opt/homebrew/etc/openssl@4/openssl.cnf.bak/x", "/opt/homebrew/var/db"]) assert.ok(!reads(f), f);
 });
