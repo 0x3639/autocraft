@@ -37,7 +37,7 @@ test("only a message that is commands in the registry's words is an exact match;
   assert.deepEqual(words(parse("fix-up and merge")), ["fix-up", "merge"]);
   assert.deepEqual(words(parse("fix 1 and 3, drop 2, then merge")), ["fix", "fix", "drop", "merge"]);
   assert.deepEqual(words(parse("weight 8")), ["weight"]);
-  for (const prose of ["fix the UV seam normals, then merge", "please merge it", "The export path is wrong on Windows; fix the separator handling, then merge.", "sure, fix the typo", "do not close this"]) {
+  for (const prose of ["fix the UV seam normals, then merge", "go ahead and merge this one", "The export path is wrong on Windows; fix the separator handling, then merge.", "sure, fix the typo", "do not close this"]) {
     assert.equal(parse(prose).kind, "ambiguous", prose);
   }
   // A model's own recommendation names parts by title words; a person's text never does.
@@ -72,8 +72,8 @@ test("politeness around a whole command keeps it an exact match; a leading no or
     assert.deepEqual(words(parse(hold)), ["hold"], hold);
   }
   for (const yes of ["yes please", "lgtm, thanks", "go ahead, thanks", "Yes, thank you!"]) assert.equal(parse(yes).kind, "yes", yes);
-  for (const merge of ["merge please", "merge, thanks", "please merge"]) assert.deepEqual(words(parse(merge)), ["merge"], merge);
-  for (const not of ["no, merge", "merge for now", "no, yes", "please merge it", "thanks"]) assert.equal(parse(not).kind, "ambiguous", not);
+  for (const merge of ["merge please", "merge, thanks", "please merge", "please merge it", "ship it", "looks good, land it"]) assert.deepEqual(words(parse(merge)), ["merge"], merge);
+  for (const not of ["no, merge", "merge for now", "no, yes", "merge this one please", "thanks"]) assert.equal(parse(not).kind, "ambiguous", not);
 });
 
 test("after a merge's colon, words that doubt or take it back leave the message to the router, and a bare yes or thanks adds nothing", () => {

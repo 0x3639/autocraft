@@ -55,7 +55,7 @@ test("a plan Haiku writes runs only when it passes validation and Jev's score cl
   assert.deepEqual(await route("only the last finding", skills({ skill: "fix", parts: [9] }), 0.99), { ran: false, scored: false });
   // A review clears the low bar where a merge at the same score does not clear the high one.
   assert.equal((await route("have a look over this one", skills({ skill: "review" }), 0.85)).ran, true);
-  assert.equal((await route("get this one in", skills({ skill: "merge" }), 0.92)).ran, false);
+  assert.equal((await route("get this one in", skills({ skill: "merge" }), 0.85)).ran, false);
   assert.equal((await route("get this one in", skills({ skill: "merge" }), 0.97)).ran, true);
   // A condition AutoCraft cannot check keeps even a well scored merge a proposal; green CI is one it meets anyway.
   assert.equal((await route("get this one in after Friday", skills({ skill: "merge" }), 0.99)).ran, false);
