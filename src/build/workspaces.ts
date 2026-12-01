@@ -194,6 +194,9 @@ export class WorkspaceInfraError extends BuildError {
   }
 }
 
+/** Whether `e` is the workspace's infrastructure failing (WorkspaceInfraError, or a cluster API call that failed in a way that passes). */
+export const isWorkspaceInfra = (e: unknown): boolean => e instanceof WorkspaceInfraError || (e instanceof KubeError && passingStatus(e.status));
+
 /** The namespace and pod of a workspace whose pod is up, after checking that the pod labelled with its id is the one the row names. */
 export async function workspacePod(db: Db, api: KubeApi, id: number): Promise<{ ns: string; pod: string; row: WorkspaceRow }> {
   const row = await getWorkspace(db, id);

@@ -23,6 +23,7 @@ import { liveBoundCalls, loadWorkspaces } from "../data/build/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { awaitCall, type Outcome as CallOutcome } from "../remote/calls.ts";
 import { queueWorkspaceCall, type WorkspaceCallRequest } from "../build/workspace-call.ts";
+import { STOPPED_STREAK, workspaceStoppedFor } from "../build/workspace-relay.ts";
 import { BuildError } from "../build/envs.ts";
 import { isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { finishCallRun } from "../agents/runs.ts";
@@ -972,6 +973,16 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
       }
       // What the fix turn did not clear is not posted.
       if (problems.length && kind.strip) report = kind.strip(report, problems);
+    }
+    if (report.outcome === "failed") {
+      // A session that failed because its workspace stopped answering is the workspace layer's failure, tried again once the
+      // layer works, never the work's outcome or a question to a person.
+      const callId = Number(r.callId), wsId = Number(ws.id);
+      const down = Number.isSafeInteger(callId) && Number.isSafeInteger(wsId) ? await workspaceStoppedFor(db, wsId, callId) : null;
+      if (down !== null) {
+        await c.stopIfEnded();
+        return { end: "infra", layer: "workspace", error: `the workspace stopped answering: its last ${STOPPED_STREAK} tool calls failed (${down.slice(0, 300)})` };
+      }
     }
     if (report.outcome !== "pushed") return withModel(kind.end(task, report, c.input), r.model);
     if (readOnly) return failed("a read-only task reported a push");
