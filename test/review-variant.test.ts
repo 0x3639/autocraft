@@ -4,7 +4,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { findingsOf } from "../src/task/kinds/review.ts";
-import { applyVerdicts, mergeCandidates, type Candidate } from "../src/task/review/variant.ts";
+import { applyVerdicts, mergeCandidates, PLAN_LENSES, runSpecOf, variantOf, type Candidate, type Variant } from "../src/task/review/variant.ts";
+import { AREA_LINES, PASSES_MAX, reviewPlan } from "../src/task/review/plan.ts";
 
 const wakeup: Candidate = { title: "Lost wakeup: stop() notifies without holding the mutex", detail: "short", file: "src/render.rs", line: 120, class: "regression" };
 const wakeupAgain: Candidate = { title: "stop() notifies the condvar without the mutex held, so the wakeup can be lost", detail: "a longer account of the same race", file: "src/render.rs", line: 122 };
@@ -45,4 +46,53 @@ test("candidates merge per defect and the integrator's verdicts decide what is k
   assert.equal(by(naming.title)?.blocking, false, "a candidate no finding covered is kept, not blocking");
   assert.ok(a.rejected === 1 && a.unsure > 1, "verdicts are counted, a missing one as unsure");
   assert.equal(findingsOf(applyVerdicts(report, merged, false).report.findings, 1).find((f) => f.title === "Own finding"), undefined, "without the own pass the integrator adds nothing of its own");
+});
+
+// The auto plan sizes the review from the diff: one Opus review for a small change, arm M for a normal one, arm M per area for
+// a large one, with the build and specs lenses only where they have something to read.
+const hunk = (path: string, n: number, line = "let x = 1;"): string =>
+  `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1,0 +1,${n} @@\n${`+${line}\n`.repeat(n)}`;
+const lensesOf = (plan: ReturnType<typeof reviewPlan>): string[] => plan.areas.flatMap((a) => a.lenses);
+
+test("the auto plan picks its tier by size, trims lenses with nothing to read, and splits a large change into areas within the pass cap", () => {
+  assert.equal((variantOf("") as Variant).name, "auto", "the plan is what an empty setting runs");
+  const small = reviewPlan(hunk("src/a.rs", 40) + hunk("src/b.rs", 30) + hunk("Cargo.lock", 900), "", PLAN_LENSES);
+  assert.equal(small.tier, "small", "lockfiles do not count towards the size");
+  assert.equal(runSpecOf(variantOf("auto") as Variant, { diff: hunk("src/a.rs", 40), item: { title: "t", body: "", comments: [] } })!.passes.length, 0, "a small change runs no specialist passes");
+
+  const code = hunk("src/a.rs", 300) + hunk("src/b.rs", 300);
+  const normal = reviewPlan(code, "short", PLAN_LENSES);
+  assert.equal(normal.tier, "normal");
+  assert.equal(normal.areas.length, 1);
+  for (const l of ["correctness", "rules", "errors"]) assert.ok(lensesOf(normal).includes(l), `${l} always runs`);
+  assert.ok(!lensesOf(normal).includes("build") && !lensesOf(normal).includes("specs"), "no build file, document or long body: no build or specs pass");
+  assert.ok(lensesOf(reviewPlan(code + hunk("Cargo.toml", 3, 'serde = "1"'), "short", PLAN_LENSES)).includes("build"), "a manifest change brings the build lens");
+  assert.ok(lensesOf(reviewPlan(code, "x".repeat(2000), PLAN_LENSES)).includes("specs"), "a long body has claims for the specs lens");
+  assert.ok(lensesOf(reviewPlan(hunk("src/a.rs", 300, "/// Returns the row.") + hunk("src/b.rs", 300), "", PLAN_LENSES)).includes("specs"), "doc comments bring the specs lens");
+  const mixed = runSpecOf(variantOf("auto") as Variant, { diff: code, item: { title: "t", body: "", comments: [] } })!;
+  assert.ok(mixed.passes.some((p) => p.lens === "correctness" && p.model === "sonnet") && mixed.passes.filter((p) => p.model === "haiku").length > mixed.passes.length / 2, "arm M: correctness on Sonnet, the rest on Haiku");
+
+  const large = hunk("crates/a/src/lib.rs", 700) + hunk("crates/a/src/x.rs", 600) + hunk("crates/b/src/lib.rs", 1200) + hunk("crates/c/src/lib.rs", 900) + hunk("docs/guide.md", 40, "Some text.");
+  const plan = reviewPlan(large, "", PLAN_LENSES);
+  assert.equal(plan.tier, "large");
+  const files = plan.areas.flatMap((a) => a.files);
+  assert.equal(new Set(files).size, files.length, "each file is in one area");
+  assert.equal(files.length, plan.files, "every counted file is in an area");
+  assert.ok(plan.areas.every((a) => a.lines <= AREA_LINES || a.files.length === 1), "areas stay within the area size");
+  assert.equal(reviewPlan(hunk("src/a.rs", 1400) + hunk("src/b.rs", 200), "", PLAN_LENSES).tier, "normal", "a few lines past the area size get no area of their own");
+  assert.ok(plan.areas.find((a) => a.files.includes("crates/b/src/lib.rs"))!.files.every((f) => f.startsWith("crates/b/") || !f.startsWith("crates/")), "an area keeps to its crate where the size allows");
+  assert.ok(plan.areas.some((a) => a.lenses.includes("specs")) && plan.areas.some((a) => !a.lenses.includes("specs")), "lenses are trimmed per area");
+  const run = runSpecOf(variantOf("auto") as Variant, { diff: large, item: { title: "t", body: "", comments: [] } })!;
+  assert.ok(run.passes.every((p) => p.area), "each pass of a large change names its area");
+  assert.equal(run.files.length, plan.areas.length, "each area's diff is placed");
+  for (const [k, a] of plan.areas.entries()) {
+    const text = run.files[k]!.text;
+    assert.ok(a.files.every((f) => text.includes(`+++ b/${f}`)) && !files.filter((f) => !a.files.includes(f)).some((f) => text.includes(`+++ b/${f}`)), "an area's diff holds its files and no others");
+  }
+
+  const huge = Array.from({ length: 12 }, (_, i) => hunk(`crates/c${String(i).padStart(2, "0")}/src/lib.rs`, 1400)).join("");
+  const capped = reviewPlan(huge, "", PLAN_LENSES);
+  assert.ok(lensesOf(capped).length <= PASSES_MAX, "the passes stay within the cap");
+  assert.ok(capped.areas.length > 1 && capped.areas.length < 12, "the cap merges areas rather than dropping them");
+  assert.equal(capped.areas.flatMap((a) => a.files).length, 12, "merged areas keep every file");
 });

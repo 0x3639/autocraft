@@ -539,6 +539,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     let n = 0;
     return {
       task, input,
+      place: async (files) => await w.placeInputs(db, at, input, files),
       turn: async (text, as, resume = null) => {
         await stopIfEnded();
         if (n++ > 0 && docs.length) await w.placeInputs(db, at, input, docs);

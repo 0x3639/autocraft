@@ -219,7 +219,7 @@ ${RECALL_RULES}
 
 ${LENSES_BLOCK}
 
-The task names your lens, or the order in which to work through all of them. With one lens, check every changed line for it, and report other defects only when you see them plainly on the way.
+The task names your lens, or the order in which to work through all of them. With one lens, check every changed line for it, and report other defects only when you see them plainly on the way. When the task names your area of a large change, check that area's changed lines; other passes cover the rest.
 
 ## Report
 
@@ -252,7 +252,7 @@ const REVIEW_INTEGRATE: ClaudePrompt = { ...review(
   ].join("\n\n"),
   '{"outcome": "replied", "summary": "...", "findings": [FINDING, ...], "verdicts": [...], "recommendation": {"text": "...", "commands": "merge"}}', true,
 ), models: ["opus", "sonnet", "haiku"],
-validation: `${REVIEW_VALIDATION} Before the review kind reads it, the variant (src/task/review/variant.ts) applies the verdicts: a finding whose listed candidates were all rejected is dropped; one with no confirmed candidate gets class null (it never blocks); a candidate without a verdict counts as unsure; a candidate that is not rejected and that no finding names is added as a finding with class null; without the own pass, a finding that names no listed candidate is dropped. A dropped finding keeps its place in the numbering. "uncovered" becomes the changed files that no pass and, with its own pass, not the integrator read. The run's result records the variant, every call's step, model, effort, time and cost, the totals per step and model, and the candidates' count and verdicts.` };
+validation: `${REVIEW_VALIDATION} Before the review kind reads it, the variant (src/task/review/variant.ts) applies the verdicts: a finding whose listed candidates were all rejected is dropped; one with no confirmed candidate gets class null (it never blocks); a candidate without a verdict counts as unsure; a candidate that is not rejected and that no finding names is added as a finding with class null; without the own pass, a finding that names no listed candidate is dropped. A dropped finding keeps its place in the numbering. "uncovered" becomes the changed files that no pass and, with its own pass, not the integrator read. The run's result records the variant (under the auto plan, src/task/review/plan.ts, also its tier and each area's size and lenses), every call's step, area, model, effort, time and cost, the totals per step and model, and the candidates' count and verdicts.` };
 
 // ---- pushing kinds -----------------------------------------------------------------------------------------------------------
 

@@ -168,11 +168,16 @@ export type Placement = { upstream: string; issueIn: "upstream" | "here" };
 export type Finding = { title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number; unread?: true; n?: number; placement?: Placement };
 export type FollowUp = { title: string; body: string };
 
-/** One model call of a review variant: its step and lens, model and effort, time, cost (null: none reported), candidates it gave, and why it gave none. */
-export type PassCall = { step: "specialist" | "integrator"; lens?: string; model: string; effort: string; ms: number; cost: number | null; candidates?: number; stopped?: string; error?: string };
+/**
+ * One model call of a review variant: its step, lens and area (a number of the plan's areas), model and effort, time, cost (null:
+ * none reported), candidates it gave, and why it gave none.
+ */
+export type PassCall = { step: "specialist" | "integrator"; lens?: string; area?: number; model: string; effort: string; ms: number; cost: number | null; candidates?: number; stopped?: string; error?: string };
 /** A review variant's run: the variant and its configuration, every call, the totals per step and model, and what the integrator did with the candidates. */
 export type ReviewPasses = {
   variant: string; config: unknown; calls: PassCall[];
+  /** Under the `auto` plan (src/task/review/plan.ts): its tier, the change's counted size, and each area's size and lenses. */
+  plan?: { tier: "small" | "normal" | "large"; lines: number; files: number; areas: { name: string; files: number; lines: number; lenses: string[] }[] };
   totals: { step: PassCall["step"]; model: string; calls: number; ms: number; cost: number }[];
   /** Candidates after the merge, those left out of the integrator's list past its limit, and the verdicts it gave. */
   candidates: number; cut: number; rejected: number; unsure: number;
@@ -565,12 +570,13 @@ export type KindModule = {
 };
 
 /**
- * What a kind's passes get: the try's task and inputs, and one turn in its workspace, a fresh harness session unless `resume`
- * names an earlier pass call. The turn is counted on the run and the session but not noted as the run's call, so a restart
- * starts the try's passes again. `ms`: the turn's time.
+ * What a kind's passes get: the try's task and inputs, more input files placed under /work/inputs (`place`), and one turn in its
+ * workspace, a fresh harness session unless `resume` names an earlier pass call. The turn is counted on the run and the session
+ * but not noted as the run's call, so a restart starts the try's passes again. `ms`: the turn's time.
  */
 export type PassContext = {
   task: Task; input: SessionInput;
+  place(files: { path: string; text: string }[]): Promise<void>;
   turn(prompt: string, as: TurnAs, resume?: string | null): Promise<TurnReply & { ms: number }>;
 };
 export type PassPlan = { prompt: string; kind: KindModule; as: TurnAs; onTurn?(reply: TurnReply, ms: number): void; finish?(end: RunEnd): RunEnd } | { end: RunEnd };

@@ -194,6 +194,8 @@ export const isLockfile = (p: string): boolean => LOCKFILE.test(p);
 const GENERATED_PATH = [
   /(^|\/)(vendor|vendored|third[_-]party|node_modules|dist|generated)\//, /\.min\.(js|css)$/, /[._-]generated\.\w+$/, /\.pb\.\w+$/,
 ];
+/** A lockfile, generated or vendored file: a review may skim it. */
+export const isSkimPath = (p: string): boolean => isLockfile(p) || GENERATED_PATH.some((r) => r.test(p));
 
 /** Whether a diff without its lockfiles (tests included) is more than one read holds (MAX_DIFF_CHARS). */
 export function overReadLimit(text: string): boolean {
@@ -208,7 +210,7 @@ export function diffIndex(text: string): IndexEntry[] {
   return splitDiff(text).map((f) => ({
     path: f.path, oldPath: f.oldPath,
     added: f.body.filter((l) => l.startsWith("+")).length, removed: f.body.filter((l) => l.startsWith("-")).length,
-    test: isTestPath(f.path), skim: isLockfile(f.path) || GENERATED_PATH.some((r) => r.test(f.path)),
+    test: isTestPath(f.path), skim: isSkimPath(f.path),
   })).sort((a, b) => b.added + b.removed - (a.added + a.removed) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 }
 

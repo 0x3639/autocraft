@@ -50,8 +50,20 @@ const writeWords = (action: string): string => {
 
 const OUTCOME_WORDS: Record<Outcome, string> = { pushed: "pushed", replied: "replied", "nothing-to-do": "nothing to do", "needs-decision": "needs a decision", failed: "failed" };
 
+/** A full review's plan in a few words (src/task/review/plan.ts): its tier, and how many areas and specialist passes ran. */
+function planWords(task: Task): string | null {
+  const p = task.result?.passes;
+  if (!p?.plan) return null;
+  const passes = p.calls.filter((c) => c.step === "specialist").length;
+  if (p.plan.tier === "small") return t("small change, one review");
+  if (p.plan.tier === "normal") return t("{passes} passes", { passes });
+  return t("large: {areas} areas, {passes} passes", { areas: p.plan.areas.length, passes });
+}
+
 function taskLine(task: Task): string {
-  const what = task.scope ? t("{kind} ({scope})", { kind: t(KIND_WORDS[task.kind]), scope: task.scope }) : t(KIND_WORDS[task.kind]);
+  const plan = planWords(task);
+  const scope = task.scope && plan ? t("{scope}, {plan}", { scope: task.scope, plan }) : task.scope;
+  const what = scope ? t("{kind} ({scope})", { kind: t(KIND_WORDS[task.kind]), scope }) : t(KIND_WORDS[task.kind]);
   const how = task.state === "done" ? t(task.outcome ? OUTCOME_WORDS[task.outcome] : "done") : t(task.state);
   return t("{what}: {how}", { what, how });
 }
