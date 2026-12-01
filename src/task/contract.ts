@@ -88,6 +88,14 @@ export type TaskTrigger = {
    * car's clean PRs, in place of the default branch head. The resolution is kept for that base (resolutions.base).
    */
   base?: string;
+  /** A person's `update` (a `conflict` task): its key, which the work asked for after it in the same message names (`afterUpdate`). */
+  update?: string;
+  /**
+   * A person's pushing work that came after `update` in the same message: the key of that update (`update`). It starts only on a
+   * head that holds the update's merge of the default branch, and is dropped with a reply when the head will not hold it
+   * (PrFacts.afterUpdate, src/item/reduce.ts afterUpdateDropped).
+   */
+  afterUpdate?: string;
   /** The surface and message a `do` reply goes back to. */
   replyTo?: { via: By["via"]; ref?: string };
   /** The event key of the person's command or answer that asked for the task (`read:<message key>` for a message read later): a withdraw of it names it. */
@@ -212,6 +220,11 @@ export type TaskResult = {
   unreadQuestion?: unknown;
   /** Outcome `failed` on a person-only blocker (`FailedEnd.cannot`), kept for the reducer's `cannot` question. */
   cannot?: CannotBlock;
+  /**
+   * `update`, `conflict` on the PR's branch: the default branch's head the branch holds after this try, which it held already
+   * (`nothing-to-do`, at the start head) or the pushed merge commit holds (`pushed`).
+   */
+  mergedDefault?: string;
 };
 
 export type Task = {

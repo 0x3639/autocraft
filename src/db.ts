@@ -574,6 +574,15 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["item_state", "after_review", "TEXT"],
   // JSON MergeHeld: a fresh PR kept from merging directly while a car lands (src/item/contract.ts ItemRow.mergeHeld).
   ["item_state", "merge_held", "TEXT"],
+  // JSON UpdateFirst: the goal work a person set after their `update`, waiting for its merge or held when it will not come (src/item/contract.ts ItemRow.updateFirst).
+  ["item_state", "update_first", "TEXT"],
+  // JSON Carry: a fork's PR AutoCraft carries to a pull request of its own (src/item/contract.ts ItemRow.carry).
+  ["item_state", "carry", "TEXT"],
+  // JSON CarriedFrom: the PR a carrying PR carries, and its author (src/item/contract.ts ItemRow.carriedFrom).
+  ["item_state", "carried_from", "TEXT"],
+  // The head a person's start and merge approval were given at (src/item/contract.ts By.head); a carry needs it at the carried head.
+  ["item_state", "started_head", "TEXT"],
+  ["item_state", "approved_head", "TEXT"],
   // Whose fault a run's failure was: 'own' for AutoCraft's own (FaultEnd, FailedEnd.own), null otherwise.
   ["task_runs", "fault", "TEXT"],
   // The lane a call runs on: 'interactive' on its user's Interactive slots (CallLane), null in the ordinary slots.

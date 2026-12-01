@@ -4,8 +4,8 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import {
-  INFRA_RECHECK_MS, UPSTREAM_POLL_MS, type AfterReview, type By, type Cause, type EventKind, type EventLine, type FailingTest, type Ignored, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
-  type MergeRefused, type MergeStarted, type Parked, type Part, type Question, type QuestionKind, type QuestionOption, type RecheckKey,
+  INFRA_RECHECK_MS, UPSTREAM_POLL_MS, type AfterReview, type By, type Carry, type CarriedFrom, type Cause, type EventKind, type EventLine, type FailingTest, type Ignored, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
+  type MergeRefused, type MergeStarted, type Parked, type Part, type UpdateFirst, type Question, type QuestionKind, type QuestionOption, type RecheckKey,
   type State, type Via, type Wait,
 } from "../../item/contract.ts";
 import type { Effect, EffectRow } from "../../effects/contract.ts";
@@ -33,19 +33,19 @@ const keyOf = (i: ItemKey): string => `${i.repo}#${i.number}`;
 
 type StateDbRow = {
   repo: string; number: number | string; kind: string; state: string; goal: string | null; full_review: number | string; after_review: string | null;
-  started_by: string | null; started_at: string | null; started_via: string | null;
-  approved_by: string | null; approved_at: string | null; approved_via: string | null;
+  started_by: string | null; started_at: string | null; started_via: string | null; started_head: string | null;
+  approved_by: string | null; approved_at: string | null; approved_via: string | null; approved_head: string | null;
   accepted_head: string | null; seen_head: string | null; weight: number | string; parts: string;
   author_ask_by: string | null; author_ask_at: string | null; author_ask_via: string | null; author_ask_text: string | null;
   requests: string; merge_head: string | null; merge_mode: string | null; merge_queued_at: string | null;
-  merge_started_head: string | null; merge_started_at: string | null; merge_started_call: string | null; merge_refused: string | null; merge_held: string | null;
+  merge_started_head: string | null; merge_started_at: string | null; merge_started_call: string | null; merge_refused: string | null; merge_held: string | null; update_first: string | null;
   tries_since: string | null; wait_kind: string | null; wait_ref: string | null; wait_since: string | null; wait_until: string | null;
   wait_detail: string | null; parked_kind: string | null; parked_by: string | null; parked_at: string | null;
-  pr_number: number | string | null; red_main: string | null; ignored: string | null; version: number | string; updated_at: string;
+  pr_number: number | string | null; red_main: string | null; ignored: string | null; carry: string | null; carried_from: string | null; version: number | string; updated_at: string;
 };
 
-const by = (login: string | null, at: string | null, via: string | null): By | null =>
-  login === null || at === null ? null : { login, at, via: (via ?? "github") as Via };
+const by = (login: string | null, at: string | null, via: string | null, head?: string | null): By | null =>
+  login === null || at === null ? null : { login, at, via: (via ?? "github") as Via, ...(head ? { head } : {}) };
 
 function itemRowOf(r: StateDbRow): ItemRow {
   const queued: MergeQueued | null = r.merge_head === null ? null : { head: r.merge_head, at: r.merge_queued_at as string };
@@ -63,8 +63,8 @@ function itemRowOf(r: StateDbRow): ItemRow {
     goal: r.goal as ItemRow["goal"],
     fullReview: Number(r.full_review) === 1,
     afterReview: (r.after_review ?? null) as AfterReview | null,
-    started: by(r.started_by, r.started_at, r.started_via),
-    approved: by(r.approved_by, r.approved_at, r.approved_via),
+    started: by(r.started_by, r.started_at, r.started_via, r.started_head),
+    approved: by(r.approved_by, r.approved_at, r.approved_via, r.approved_head),
     acceptedHead: r.accepted_head,
     seenHead: r.seen_head,
     weight: Number(r.weight),
@@ -74,12 +74,15 @@ function itemRowOf(r: StateDbRow): ItemRow {
     mergeQueued: queued,
     mergeStarted: started,
     mergeRefused: parse<MergeRefused | null>(r.merge_refused, null),
+    updateFirst: parse<UpdateFirst | null>(r.update_first, null),
     triesSince: r.tries_since,
     wait,
     parked,
     prNumber: r.pr_number === null ? null : Number(r.pr_number),
     redMain: parse<FailingTest[] | null>(r.red_main, null),
     ignored: parse<Ignored[]>(r.ignored, []),
+    carry: parse<Carry | null>(r.carry ?? null, null),
+    carriedFrom: parse<CarriedFrom | null>(r.carried_from ?? null, null),
     version: Number(r.version),
     updatedAt: r.updated_at,
   };
@@ -90,8 +93,8 @@ function stateCols(row: ItemRow) {
   const w = row.wait as (Wait & { until?: string }) | null;
   return {
     kind: row.kind, state: row.state, goal: row.goal, full_review: row.fullReview ? 1 : 0, after_review: row.afterReview,
-    started_by: row.started?.login ?? null, started_at: row.started?.at ?? null, started_via: row.started?.via ?? null,
-    approved_by: row.approved?.login ?? null, approved_at: row.approved?.at ?? null, approved_via: row.approved?.via ?? null,
+    started_by: row.started?.login ?? null, started_at: row.started?.at ?? null, started_via: row.started?.via ?? null, started_head: row.started?.head ?? null,
+    approved_by: row.approved?.login ?? null, approved_at: row.approved?.at ?? null, approved_via: row.approved?.via ?? null, approved_head: row.approved?.head ?? null,
     accepted_head: row.acceptedHead, seen_head: row.seenHead, weight: row.weight, parts: json(row.parts),
     author_ask_by: row.authorAsk?.by.login ?? null, author_ask_at: row.authorAsk?.at ?? null, author_ask_via: row.authorAsk?.by.via ?? null,
     author_ask_text: row.authorAsk?.text ?? null,
@@ -102,11 +105,12 @@ function stateCols(row: ItemRow) {
     merge_started_call: row.mergeStarted ? json(row.mergeStarted.call) : null,
     merge_refused: jsonOrNull(row.mergeRefused),
     merge_held: null,
+    update_first: jsonOrNull(row.updateFirst ?? null),
     tries_since: row.triesSince,
     wait_kind: w?.kind ?? null, wait_ref: w?.ref ?? null, wait_since: w?.since ?? null, wait_until: w?.until ?? null,
     wait_detail: w ? json(w.detail) : null,
     parked_kind: row.parked?.kind ?? null, parked_by: row.parked?.by ?? null, parked_at: row.parked?.at ?? null,
-    pr_number: row.prNumber, red_main: jsonOrNull(row.redMain), ignored: json(row.ignored), updated_at: row.updatedAt,
+    pr_number: row.prNumber, red_main: jsonOrNull(row.redMain), ignored: json(row.ignored), carry: jsonOrNull(row.carry), carried_from: jsonOrNull(row.carriedFrom ?? null), updated_at: row.updatedAt,
   };
 }
 

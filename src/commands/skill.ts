@@ -77,6 +77,10 @@ export function skillCommands(name: string, a: SkillArgs, repo: string): SkillCo
     case "autorepin":
       out.push(words ? { word: "autorepin", target: words } : { word: "autorepin" });
       break;
+    case "update":
+      out.push({ word: "update" });
+      doWords();
+      break;
     case "ignore":
       if (!words) return no(t("ignore needs the pull request to stop waiting for."));
       out.push({ word: "ignore", target: words });

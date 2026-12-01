@@ -7,7 +7,7 @@ import { INFRA_BACKOFF_MS } from "../task/contract.ts";
 
 export const EFFECT_KINDS = [
   "comment", "comment-edit", "status-comment", "merge-check", "reply", "approve-runs", "rerun-failed", "restart-ci", "build-check", "close", "delete-branch",
-  "open-issue", "open-red-main-pr", "close-red-main-pr", "ask-author", "notify", "request-merge", "assignment",
+  "open-issue", "open-red-main-pr", "close-red-main-pr", "carry-pr", "ask-author", "notify", "request-merge", "assignment",
 ] as const;
 export type EffectKind = (typeof EFFECT_KINDS)[number];
 
@@ -54,6 +54,12 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
   | { kind: "open-issue"; title: string; body: string; part?: number; regression?: boolean; repo?: string }
   | { kind: "open-red-main-pr"; branch: string; base: string; title: string; body: string }
   | { kind: "close-red-main-pr"; branch: string }
+  /**
+   * Carries a fork's PR (ItemRow.carry, src/item/carry.ts): pushes its `head` to AutoCraft's `branch`, opens a pull request from
+   * it that credits the author, moves the item's work there and closes this one with a comment linking it. `at`: the carry's
+   * start (Carry.at), which tells one carry of the head from a later one.
+   */
+  | { kind: "carry-pr"; head: string; at: string; branch: string }
   | { kind: "ask-author"; author: string; body: string }
   /** A notice to a person (an overdue wait's holder, at most daily). */
   | { kind: "notify"; login: string; text: string }

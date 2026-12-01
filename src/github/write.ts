@@ -4,7 +4,7 @@
 // `Guarded` value that only core/guard.ts makes, so the compiler enforces that the
 // guard ran right before. Transports (querier, exec, git, merge command) stay
 // injected so tests fake them and assert the rows.
-import type { Grant, Guarded, GuardedFiling, GuardedItem, GuardedLand, GuardedRepo } from "./guard.ts";
+import type { Grant, Guarded, GuardedFiling, GuardedItem, GuardedLand, GuardedRepo, Live } from "./guard.ts";
 import { auditIdentity, githubIdentity, identityFor, type WriteKind } from "./identity.ts";
 
 /** The PR writes that push to a contributor's branch: a fix-up, a CI fix, a merge of the default branch. */
@@ -642,6 +642,23 @@ export async function ghClosePr(w: Writer, g: Grant, exec: Exec, o: { repo: stri
     ["pr", "close", String(o.number), "--repo", `${slugOf(o.repo)}`, "--comment", comment], undefined, onceKey(comment));
 }
 
+/**
+ * Closes a fork's PR AutoCraft carries in a pull request of its own (src/item/carry.ts), with a comment that links it, only while it
+ * is still at the carried `head`: a live read that finds it open at another head refuses the close (someone pushed, and the work
+ * goes on there). Under the repo grant of the PR's merge, which the carry serves.
+ */
+export async function ghCloseCarried(w: Writer, g: GuardedRepo, exec: Exec, live: Live, o: { repo: string; number: number; head: string }, note: Note, text: string, details: Details = {}): Promise<ExecResult | { refused: string }> {
+  covers(g, o.repo, o.number);
+  if (g.need !== "merge") throw new Error(`a grant for ${g.need ?? "no approval"} does not allow closing a carried pull request`);
+  if (!/^[0-9a-f]{40,64}$/.test(o.head)) throw new Error("a carried pull request is closed only at its carried head");
+  const read = await live(o.repo, o.number);
+  if (read && read.state === "OPEN" && read.head !== o.head) return { refused: `${o.repo}#${o.number}: the head moved from ${o.head.slice(0, 7)} to ${read.head.slice(0, 7)}` };
+  exec = await laneExec(w, g, exec, "close");
+  const comment = posted(note, text);
+  return viaGh(w, idOf(w, g, "close"), exec, "carry-close", refOf(o.repo, o.number), { ...details, text: comment, head: o.head },
+    ["pr", "close", String(o.number), "--repo", `${slugOf(o.repo)}`, "--comment", comment], undefined, onceKey(comment, o.head));
+}
+
 /** The merge train's integration branches (src/data/merge/train.ts openBurst): `integration-<repo>-<yyyymmdd>-<n>`. */
 const INTEGRATION_BRANCH = /^integration-[A-Za-z0-9._-]+-\d{8}-\d+$/;
 
@@ -1021,6 +1038,18 @@ export function pushOwnBranch(w: Writer, g: Grant | Guarded<"implement">, git: P
     if (r.code === 0) try { await addOwnCommits(w.db, [{ repo: o.repo, sha: o.sha, action }]); } catch (e) { console.error(`own commit not recorded: ${oneLine(String((e as Error).message ?? e))}`); }
     return r;
   });
+}
+
+/**
+ * Pushes a carried PR's head, unchanged, to AutoCraft's branch `branch` (`autocraft/carry-<n>`) of `remote` (src/item/carry.ts), with
+ * a lease: git refuses the push unless the branch is where the writer read it (`expect`; null: the branch does not exist). The
+ * commits are the author's, so none is recorded as AutoCraft's own.
+ */
+export function pushCarryBranch(w: Writer, g: GuardedRepo, git: Pick<Git, "git">, o: { repo: string; number: number; remote: string; branch: string; sha: string; expect: string | null }, details: Details = {}): Promise<ExecResult> {
+  opensOwnPr(g, o.repo);
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9._-]+$/.test(o.remote) || !/^autocraft\/carry-\d+$/.test(o.branch) || !/^[0-9a-f]{40,64}$/.test(o.sha)) throw new Error("the push target is not a repository and carry branch");
+  if (o.expect !== null && !/^[0-9a-f]{40,64}$/.test(o.expect)) throw new Error("the carry branch's expected commit is not a commit id");
+  return pushed(w, g, git, "carry-push", refOf(o.repo, o.number), o, `--force-with-lease=refs/heads/${o.branch}:${o.expect ?? ""}`, details, { repo: o.repo, number: null });
 }
 
 async function pushed(w: Writer, g: Guarded | Grant, git: Pick<Git, "git">, action: string, target: string, o: { remote: string; branch: string; sha: string }, lease: string, details: Details, pr: { repo: string; number: number | null }): Promise<ExecResult> {

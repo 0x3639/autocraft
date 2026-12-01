@@ -1,7 +1,7 @@
 // next(facts): the one pure, total decision for an item (design 2.7 for a PR, 2.8 for an issue). Every path returns one of
 // the five Next variants (I6); nothing here reads a clock other than `facts.now` or writes anything.
 import {
-  AUTO_RULE, autoRepinText, BUILD_CHECK_LOSSES, ciReportBoundMs, INFRA_RECHECK_MS, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, runsAs, triesKey,
+  AUTO_RULE, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, INFRA_RECHECK_MS, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, runsAs, startedByPerson, triesKey,
   type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type LinkRule, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type Part, type Pause, type RepinFacts,
   type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type Wait, type WaitKind,
 } from "./contract.ts";
@@ -38,7 +38,7 @@ function pacedHold(f: Facts, n: Next): Next {
 // ---- checks a PR and an issue share (2.7 checks 2–6a; 2.8 check 2) -------------------------------------------------------
 
 function common(f: Facts): Next | null {
-  if (f.row.parked) return { type: "done", state: "parked", why: `Parked (${f.row.parked.kind}) by ${f.row.parked.by}` };
+  if (f.row.parked) return { type: "done", state: "parked", why: `Parked (${f.row.parked.kind}) by ${f.row.parked.by}${f.row.updateFirst?.why ? `: ${f.row.updateFirst.why}` : ""}` };
   // A proposal (the router's reading of an unclear message) is an offer beside the workflow: it holds nothing.
   if (f.question && f.question.state === "open" && !proposalOf(f.question) && causeHolds(f.question, f)) {
     return { type: "done", state: "asking", why: `Question ${f.question.id} (${f.question.kind}) is open and its cause holds` };
@@ -54,9 +54,19 @@ function common(f: Facts): Next | null {
     return githubWait(f, { what: "mirror", reason: `Our push ${short(f.row.acceptedHead)} is not in the mirror yet` }, `The accepted head ${short(f.row.acceptedHead)} is ahead of the mirror's head ${short(f.github.head)}`);
   }
   // 5. The request waited behind a pushing task, which usually pushed: it starts from the current head, not the one it was
-  // asked at, so the session seeds that tree and the gate's head lease holds.
-  const request = f.row.requests[0];
-  if (request) return startSpec(f, { ...request, headAtStart: headOf(f) }, `${request.requestedBy?.login ?? "A person"} asked for ${request.kind}`);
+  // asked at, so the session seeds that tree and the gate's head lease holds. Work asked for after an `update` starts only on a
+  // head that holds the update's merge; the step drops it with a reply when the head will not hold it (afterUpdateDropped).
+  const request = f.row.requests.find((r) => afterUpdateOf(f, r)?.state !== "dropped");
+  if (request) {
+    const after = afterUpdateOf(f, request);
+    if (after && after.state !== "holds") {
+      const reason = after.state === "unseen" ? `The update's push ${short(after.head)} is not in the mirror yet` : "The update this work waits for has not pushed yet";
+      return githubWait(f, { what: "mirror", reason }, `${request.requestedBy?.login ?? "A person"} asked for ${request.kind} after an update: ${reason}`);
+    }
+    return startSpec(f, { ...request, headAtStart: headOf(f) }, `${request.requestedBy?.login ?? "A person"} asked for ${request.kind}`);
+  }
+  const first = updateFirstHold(f);
+  if (first) return first;
   if (!f.row.goal) {
     // An item with no goal has nothing else to wait on, so a queued chat holds it (idle has no live task, I5).
     const chat = queuedChat(f);
@@ -74,6 +84,48 @@ function common(f: Facts): Next | null {
     return wait({ kind: "author", ref, since: since(f, "author", ref), detail: { what: "reply", asked: asked.text, askedBy: asked.by.login } }, [], `${asked.by.login} asked the author; no push or comment since`);
   }
   return null;
+}
+
+/**
+ * Whether the PR's head holds the merge of the update a request was asked after (PrFacts.afterUpdate); null for a request asked
+ * after no update. A request whose update the facts do not know (an issue, or no reading) is dropped: nothing will merge for it.
+ */
+export function afterUpdateOf(f: Facts, request: TaskSpec): AfterUpdate | null {
+  const key = request.trigger.afterUpdate;
+  return key ? updateState(f, key) : null;
+}
+
+const updateState = (f: Facts, key: string): AfterUpdate => (f.kind === "pr" ? f.afterUpdate?.[key] : undefined) ?? { state: "dropped", why: "the update did not run" };
+
+/**
+ * Goal work a person set after their `update` (ItemRow.updateFirst): it waits for the update's push to show, goes on once the head
+ * holds the merge, and holds when the head will not hold it (the step parks the item with the reason, afterUpdateHeld). Null: no
+ * such work waits.
+ */
+function updateFirstHold(f: Facts): Next | null {
+  const tie = f.row.updateFirst;
+  if (!tie || tie.why !== undefined) return null;
+  const after = updateState(f, tie.key);
+  if (after.state === "holds") return null;
+  if (after.state === "dropped") return { type: "done", state: "parked", why: `The work ${tie.by} asked for after the update holds: ${after.why}` };
+  const reason = after.state === "unseen" ? `The update's push ${short(after.head)} is not in the mirror yet` : "The update this work waits for has not pushed yet";
+  return githubWait(f, { what: "mirror", reason }, `${tie.by} asked for work after an update: ${reason}`);
+}
+
+/** Goal work held because its update will not reach the head (updateFirstHold), with why; null when none is. */
+export function afterUpdateHeld(f: Facts): { tie: UpdateFirst; why: string } | null {
+  const tie = f.row.updateFirst;
+  if (!tie || tie.why !== undefined) return null;
+  const after = updateState(f, tie.key);
+  return after.state === "dropped" ? { tie, why: after.why } : null;
+}
+
+/** The requests next() leaves out because their head will not hold their update's merge, each with why (afterUpdateOf). */
+export function afterUpdateDropped(f: Facts): { request: TaskSpec; why: string }[] {
+  return f.row.requests.flatMap((request) => {
+    const after = afterUpdateOf(f, request);
+    return after?.state === "dropped" ? [{ request, why: after.why }] : [];
+  });
 }
 
 /**
@@ -160,6 +212,14 @@ export function nextPr(f: PrFacts): Next {
   // 1
   if (gh.state === "merged") return { type: "done", state: "merged", why: "GitHub says merged" };
   if (gh.state === "closed") return { type: "done", state: "closed", why: "GitHub says closed" };
+  // A PR AutoCraft carries (ItemRow.carry) waits while the carrying PR is opened and this one closed; its work goes on there. The
+  // wait ends when the carry does: this PR closed, a new head, a hold, backlog or release, or the writer's `carry-ended` (the carry
+  // refused or failed), each of which re-runs this step. Without a person's start or approval it carries nothing.
+  const carry = f.row.carry;
+  if (carry && carry.off === undefined && !f.row.parked && startedByPerson(f.row)) {
+    const send: Effect = { item: f.item, as: null, key: carryKey(f.item, carry.head, carry.at), kind: "carry-pr", head: carry.head, at: carry.at, branch: carryBranch(f.item.number) };
+    return wait(githubHold(f, { what: "carry", reason: carry.why, head: carry.head }), [send], `AutoCraft cannot push to the author's fork (${carry.why}): it carries the pull request`);
+  }
   // 2–6a
   const shared = common(f);
   if (shared) return shared;

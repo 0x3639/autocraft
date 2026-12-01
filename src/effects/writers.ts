@@ -10,6 +10,7 @@ import { effectMarker, mayHaveSent, type EffectWriters } from "./outbox.ts";
 import { InfraError } from "./infra.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
 import { redMainWriters } from "../item/red-main-pr.ts";
+import { carryWriters } from "../item/carry.ts";
 import type { NoticeSender } from "./notice.ts";
 import { guardCoreEffect, guardCoreFiling, guardCoreRuns } from "../github/guard.ts";
 import { closeItem, createIssue, duplicateClose, ghApproveRun, ghComment, ghDeleteOwnBranch, ghEditComment, ghRerunFailed, ghRestartRuns, httpStatus, type CloseHow } from "../github/write.ts";
@@ -327,5 +328,6 @@ export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
     notify: (db, e) => notify(db, d, e),
     assignment: (db, e, row) => assignment(db, d, e, row),
     ...redMainWriters(),
+    ...carryWriters(),
   };
 }

@@ -1,9 +1,9 @@
 // The reducer (design 2.6): for one item, in one transaction, lock the row, load its facts, apply the event, call next(),
 // write the state, the event line and the effects. Idempotent. T1.3.
 import type { Db } from "../db/index.ts";
-import { AUTO_RULE, itemId, proposalOf, triesKey } from "./contract.ts";
+import { AUTO_RULE, itemId, proposalOf, startedByPerson, triesKey } from "./contract.ts";
 import { t } from "../i18n/index.ts";
-import type { Ask, Cause, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, Reduced, State, Tries, Via, Wait } from "./contract.ts";
+import type { Ask, Carry, Cause, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, Reduced, State, Tries, UpdateFirst, Via, Wait } from "./contract.ts";
 import { askedBy, DIFF_UNREAD_MAX, HARNESS_KINDS, INFRA_LAYERS, WORK_TRIES_MAX, type CannotBlock, type FailedEnd, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState, type TaskTrigger, type UnreadEnd } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import * as itemData from "../data/item/index.ts";
@@ -13,7 +13,7 @@ import { loadTrackedRepos } from "../data/control/index.ts";
 import { releaseEjection } from "../data/merge/index.ts";
 import { resolutionBranches } from "../data/landing/index.ts";
 import { droppedPushes, headAccepted, loadFacts, prefetchReads, prefetchSensitive, readPins } from "./facts.ts";
-import { causeHolds, failedTwiceAsk, next } from "./next.ts";
+import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, next } from "./next.ts";
 import { answersQuestion, applyCommands, recommendedImplement, reviewedOf, withInstructions } from "../commands/apply.ts";
 import { answer, ask, goneWhy, withdraw } from "./questions.ts";
 import { resetTries, retryRule } from "../task/retry.ts";
@@ -284,6 +284,8 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       row.triesSince = event.at;
       if (row.mergeRefused && row.mergeRefused.head !== event.head) row.mergeRefused = null;
       if (row.mergeStarted && row.mergeStarted.head !== event.head) row.mergeStarted = null;
+      // A carry is for the head GitHub refused the push at: at a new head the work goes on here, and is carried again if refused.
+      if (row.carry && row.carry.head !== event.head) row.carry = null;
       if (!event.own) {
         if (row.authorAsk && event.pusher !== null && event.pusher === author && event.at > row.authorAsk.at) row.authorAsk = null;
         // Someone else's push: a pushing task works from a head that is gone, and a review of the old head says nothing of the new.
@@ -327,13 +329,60 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
     case "closed":
       row.requests = [];
       break;
+    case "carried": {
+      // The carrying PR takes the work once; its requests run on this PR from its head, before any asked here. A start of the
+      // automatic rule gives way to the moved work; a person's start here keeps its goal and approval.
+      if (row.carriedFrom) break;
+      const m = event.moved;
+      // Work asked after an update that moved with it waits for that update here. Work whose update ran on the carried PR already
+      // was kept there only while its head held the merge, and this PR starts at that head: it waits for nothing.
+      const updates = new Set(m.requests.flatMap((s) => (s.trigger.update ? [s.trigger.update] : [])));
+      const requests = m.requests.map(({ taskId: _, ...spec }): TaskSpec => {
+        const { afterUpdate, ...trigger } = spec.trigger;
+        return { ...spec, item: row.item, headAtStart: null, trigger: afterUpdate && !updates.has(afterUpdate) ? trigger : spec.trigger };
+      });
+      const first = m.updateFirst && m.updateFirst.why === undefined && updates.has(m.updateFirst.key) ? { key: m.updateFirst.key, by: m.updateFirst.by } : null;
+      if (!startedByPerson(row)) {
+        Object.assign(row, {
+          goal: m.goal, fullReview: m.fullReview, afterReview: m.afterReview, started: m.started, approved: m.approved, acceptedHead: m.acceptedHead, seenHead: m.seenHead,
+          weight: m.weight, parts: m.parts, updateFirst: first,
+        });
+      }
+      Object.assign(row, { requests: [...requests, ...row.requests], triesSince: event.at });
+      // Asks, author waits and author activity on this PR are the carried PR's author's, not AutoCraft's (facts.ts prAuthor); the
+      // mark also keeps this PR from being carried in turn.
+      row.carriedFrom = { item: event.from, author: event.author };
+      it.line = `Carries ${itemId(event.from)} by ${event.author ?? "its author"}, whose commits it keeps; its work goes on here`;
+      break;
+    }
+    case "carry-ended": {
+      // The carry ended without a carrying PR: the refusal it stood for is asked or answered as it would have been without it.
+      const c = row.carry;
+      if (!c || c.head !== event.head || c.at !== event.since || c.off !== undefined) break;
+      row.carry = { ...c, off: event.why };
+      carryRefused(it, c, event.why);
+      break;
+    }
+    case "carry-back": {
+      // The carrying PR closed while this one stayed open: the work goes on here. This PR kept its own work through the carry
+      // (the carry moved a copy), so the moved work comes back only when it has none any more, and never as a second line of it.
+      const m = event.moved;
+      if (row.kind !== "pr" || row.goal !== null || startedByPerson(row) || row.parked !== null || !startedByPerson(m)) break;
+      const requests = m.requests.map(({ taskId: _, ...spec }): TaskSpec => ({ ...spec, item: row.item, headAtStart: null }));
+      Object.assign(row, {
+        goal: m.goal, fullReview: m.fullReview, afterReview: m.afterReview, started: m.started, approved: m.approved, acceptedHead: m.acceptedHead, seenHead: m.seenHead,
+        weight: m.weight, parts: m.parts, updateFirst: null, requests: [...requests, ...row.requests], triesSince: event.at,
+      });
+      it.line = `${itemId(event.to)} was closed; the work goes on here`;
+      break;
+    }
     case "permissions-granted":
       // The push GitHub refused for the identity's permissions is tried again: its failed-twice or cannot-push question's
       // cause is gone (causeHolds counts tries and reads cannot-push from triesSince).
       row.triesSince = event.at;
       break;
     case "reopened":
-      Object.assign(row, { goal: null, fullReview: false, afterReview: null, started: null, approved: null, authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, parked: null, triesSince: event.at });
+      Object.assign(row, { goal: null, fullReview: false, afterReview: null, started: null, approved: null, authorAsk: null, requests: [], carry: null, mergeQueued: null, mergeStarted: null, mergeRefused: null, parked: null, updateFirst: null, triesSince: event.at });
       it.cancel = "all";
       break;
     case "auto-eligible": {
@@ -398,7 +447,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       const task = ctx.task;
       const end = ctx.end;
       if (!task || !end || !LIVE.includes(task.state)) break;
-      onRunEnd(it, task, end, triesOf(f, task), event.at, fns, ctx.startAccepted ?? (task.headAtStart !== null && task.headAtStart === row0.acceptedHead), ctx.stops ?? NO_STOPS, prDefaultHead(f));
+      onRunEnd(it, task, end, triesOf(f, task), event.at, fns, ctx.startAccepted ?? (task.headAtStart !== null && task.headAtStart === row0.acceptedHead), ctx.stops ?? NO_STOPS, prDefaultHead(f), carryCtx(f));
       // A ci-fix for a batch the PR failed alone in that found nothing of the PR's to fix (notThePrs, or nothing to do): the
       // batch is set aside once per head (no ci-fix try counted at it before), so the queue tests the PR again. A second one
       // at the head counts as the failed try that asks.
@@ -412,7 +461,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
     case "run-lost": {
       const task = ctx.task;
       if (!task || !LIVE.includes(task.state)) break;
-      onRunEnd(it, task, { end: "infra", layer: event.layer, error: event.error }, triesOf(f, task), event.at, fns, false, ctx.stops ?? NO_STOPS, prDefaultHead(f));
+      onRunEnd(it, task, { end: "infra", layer: event.layer, error: event.error }, triesOf(f, task), event.at, fns, false, ctx.stops ?? NO_STOPS, prDefaultHead(f), carryCtx(f));
       break;
     }
     case "merge-event": {
@@ -505,6 +554,7 @@ function commandsAt(fns: PureFns, row: ItemRow, commands: Parameters<typeof appl
     question: o.question, head, seenHead: o.seenHead, live: f?.live ?? { pushing: null, readOnly: [] }, author: f?.github.author ?? null,
     linked: f?.links?.waitsOn.map((l) => ({ item: l.item, head: l.head })) ?? [], ...(o.tracked ? { tracked: o.tracked } : {}),
     reviewed: reviewedOf(f), ...(o.said ? { said: o.said } : {}),
+    updateDropped: !!row.updateFirst && f?.kind === "pr" && f.afterUpdate?.[row.updateFirst.key]?.state === "dropped",
   });
   if (under === null || applied.row.acceptedHead !== under) return applied;
   return { ...applied, row: { ...applied.row, acceptedHead: row.acceptedHead } };
@@ -529,6 +579,11 @@ const short = (sha: string | null) => (sha ? sha.slice(0, 7) : "the head");
 const NO_STOPS: taskData.TaskStops = { wentOn: 0, pending: null };
 
 const prDefaultHead = (f: Facts | null): string | null => (f?.kind === "pr" ? f.github.defaultHead : null);
+/** What a carry needs of the PR's facts (carries): an open PR on the author's fork that AutoCraft did not open. */
+type CarryCtx = { app: boolean; editsOff: boolean; reviewed: readonly string[] };
+const carryCtx = (f: Facts | null): CarryCtx | null =>
+  f?.kind === "pr" && f.github.fork && f.github.state === "open" && !f.github.ownHead
+    ? { app: f.app === true, editsOff: !f.github.maintainerCanModify, reviewed: f.review.fullHeads ?? [] } : null;
 
 /**
  * The cause of a `cannot` a task's end found. A PR's `package-sources` also records the default branch's head (`defaultHead`): the
@@ -540,9 +595,9 @@ function cannotCause(task: Task, block: CannotBlock, defaultHead: string | null)
 
 /**
  * `startAccepted`: the task's start head was accepted, so a push from it moves the accepted head (I8). `stops`: the task's progress
- * stops before this run. `defaultHead`: a PR's default-branch head now (cannotCause).
+ * stops before this run. `defaultHead`: a PR's default-branch head now (cannotCause). `carry`: the PR is open on the author's fork (carries).
  */
-function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string, fns: PureFns, startAccepted: boolean, stops: taskData.TaskStops, defaultHead: string | null): void {
+function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string, fns: PureFns, startAccepted: boolean, stops: taskData.TaskStops, defaultHead: string | null, carry: CarryCtx | null): void {
   const row = it.row;
   const done = (outcome: Task["outcome"], result: TaskResult | null, pushedHead: string | null = null, extra: { tries?: number } = {}) =>
     it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome, result, pushedHead, ...extra } });
@@ -550,6 +605,11 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
     if (end.end === "outcome" && end.cannot) {
       // A failed end counts as a work try, as every failed end does (triesAt sums `tries`).
       done("failed", { ...(end.result ?? { summary: end.why }), cannot: end.cannot }, null, { tries: task.tries + 1 });
+      const rule = end.cannot.rule;
+      if ((rule === "fork-workflows" || rule === "cannot-push") && carries(row, task, rule, carry)) {
+        carryOut(it, task, end.cannot.detail, at, { kind: "cannot", rule, detail: end.cannot.detail, triesLeft: tries.work + 1 < WORK_TRIES_MAX });
+        return;
+      }
       if (!fixStops(row, task, { kind: "cannot", triesLeft: tries.work + 1 < WORK_TRIES_MAX })) return;
       it.asks.push({ kind: "cannot", text: cannotText(end.cannot), recommendation: [], cause: cannotCause(task, end.cannot, defaultHead) });
       return;
@@ -600,6 +660,10 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
       reviewEnds(row, task, result, false);
       const body = result.reply ?? (task.kind === "do" ? result.summary : null);
       if (body) postReply(it, task, result, body);
+      if (task.kind === "conflict" && task.requestedBy && result.landing) {
+        if (carries(row, task, result.landing.why, carry)) carryOut(it, task, landingWhy(result.landing), at, { kind: "update", landing: result.landing, model: result.model ?? null });
+        else updateRefused(it, task, result.model ?? null, result.landing);
+      }
       break;
     }
     case "needs-decision": {
@@ -627,7 +691,7 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
  */
 function cannotText(c: CannotBlock): string {
   // A workflow change on a fork names its own way out: edits by maintainers do not let an app push it.
-  if (c.rule === "fork-workflows") return `AutoCraft cannot push to this pull request's branch: ${c.detail}. AutoCraft goes on at the new head.`;
+  if (c.rule === "fork-workflows") return `AutoCraft cannot push to this pull request's branch: ${c.detail}. A person must push this change: the author, or a maintainer on GitHub; AutoCraft goes on at the new head.`;
   if (c.rule === "cannot-push") return `AutoCraft cannot push to this pull request's branch: ${c.detail}. The author can allow edits by maintainers, or a person pushes the change; AutoCraft goes on at the new head.`;
   if (c.rule === "diff-unread") return `${c.detail}. AutoCraft tried ${DIFF_UNREAD_MAX} times at this head. Answer yes to try again, or review the pull request on GitHub yourself; AutoCraft goes on at a new head.`;
   if (c.rule === "package-sources") return `AutoCraft cannot install this repository's packages: ${c.detail}. A person changes those sources or settings on the default branch, or answers with instructions; AutoCraft goes on at the new head.`;
@@ -636,8 +700,114 @@ function cannotText(c: CannotBlock): string {
   return `${what}. CI workflows, build scripts, toolchain files, agent instructions, licence and ownership files are protected: only a person may change them. Change the file on GitHub yourself, or answer with instructions that avoid it.`;
 }
 
+/**
+ * Whether a push GitHub refuses on the PR's branch carries the PR to a pull request of AutoCraft's own (src/item/carry.ts) instead of
+ * stopping. A carry pushes the author's code to a branch of the base repository, where CI runs with the repository's secrets, so:
+ * - the refusal lasts: a workflow change on a fork while AutoCraft writes as the GitHub App, or a fork that allows no edits by
+ *   maintainers (any other refusal, such as an expired token or a rate limit, is asked as before);
+ * - a person accepted the refused head (personAccepted): they approved the merge at it, or started the work at it and a full
+ *   review read it (the writer also refuses author commits that change workflows);
+ * - the PR is open on the author's fork, carries nothing yet and was not opened by AutoCraft (a carrying PR, the pipeline
+ *   account's fork), and a person started or approved it.
+ */
+function carries(row: ItemRow, task: Task, rule: "fork-workflows" | "cannot-push" | "push-denied", c: CarryCtx | null): boolean {
+  const head = task.headAtStart;
+  if (!c || row.kind !== "pr" || row.carry !== null || row.carriedFrom || head === null || !startedByPerson(row)) return false;
+  if (!(rule === "fork-workflows" ? c.app : c.editsOff)) return false;
+  return personAccepted(row, head, c.reviewed);
+}
+
+/**
+ * A person accepted `head`: it is the accepted head, and a person approved the merge at it, or started the work at it and a full
+ * review read it (By.head). A `do` or an answer that approves nothing moves neither, so they never accept a head.
+ */
+function personAccepted(row: ItemRow, head: string, reviewed: readonly string[]): boolean {
+  if (row.acceptedHead !== head) return false;
+  const at = (b: ItemRow["approved"]): boolean => !!b && b.login !== AUTO_RULE && b.head === head;
+  return at(row.approved) || (at(row.started) && reviewed.includes(head));
+}
+
+/**
+ * Carries the PR (ItemRow.carry): next() sends the carry, which moves the item's work to the new pull request. The refused task, when
+ * a person asked for it, goes first among the moved requests, so it runs there; work next() starts follows from the moved goal.
+ */
+function carryOut(it: Intent, task: Task, why: string, at: string, refusal: Carry["refusal"]): void {
+  const row = it.row;
+  const requeued = task.requestedBy !== null;
+  row.carry = { head: task.headAtStart!, at, why, task: { id: task.id, kind: task.kind, trigger: task.trigger, requeued }, refusal };
+  if (requeued) {
+    const again: TaskSpec = { item: task.item, kind: task.kind, scope: task.scope, pushes: task.pushes, instruction: task.instruction, trigger: task.trigger, requestedBy: task.requestedBy, headAtStart: null };
+    row.requests = [again, ...row.requests];
+  }
+  it.line = `AutoCraft cannot push to the author's fork (${why}): it carries the pull request in a pull request of its own`;
+}
+
+/**
+ * A carry that ended without a carrying PR (ItemEvent `carry-ended`): the refused task put back for the carrying PR is taken out,
+ * and its refusal is asked (`cannot`) or answered (a refused update) as it would have been without the carry, saying why it was not
+ * carried.
+ */
+function carryRefused(it: Intent, c: Carry, why: string): void {
+  const row = it.row;
+  if (c.task.requeued) {
+    const same = JSON.stringify(c.task.trigger);
+    const i = row.requests.findIndex((s) => s.kind === c.task.kind && JSON.stringify(s.trigger) === same);
+    if (i >= 0) row.requests = row.requests.filter((_, j) => j !== i);
+  }
+  // Work stopped or released since asks nothing: the next refusal at a new head is asked as usual.
+  if (row.parked || !startedByPerson(row)) return;
+  const r = c.refusal;
+  if (r.kind === "update") {
+    updateRefused(it, c.task, r.model, r.landing, why);
+    return;
+  }
+  if (!fixStops(row, c.task, { kind: "cannot", triesLeft: r.triesLeft })) return;
+  const block: CannotBlock = { rule: r.rule, detail: r.detail };
+  it.asks.push({ kind: "cannot", text: `${cannotText(block)} ${t("It was not carried to a pull request of AutoCraft's own: {why}.", { why })}`, recommendation: [], cause: { kind: "cannot", head: c.head, rule: r.rule, detail: r.detail, taskId: c.task.id } });
+}
+
+const landingWhy = (landing: NonNullable<TaskResult["landing"]>): string =>
+  landing.why === "fork-workflows" ? t("the branch is on the author's fork, and {detail}", { detail: landing.detail }) : landing.detail;
+
+/**
+ * A person's `update` that the branch cannot take from AutoCraft (its landing refusal): the work they asked for after it needs the
+ * merged head, so it is dropped rather than run on the old one, and the reply says why.
+ */
+function updateRefused(it: Intent, task: Pick<Task, "id" | "kind" | "trigger">, model: string | null, landing: NonNullable<TaskResult["landing"]>, notCarried?: string): void {
+  const tied = (s: TaskSpec): boolean => task.trigger.update !== undefined && s.trigger.afterUpdate === task.trigger.update;
+  const after = it.row.requests.filter(tied);
+  it.row.requests = it.row.requests.filter((s) => !tied(s));
+  const why = landingWhy(landing);
+  const body = after.length
+    ? t("The default branch was not merged into the pull request: {why}. The work asked for after the update did not run, as it needs the merged head. A person must push this: the author can merge the default branch into their branch; send the work again after that.", { why })
+    : t("The default branch was not merged into the pull request: {why}. A person must push this: the author can merge the default branch into their branch.", { why });
+  postReply(it, task, { model }, notCarried ? `${body} ${t("It was not carried to a pull request of AutoCraft's own: {why}.", { why: notCarried })}` : body);
+}
+
+/**
+ * The replies for work a person asked for after their `update` that next() left out, as the head will not hold the update's merge
+ * (afterUpdateDropped): one per update, on the item and on the surface that asked.
+ */
+function afterUpdateReplies(item: ItemKey, gone: readonly { request: TaskSpec; why: string }[], held: { tie: UpdateFirst; why: string } | null): Effect[] {
+  const out: Effect[] = [];
+  const keys = new Set([...gone.map((g) => g.request.trigger.afterUpdate ?? ""), ...(held ? [held.tie.key] : [])]);
+  for (const key of keys) {
+    const first = gone.find((g) => (g.request.trigger.afterUpdate ?? "") === key);
+    const holds = held?.tie.key === key;
+    const why = first?.why ?? held!.why;
+    const body = !first ? t("The work asked for after the update is on hold, as it needs the default branch merged into the pull request: {why}. Send update again, or any other command, to go on.", { why })
+      : holds ? t("The work asked for after the update did not run, as it needs the default branch merged into the pull request: {why}. Its queued changes were dropped and the rest is on hold. Send update again, or any other command, to go on.", { why })
+      : t("The work asked for after the update did not run and was dropped, as it needs the default branch merged into the pull request: {why}. Send it again once the branch holds the default branch.", { why });
+    const k = `after-update-dropped:${itemId(item)}:${key}`;
+    out.push({ item, as: null, key: k, kind: "comment", body });
+    const to = first?.request.trigger.replyTo;
+    if (to && (to.via === "discord" || to.via === "agent" || to.via === "dashboard")) out.push({ item, as: null, key: `${k}:reply`, kind: "reply", via: to.via, ref: to.ref ?? null, body });
+  }
+  return out;
+}
+
 /** A task's reply: a comment on the item, with the task's kind and model for the note line, and the same text on the surface that asked. */
-function postReply(it: Intent, task: Task, result: TaskResult, body: string): void {
+function postReply(it: Intent, task: Pick<Task, "id" | "kind" | "trigger">, result: { model?: string | null }, body: string): void {
   const item = it.row.item;
   it.effects.push({ item, as: null, key: `task-reply:${itemId(item)}:${task.id}`, kind: "comment", body, note: { kind: task.kind, model: result.model ?? null } });
   const to = task.trigger.replyTo;
@@ -779,7 +949,7 @@ function reviewEnds(row: ItemRow, task: Task, result: TaskResult, asks: boolean)
  *   its recommended parts stay planned and it asks.
  * - `stalled` (no progress a second time while the parts stay planned): lists them; step() asks.
  */
-function fixStops(row: ItemRow, task: Task, stop: { kind: "cannot"; triesLeft: boolean } | { kind: "failed-twice"; own: boolean } | { kind: "stalled" }): boolean {
+function fixStops(row: ItemRow, task: Pick<Task, "kind" | "trigger">, stop: { kind: "cannot"; triesLeft: boolean } | { kind: "failed-twice"; own: boolean } | { kind: "stalled" }): boolean {
   if (stop.kind === "failed-twice" && stop.own) return true;
   const { listed, others } = listRecommended(row, task);
   if (stop.kind === "cannot") return !(listed && (!others || stop.triesLeft));
@@ -787,7 +957,7 @@ function fixStops(row: ItemRow, task: Task, stop: { kind: "cannot"; triesLeft: b
 }
 
 /** Lists again the planned recommended parts of a fix's scope. `listed`: it listed some; `others`: other parts of its scope stay planned. */
-function listRecommended(row: ItemRow, task: Task): { listed: boolean; others: boolean } {
+function listRecommended(row: ItemRow, task: Pick<Task, "kind" | "trigger">): { listed: boolean; others: boolean } {
   if (task.kind !== "fix") return { listed: false, others: false };
   const scope = new Set(task.trigger.parts ?? []);
   let listed = false, others = false;
@@ -1001,6 +1171,16 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     // 4. The result's writes.
     let row2: ItemRow = { ...row1, version };
     const effects: Effect[] = [...it.effects];
+    // Work asked for after an update whose merge the head will not hold: next() left the queued work out, and it is dropped; the
+    // goal work set with it holds (next() parks the item). One reply per update says which, and why.
+    const gone = afterUpdateDropped(facts);
+    const held = n.type === "done" && n.state === "parked" && !row2.parked ? afterUpdateHeld(facts) : null;
+    if (gone.length) row2 = { ...row2, requests: row2.requests.filter((r) => !gone.some((g) => sameSpec(g.request, r))) };
+    if (held) row2 = { ...row2, parked: { kind: "hold", by: held.tie.by, at }, updateFirst: { ...held.tie, why: held.why, at } };
+    if (gone.length || held) effects.push(...afterUpdateReplies(item, gone, held));
+    // The goal work's update reached the head: the tie ends.
+    const tie = row2.updateFirst;
+    if (tie && tie.why === undefined && facts.kind === "pr" && facts.afterUpdate?.[tie.key]?.state === "holds") row2 = { ...row2, updateFirst: null };
     if (task && task.kind === "review" && task.scope === "post-merge" && end?.end === "outcome" && end.outcome === "replied" && original.state === "merged") {
       const filed = await postMergeEffects(db, item, task.id, end.result);
       effects.push(...filed);

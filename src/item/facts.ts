@@ -6,7 +6,7 @@ import { currentPlan } from "../task/plan.ts";
 import { MERGE_LIMIT_DEFAULTS } from "../merge/day-limit.ts";
 import type { Db } from "../db/index.ts";
 import {
-  AUTO_RULE, BUILD_CHECK_NAME, itemId, refs, runsAs, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
+  AUTO_RULE, BUILD_CHECK_NAME, itemId, refs, runsAs, type AfterUpdate, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
   type Landing, type LinkFacts, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Wait,
 } from "./contract.ts";
 import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
@@ -293,6 +293,51 @@ export function acceptedBy(edges: readonly OwnEdge[], accepted: string | null, h
   return reachedByOwn(edges, accepted, head) || aheadOfMirror(edges, accepted, head, readAt);
 }
 
+/**
+ * The author AutoCraft addresses on a PR: the carried PR's author on a PR that carries one (ItemRow.carriedFrom), whose GitHub
+ * author is AutoCraft itself; else GitHub's.
+ */
+export const prAuthor = (row: Pick<ItemRow, "carriedFrom">, github: string | null | undefined): string | null => (row.carriedFrom ? row.carriedFrom.author : github || null);
+
+/** How much of a failed update's summary the reply on the work dropped after it quotes. */
+const UPDATE_WHY_CHARS = 300;
+
+/**
+ * PrFacts.afterUpdate: for each update the row's requests or goal work wait on (TaskTrigger.afterUpdate, ItemRow.updateFirst),
+ * whether `head` holds the merge of the default branch it made. The update's task carries the same key (TaskTrigger.update), and its result the default-branch head the
+ * branch holds after it (`mergedDefault`), at its pushed head or, when the branch held it already, its start head. `readAt`: the
+ * start of the mirror's last read of the item (aheadOfMirror). Undefined when nothing waits on an update.
+ */
+export function afterUpdateOf(row: ItemRow, tasks: readonly Task[], edges: readonly OwnEdge[], head: string, readAt: string | null): Record<string, AfterUpdate> | undefined {
+  const keys = new Set(row.requests.flatMap((s) => (s.trigger.afterUpdate ? [s.trigger.afterUpdate] : [])));
+  if (row.updateFirst && row.updateFirst.why === undefined) keys.add(row.updateFirst.key);
+  if (!keys.size) return undefined;
+  const out: Record<string, AfterUpdate> = {};
+  for (const key of keys) out[key] = updateHeld(key, row, tasks, edges, head, readAt);
+  return out;
+}
+
+function updateHeld(key: string, row: ItemRow, tasks: readonly Task[], edges: readonly OwnEdge[], head: string, readAt: string | null): AfterUpdate {
+  if (row.requests.some((s) => s.trigger.update === key)) return { state: "running" };
+  const u = tasks.find((t) => t.trigger.update === key);
+  if (!u) return { state: "dropped", why: "the update did not run" };
+  if (u.state === "queued" || u.state === "running") return { state: "running" };
+  const at = (sha: string) => sha.slice(0, 7);
+  if (u.state === "cancelled") {
+    return { state: "dropped", why: u.headAtStart !== null && u.headAtStart !== head ? `the head moved to ${at(head)} before the update merged anything` : "the update was cancelled" };
+  }
+  const r = u.result;
+  if (u.outcome === "failed") {
+    const said = (r?.summary ?? "").replace(/\s+/g, " ").trim();
+    return { state: "dropped", why: said ? `the update failed: ${said.length > UPDATE_WHY_CHARS ? `${said.slice(0, UPDATE_WHY_CHARS)}…` : said}` : "the update failed" };
+  }
+  const holder = u.outcome === "pushed" ? u.pushedHead : u.headAtStart;
+  if (!r?.mergedDefault || !holder) return { state: "dropped", why: r?.landing?.detail ?? "the default branch was not merged into the pull request's branch" };
+  if (reachedByOwn(edges, holder, head)) return { state: "holds" };
+  if (aheadOfMirror(edges, holder, head, readAt)) return { state: "unseen", head: holder };
+  return { state: "dropped", why: `a push that was not AutoCraft's moved the head to ${at(head)} after the update` };
+}
+
 /** Own pushes from both records: own_pushes rows (any source; written before every push, kept for rollback) and v2 tasks that pushed. */
 export function ownEdges(made: readonly { from: string; to: string; landedAt?: string | null }[], tasks: readonly Task[]): OwnEdge[] {
   const out = new Map<string, OwnEdge>();
@@ -392,6 +437,7 @@ export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], 
     aheadOfMirror: aheadOfMirror(edges, row.acceptedHead, head, readAt),
     ownPushUndone: ownPushUndone(edges, row.acceptedHead, head, readAt),
     fullCovered: full.length > 0,
+    fullHeads: full.flatMap((t) => (t.headAtStart ? [t.headAtStart] : [])),
     finalCovered: final.length > 0,
     reviewDone: row.goal === "review" && full.some((t) => t.outcome === "replied"),
     lastReviewTaskId: reviews[0]?.id ?? null,
@@ -1112,7 +1158,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
 
   // Wave 3: comments by each item's author (one read per author), the batches and the car below, a red-main PR's targets, tries.
   const authorOf = new Map<string, string>();
-  for (const k of prKeys) { const a = prs.get(keyOf(k))?.item.author; if (a) authorOf.set(keyOf(k), a); }
+  for (const k of prKeys) { const a = prAuthor(rowOf(k), prs.get(keyOf(k))?.item.author); if (a) authorOf.set(keyOf(k), a); }
   for (const k of issueKeys) { const a = issues.get(keyOf(k))?.author; if (a) authorOf.set(keyOf(k), a); }
   const byAuthor = new Map<string, ItemKey[]>();
   for (const k of present) { const a = authorOf.get(keyOf(k)); if (a) (byAuthor.get(a) ?? byAuthor.set(a, []).get(a)!).push(k); }
@@ -1303,7 +1349,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
 
     const pr = prs.get(key);
     if (!pr?.item.head_oid) continue;
-    const it = pr.item, head = pr.item.head_oid, author = it.author ?? "";
+    const it = pr.item, head = pr.item.head_oid, author = prAuthor(row, it.author) ?? "";
     const edges = ownEdges(made.get(key) ?? [], tasks);
     const stored = checks.get(key);
     const atHead = stored?.head_oid === head ? stored : undefined;
@@ -1381,13 +1427,16 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       ...(cfg.repo(k.repo).mergeDryRun ? { dryRun: true } : {}),
     };
     const pushedAt = maxIso(...(commits.get(key) ?? []).filter((c) => c.author === author).map((c) => c.first_seen_at ?? c.committed_at));
+    const afterUpdate = afterUpdateOf(row, tasks, edges, head, readAt);
     const facts: PrFacts = {
       ...base, kind: "pr",
       github: {
         state: prState(it.state), draft: !!(atHead ? atHead.is_draft : it.is_draft), head, base: it.base_ref ?? "", defaultBranch, defaultHead: latestMain.get(k.repo)?.head_sha ?? null, author,
         authorActiveAt: maxIso(pushedAt, commented), fork: isFork({ repo: k.repo, head_repo: it.head_repo }),
-        maintainerCanModify: !!(atHead ? atHead.maintainer_can_modify : it.maintainer_can_modify),
+        maintainerCanModify: !!(atHead ? atHead.maintainer_can_modify : it.maintainer_can_modify), ownHead: ownHeadRepo(k.repo, it.head_repo, cfg.pipelineLogin),
       },
+      app: identity === "app",
+      ...(afterUpdate ? { afterUpdate } : {}),
       landing: landingOf(landings.get(key), {
         fork: isFork({ repo: k.repo, head_repo: it.head_repo }), editsOff: !(atHead ? atHead.maintainer_can_modify : it.maintainer_can_modify), app: identity === "app", triesSince: row.triesSince,
       }),
@@ -1402,6 +1451,10 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   }
   return out;
 }
+
+/** The PR's head repository is the pipeline account's fork of the repo: a PR AutoCraft opened on the legacy identity. */
+const ownHeadRepo = (repo: string, headRepo: string | null, pipelineLogin: string | null): boolean =>
+  !!pipelineLogin && !!headRepo && isFork({ repo, head_repo: headRepo }) && headRepo.split("/")[0]!.toLowerCase() === pipelineLogin.toLowerCase();
 
 /**
  * Where AutoCraft's merge of the default branch lands for a PR (PrFacts.landing): on AutoCraft's side while a refusal of that merge

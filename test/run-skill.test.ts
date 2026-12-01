@@ -17,7 +17,7 @@ function world() {
   let row: ItemRow = {
     item: ITEM, kind: "pr", state: "idle", goal: null, fullReview: false, started: null, approved: null, acceptedHead: null, seenHead: null, weight: 5,
     parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, triesSince: null, wait: null,
-    parked: null, prNumber: null, redMain: null, ignored: [], afterReview: null, version: 1, updatedAt: AT,
+    parked: null, prNumber: null, redMain: null, ignored: [], carry: null, afterReview: null, version: 1, updatedAt: AT,
   };
   const events: ItemEvent[] = [];
   const store: Partial<RequestStore> = {

@@ -171,6 +171,9 @@ function what(event: ItemEvent): string {
     case "withdraw": return `${event.by.login} withdrew ${event.from === event.by.login ? "their" : `${event.from}'s`} message`;
     case "auto-eligible": return "Started by the automatic merge rule";
     case "permissions-granted": return `GitHub permissions on ${event.owner} changed; the refused push is tried again`;
+    case "carried": return `Carries ${event.from.repo}#${event.from.number} by ${event.author ?? "its author"}, whose commits it keeps`;
+    case "carry-ended": return `Not carried to a pull request of AutoCraft's own: ${event.why}`;
+    case "carry-back": return `${event.to.repo}#${event.to.number} was closed; the work goes on here`;
     case "links-changed": return event.from.repo === event.item.repo && event.from.number === event.item.number ? "Its dependency links changed" : `${event.from.repo}#${event.from.number} changed its dependency links or its work`;
     case "run-claimed": return event.runner ? `Task ${event.taskId} claimed by ${event.runner}'s Task Runner` : `Task ${event.taskId} started`;
     case "run-ended": return `Task ${event.taskId} ended`;

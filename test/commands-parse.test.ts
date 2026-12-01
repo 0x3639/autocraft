@@ -80,6 +80,10 @@ test("after a merge's colon, words that doubt or take it back leave the message 
   for (const back of ["actually, don't — CI is flaky", "hmm, no", "cancel that", "wrong PR sorry", "not this one", "rename `cancel` first, but wait"]) {
     assert.equal(parse(`merge: ${back}`).kind, "ambiguous", back);
   }
+  // A branch named after merge's colon may mean update, and an update's take-back is no instruction.
+  for (const branch of ["merge: main", "merge: master", "merge: the default branch", "merge: main and rework the builds", "merge main: cancel that"]) {
+    assert.equal(parse(branch).kind, "ambiguous", branch);
+  }
   for (const empty of ["ok", "thanks", "ok, thanks"]) assert.deepEqual(words(parse(`merge: ${empty}`)), ["merge"], empty);
   // Inline code is the person's words about the code.
   assert.deepEqual(words(parse("fix-up and merge: rename `dont_wait` to `eager`")), ["fix-up", "merge", "fix"]);
