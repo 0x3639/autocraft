@@ -66,6 +66,11 @@ const CLI = fileURLToPath(new URL("../cli.ts", import.meta.url));
  * of src/db/postgres.ts. A job that calls Claude also waits for room in the model queue (see startJobs).
  */
 export const DEFAULT_MAX_JOBS = 32;
+/**
+ * Job processes `task` jobs leave free: a task job holds its process for the whole run (pod waits and builds included), so
+ * readings, commands and the core's other short jobs always find one.
+ */
+export const JOBS_OTHER = 4;
 /** How often the runner looks for the item core's due jobs. */
 export const CORE_EVERY_MS = 5_000;
 /** The job capacity mark: the cap startJobs keeps and where it comes from (JSON JobCapacity). */
@@ -592,7 +597,7 @@ export class Runner {
   }
 
   /**
-   * Starts queued jobs: security first (priority 2), then by id. A job whose step calls Claude starts only while a Task Runner
+   * Starts queued jobs: security first (priority 2), then by id; `task` jobs only while JOBS_OTHER processes stay free. A job whose step calls Claude starts only while a Task Runner
    * user who would take its calls (its repo, its step's task and, for a lane job, its item; the people whose started work it is
    * first) has a slot left after the queued calls that user would take (src/remote/room.ts jobRoom), so processes do not sit
    * waiting for slots, unless no job of its step runs. Calls no free runner takes hold nobody's room. A job without a repo param
@@ -628,6 +633,7 @@ export class Runner {
       for (const q of queued) {
         if (draining || (q.requested_by === AUTOPILOT_USER && !on)) continue;
         if (this.running.size >= maxJobs) return;
+        if (q.step === "task" && this.running.size >= Math.max(1, maxJobs - JOBS_OTHER)) continue;
         const step = steps.get(q.step);
         if (!step) {
           failed.push({ id: q.id, error: "This step does not exist in this build." });
