@@ -4863,9 +4863,12 @@ ${Object.entries(s.env).map(([k, v]) => `    <key>${k}</key>${x(v)}`).join("\n")
 
 const LINGER_HINT = "The service stops when you log out. To keep it running: loginctl enable-linger";
 
+/** This user's uid. os.userInfo() looks the user up in the passwd file, which a container's user may be missing from. */
+const myUid = () => process.getuid?.() ?? -1;
+
 /** True when systemd reports lingering off for this user; false when it is on or `loginctl` is missing or fails. */
 function lingerOff() {
-  const r = spawnSync("loginctl", ["show-user", userInfo().username, "--property=Linger", "--value"], { encoding: "utf8", timeout: 10_000 });
+  const r = spawnSync("loginctl", ["show-user", String(myUid()), "--property=Linger", "--value"], { encoding: "utf8", timeout: 10_000 });
   return r.status === 0 && r.stdout.trim() === "no";
 }
 
@@ -4876,7 +4879,7 @@ async function cmdService(argv) {
   if (!mac && process.platform !== "linux") throw new Error("service runs on Linux (a systemd user unit) and macOS (a launchd agent)");
   const file = mac ? launchdPlistFile(SERVICE_NAME) : systemdUnitFile(SERVICE_NAME);
   const log = join(cacheDir(), "service.log");
-  const job = `gui/${userInfo().uid}/${SERVICE_NAME}`;
+  const job = `gui/${myUid()}/${SERVICE_NAME}`;
   const logLine = mac ? `log: tail -f ${log}` : `log: journalctl --user -u ${SERVICE_NAME} -f`;
   if (action === "install") {
     parallelOf(rest);
@@ -4888,7 +4891,7 @@ async function cmdService(argv) {
       privateDir(cacheDir());
       writeFileSync(file, launchdPlist({ label: SERVICE_NAME, argv: run, env, log }), { mode: 0o644 });
       sys("/bin/launchctl", ["bootout", job]);
-      must("/bin/launchctl", ["bootstrap", `gui/${userInfo().uid}`, file]);
+      must("/bin/launchctl", ["bootstrap", `gui/${myUid()}`, file]);
     } else {
       writeFileSync(file, systemdUnit({ argv: run, env }), { mode: 0o644 });
       must("systemctl", ["--user", "daemon-reload"]);
@@ -4898,7 +4901,7 @@ async function cmdService(argv) {
     // The service of autocraft-task up to 1.2.0 would run a second `work` beside this one.
     const legacy = mac ? launchdPlistFile(LEGACY_SERVICE) : systemdUnitFile(LEGACY_SERVICE);
     if (existsSync(legacy)) {
-      if (mac) sys("/bin/launchctl", ["bootout", `gui/${userInfo().uid}/${LEGACY_SERVICE}`]);
+      if (mac) sys("/bin/launchctl", ["bootout", `gui/${myUid()}/${LEGACY_SERVICE}`]);
       else sys("systemctl", ["--user", "disable", "--now", LEGACY_SERVICE]);
       rmSync(legacy, { force: true });
       if (!mac) sys("systemctl", ["--user", "daemon-reload"]);
@@ -5076,7 +5079,7 @@ export function migrateLegacy(o = {}) {
     const inUnit = mac ? process.env.XPC_SERVICE_NAME === LEGACY_SERVICE
       : (() => { try { return /\/autocraft-task\.service(\/|$)/m.test(readFileSync(o.cgroup ?? "/proc/self/cgroup", "utf8")); } catch { return false; } })();
     const old = existsSync(oldFile) ? legacyService(oldFile, mac) : null;
-    const job = `gui/${userInfo().uid}/${LEGACY_SERVICE}`;
+    const job = `gui/${myUid()}/${LEGACY_SERVICE}`;
     // Run by hand while the old service holds no call: it stops first, so nothing uses the directories while they move.
     let stopped = false;
     if (old && o.manual && !inUnit) {
@@ -5122,7 +5125,7 @@ export function migrateLegacy(o = {}) {
         writeFileSync(newFile, mac ? launchdPlist({ label: SERVICE_NAME, argv, env: old.env, log: join(xdgCache(), RUNNER_DIR, "service.log") }) : systemdUnit({ argv, env: old.env }), { mode: 0o644 });
       }
       if (mac) {
-        must("/bin/launchctl", ["bootstrap", `gui/${userInfo().uid}`, newFile]);
+        must("/bin/launchctl", ["bootstrap", `gui/${myUid()}`, newFile]);
         rmSync(oldFile, { force: true });
         // Last: from inside the old agent this stops this process, so the lock goes first.
         unlock();
@@ -5151,7 +5154,7 @@ export function migrateLegacy(o = {}) {
       lines.push(`the ${SERVICE_NAME} service replaces ${LEGACY_SERVICE}: ${argv.slice(1).join(" ")}`);
     } else if (stopped) {
       // The directories could not move: the old service goes on as it was.
-      if (mac) sys("/bin/launchctl", ["bootstrap", `gui/${userInfo().uid}`, oldFile]); else sys("systemctl", ["--user", "start", LEGACY_SERVICE]);
+      if (mac) sys("/bin/launchctl", ["bootstrap", `gui/${myUid()}`, oldFile]); else sys("systemctl", ["--user", "start", LEGACY_SERVICE]);
     } else if (old && !inUnit && !o.manual) lines.push(`the ${LEGACY_SERVICE} service switches to ${SERVICE_NAME} at its next restart, or with \`autocraft migrate\``);
     // The agent token leaves config.json once no 1.2.0 service may still read it there (through the symlink).
     const cfg = loadConfig();

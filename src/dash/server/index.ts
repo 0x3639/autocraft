@@ -33,6 +33,7 @@ import { finishRegistration, githubAppRoutes, startRegistration } from "./github
 import { OrgSetup } from "./github-setup.ts";
 import { Vault } from "../../github/vault.ts";
 import { githubIdentity } from "../../github/identity.ts";
+import { installationTokenAt } from "../../github/install-token.ts";
 import { saveUserTokens } from "./user-tokens.ts";
 import { FakeProvider, WRITE_PERMISSIONS, GitHubProvider, oauthProviderFor, providerFor, type GithubUser, type Provider, type Tokens } from "./provider.ts";
 import { appPermission } from "../../remote/permission.ts";
@@ -264,7 +265,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   };
   const vault = new Vault(db, box, () => appProviderNow() ?? provider);
   const appDeps = { apiBase: opts.githubApi };
-  const routes = compile([...opts.routes, ...githubAppRoutes(config, appDeps)]);
+  const routes = compile([...opts.routes, ...githubAppRoutes(config, appDeps, opts.githubApi ? installationTokenAt(opts.githubApi) : undefined)]);
   const signinLimit = new RateLimiter(share(60), 10 * 60_000);
   // The public contributor verification: its own budgets, so its traffic never uses up the dashboard's sign-ins. A flow is a few
   // page requests and up to seven status polls.
