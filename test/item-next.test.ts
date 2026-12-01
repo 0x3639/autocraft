@@ -19,7 +19,7 @@ function row(over: Partial<ItemRow> = {}): ItemRow {
   return {
     item: { repo: REPO, number: 7 }, kind: "pr", state: "idle", goal: null, fullReview: false, started: null, approved: null,
     acceptedHead: "aaa1111", seenHead: null, weight: 5, parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null,
-    mergeRefused: null, triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, ignored: [], afterReview: null, version: 1, updatedAt: NOW, ...over,
+    mergeRefused: null, mergeHeld: null, triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, ignored: [], afterReview: null, version: 1, updatedAt: NOW, ...over,
   };
 }
 
@@ -35,7 +35,7 @@ function pr(over: Partial<PrFacts> = {}): PrFacts {
     redMain: null,
     ci: { head: "aaa1111", state: "green", total: 4, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, fresh: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
     review: { headAccepted: true, fullCovered: false, finalCovered: false, reviewDone: false, lastReviewTaskId: null, recommendation: null },
-    merge: { batch: null, behind: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null },
+    merge: { batch: null, behind: null, held: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null },
   };
   return { ...base, ...over };
 }

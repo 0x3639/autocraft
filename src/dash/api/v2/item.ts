@@ -15,7 +15,7 @@ import { reader, refOf, veilItem } from "./common.ts";
 import type { ItemQuestionShape, ItemResponse } from "./shapes.ts";
 
 export const endText = (e: import("../../../task/contract.ts").RunEnd | null): string | null =>
-  !e ? null : e.end === "infra" || e.end === "stopped" || e.end === "fault" ? e.error : e.outcome === "failed" ? e.why : null;
+  !e ? null : e.end === "infra" || e.end === "stopped" || e.end === "fault" || e.end === "unread" ? e.error : e.outcome === "failed" ? e.why : null;
 
 export function questionOf(q: Question): ItemQuestionShape {
   return {

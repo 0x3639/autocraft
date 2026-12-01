@@ -21,10 +21,10 @@ export async function insertEffects(db: Db, effects: Effect[], at: string): Prom
     }).onConflict((oc) => oc.doNothing()).returning("id"));
     if (res) {
       ids.push(res.id);
-      // One status comment per item: an older one still waiting would overwrite this state line with a stale one.
-      if (e.kind === "status-comment") {
+      // One status comment and one merge check per item: an older one still waiting would overwrite this state with a stale one.
+      if (e.kind === "status-comment" || e.kind === "merge-check") {
         await q.run(q.k.updateTable("main.effects").set({ state: "done", done_at: at, result: JSON.stringify({ superseded: res.id }) })
-          .where("repo", "=", e.item.repo).where("number", "=", e.item.number).where("kind", "=", "status-comment")
+          .where("repo", "=", e.item.repo).where("number", "=", e.item.number).where("kind", "=", e.kind)
           .where("state", "=", "pending").where("id", "<", res.id));
       }
     }
@@ -56,6 +56,13 @@ export async function hasEarlierPending(db: Db, row: EffectRow, now: string): Pr
   const r = await q.get(q.k.selectFrom("main.effects").select("id").where("repo", "=", row.effect.item.repo).where("number", "=", row.effect.item.number)
     .where("kind", "=", row.effect.kind).where("state", "=", "pending").where("id", "<", row.id).where("next_at", ">", now).limit(1));
   return !!r;
+}
+
+/** The items (`repo#number`) with a pending effect of `kind`. 1 statement. */
+export async function pendingEffectItems(db: Db, kind: Effect["kind"]): Promise<Set<string>> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.effects").select(["repo", "number"]).where("state", "=", "pending").where("kind", "=", kind));
+  return new Set(rows.map((r) => `${r.repo}#${Number(r.number)}`));
 }
 
 /** Moves a pending effect; false when it was not pending any more (another worker took it). */

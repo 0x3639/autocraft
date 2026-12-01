@@ -19,6 +19,7 @@ import { spawn } from "node:child_process";
 import { FORMAL_REVIEWS, refuseLive, type ReviewFact } from "./changes-requested.ts";
 import { cliMergeRecorder, ghMergePr, MERGE_RECORDED_ENV } from "../github/write.ts";
 import { readEnvFor } from "../github/read.ts";
+import { MERGE_CHECK_NAME } from "../item/contract.ts";
 
 export type Method = "--squash" | "--merge";
 export type Gh = (args: string[]) => Promise<string>;
@@ -78,7 +79,8 @@ export function refuseView(v: PrView, allow: string[] = [], allowFailed: string[
   if (v.mergeable !== "MERGEABLE") return { why: `mergeable is ${v.mergeable}` };
   const allowed = allow.filter((a) => a !== "");
   const failOk = failureAllowance(v, allowFailed);
-  const rollup = v.statusCheckRollup ?? [];
+  // AutoCraft's own merge check says where the PR is in the queue; GitHub's ruleset, not this command, requires it.
+  const rollup = (v.statusCheckRollup ?? []).filter((c) => c.context || c.name !== MERGE_CHECK_NAME);
   const bad: string[] = [];
   const held: string[] = [];
   for (const c of rollup) {

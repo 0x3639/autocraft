@@ -32,8 +32,8 @@ export type ActionKind = "approve-ci" | "merge" | "fixup" | "conflict" | "cifix"
 export type Want<K extends ActionKind = ActionKind> = { kind: K; bucket?: string; source?: string };
 
 /**
- * The kinds of GitHub write of a repo grant. `close-own`: closing one of AutoCraft's own pull requests (a batch's that ended),
- * which is cleanup, so no switch holds it; src/github/write.ts lets such a grant make only that close.
+ * The kinds of GitHub write of a repo grant. `close-own`: closing one of AutoCraft's own pull requests (a batch's that ended)
+ * and cancelling that batch's open CI runs, which is cleanup, so no switch holds it; src/github/write.ts lets such a grant make only those.
  */
 export type RepoWrite = "merge" | "push" | "comment" | "ci" | "labels" | "fix-issue" | "main-fix" | "status" | "close-own";
 

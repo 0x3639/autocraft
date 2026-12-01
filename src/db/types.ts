@@ -1462,6 +1462,7 @@ export interface ItemState {
   updated_at: string;
   ignored: Generated<string>;
   after_review: string | null;
+  merge_held: string | null;
 }
 
 export interface ItemStatus {
@@ -1804,6 +1805,17 @@ export interface MergeBatches {
   below_id: number | null;
   root_sha: string | null;
   side: Generated<number>;
+}
+
+export interface MergeChecks {
+  repo: string;
+  number: number;
+  head: string;
+  check_id: string | null;
+  status: string;
+  text: string;
+  final: Generated<number>;
+  updated_at: string;
 }
 
 export interface MergeHolds {
@@ -3332,6 +3344,7 @@ export interface DB {
   mcp_tokens: McpTokens;
   merge_batch_prs: MergeBatchPrs;
   merge_batches: MergeBatches;
+  merge_checks: MergeChecks;
   merge_holds: MergeHolds;
   merge_repo_state: MergeRepoState;
   merge_state: MergeState;
@@ -3579,6 +3592,7 @@ export interface DB {
   "main.mcp_tokens": McpTokens;
   "main.merge_batch_prs": MergeBatchPrs;
   "main.merge_batches": MergeBatches;
+  "main.merge_checks": MergeChecks;
   "main.merge_holds": MergeHolds;
   "main.merge_repo_state": MergeRepoState;
   "main.merge_state": MergeState;
@@ -3808,7 +3822,7 @@ export const COLUMNS = {
   item_settled_dirty: ["run_id", "repo", "number", "n"],
   item_settled_runs: ["run", "refreshed_at"],
   item_stage: ["repo", "number", "stage", "at", "reviewed"],
-  item_state: ["repo", "number", "kind", "state", "goal", "full_review", "started_by", "started_at", "started_via", "approved_by", "approved_at", "approved_via", "accepted_head", "seen_head", "weight", "parts", "author_ask_by", "author_ask_at", "author_ask_via", "author_ask_text", "requests", "merge_head", "merge_mode", "merge_queued_at", "merge_started_head", "merge_started_at", "merge_started_call", "merge_refused", "tries_since", "wait_kind", "wait_ref", "wait_since", "wait_until", "wait_detail", "parked_kind", "parked_by", "parked_at", "pr_number", "red_main", "version", "updated_at", "ignored", "after_review"],
+  item_state: ["repo", "number", "kind", "state", "goal", "full_review", "started_by", "started_at", "started_via", "approved_by", "approved_at", "approved_via", "accepted_head", "seen_head", "weight", "parts", "author_ask_by", "author_ask_at", "author_ask_via", "author_ask_text", "requests", "merge_head", "merge_mode", "merge_queued_at", "merge_started_head", "merge_started_at", "merge_started_call", "merge_refused", "tries_since", "wait_kind", "wait_ref", "wait_since", "wait_until", "wait_detail", "parked_kind", "parked_by", "parked_at", "pr_number", "red_main", "version", "updated_at", "ignored", "after_review", "merge_held"],
   item_status: ["repo", "number", "kind", "head", "state", "label", "step", "on_class", "holder", "executor", "executor_id", "external", "external_ref", "scope", "owner", "who", "delivered", "wait_code", "flags", "flag_detail", "detail", "background", "key", "since", "step_since", "deadline_at", "progress_at"],
   item_status_moves: ["day", "from_state", "to_state", "allowed", "n", "last_ref", "last_at"],
   item_workflows: ["id", "repo", "number", "kind", "entry", "weight", "state", "started_by", "started_at", "started_via", "base_head", "approved_by", "approved_at", "approved_via", "stopped_by", "stopped_at", "blocker", "blocker_params", "rec", "rec_at", "rec_head", "plan", "legacy_preapproval_id", "updated_at", "step", "pr_number", "version", "accepted_head", "review_asked_at", "taken_by", "closed_waits", "person_head"],
@@ -3830,6 +3844,7 @@ export const COLUMNS = {
   mcp_tokens: ["id", "login", "token_hash", "label", "can_answer", "created_at", "last_used_at", "expires_at", "can_run", "idle_claim_at", "idle_tiers", "idle_repos", "kind", "machine", "can_agent"],
   merge_batch_prs: ["batch_id", "number", "head_oid", "position", "repo"],
   merge_batches: ["id", "repo", "branch", "state", "base_sha", "commit_sha", "parent_id", "task_id", "retries", "pr_number", "pr_url", "summary", "created_at", "updated_at", "fork", "merge_sha", "build_state", "build_tries", "ci_reruns", "ci_rerun_at", "opened_at", "topped_up", "below_id", "root_sha", "side"],
+  merge_checks: ["repo", "number", "head", "check_id", "status", "text", "final", "updated_at"],
   merge_holds: ["repo", "number", "held_by", "held_at"],
   merge_repo_state: ["repo", "batch_size", "updated_at", "train_depth", "train_note"],
   merge_state: ["repo", "number", "head", "since", "reads", "rereads", "stuck"],

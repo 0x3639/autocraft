@@ -63,8 +63,8 @@ const readSensitive = sensitiveReader();
 
 /**
  * Sends `auto-eligible` for each candidate a ready opted-in Task Runner can review now and whose head has no sensitive-content
- * reason (the reducer takes up nothing else, and a sent key is not sent again). A head GitHub could not be read for waits for the
- * next sweep. Nothing while the core is off. Returns how many were sent.
+ * reason (the reducer takes up nothing else, and a sent key is not sent again). A head whose diff or files could not be read
+ * waits for the next sweep. Nothing while the core is off. Returns how many were sent.
  */
 export async function emitAutoEligible(db: Db, now: string, o: { repos?: string[]; sensitive?: SensitiveRead } = {}): Promise<number> {
   if (!(await freshConfig(db, [SETTINGS.coreV2.name])).coreV2) return 0;
@@ -74,7 +74,10 @@ export async function emitAutoEligible(db: Db, now: string, o: { repos?: string[
   const ready = candidates.filter((c) => facts.get(itemId(c.item))?.runner.review?.ready === true);
   const read = o.sensitive ?? readSensitive;
   const clean: typeof ready = [];
-  for (const c of ready) if ((await read(c.item.repo, c.item.number, c.head))?.length === 0) clean.push(c);
+  for (const c of ready) {
+    const reasons = await read(c.item.repo, c.item.number, c.head);
+    if (Array.isArray(reasons) && reasons.length === 0) clean.push(c);
+  }
   const events = clean.map((c) => ({ item: c.item, at: now, key: `auto-eligible:${c.head}`, kind: "auto-eligible" as const }));
   if (events.length) await emit(db, ...events);
   return events.length;

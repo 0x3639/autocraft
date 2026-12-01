@@ -1,12 +1,13 @@
 // A PR's green CI holds for a direct merge only while the default branch has not changed what the PR touches since the base the CI ran on:
-// its crates and their direct workspace neighbours, or the shared build files (dependency versions only for PRs that change a manifest).
+// its crates and every crate they depend on or that depends on them, or the shared build files (dependency versions only for PRs that
+// change a manifest).
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { exec, Git } from "../src/github/git.ts";
-import { freshnessAt } from "../src/merge/fresh.ts";
+import { freshness, freshnessAt } from "../src/merge/fresh.ts";
 import { tmpdir } from "./world-db.ts";
 
 const sh = (cwd: string, ...args: string[]): string => {
@@ -70,4 +71,13 @@ test("CI is stale when the default branch changed the PR's crate, a crate it dep
   assert.equal(await fresh(pdfPr, mainLock), true, "dependency versions, for a PR that changes no manifest");
   assert.equal(await fresh(pdfPr, mainVersions), true, "workspace dependency versions in the root manifest");
   assert.equal(await fresh(manifestPr, mainVersions), false, "dependency versions, for a PR that changes a manifest");
+});
+
+test("a change anywhere in the PR's crates' dependency chain, either way, makes CI stale; a crate that only shares a dependency does not", () => {
+  // app → ui → core; cli → core.
+  const ws = { dirs: ["app", "ui", "core", "cli"], deps: new Map([["app", new Set(["ui"])], ["ui", new Set(["core"])], ["cli", new Set(["core"])]]) };
+  const fresh = (pr: string, main: string) => freshness([`${pr}/src/lib.rs`], [`${main}/src/lib.rs`], ws).fresh;
+  assert.equal(fresh("app", "core"), false, "a crate the PR's crate depends on through another");
+  assert.equal(fresh("core", "app"), false, "a crate that depends on the PR's crate through another");
+  assert.equal(fresh("app", "cli"), true, "a crate that only shares a dependency with the PR's crate");
 });

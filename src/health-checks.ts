@@ -585,7 +585,25 @@ async function corePassChecks({ db, f }: CheckCtx): Promise<Check[]> {
   return out.length ? out : [ok("core-passes", "/pipeline", { group: "steps" })];
 }
 
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, freshnessCheck];
+/**
+ * GitHub refuses the app's writes of the "AutoCraft merge" check (no Checks: write permission, or no installation on a repo): merges
+ * in repos whose merge check is on wait for it (src/merge/check.ts). Ok again once a write of the check goes through.
+ */
+async function mergeCheckCheck({ db }: CheckCtx): Promise<Check[]> {
+  const { mergeCheckDeniedSince, mergeCheckUnseen } = await import("./data/merge/index.ts");
+  const [since, unseen] = await Promise.all([mergeCheckDeniedSince(db), mergeCheckUnseen(db)]);
+  if (since !== null) {
+    const { DENIED_REASON } = await import("./merge/check.ts");
+    return [{ id: "merge-check", state: "warn", since, to: "/pipeline", text: `Merges in repositories with the merge check on wait: ${DENIED_REASON}`, brief: "Merges wait for a GitHub App permission" }];
+  }
+  if (unseen.length) {
+    const { MERGE_CHECK_NAME } = await import("./merge/check.ts");
+    return [{ id: "merge-check", state: "warn", since: unseen[0]!.since, to: "/pipeline", text: `GitHub keeps refusing merges for the "${MERGE_CHECK_NAME}" check AutoCraft posts in ${unseen.map((u) => u.repo).join(", ")}: the ruleset may require the check from another app or under another name; the PRs ask a person`, brief: "A ruleset does not accept AutoCraft's merge check" }];
+  }
+  return [ok("merge-check", "/pipeline")];
+}
+
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, freshnessCheck, mergeCheckCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({

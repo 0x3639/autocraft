@@ -150,6 +150,10 @@ function waitSaid(wait: Wait): Said {
           t("Waiting for {checks} to pass on the default branch: GitHub requires them to merge", { checks: plain(checks) }));
       }
       if (d.refused) return said(t("The merge found CI not ready ({reason}); ends when the PR's checks or the default branch's CI change.", { reason: oneLine(d.refused, 120) }), t("The merge found CI not ready"));
+      if (d.batch !== undefined && d.held && d.until) {
+        const until = when(d.until);
+        return said(t("Batch {batch} did not merge ({reason}); it is tried again at {until}.", { batch: d.batch, reason: oneLine(d.held, 160), until }), t("Batch {batch} is tried again at {until}", { batch: d.batch, until }));
+      }
       if (d.batch !== undefined && d.reruns && !wait.ref.startsWith("queue:")) {
         return said(t("Rerunning batch {batch}'s failed CI once; ends when the rerun finishes.", { batch: d.batch }), t("Rerunning batch {batch}'s failed CI once", { batch: d.batch }));
       }
@@ -243,6 +247,7 @@ function waitSaid(wait: Wait): Said {
       const other = d.hidden ? t("a private repository's PR") : d.item ? itemName(d.item) : d.batch !== undefined ? t("batch {n}", { n: d.batch }) : refTail(wait.ref);
       switch (d.why) {
         case "implementation-pr": return said(t("Waiting for the implementation PR {other}; ends when it merges or closes.", { other }), t("Waiting for the implementation PR {other}", { other }));
+        case "car-landing": return said(t("Waiting for {other} to land: merging this PR now would make that batch's CI stale; ends when the batch merges or ends.", { other }), t("Waiting for {other} to land", { other }));
         case "car-ahead": return said(t("Waiting for {other}, the car ahead in the batch; ends when it merges or leaves the batch.", { other }), t("Waiting for {other}, the car ahead in the batch", { other }));
         case "blocker": return said(t("Blocked by {other}; ends when it merges, closes or moves.", { other }), t("Blocked by {other}", { other }));
         case "upstream-pr": return said(t("Waiting for the upstream PR {other}; ends when it merges or closes.", { other }), t("Waiting for the upstream PR {other}", { other }));
@@ -258,6 +263,10 @@ function waitSaid(wait: Wait): Said {
       if (wait.detail.by === "limit") {
         const action = refTail(wait.ref);
         return said(t("Paused by the daily {action} limit; ends at {until} or when the limit is raised.", { action, until: when((wait as { until: string }).until) }), t("Paused by the daily {action} limit", { action }));
+      }
+      if (wait.detail.by === "dry-run") {
+        const repo = refTail(wait.ref);
+        return said(t("Merges of {repo} run dry: AutoCraft records what it would merge and merges nothing; ends when a maintainer turns dry run off.", { repo }), t("Merges of {repo} run dry", { repo }));
       }
       if (wait.detail.by === "switch") {
         if (wait.ref === "switch:*") return said(t("Automatic work is switched off everywhere; ends when an operator switches it on."), t("Automatic work is switched off everywhere"));
@@ -277,6 +286,12 @@ function waitSaid(wait: Wait): Said {
     case "backoff": {
       const until = when(wait.until);
       if ("merge" in wait.detail) return said(t("The merge is tried again at {until} ({reason}).", { until, reason: wait.detail.merge }), t("The merge is tried again at {until}", { until }));
+      const unreadSaid = (u: { head: string; error: string }): Said => {
+        const head = u.head.slice(0, 7), reason = oneLine(u.error, 160);
+        return said(t("The diff at {head} could not be read: {reason}; tried again at {until}.", { head, reason, until }), t("The diff at {head} could not be read: {reason}", { head, reason }));
+      };
+      if ("diff" in wait.detail) return unreadSaid(wait.detail.diff);
+      if (wait.detail.unread) return unreadSaid(wait.detail.unread);
       const layer = wait.detail.layer ? t(" in the {layer} layer", { layer: wait.detail.layer }) : "";
       return said(t("Retrying after a failure{layer}; ends at {until}.", { layer, until }), t("Retrying after a failure{layer}", { layer }));
     }
@@ -292,11 +307,11 @@ function cannotWhy(rule: string | null): string {
   switch (rule) {
     case "human-review": return t("A person must review this on GitHub");
     case "protected-file": return t("The fix needs a protected file only a person can change");
-    case "too-large": return t("Too large to review automatically: a person reviews it");
     case "approver-access": return t("The approver no longer has access");
     case "base-not-default": return t("The PR's base is not the default branch");
     case "cannot-push": case "fork-workflows": return t("AutoCraft cannot push to the PR's branch");
     case "ci-silent": return t("No check ran at this head");
+    case "diff-unread": return t("The diff at this head could not be read");
     default: return t("Only a person can do the next step");
   }
 }

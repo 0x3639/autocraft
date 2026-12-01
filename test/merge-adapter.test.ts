@@ -309,3 +309,73 @@ test("a resolution the batch cannot fetch for a passing reason leaves the PR out
   assert.deepEqual(of(events, "refused").map((e) => e.item.number), [6], "a fetch that failed on the network makes nothing again");
   assert.deepEqual(of(events, "refused")[0]!.conflict, { main: MAIN, commit: r6 }, "the core is told which resolution is gone");
 });
+
+test("while a car is in flight, a fresh PR whose direct merge would make its CI stale waits for that car; one that would not merges directly", async () => {
+  const w = await setup([2, 3, 4, 5], { fresh: [4, 5] });
+  const queued = (n: number, on: boolean) => w.db.prepare(`UPDATE item_state SET merge_head = ${on ? "?" : "NULL"}, merge_mode = ${on ? "'direct'" : "NULL"}, merge_queued_at = ${on ? `'${T0}'` : "NULL"} WHERE repo = 'app' AND number = ?`)
+    .run(...(on ? [`sha${n}`, n] : [n]));
+  for (const n of [4, 5]) await queued(n, false);
+  const base = w.gh.batchDeps({ cars: { ci: "pending" } });
+  // #4 changes what the car's CI built; #5 does not.
+  const batch = { ...base, fresh: { at: async () => ({ fresh: true as const }), afterMerge: async (_g: unknown, _car: string, head: string) => (head === "sha4" ? { fresh: false as const, why: "it changes the car's crate" } : { fresh: true as const }) } };
+  const deps = { merge: w.gh.mergeDeps(), batch, log: () => {} };
+  await runQueue(w.db, "app", JOB, deps);
+  const car = (await w.rows("SELECT id, pr_number FROM merge_batches WHERE state = 'open'"))[0] as { id: number; pr_number: number };
+  assert.ok(car, "the stale PRs are in a car whose CI runs");
+  // Past the car's top-up window, so no PR becoming eligible rebuilds it.
+  await w.db.prepare("UPDATE merge_batches SET opened_at = ? WHERE id = ?").run(new Date(Date.parse(T1) - 3600_000).toISOString(), car.id);
+
+  for (const n of [4, 5]) await queued(n, true);
+  const merge: MergeAdapter = { run: async (db, repo, job, apply) => await runQueue(db, repo, job, { ...deps, ...(apply ? { apply } : {}) }) };
+  await effectsStep(w.db, T1, { querier: null, send: async () => ({ ok: true, result: null }), merge });
+  const merged = () => w.gh.writesOf("merge").map((m) => m.number);
+  assert.ok(merged().includes(5), "the PR the car's CI does not care about merges beside it");
+  assert.ok(!merged().includes(4), "the PR that would make the car's CI stale is not merged");
+  assert.equal((await w.rows("SELECT state FROM merge_batches WHERE id = ?", car.id))[0]!.state, "open", "the car keeps its CI");
+  const row = (await w.rows("SELECT state, wait_kind, wait_ref, merge_mode FROM item_state WHERE repo = 'app' AND number = 4"))[0]!;
+  assert.deepEqual([row.state, row.wait_kind, row.wait_ref], ["waiting", "item", `batch:${car.id}`], "it waits for the car, which ends the wait when it lands or ends");
+
+  await w.db.prepare("UPDATE merge_batches SET state = 'merged' WHERE id = ?").run(car.id);
+  const f = await loadFacts(w.db, { repo: "app", number: 4 }, T1);
+  const n = f && next(f);
+  assert.ok(n?.type === "merge" && n.mode === "direct", `once the car landed it merges directly on its fresh CI: ${JSON.stringify(n)}`);
+});
+
+test("a car closed for a rebuild has its CI runs still going cancelled", async () => {
+  const w = await setup([2, 3]);
+  const base = w.gh.batchDeps({ cars: { ci: "pending" } });
+  const cancelled: string[] = [];
+  const batch: typeof base = {
+    ...base,
+    exec: async (cmd, args, opts) => {
+      const runs = cmd === "gh" && args[0] === "api" ? /actions\/runs\?head_sha=([0-9a-f]+)/.exec(args.at(-1)!) : null;
+      if (runs) return { code: 0, stdout: JSON.stringify({ workflow_runs: [{ id: 11, head_sha: runs[1], status: "in_progress" }, { id: 12, head_sha: runs[1], status: "completed" }] }), stderr: "" };
+      const cancel = cmd === "gh" && args.includes("POST") ? /actions\/runs\/(\d+)\/cancel$/.exec(args.at(-1)!) : null;
+      if (cancel) { cancelled.push(cancel[1]!); return { code: 0, stdout: "", stderr: "" }; }
+      return base.exec(cmd, args, opts);
+    },
+  };
+  const deps = { merge: w.gh.mergeDeps(), batch, log: () => {} };
+  await runQueue(w.db, "app", JOB, deps);
+  const car = await openCar(w);
+  w.gh.live(car.pr_number, { mergeable: "CONFLICTING" });
+  await runQueue(w.db, "app", JOB, deps);
+  assert.equal((await w.rows("SELECT state FROM merge_batches WHERE pr_number = ?", car.pr_number))[0]!.state, "superseded");
+  assert.deepEqual(cancelled, ["11"], "the run still going is cancelled, the finished one left alone");
+});
+
+test("a repo in dry run says what its queue would do and pushes, opens and merges nothing", async () => {
+  const w = await setup([31, 32, 33], { fresh: [31] });
+  await w.db.prepare("INSERT INTO settings (key, value) VALUES ('merge_dry_run:app', 'on')").run();
+  const applied: MergeEvent[] = [];
+  await runQueue(w.db, "app", JOB, { merge: w.gh.mergeDeps(), batch: w.gh.batchDeps(), log: () => {}, apply: async (e) => { applied.push(e); } });
+  assert.deepEqual(w.gh.writes, [], "nothing reaches GitHub");
+  assert.deepEqual(await w.rows("SELECT id FROM merge_batches"), [], "no car is recorded");
+  const would = new Map(of(applied, "dry-run").map((e) => [e.item.number, e.would]));
+  assert.match(would.get(31) ?? "", /would merge #31 directly/);
+  for (const n of [32, 33]) assert.match(would.get(n) ?? "", /would build car: #32 #33 on /, `#${n} hears the car it would join`);
+  assert.deepEqual(applied.filter((e) => e.kind !== "dry-run"), [], "no merge, batch or refusal event");
+  const f = await loadFacts(w.db, { repo: "app", number: 32 }, T1);
+  const n = next(f!);
+  assert.ok(n.type === "merge" && n.hold.kind === "paused" && n.hold.ref === "dry-run:app", `the queued item holds on the dry run: ${JSON.stringify(n)}`);
+});

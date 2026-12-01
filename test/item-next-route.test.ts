@@ -9,7 +9,7 @@ const T = "2026-11-29T18:00:00Z";
 const by = (via: "github" | "red-main") => ({ login: "mira", at: T, via });
 const row = (o: Partial<ItemRow> = {}): ItemRow => ({
   item: { repo: "app", number: 9 }, kind: "pr", state: "waiting", goal: "merge", fullReview: false, started: by("github"), approved: by("github"),
-  acceptedHead: "h", seenHead: "h", weight: 5, parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null,
+  acceptedHead: "h", seenHead: "h", weight: 5, parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, mergeHeld: null,
   triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, ignored: [], afterReview: null, version: 1, updatedAt: T, ...o,
 });
 const red: Omit<CiFacts, "noNewFailures"> = {
@@ -27,7 +27,7 @@ const facts = (o: { row?: ItemRow; ci: CiFacts; redMain?: PrFacts["redMain"]; tr
     redMain: o.redMain ?? null, ci: o.ci,
     // By default the first step of a PR approved for merge without a full review: no final check covers the head yet.
     review: { headAccepted: true, fullCovered: false, finalCovered: o.finalCovered ?? false, reviewDone: false, lastReviewTaskId: null, recommendation: null },
-    merge: { batch: o.batch ?? null, behind: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null },
+    merge: { batch: o.batch ?? null, behind: null, held: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null },
   };
 };
 const started = (f: PrFacts) => {

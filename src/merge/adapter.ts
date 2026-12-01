@@ -16,8 +16,10 @@ import { ACTIVE_BATCH, BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, type BatchView } fro
 import type { ItemRow } from "../item/contract.ts";
 import { release, take } from "../runner/leases.ts";
 import { loadItems } from "../data/mirror/index.ts";
-import { mergeDirect, PERSON_REFUSAL, type MergeDeps } from "./index.ts";
+import { mergeDirect, OWN_CHECK_REFUSAL, personRefusal, type MergeDeps } from "./index.ts";
+import { mergeCheckOn } from "./check.ts";
 import { directHold, runTrain, type BatchDeps, type DirectHold } from "./batch.ts";
+import { mergeDryRun } from "./dry-run.ts";
 import type { BatchCand, MemberInfo, MergePick, MergeSource, MergeVerdict } from "./source.ts";
 
 /** A queued item, as next() put it in the queue (`ItemRow.mergeQueued`) with the row's approver and rank. */
@@ -66,14 +68,18 @@ export type MergeEvent =
    * with `main`, the checks GitHub's branch protection requires that fail only where the default branch fails. `conflict`: the PR's
    * conflict resolution `commit` does not merge with the default branch at `main`, so the core makes a new one.
    */
-  | { kind: "refused"; item: ItemKey; head: string; reason: string; canClear: boolean; missingToken?: boolean; retryAt?: string; stale?: true; main?: string; required?: string[]; conflict?: ResolutionConflict }
+  | { kind: "refused"; item: ItemKey; head: string; reason: string; canClear: boolean; missingToken?: boolean; retryAt?: string; stale?: true; main?: string; required?: string[]; conflict?: ResolutionConflict; batch?: number }
   | { kind: "merge-started"; item: ItemKey; head: string; call: MergeCall }
   | { kind: "joined-batch"; item: ItemKey; batch: number; ref: string }
+  /** A fresh PR kept from merging directly while car `batch` lands, because the merge would make that car's CI stale (directHold). */
+  | { kind: "held"; item: ItemKey; head: string; batch: number; reason: string }
   /** Waiting behind the car ahead in the train. */
   | { kind: "behind-car"; item: ItemKey; batch: number; ahead: number }
   | { kind: "left-batch"; item: ItemKey; batch: number; reason: string }
   /** Failed alone in a red batch: the member goes to ci-fix with its approval kept. */
-  | { kind: "failed-alone"; item: ItemKey; batch: number; failing: FailingTest[] };
+  | { kind: "failed-alone"; item: ItemKey; batch: number; failing: FailingTest[] }
+  /** The repo's queue runs dry (setting merge_dry_run): what the pass would have done with the item at `head`; nothing was written to GitHub. */
+  | { kind: "dry-run"; item: ItemKey; head: string; would: string };
 
 /** A batch's step in the train. Each is sent as a `batch-changed` re-check event, keyed `ci`/`item` on `batch:<id>`. */
 export type BatchChange = "formed" | "ci-started" | "landed" | "dissolved";
@@ -137,15 +143,16 @@ export function queueSource(db: Db, queue: MergeQueue, active: readonly BatchVie
   return {
     discussionHolds: false,
     batchBuilds: true,
-    // A PR already in a car stays there: it lands with its car. A red-main PR goes first (design 4.2), whatever order the queue came in.
-    // A fresh PR whose merge would make the CI of the car that lands next stale once more (directHold) goes to the next car instead.
+    // A PR already in a car stays there: it lands with its car. A red-main PR goes first (design 4.2), whatever order the queue came in,
+    // and no car holds it. Any other fresh PR whose merge would make the CI of a car that lands next stale (directHold) goes to the next
+    // car instead.
     async direct() {
       const picks = queue.entries.filter((e) => e.fresh && !batched.has(e.item.number))
         .sort((a, b) => Number(b.redMain !== null) - Number(a.redMain !== null))
         .map((e): MergePick => ({ number: e.item.number, head: e.head, path: pathOf(e), staleOk: false, ci: "", mergeable: "" }));
       if (!hold) return picks;
       const out: MergePick[] = [];
-      for (const p of picks) if (await hold(p)) toCar.add(p.number); else out.push(p);
+      for (const p of picks) if (!at.get(p.number)?.redMain && await hold(p)) toCar.add(p.number); else out.push(p);
       return out;
     },
     async batchable(taken) {
@@ -245,9 +252,15 @@ async function onePass(db: Db, queue: MergeQueue, job: MergeJob, apply: ApplyMer
   const batches: MergePass["batches"] = [];
   const key = (number: number): ItemKey => ({ repo, number });
   const before = (await loadBatchRun(db, repo)).active;
+  if (await mergeDryRun(db, repo)) return await dryPass(db, queue, before, apply, deps, log);
   const was = membership(before);
-  const source = queueSource(db, queue, before, await directHold(db, repo, deps.batch, log));
+  const holds = await directHold(db, repo, deps.batch, log);
+  const held: { number: number; head: string; batch: number; why: string }[] = [];
+  const hold: DirectHold | null = holds && (async (p) => { const h = await holds(p); if (h) held.push({ ...p, ...h }); return h; });
+  const source = queueSource(db, queue, before, hold);
   await mergeDirect(db, source, { repo, dryRun: false, by: "pipeline", report: apply, call: { by: "job", job } }, log, deps.merge);
+  // Each fresh PR held back waits for its car: next() reads the hold until that car lands or ends, or the head moves.
+  for (const h of held) await apply({ kind: "held", item: key(h.number), head: h.head, batch: h.batch, reason: h.why });
   // A landing batch's members are working from right before its merge call until the batch ends.
   const onLanding = async (b: BatchView, members: readonly { number: number; head_oid: string }[]) => {
     for (const m of members) await apply({ kind: "merge-started", item: key(m.number), head: m.head_oid, call: { by: "batch", batch: b.id } });
@@ -281,9 +294,26 @@ async function onePass(db: Db, queue: MergeQueue, job: MergeJob, apply: ApplyMer
   }
   // A landing whose merge call did not merge leaves its batch active: its members are no longer in flight, and the car tries again,
   // unless only a person can clear the refusal (a required review of the batch PR, a ruleset): then its members ask.
-  for (const b of after.filter((x) => train.landing.includes(x.id))) {
-    const reason = `the batch PR did not merge: ${why(b)}`;
-    for (const m of b.members) await apply({ kind: "refused", item: key(m.number), head: m.head_oid, reason, canClear: !PERSON_REFUSAL.test(reason) });
+  const refusedLandings = after.filter((x) => train.landing.includes(x.id));
+  // GitHub's refusal for our own check while the repo's check is off: nothing posts it, so a person turns it on or changes the ruleset.
+  const checkOff = refusedLandings.some((b) => OWN_CHECK_REFUSAL.test(why(b))) && !(await mergeCheckOn(db, repo));
+  // A car held for our own merge check is tried again at its time, which its members' waits name; past OWN_CHECK_TRIES they ask.
+  const checkHeld = new Map(train.checkHeld.map((h) => [h.batch, h]));
+  for (const b of refusedLandings) {
+    const own = OWN_CHECK_REFUSAL.test(why(b));
+    const held = checkHeld.get(b.id);
+    const reason = `the batch PR did not merge: ${why(b)}${own && checkOff ? `; the repository's merge check is off, so AutoCraft does not post it (merge-check ${repo} on)` : ""}`;
+    for (const m of b.members) {
+      await apply({ kind: "refused", item: key(m.number), head: m.head_oid, reason, canClear: !(own && checkOff) && !personRefusal(reason) && !held?.ask, batch: b.id, ...(held?.retryAt ? { retryAt: held.retryAt } : {}) });
+    }
+  }
+  // A car whose check could not be posted made no merge call: its members still wait in it, until the time it is tried again.
+  for (const h of train.checkHeld) {
+    const b = after.find((x) => x.id === h.batch);
+    if (!b || train.landing.includes(b.id)) continue;
+    for (const m of b.members) {
+      await apply({ kind: "refused", item: key(m.number), head: m.head_oid, reason: `the batch PR did not merge: ${h.reason}`, canClear: true, batch: b.id, ...(h.retryAt ? { retryAt: h.retryAt } : {}) });
+    }
   }
   // PRs whose conflict resolution no longer merges with the default branch: the core resolves the conflict again.
   for (const u of train.unresolved) {
@@ -307,6 +337,49 @@ async function onePass(db: Db, queue: MergeQueue, job: MergeJob, apply: ApplyMer
   }
   for (const b of ended.values()) batches.push({ repo, batch: b.id, change: b.state === "merged" ? "landed" : "dissolved" });
   return batches;
+}
+
+/** The last `dry-run` line applied per item in this process (`<repo>#<n>`: `<head> <would>`), so a pass repeats none in the item's history. */
+const dryLines = new Map<string, string>();
+
+/**
+ * One round in a repo whose queue runs dry: the direct merges and the next car are worked out as a live pass would (the car's merge
+ * commits are made in AutoCraft's clone only) and each item hears what would happen to it. No branch is pushed, no PR opened or
+ * merged, no batch row written, and the cars already in flight are left as they are until dry run is turned off.
+ */
+async function dryPass(db: Db, queue: MergeQueue, active: readonly BatchView[], apply: ApplyMergeEvent, deps: PassDeps, log: (line: string) => void): Promise<MergePass["batches"]> {
+  const { repo } = queue;
+  // The same hold a live pass applies (it reads and fetches only), so the lines say what a live pass would do.
+  const holds = await directHold(db, repo, deps.batch, log);
+  const held: { number: number; why: string }[] = [];
+  const hold: DirectHold | null = holds && (async (p) => { const h = await holds(p); if (h) held.push({ number: p.number, why: h.why }); return h; });
+  const source = queueSource(db, queue, active, hold);
+  const direct = await mergeDirect(db, source, { repo, dryRun: true, by: "pipeline" }, log, deps.merge);
+  const train = await runTrain(db, source, { repo, by: "pipeline", dryRun: true }, log, deps.batch);
+  const heads = new Map(queue.entries.map((e) => [e.item.number, e.head]));
+  // One line per item and pass, so a pass that repeats the last one adds nothing to the item's history.
+  const lines = new Map<number, string[]>();
+  const say = (number: number, would: string) => lines.set(number, [...(lines.get(number) ?? []), would]);
+  for (const ref of direct.attempted) {
+    const number = Number(ref.slice(ref.lastIndexOf("#") + 1));
+    say(number, `would merge #${number} directly at ${heads.get(number)?.slice(0, 7)}`);
+  }
+  for (const h of held) say(h.number, `would hold: ${h.why}`);
+  const car = train.wouldBuild;
+  if (car) {
+    const on = car.below ? `${car.below} at ${car.base.slice(0, 7)}` : car.base.slice(0, 7);
+    for (const m of car.members) say(m.number, `would build car: ${car.members.map((x) => `#${x.number}`).join(" ")} on ${on}`);
+  }
+  for (const [number, said] of lines) {
+    const head = heads.get(number);
+    if (head === undefined) continue;
+    const would = said.join("; ");
+    const id = refOf(repo, number), line = `${head} ${would}`;
+    if (dryLines.get(id) === line) continue;
+    await apply({ kind: "dry-run", item: { repo, number }, head, would });
+    dryLines.set(id, line);
+  }
+  return [];
 }
 
 /**

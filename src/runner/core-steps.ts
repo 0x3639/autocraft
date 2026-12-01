@@ -9,6 +9,7 @@ import { effectWritersInstalled, installEffectWriters, runOutbox, sendEffect, ty
 import { coreWriters } from "../effects/writers.ts";
 import { mergeAdapter, type MergeAdapter, type MergeEvent, type MergeJob, type MergePass } from "../merge/adapter.ts";
 import { queueStatusEffects } from "../prstatus/write.ts";
+import { queueMergeCheckEffects } from "../merge/check.ts";
 import { KINDS } from "../task/kinds/index.ts";
 import { HARNESS_KINDS, type InfraLayer, type KindModule, type RunEnd, type Task, type TaskKind, type TaskRun } from "../task/contract.ts";
 import { itemId, refs, type Facts, type ItemKey, type ItemRow, type ItemEvent, type RecheckEvent, type RecheckKey } from "../item/contract.ts";
@@ -97,7 +98,7 @@ export async function itemStep(db: Db, now: string, deps?: Partial<CoreDeps>, _o
 /**
  * `health-changed` for each layer whose health changed, as stored in the database (src/runner/core-health.ts), so a flip is
  * seen once whichever job finds it. The first item step under new code releases AutoCraft's own faults and re-checks every
- * item that waits on an infra layer or asks failed-twice; a restart of the same code does not. Then the checks due (layersToProbe) run, and an
+ * item that waits on an infra layer or asks failed-twice or cannot; a restart of the same code does not. Then the checks due (layersToProbe) run, and an
  * infra wait on a layer whose result flipped is re-checked.
  */
 async function healthFlips(db: Db, now: string, deps?: Partial<CoreDeps>): Promise<number> {
@@ -293,7 +294,7 @@ async function execute(db: Db, task: Task, run: TaskRun, deps: Partial<CoreDeps>
   const at = clock();
   // The run's turns and cost were added turn by turn (noteRun).
   await finish(db, task, run.id, end, at);
-  log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: ${end.end === "infra" ? `infra (${end.layer}): ${end.error}` : end.end === "stopped" ? `stopped (${end.limit}): ${end.error}` : end.end === "fault" ? end.error : end.outcome}`);
+  log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: ${end.end === "infra" ? `infra (${end.layer}): ${end.error}` : end.end === "stopped" ? `stopped (${end.limit}): ${end.error}` : end.end === "fault" ? end.error : end.end === "unread" ? `diff unread: ${end.error}` : end.outcome}`);
 }
 
 /**
@@ -376,7 +377,7 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
   const touch = (item: ItemKey) => { if (item.number !== 0) touched.set(itemId(item), item); };
   // A request-merge only wakes the repo's pass; its outcome never reports a refusal (design 3.6).
   const wrapped: EffectSender = async (d, row) => {
-    if (row.effect.kind !== "status-comment") touch(row.effect.item);
+    if (row.effect.kind !== "status-comment" && row.effect.kind !== "merge-check") touch(row.effect.item);
     if (row.effect.kind !== "request-merge") return await send(d, row);
     woken.add(row.effect.item.repo);
     return { ok: true, result: null };
@@ -446,6 +447,15 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
   await notePasses(db, faults, passes, ran, clock()).catch((e) => log(`pass faults: ${e instanceof Error ? e.message : String(e)}`));
   // Rows the pass itself changed (a batch's members, the cars behind it) and the items it touched.
   await queueStatusEffects(db, clock(), { changedSince: now, items: [...touched.values()] }).catch((e) => log(`status comments: ${e instanceof Error ? e.message : String(e)}`));
+  // The merge checks of the repos where a row changed since the last pass (a change of one row moves the places of the others in its
+  // queue; MERGE_CHECK_MARK, every candidate on the first pass) and of the items touched here. The mark moves only once the pass went through.
+  if (!deps?.send) {
+    const since = marks.get(`mark|${MERGE_CHECK_MARK}|`)?.value || undefined;
+    const scope = since !== undefined ? { changedSince: since, items: [...touched.values()] } : {};
+    await queueMergeCheckEffects(db, clock(), scope)
+      .then(() => saveLaneState(db, [{ kind: "mark", step: MERGE_CHECK_MARK, value: now }]))
+      .catch((e) => log(`merge checks: ${e instanceof Error ? e.message : String(e)}`));
+  }
   return { did: did + applied };
 }
 
@@ -463,6 +473,7 @@ export const MERGE_PASSES_AT_ONCE = 8;
 
 /** The lane_state mark of the effects step's status-comment pass: the `now` of the last pass. */
 const STATUS_MARK = "core_status";
+const MERGE_CHECK_MARK = "core_merge_check";
 
 /**
  * The tracked repos a merge pass is due for: those `woken`, and those with a queue or an active batch. Three reads in one wave,
@@ -515,6 +526,9 @@ export async function sweepStep(db: Db, now: string, _deps?: Partial<CoreDeps>, 
   // Status comments whose state line changed without a row change (CI counts, a runner's state): open started items, and rows
   // changed since their comment's last write that an effects pass missed.
   await queueStatusEffects(db, now, { sweep: true }).catch((e) => log(`status comments: ${e instanceof Error ? e.message : String(e)}`));
+  // Merge checks an effects pass missed: rows changed after their check was written, approved items with no open check, and
+  // open checks in repos whose check was turned off.
+  await queueMergeCheckEffects(db, now, { sweep: true }).catch((e) => log(`merge checks: ${e instanceof Error ? e.message : String(e)}`));
   const notices = await queueNotices(db, now).catch((e) => (log(`overdue notices: ${e instanceof Error ? e.message : String(e)}`), 0));
   const sessions = await sweepSessions(db, now).catch((e) => (log(`item sessions: ${e instanceof Error ? e.message : String(e)}`), 0));
   const lost = await answerLostMessages(db, now).catch((e) => (log(`unread messages: ${e instanceof Error ? e.message : String(e)}`), 0));

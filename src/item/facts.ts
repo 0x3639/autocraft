@@ -9,7 +9,7 @@ import {
   AUTO_RULE, BUILD_CHECK_NAME, itemId, refs, runsAs, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
   type Landing, type LinkFacts, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Wait,
 } from "./contract.ts";
-import { HARNESS_KINDS, HEALTH_LAYERS, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
+import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
 import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
@@ -17,7 +17,7 @@ import { ciMedianMsOf, effectsOf, eventApplied, eventLines, loadItemRows, openQu
 import { liveRuns, liveSessions, liveTasksMany, loadTask, tasksOf, triesAt } from "../data/task/index.ts";
 import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import type { MainHeadSummary } from "../data/mirror/types.ts";
-import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig } from "../data/control/index.ts";
+import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig, REPO_SETTINGS, settingKey } from "../data/control/index.ts";
 import { endsMergeBreaker, mergeBreakerEnds, mergeBreakerKey, type BreakerEnds } from "./merge-breaker.ts";
 import { ACTIVE_BATCH, BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, countMerges, loadBatches, loadBatchMembership, loadFailedBatches, loadMainFailures, loadReleasedHeads, loadRunApprovals, RUNS_DENIED, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
 import { loadPermissions, loadUserTokenStatus, permKey } from "../data/access/index.ts";
@@ -172,6 +172,16 @@ export async function prefetchFreshness(db: Db, item: ItemKey, o: { mayMerge?: b
 const sensitiveCache = new Map<string, string[]>();
 const SENSITIVE_CACHE_MAX = 5_000;
 const sensitiveKey = (item: ItemKey, head: string): string => `${keyOf(item)}@${head}`;
+/**
+ * The sensitive-content check's failed reads of a head's diff (neither GitHub nor git gave it), by the same key: how many, the
+ * last reason and when it is read again (INFRA_BACKOFF_MS). In memory, as the reasons are: a restart reads the head again.
+ */
+const diffUnread = new Map<string, { failures: number; error: string; at: string; retryAt: string }>();
+/** A failed read counts until the item's tries are reset after it (an answer, new permissions): then the head is read afresh. */
+const unreadOf = (key: string, triesSince: string | null) => {
+  const failed = diffUnread.get(key);
+  return failed && !(triesSince !== null && triesSince > failed.at) ? failed : undefined;
+};
 
 /**
  * Whether a head has the build AutoCraft runs, by `<repo>@<head>`: a commit's tree does not change, so the answer holds. GitHub is
@@ -200,17 +210,39 @@ const ruleApprovedMerge = (row: ItemRow): boolean => row.kind === "pr" && row.go
  * rule-approved merge, or `ruleMayApprove` when the step itself is the rule taking the PR up. A failed read leaves the head
  * unread, and the next step reads again.
  */
-export async function prefetchSensitive(db: Db, item: ItemKey, o: { ruleMayApprove?: boolean; deps?: Partial<FactsDeps> } = {}): Promise<void> {
+export async function prefetchSensitive(db: Db, item: ItemKey, o: { ruleMayApprove?: boolean; deps?: Partial<FactsDeps>; now?: string } = {}): Promise<void> {
   const [rows, prs] = await db.together(() => Promise.all([loadItemRows(db, [item]), loadPrMirror(db, [item])]));
   const row = rows.get(keyOf(item));
   if (row ? !(ruleApprovedMerge(row) || (o.ruleMayApprove && row.kind === "pr")) : !o.ruleMayApprove) return;
   const pr = prs.get(keyOf(item))?.item;
   const head = pr?.head_oid;
-  if (!head || pr.state !== "OPEN" || sensitiveCache.has(sensitiveKey(item, head))) return;
+  const key = head ? sensitiveKey(item, head) : null;
+  if (!head || !key || pr.state !== "OPEN" || sensitiveCache.has(key)) return;
+  const now = o.now ?? new Date().toISOString();
+  const failed = unreadOf(key, row?.triesSince ?? null);
+  // A diff that failed is read again after its backoff, and no more once the item asks a person (an answer resets the count).
+  if (failed && (failed.failures >= DIFF_UNREAD_MAX || now < failed.retryAt)) return;
   const reasons = await ({ ...realDeps(), ...o.deps }.sensitive)(item.repo, item.number, head).catch(() => null);
   if (!reasons) return;
+  if (!Array.isArray(reasons)) {
+    const failures = (failed?.failures ?? 0) + 1;
+    const backoff = INFRA_BACKOFF_MS[Math.min(failures, INFRA_BACKOFF_MS.length) - 1]!;
+    if (!failed && diffUnread.size >= SENSITIVE_CACHE_MAX) { const oldest = diffUnread.keys().next().value; if (oldest !== undefined) diffUnread.delete(oldest); }
+    diffUnread.set(key, { failures, error: reasons.diffError, at: now, retryAt: new Date(Date.parse(now) + backoff).toISOString() });
+    return;
+  }
+  diffUnread.delete(key);
   if (sensitiveCache.size >= SENSITIVE_CACHE_MAX) { const oldest = sensitiveCache.keys().next().value; if (oldest !== undefined) sensitiveCache.delete(oldest); }
-  sensitiveCache.set(sensitiveKey(item, head), reasons);
+  sensitiveCache.set(key, reasons);
+}
+
+/** The sensitive-content check's state of a rule-approved head: its reasons, a diff it could not read, or unread. */
+function sensitiveOf(item: ItemKey, head: string, triesSince: string | null): NonNullable<PrFacts["sensitive"]> {
+  const key = sensitiveKey(item, head);
+  const reasons = sensitiveCache.get(key);
+  if (reasons) return reasons;
+  const failed = unreadOf(key, triesSince);
+  return failed ? { diff: failed.error, failures: failed.failures, retryAt: failed.retryAt } : "unread";
 }
 
 /**
@@ -433,6 +465,7 @@ export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], 
     reviewDone: row.goal === "review" && full.some((t) => t.outcome === "replied"),
     lastReviewTaskId: reviews[0]?.id ?? null,
     recommendation: reviews[0]?.result?.recommendation ?? null,
+    ...(reviews[0]?.result?.uncovered?.length && { uncovered: { taskId: reviews[0].id, files: reviews[0].result.uncovered } }),
   };
 }
 
@@ -1042,7 +1075,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   // Wave 1: the rows and what every item reads.
   const [rows, tracked, repoRows, latestMain, live, optionalOf, noCi, trips, limits, cfg, links, repoDeps] = await db.together(() => Promise.all([
     loadItemRows(db, uniq), loadTrackedRepos(db, repoNames), loadRepos(db, { names: repoNames }), loadLatestMainHeads(db, repoNames),
-    liveTasksMany(db, uniq), optionalChecksOf(db), reposWithNoCi(db, repoNames), loadTrips(db, { active: true }), loadStageLimits(db, MERGE_LIMIT_DEFAULTS), readConfig(db, ["pipeline_enabled", "pipeline_login"]),
+    liveTasksMany(db, uniq), optionalChecksOf(db), reposWithNoCi(db, repoNames), loadTrips(db, { active: true }), loadStageLimits(db, MERGE_LIMIT_DEFAULTS), readConfig(db, ["pipeline_enabled", "pipeline_login", ...repoNames.map((r) => settingKey(REPO_SETTINGS.mergeDryRun.name, r))]),
     loadLinks(db, uniq), loadRepoDeps(db, { repos: repoNames }),
   ]));
   const depRepos = new Set(repoDeps.map((d) => d.repo));
@@ -1160,7 +1193,9 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const b = aloneBatches.get(batch);
     return [key, { batch, commit: b?.commit_sha ?? null, summary: b?.summary ?? null, failing: failingAlone(await eventLines(db, k, { limit: ALONE_LINES }), batch) }] as const;
   }))));
-  const belowIds = [...new Set([...batchRows.values()].flatMap((b) => (b.below_id == null ? [] : [b.below_id])))];
+  // The cars below the PRs' own, and the cars that held a PR back from merging directly (ItemRow.mergeHeld).
+  const belowIds = [...new Set([...[...batchRows.values()].flatMap((b) => (b.below_id == null ? [] : [b.below_id])),
+    ...prKeys.flatMap((k) => { const h = rowOf(k).mergeHeld; return h ? [h.batch] : []; })])];
   const batchPrs = [...batchRows.values()].flatMap((b) => (b.pr_number == null ? [] : [{ repo: b.repo, number: b.pr_number }]));
   const [below, batchChecks] = await db.together(() => Promise.all([
     belowIds.length ? loadBatches(db, belowIds) : Promise.resolve(new Map<number, never>()),
@@ -1344,6 +1379,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
 
     const membership = batches.get(key);
     const car = membership ? below.get(batchRows.get(membership.batchId)?.below_id ?? -1) : undefined;
+    const heldCar = row.mergeHeld ? below.get(row.mergeHeld.batch) : undefined;
     const as = runsAs(row);
     const tokenOk = as === null || tokens.get(as) === "ok";
     const perm = as === null ? undefined : perms.get(permKey(as, k.repo));
@@ -1351,7 +1387,9 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     // A missing-token refusal stops counting once the approver has a token again (they signed in since).
     // A CI refusal stops counting once the default branch's head or state moved from the one it was judged against.
     const r = row.mergeRefused && row.mergeRefused.head === head && !(row.mergeRefused.missingToken && tokenOk)
-      && (row.mergeRefused.main === undefined || row.mergeRefused.main === mainMark(latestMain.get(k.repo))) ? row.mergeRefused : null;
+      && (row.mergeRefused.main === undefined || row.mergeRefused.main === mainMark(latestMain.get(k.repo)))
+      // A refusal of a car's merge holds only while the PR is in that car.
+      && (row.mergeRefused.batch === undefined || row.mergeRefused.batch === membership?.batchId) ? row.mergeRefused : null;
     const mergeable = atHead?.mergeable ?? it.mergeable;
     const batchRow = membership ? batchRows.get(membership.batchId) : undefined;
     const merge: MergeFacts = {
@@ -1361,15 +1399,18 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       } : null,
       // Only a car still being worked on is waited for: once it merged or left, the batch's own CI is what the PR waits on.
       behind: car?.pr_number != null && ACTIVE_BATCH.includes(car.state) ? { repo: k.repo, number: car.pr_number } : null,
+      held: !membership && row.mergeHeld?.head === head && heldCar && ACTIVE_BATCH.includes(heldCar.state)
+        ? { batch: heldCar.id, pr: heldCar.pr_number != null ? { repo: k.repo, number: heldCar.pr_number } : null, reason: row.mergeHeld.reason } : null,
       mergeable: mergeable === "MERGEABLE" ? "mergeable" : mergeable === "CONFLICTING" ? "conflicting" : "unknown",
       inFlight,
-      refused: r ? { reason: r.reason, canClear: r.canClear, at: r.at, missingToken: r.missingToken, ...(r.retryAt ? { retryAt: r.retryAt } : {}), ...(r.stale ? { stale: true } : {}), ...(r.main !== undefined ? { main: r.main } : {}), ...(r.required?.length ? { required: r.required } : {}), ...(r.conflict ? { conflict: r.conflict } : {}) } : null,
+      refused: r ? { reason: r.reason, canClear: r.canClear, at: r.at, missingToken: r.missingToken, ...(r.retryAt ? { retryAt: r.retryAt } : {}), ...(r.stale ? { stale: true } : {}), ...(r.main !== undefined ? { main: r.main } : {}), ...(r.required?.length ? { required: r.required } : {}), ...(r.conflict ? { conflict: r.conflict } : {}), ...(r.batch !== undefined ? { batch: r.batch } : {}) } : null,
       mergeableStuck: stuck.has(key),
       // A permission not yet read counts as kept: the merge's own check refuses it if it is gone.
       approverCanWrite: as === null || !perm || WRITE.has(perm.permission),
       approverToken: tokenOk,
       humanRule: defaultBranch && it.base_ref && it.base_ref !== defaultBranch ? "base-not-default" : r && !r.canClear && !r.missingToken ? "human-review" : null,
       failedAlone: failedAlone.get(key) ?? null,
+      ...(cfg.repo(k.repo).mergeDryRun ? { dryRun: true } : {}),
     };
     const pushedAt = maxIso(...(commits.get(key) ?? []).filter((c) => c.author === author).map((c) => c.first_seen_at ?? c.committed_at));
     const facts: PrFacts = {
@@ -1384,7 +1425,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       }),
       redMain,
       ...(redMainChange ? { redMainChange } : {}),
-      ...(ruleApprovedMerge(row) ? { sensitive: sensitiveCache.get(sensitiveKey(k, head)) ?? "unread" } : {}),
+      ...(ruleApprovedMerge(row) ? { sensitive: sensitiveOf(k, head, row.triesSince) } : {}),
       ci,
       review: reviewFacts(row, head, tasks, edges, readAt),
       merge,

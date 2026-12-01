@@ -116,7 +116,7 @@ export type WaitRefs = {
   author: `login:${string}`;
   item: ItemId | `batch:${number}`;
   access: `login:${string}`;
-  paused: `switch:${string}` | `breaker:${string}` | "surge" | `limit:${string}`;
+  paused: `switch:${string}` | `breaker:${string}` | "surge" | `limit:${string}` | `dry-run:${string}`;
   backoff: `task:${number}` | `item:${ItemId}`;
   infra: HealthLayer;
 };
@@ -138,6 +138,8 @@ export const refs = {
   /** `switch:<repo>`; `switch("*")` is the global pipeline switch. */
   switch: (repo: string) => `switch:${repo}` as const,
   breaker: (step: string, repo?: string) => (repo ? `breaker:${step}:${repo}` : `breaker:${step}`) as `breaker:${string}`,
+  /** `dry-run:<repo>`: the repo's merge queue runs dry (setting merge_dry_run); its queued items hold on it. */
+  dryRun: (repo: string) => `dry-run:${repo}` as const,
   limit: (action: string) => `limit:${action}` as const,
   task: (id: number) => `task:${id}` as const,
 };
@@ -152,7 +154,7 @@ type WaitBase<K extends WaitKind, D> = { kind: K; ref: WaitRefs[K]; since: strin
  * head (MergeRefused `main`); the PR's next checks or the default branch's `main-ci` event re-checks it. `required`: with `refused`,
  * the checks GitHub's branch protection requires that fail only where the default branch fails.
  */
-export type CiWait = WaitBase<"ci", { head: string; running: number; total: number; batch?: number; reruns?: number; reportBy?: string; restart?: true; build?: true; main?: { sha: string; checks: string[]; redMainPr?: true }; refused?: string; required?: string[] }>;
+export type CiWait = WaitBase<"ci", { head: string; running: number; total: number; batch?: number; held?: string; until?: string; reruns?: number; reportBy?: string; restart?: true; build?: true; main?: { sha: string; checks: string[]; redMainPr?: true }; refused?: string; required?: string[] }>;
 /** Why a runner wait waits: busy means every slot of a ready runner is in use. */
 /** `no-model`: the runner offers no accepted model of a tier the task needs. */
 export type RunnerWhy = "offline" | "busy" | "quota-held" | "login-refresh" | "not-ready" | "no-model" | "not-opted-in" | "manual-only";
@@ -167,15 +169,22 @@ export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId
 export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "upstream" | "deps"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; item?: ItemKey; branch?: string; head?: string }>;
 export type AuthorWait = WaitBase<"author", { what: "push" | "reply" | "ready"; asked?: string; askedBy?: string }>;
 /** `hidden`: the item is in a repo the waiting item's viewers may not see; it is shown without its name. */
-export type ItemWait = WaitBase<"item", { item?: ItemKey; batch?: number; why: "implementation-pr" | "car-ahead" | "blocker" | "upstream-pr" | "update-line"; hidden?: true }>;
+export type ItemWait = WaitBase<"item", { item?: ItemKey; batch?: number; why: "implementation-pr" | "car-ahead" | "car-landing" | "blocker" | "upstream-pr" | "update-line"; hidden?: true }>;
 export type AccessWait = WaitBase<"access", { login: string; write: "merge" | "close" | "comment" }>;
 /** `until` only for a limit, and always there (design I7): a switch, breaker or surge pause carries no time. */
 export type PausedWait =
   | (WaitBase<"paused", { by: "limit"; step?: string }> & { ref: `limit:${string}`; until: string })
-  | (WaitBase<"paused", { by: "switch" | "breaker" | "surge"; step?: string }> & { ref: Exclude<WaitRefs["paused"], `limit:${string}`>; until?: never });
+  | (WaitBase<"paused", { by: "switch" | "breaker" | "surge"; step?: string }> & { ref: Exclude<WaitRefs["paused"], `limit:${string}` | `dry-run:${string}`>; until?: never })
+  /** A queued merge in a repo whose merge queue runs dry: the item stays queued and the pass records what it would do (MergeEvent `dry-run`). */
+  | (WaitBase<"paused", { by: "dry-run"; step: "merge" }> & { ref: `dry-run:${string}`; until?: never });
 /** A task's infra backoff (`task:<id>`), or a merge tried again at a time after a refusal that clears by itself (`item:<id>`, MergeRefused `retryAt`). */
+/**
+ * `unread`: the task's last run could not read the PR's diff at `head` (UnreadEnd), for `error`. The `diff` form: the automatic
+ * rule's sensitive-content check could not read it.
+ */
 export type BackoffWait =
-  | (WaitBase<"backoff", { taskId: number; infraFailures: number; layer?: InfraLayer }> & { ref: `task:${number}`; until: string })
+  | (WaitBase<"backoff", { taskId: number; infraFailures: number; layer?: InfraLayer; unread?: { head: string; error: string } }> & { ref: `task:${number}`; until: string })
+  | (WaitBase<"backoff", { diff: { head: string; error: string } }> & { ref: `item:${ItemId}`; until: string })
   | (WaitBase<"backoff", { merge: string }> & { ref: `item:${ItemId}`; until: string });
 export type InfraWait = WaitBase<"infra", { layer: HealthLayer; taskId?: number; error?: string }>;
 export type Wait = CiWait | RunnerWait | PodWait | GithubWait | AuthorWait | ItemWait | AccessWait | PausedWait | BackoffWait | InfraWait;
@@ -232,6 +241,12 @@ export const BUILD_CHECK_LOSSES = 3;
 /** The check name AutoCraft's build and test reads as in a repo with no CI. */
 export const BUILD_CHECK_NAME = "AutoCraft build and test";
 
+/**
+ * The check run AutoCraft posts on a PR it merges, in a repo whose merge check is on (src/merge/check.ts): a ruleset that requires
+ * it from the app lets only AutoCraft merge. It is never one of the PR's CI checks.
+ */
+export const MERGE_CHECK_NAME = "AutoCraft merge";
+
 /** The one recheck interval of an infra wait (design 3.5). */
 export const INFRA_RECHECK_MS = 60 * 60_000;
 /** How long an event a write transaction stored is left to that commit before the item step applies it (src/item/events.ts). */
@@ -246,9 +261,8 @@ export const QUESTION_KINDS = ["recommendation", "decision", "author-work", "fai
 export type QuestionKind = (typeof QUESTION_KINDS)[number];
 
 /**
- * What a `cannot` question says only a person can do (design 5.2). `protected-file` and `too-large` (a diff too large to
- * review automatically, so a person reviews it) come from a task's end (`FailedEnd.cannot`, src/task/contract.ts); the other
- * three from the merge facts.
+ * What a `cannot` question says only a person can do (design 5.2). `protected-file` comes from a task's end
+ * (`FailedEnd.cannot`, src/task/contract.ts); the others from the merge facts.
  */
 /**
  * `cannot-push`: GitHub refuses AutoCraft's push to the PR's branch for good (an author's fork without maintainer edits, a protected
@@ -256,7 +270,11 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  * GitHub lets no app push, whatever its permissions.
  */
 /** `ci-silent`: no check reported at the head after the one restart of its workflow runs, or with no run to restart (design 5.1). */
-export type CannotRule = "human-review" | "protected-file" | "too-large" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent";
+/**
+ * `diff-unread`: neither GitHub nor git gave the PR's diff at the head DIFF_UNREAD_MAX times in a row (src/task/contract.ts), for
+ * the review (its UnreadEnd) or the automatic rule's sensitive-content check.
+ */
+export type CannotRule = "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "diff-unread";
 
 /**
  * A decision about the PR's dependency links (design 5.2). `upstream-closed`: a PR it waits on (LinkFacts.waitsOn) was closed
@@ -274,13 +292,17 @@ export type Cause =
   | { kind: "recommendation"; head: string | null; taskId: number | null; pr?: number; neededBy?: string[] }
   /**
    * `taskId` null: carried over at the cut-over, a later head of a rule-approved PR has sensitive content (2.7), or `rule`
-   * names a decision about the PR's dependency links.
+   * names a decision about the PR's dependency links. `rule` `uncovered`: the newest review (`taskId`) of a rule-approved head
+   * did not read every changed file (ReviewFacts.uncovered); a later review ends it.
    */
-  | { kind: "decision"; head: string | null; taskId: number | null; rule?: LinkRule; detail?: string }
+  | { kind: "decision"; head: string | null; taskId: number | null; rule?: LinkRule | "uncovered"; detail?: string }
   | { kind: "author-work"; head: string; from: string; taskId: number }
   | { kind: "failed-twice"; head: string | null; task: TaskKind; taskId: number; trigger?: string }
-  /** `taskId`: the task whose end found it (`FailedEnd.cannot`); absent for a rule the merge facts found. */
-  | { kind: "cannot"; head: string | null; rule: CannotRule; detail?: string; taskId?: number };
+  /**
+   * `taskId`: the task whose end found it (`FailedEnd.cannot`); absent for a rule the merge facts found. `too-large`: a rule no
+   * longer asked (a change too large to review, before every change was reviewed), kept so stored questions still read.
+   */
+  | { kind: "cannot"; head: string | null; rule: CannotRule | "too-large"; detail?: string; taskId?: number };
 
 export type QuestionOption = { label: string; commands: Command[] };
 export type QuestionState = "open" | "answered" | "withdrawn";
@@ -346,7 +368,12 @@ export type MergeStarted = { head: string; at: string; call: MergeCall };
  * the PR's conflict resolution `commit` (`Landing.resolution`; null for a head that merged cleanly then) no longer merging with the
  * default branch at `main`.
  */
-export type MergeRefused = { head: string; at: string; reason: string; canClear: boolean; missingToken: boolean; retryAt?: string; stale?: boolean; main?: string; required?: string[]; conflict?: ResolutionConflict };
+export type MergeRefused = { head: string; at: string; reason: string; canClear: boolean; missingToken: boolean; retryAt?: string; stale?: boolean; main?: string; required?: string[]; conflict?: ResolutionConflict; batch?: number };
+/**
+ * A fresh PR the merge pass kept from merging directly at `head` while car `batch` lands (MergeEvent `held`): its merge would make that
+ * car's CI stale. It counts while that car is in flight.
+ */
+export type MergeHeld = { head: string; at: string; batch: number; reason: string };
 /** A conflict resolution a batch judged: its commit (null: the head as it was) and the default branch head it no longer merges with. */
 export type ResolutionConflict = { main: string; commit: string | null };
 
@@ -380,6 +407,8 @@ export type ItemRow = {
   mergeStarted: MergeStarted | null;
   /** From MergeEvent `refused` until the head moves, a later merge starts, or a mirror event that can clear it (design 6.2). */
   mergeRefused: MergeRefused | null;
+  /** From MergeEvent `held` until the head moves or a merge starts; it counts only while its car is in flight (MergeFacts.held). */
+  mergeHeld: MergeHeld | null;
   /** The retry counts' reset point (design 3.5): a head move, an answer or a person's command. Null: count every task at the head. */
   triesSince: string | null;
   /** Set exactly in state waiting (I3). */
@@ -416,6 +445,8 @@ export type LiveTasks = { pushing: LiveTask | null; readOnly: LiveTask[] };
  */
 export type Tries = {
   head: string | null; since: string | null; work: number; infra: number; own?: number; lastLayer?: InfraLayer; lastFault?: true; lastEndedAt?: string; nothingToDo?: boolean;
+  /** Runs that ended because the diff could not be read (UnreadEnd), and the newest one's reason when it is the newest run. */
+  unread?: number; lastUnread?: string;
   lastTaskId?: number;
 };
 /** The key of `FactsBase.tries`: the kind, or `do:<taskId>` for a do task. */
@@ -459,7 +490,7 @@ export type PodFacts = {
 /** A switch, breaker or limit that covers a step of this item, as the paused wait it gives; `until` only for a limit (I7). */
 export type Pause =
   | { ref: `limit:${string}`; by: "limit"; step?: string; until: string }
-  | { ref: Exclude<WaitRefs["paused"], `limit:${string}`>; by: "switch" | "breaker" | "surge"; step?: string; until?: never };
+  | { ref: Exclude<WaitRefs["paused"], `limit:${string}` | `dry-run:${string}`>; by: "switch" | "breaker" | "surge"; step?: string; until?: never };
 
 export type CiState = "pending" | "unreported" | "green" | "red";
 export type CiFacts = {
@@ -560,6 +591,8 @@ export type ReviewFacts = {
   lastReviewTaskId: number | null;
   /** That review's recommendation; null while none is ready. */
   recommendation: Recommendation | null;
+  /** The changed files that review says it did not read (TaskResult.uncovered); absent when it read them all. */
+  uncovered?: { taskId: number; files: string[] };
   /** The accepted head is our push the mirror has not seen yet: reached from the mirror's head by our own pushes alone (next() waits github "mirror"). */
   aheadOfMirror?: boolean;
   /** Our push someone removed: the mirror read the PR after our push of the accepted head was done and its head is still under it (an author force-pushing an older branch). That push; next() check 8 reviews the head as the author's move. */
@@ -578,6 +611,11 @@ export type MergeFacts = {
   batch: { id: number; ref: string; rerun?: boolean; ci?: { running: number; total: number } } | null;
   /** From the same tables: the item ahead whose car this one waits behind. */
   behind: ItemKey | null;
+  /**
+   * `ItemRow.mergeHeld` at the current head while its car is in flight and the PR is in no car: the car that lands next, which a direct
+   * merge would make stale. `pr`: the car's batch PR, once opened.
+   */
+  held: { batch: number; pr: ItemKey | null; reason: string } | null;
   /** From the mirror: GitHub says it can be merged now. */
   mergeable: "mergeable" | "conflicting" | "unknown";
   /**
@@ -590,7 +628,7 @@ export type MergeFacts = {
    * A CI refusal (`main`) counts only while the default branch reads as it did then: the PR's checks changing clears it (reduce.ts),
    * and so does the branch's next head or state, which its `main-ci` event re-checks.
    */
-  refused: { reason: string; canClear: boolean; at: string; missingToken: boolean; retryAt?: string; stale?: boolean; main?: string; required?: string[]; conflict?: ResolutionConflict } | null;
+  refused: { reason: string; canClear: boolean; at: string; missingToken: boolean; retryAt?: string; stale?: boolean; main?: string; required?: string[]; conflict?: ResolutionConflict; batch?: number } | null;
   /**
    * GitHub kept reporting the mergeable state as unknown at this head, and the REST read that asks it to compute the state
    * answered nothing either (src/item/ci-poll.ts): the branch is updated once, then the PR waits `github` for the state. Absent: false.
@@ -608,6 +646,8 @@ export type MergeFacts = {
    * tree's build). Null once the default branch moved past the batch's base: the PR is batched again on the new one.
    */
   failedAlone: { batch: number; commit: string | null; summary: string | null; failing: FailingTest[] } | null;
+  /** From the repo's settings: its merge queue runs dry (merge_dry_run), so a queued merge holds on it. Absent: false. */
+  dryRun?: boolean;
 };
 
 /**
@@ -712,9 +752,11 @@ export type PrFacts = FactsBase & {
    * The sensitive-content reasons of the current head (src/core/sensitive.ts: README, brand files, CI and build configuration,
    * third-party links), loaded only for a goal-merge PR the automatic rule alone approved: the rule's intake checks the head it
    * takes up, and this checks every later head before the merge. Empty: none. `unread`: GitHub could not be read for this head
-   * yet (read outside the reducer's transaction, `prefetchSensitive`). Absent for any other PR.
+   * yet (read outside the reducer's transaction, `prefetchSensitive`). `diff`: neither GitHub nor git gave the head's diff, in
+   * `failures` reads; the next is not before `retryAt` (INFRA_BACKOFF_MS), and the DIFF_UNREAD_MAX-th asks `cannot`. Absent for
+   * any other PR.
    */
-  sensitive?: string[] | "unread";
+  sensitive?: string[] | "unread" | { diff: string; failures: number; retryAt: string };
   /** Where AutoCraft's merge of the default branch into the PR lands (design 2.7 checks 13 and 19). */
   landing: Landing;
   ci: CiFacts;
@@ -852,7 +894,7 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
  * - `switch-changed`, `breaker-changed`, `limit-changed`: `{ kind: "paused", ref }` as in the wait ref table; a
  *   `switch-changed` with `repo: null` (the global switch) sends `{ kind: "paused", ref: "switch:*" }`.
  * - `health-changed`: `{ kind: "infra", ref: <layer> }`; new code's release of AutoCraft's own faults (layer `harness`, healthy)
- *   also re-checks every infra wait and the open failed-twice questions.
+ *   also re-checks every infra wait and the open failed-twice and cannot questions.
  * - `permissions-changed`: `{ kind: "github", ref: "item:<repo>#<n>" }` of the owner's items that wait on GitHub.
  * - `github-budget`: `{ kind: "github", ref }` (`rate-limit` or `budget:<action>`), sent by the GitHub write wrapper or the
  *   registered poll when the limit resets.
@@ -908,7 +950,8 @@ export type View = {
   question: { id: number; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; options: QuestionOption[] } | null;
   parts: Part[];
   task: { id: number; kind: TaskKind; scope: ReviewScope | "push" | "read-only" | null; runner: string | null; since: string } | null;
-  queue: { place: number; of: number; batch: number | null } | null;
+  /** `landing`: the car whose landing holds this PR's direct merge back (ItemWait `car-landing`). */
+  queue: { place: number; of: number; batch: number | null; landing?: number } | null;
   /** An issue's implementation PR; a PR's issue. */
   link: ItemKey | null;
   history: { at: string; kind: EventKind; actor: string | null; line: string }[];

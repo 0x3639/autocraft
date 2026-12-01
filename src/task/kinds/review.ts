@@ -84,6 +84,22 @@ export function findingsOf(v: unknown, first?: number, upstreams: readonly strin
   return out;
 }
 
+/** The most uncovered files a report keeps, and the characters of each path. */
+export const UNCOVERED_MAX = 500;
+const PATH_CHARS = 300;
+
+/** The changed files a report says the review did not read: distinct paths, without a leading /work/src/. */
+export function uncoveredOf(v: unknown): string[] {
+  if (!Array.isArray(v)) return [];
+  const out = new Set<string>();
+  for (const x of v) {
+    if (out.size >= UNCOVERED_MAX) break;
+    const path = text(x, PATH_CHARS).replace(/^\/?work\/src\//, "").replace(/^\.?\//, "");
+    if (path) out.add(path);
+  }
+  return [...out];
+}
+
 export const CONFLICT_REASON_CHARS = 300;
 
 /**
@@ -216,7 +232,10 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
   const findings = scope === "issue" ? [] : findingsOf(raw.findings, input ? firstNewPart(input.parts) : undefined, input?.context?.upstreams ?? []);
   const accepted = typeof raw.accepted === "boolean" ? raw.accepted : report.outcome === "nothing-to-do" ? true : undefined;
   const conflicts = conflictsOf(raw.conflicts, input?.ownerStatements ?? []);
-  const result: TaskResult = { summary, ...(findings.length && { findings }), ...(scope === "delta" && accepted !== undefined && { accepted }), ...(conflicts.length && { conflicts }) };
+  const uncovered = scope === "issue" ? [] : uncoveredOf(raw.uncovered);
+  const result: TaskResult = {
+    summary, ...(findings.length && { findings }), ...(scope === "delta" && accepted !== undefined && { accepted }), ...(conflicts.length && { conflicts }), ...(uncovered.length && { uncovered }),
+  };
   if (scope === "full" || scope === "issue") {
     const rec = recommendationOf(raw.recommendation, repo);
     if (rec) result.recommendation = rec;

@@ -27,7 +27,7 @@ import { rustPlan } from "../worker/rust.ts";
 import { CLI_BY, type By } from "../github/guard.ts";
 import { guardRepo, liveOf, type GuardedRepo } from "../github/guard.ts";
 import { claimForWork } from "../github/claim.ts";
-import { ghClosePr, ghOpenPr, ghRerunMainFailed, mergeViaCommand, pushOwnBranch, type Writer } from "../github/write.ts";
+import { ghCancelOwnRuns, ghClosePr, ghOpenPr, ghRerunMainFailed, mergeViaCommand, pushOwnBranch, type Writer } from "../github/write.ts";
 import { readFailure, type CiFailure } from "../task/ci-logs.ts";
 import { MAX_LOCATIONS, MAX_SUSPECTS, suspects } from "./batch-blame.ts";
 import { failureLocations } from "../core/failure-locations.ts";
@@ -40,13 +40,17 @@ import { refreshChecks } from "../github/pr-checks.ts";
 import { approveBatchRuns } from "./ci-approval.ts";
 import { freshAfterMerge, freshnessAt } from "./fresh.ts";
 import { BatchGit } from "./batch-git.ts";
+import { loadItemRows } from "../data/item/index.ts";
 import { readUpToDate } from "./up-to-date.ts";
 import { ACTIVE_BATCH, BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, MAX_PUBLISH_FAILURES, PUBLISH_FAILED, RUNS_WAIT_NOTE, BUILD_MAX_MS, MAX_BUILD_TRIES, admits, cancelBuild, retryDelayMs, getBatch, publishBackoffs, publishDelayMs, updateBatch, type BatchMember, type BatchView } from "./batch-store.ts";
 import { baseRefusal, recordLiveBase } from "./base.ts";
-import { allowFailedArgs, ciNow, commandNote, prInfo, mergeRun, DEFAULT_MERGE_COMMAND, MERGED_SHA, type CommandResult } from "./index.ts";
+import { allowFailedArgs, ciNow, CHECK_NOT_POSTED, commandNote, prInfo, mergeRun, DEFAULT_MERGE_COMMAND, MERGED_SHA, OWN_CHECK_REFUSAL, OWN_CHECK_TRIES, type CommandResult } from "./index.ts";
+import { TRANSIENT_BACKOFF_MIN } from "./retry.ts";
+import { mergeCheckOn, postMergeSuccess, reopenMergeCheck } from "./check.ts";
+import { t } from "../i18n/index.ts";
 import { liveGateChecked } from "./changes-requested.ts";
 import { headFailures } from "../mainci/no-new.ts";
-import type { FailingTest } from "../item/contract.ts";
+import { itemId, type FailingTest } from "../item/contract.ts";
 import { optionalChecks } from "../optional-checks.ts";
 import { repoHasNoCi } from "./no-ci.ts";
 import { hasKnownBuild } from "../task/build-check.ts";
@@ -56,8 +60,8 @@ import { jobItem } from "../runner/job-items.ts";
 import { leaseItem } from "../runner/leases.ts";
 import { ownerOf, slugOf } from "../owners.ts";
 import { addAudit } from "../data/control/index.ts";
-import { loadBatchRun, loadBatchSizes, loadEndedWithPr, loadRunApprovals, loadTrains, MAX_TRAIN_DEPTH, openBatch, recordLanded as saveLanded, saveTrainDepth, saveTrainNote, updateBatches } from "../data/merge/index.ts";
-import type { BatchRow } from "../data/merge/types.ts";
+import { clearMergeCheckUnseen, listMerges, loadBatchRun, loadBatchSizes, loadEndedWithPr, loadRunApprovals, loadTrains, MAX_TRAIN_DEPTH, openBatch, recordAttempts, recordLanded as saveLanded, saveMergeCheckUnseen, saveTrainDepth, saveTrainNote, updateBatches } from "../data/merge/index.ts";
+import type { AttemptInput, BatchRow } from "../data/merge/types.ts";
 import { loadChecks, loadItems } from "../data/mirror/index.ts";
 import { BEHIND_REBUILDS, BEHIND_REBUILT, sizeOf } from "../core/rules.ts";
 import { loadItemAreas } from "../data/triage/index.ts";
@@ -90,13 +94,6 @@ export { BEHIND_REBUILDS, BEHIND_REBUILT };
 export const BEHIND_REBUILD_WAIT_MS = 30 * 60_000;
 /** The summary of a car closed because the default branch moved under its CI so that the CI no longer holds (movedAway). */
 export const MOVED_REBUILT = "the default branch moved since the batch's CI base";
-/**
- * Such rebuilds in a row of a car's lineage, after which the repo's fresh PRs whose direct merge would make its CI stale again go into the
- * next car instead, until it lands or ends (directHold): AutoCraft's own merges cannot keep a car from landing.
- */
-export const MOVED_REBUILDS = 3;
-/** The summary of a car that direct merges wait for (directHold). */
-export const MOVED_HOLD_NOTE = `${MOVED_REBUILT} ${MOVED_REBUILDS} times in a row; until it lands, PRs whose direct merge would make its CI stale go into the next car`;
 
 export type BatchDeps = {
   /** Every git and gh command. */
@@ -134,6 +131,11 @@ export type BatchParams = {
   by?: By;
   /** Told, and awaited, right before a batch's merge call is made: the members' merge is in flight from then on. */
   onLanding?: (batch: BatchView, members: readonly BatchMember[]) => Promise<void>;
+  /**
+   * The repo's queue runs dry: the pass only works out the car it would start next (`BatchSummary.wouldBuild`), with its merge
+   * commits made in the cache. No car is advanced, swept, started or closed, and nothing reaches GitHub.
+   */
+  dryRun?: boolean;
 };
 
 /**
@@ -145,7 +147,20 @@ export type BatchSummary = {
   alone: { number: number; batch: number; failing: FailingTest[] }[]; landing: number[];
   /** PRs whose conflict resolution (`MergeSource.resolution`) no longer merges with the default branch at `main`: they need a new one. */
   unresolved: { number: number; head: string; main: string; commit: string | null }[];
+  /**
+   * Cars that did not merge for AutoCraft's own merge check: it could not be posted on the tip, or GitHub refused the merge for it.
+   * `retryAt`: when the car is tried again (TRANSIENT_BACKOFF_MIN, growing with each such failure in a row at the tip). `ask`:
+   * GitHub refused it OWN_CHECK_TRIES times in a row with the check posted, so its members ask a person.
+   */
+  checkHeld: { batch: number; reason: string; retryAt: string | null; ask: boolean }[];
+  /** A dry run's next car: its members in order, built on `base` (the tip of the car `below`, or the default branch); null when none would start. */
+  wouldBuild?: DryCar | null;
 };
+
+export type DryCar = { base: string; below: string | null; members: { number: number; head: string }[] };
+
+/** The last dry car worked out per repo in this process, by what it was built from, so a pass with nothing new makes no fetches. */
+const dryCars = new Map<string, { key: string; car: DryCar | null }>();
 
 /**
  * The failing tests and locations of the failed checks `names` (design 4.3), from the batch tip's log when it was read; a check whose
@@ -261,23 +276,31 @@ export async function defaultBatchDeps(): Promise<BatchDeps> {
   };
 }
 
-/** Why a fresh PR does not merge directly now but goes into the next car, or null when it merges directly. */
-export type DirectHold = (pick: { number: number; head: string }) => Promise<string | null>;
+/** The car a fresh PR waits for instead of merging directly now, and why; null when it merges directly. */
+export type DirectHold = (pick: { number: number; head: string }) => Promise<{ batch: number; why: string } | null>;
 
 /**
- * The repo's hold on its direct merges, or null when there is none: a car that lands next (no car below it in flight) whose lineage was
- * rebuilt MOVED_REBUILDS times in a row because the default branch moved under its CI. A fresh PR whose direct merge would make that car's
- * CI stale again (src/merge/fresh.ts; any merge, for a car of a failed batch's PRs) is batched instead: it lands in a car after it, or
- * merges directly once the car has landed or ended, so the repo's own direct merges never keep a car from landing. A comparison that
- * cannot be made holds too: the hold ends with the car either way.
+ * The repo's hold on its direct merges, or null when there is none: the cars in flight that land next (no car below them in flight). A
+ * fresh PR whose direct merge would make such a car's CI stale (src/merge/fresh.ts; any merge, for a car of a failed batch's PRs) is
+ * batched instead: it lands in a car after it, or merges directly once the car has landed or ended, so the repo's own direct merges never
+ * restart a car's CI. A fresh PR the car's CI does not care about merges directly beside it. A comparison that cannot be made holds too:
+ * the hold ends with the car either way. A car that waits for a person holds nothing.
  */
 export async function directHold(db: Db, repo: string, deps?: BatchDeps, log: (line: string) => void = console.log): Promise<DirectHold | null> {
   const active = (await loadBatchRun(db, repo)).active;
   const ids = new Set(active.map((b) => b.id));
+  const rows = await loadItemRows(db, active.flatMap((b) => b.members.map((m) => ({ repo, number: m.number }))));
+  // A car that waits for a person (its runs wait for approval, a member asks or a person refused its landing) is not about to land:
+  // holding fresh PRs for it would only stall them.
+  const needsPerson = (b: BatchView): boolean => b.summary === RUNS_WAIT_NOTE || b.members.some((m) => {
+    const r = rows.get(itemId({ repo, number: m.number }));
+    return !!r && (r.state === "asking" || r.state === "parked" || (r.mergeRefused !== null && !r.mergeRefused.canClear));
+  });
   const cars: { car: BatchView; strict: boolean }[] = [];
   for (const b of active) {
     if (b.below_id !== null && b.below_id !== undefined && ids.has(b.below_id)) continue;
-    if (await rebuildsInRow(db, b, MOVED_REBUILT) >= MOVED_REBUILDS) cars.push({ car: b, strict: await fromFailed(db, b) });
+    if (needsPerson(b)) continue;
+    cars.push({ car: b, strict: await fromFailed(db, b) });
   }
   if (!cars.length) return null;
   const d = deps ?? await defaultBatchDeps();
@@ -286,9 +309,9 @@ export async function directHold(db: Db, repo: string, deps?: BatchDeps, log: (l
   const branch = await branchOf(db, repo);
   const org = ownerOf(repo);
   let mainTip: Promise<string> | null = null;
-  const hold = async (pick: { number: number; head: string }): Promise<string | null> => {
+  const hold = async (pick: { number: number; head: string }): Promise<{ batch: number; why: string } | null> => {
     for (const { car, strict } of cars) {
-      const held = (why: string) => `not merged directly while batch ${car.branch} lands: ${branch} moved under its CI ${MOVED_REBUILDS} times in a row, and ${why}; it goes into the next car`;
+      const held = (why: string) => ({ batch: car.id, why: `not merged directly while batch ${car.branch} lands: ${why}; it goes into the next car, or merges once the batch has landed` });
       if (strict) return held("its PRs come from a failed batch, so any merge makes its CI stale");
       try {
         mainTip ??= git.fetchMain(org, repo, branch);
@@ -309,20 +332,24 @@ export async function directHold(db: Db, repo: string, deps?: BatchDeps, log: (l
     return null;
   };
   return async (pick) => {
-    const why = await hold(pick);
-    if (why) log(`  ${repo}#${pick.number}: ${why}`);
-    return why;
+    const h = await hold(pick);
+    if (h) log(`  ${repo}#${pick.number}: ${h.why}`);
+    return h;
   };
 }
 
 /** An empty summary of a run that did nothing. */
 export const noBatchRun = (repo: string, runId: string): BatchSummary =>
-  ({ runId, repo, started: [], published: [], merged: [], failed: [], split: [], superseded: [], waiting: [], alone: [], landing: [], unresolved: [] });
+  ({ runId, repo, started: [], published: [], merged: [], failed: [], split: [], superseded: [], waiting: [], alone: [], landing: [], unresolved: [], checkHeld: [] });
 
 /**
  * One pass of the repo's merge train: advances every active car (publish, CI, land, split, trace, rebuild) and starts new cars of the PRs
  * the source offers to batches, on the top car up to the train's depth. What may merge, and in what order, is the source's.
  */
+/** A failed post of our own check on a car's tip, and GitHub's refusal of a car's merge for it, as their attempt rows record them. */
+const notPosted = (reason: string): boolean => reason.startsWith(CHECK_NOT_POSTED);
+const ownRefused = (reason: string): boolean => OWN_CHECK_REFUSAL.test(reason);
+
 export async function runTrain(db: Db, source: MergeSource, params: BatchParams, log: (line: string) => void = console.log, deps?: BatchDeps): Promise<BatchSummary> {
   const d = deps ?? await defaultBatchDeps();
   const { repo } = params;
@@ -371,13 +398,17 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
     if ("refused" in g) { log(`  ${g.refused}`); return null; }
     return g;
   };
-  // Closing the batch's own PR is cleanup: it passes whatever the switches say (close-own).
+  // Closing the batch's own PR, and cancelling its CI runs still going, is cleanup: it passes whatever the switches say (close-own).
+  // GitHub keeps running a closed PR's runs, which hold runners the next car needs.
   const closePr = async (b: BatchView, why: string) => {
     if (b.pr_number === null) return;
     const g = await guardRepo(db, repo, "close-own", by);
     if ("refused" in g) { log(`  ${g.refused}`); return; }
     const r = await ghClosePr(w, g, d.exec, { repo, number: b.pr_number }, { by: "fixed" }, why, { run: runId, batch: b.branch });
     if (r.code !== 0) log(`  ${b.branch}: could not close the batch PR: ${oneLine(r.stderr)}`);
+    const c = await ghCancelOwnRuns(w, g, d.exec, b, { run: runId, batch: b.branch });
+    if ("off" in c) log(`  ${b.branch}: could not cancel its CI runs: ${oneLine(c.off.stderr || c.off.stdout)}`);
+    else if (c.cancelled.length) log(`  ${b.branch}: cancelled ${c.cancelled.length} CI run${c.cancelled.length === 1 ? "" : "s"} still going`);
   };
 
   /**
@@ -991,6 +1022,27 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
     log(`  ${b.branch}: merged ${members.length} PR${members.length === 1 ? "" : "s"}`);
   }
 
+  /** The time a car is tried again after its `n`-th failure in a row for our own check at its tip (counting from 0). */
+  const retryAfter = (n: number): string => new Date(d.now().getTime() + TRANSIENT_BACKOFF_MIN[Math.min(n, TRANSIENT_BACKOFF_MIN.length - 1)]! * 60_000).toISOString();
+
+  /**
+   * The merge attempts recorded at the car's tip (its batch PR at the batch commit), newest first: `inRow(like)` counts the refusals
+   * like `like` in a row; `retryAt`: when the last one, if it was a failure for our own check, lets the car try again.
+   */
+  async function checkTries(b: BatchView): Promise<{ inRow: (like: (reason: string) => boolean) => number; retryAt: string | null; lastReason: string | null }> {
+    const before = (await listMerges(db, { refs: [{ repo, number: b.pr_number! }], limit: TRANSIENT_BACKOFF_MIN.length })).filter((m) => m.head === b.commit_sha);
+    const inRow = (like: (reason: string) => boolean): number => {
+      const i = before.findIndex((m) => !(m.outcome === "refused" && like(m.reason ?? "")));
+      return i === -1 ? before.length : i;
+    };
+    const last = before[0];
+    const like = last?.outcome === "refused" ? [notPosted, ownRefused].find((f) => f(last.reason ?? "")) : undefined;
+    if (!last || !like) return { inRow, retryAt: null, lastReason: null };
+    const n = inRow(like);
+    const retryAt = new Date(Date.parse(last.at) + TRANSIENT_BACKOFF_MIN[Math.min(n - 1, TRANSIENT_BACKOFF_MIN.length - 1)]! * 60_000).toISOString();
+    return { inRow, retryAt, lastReason: last.reason };
+  }
+
   async function land(b: BatchView, members: BatchMember[], q: Map<number, MemberInfo>): Promise<void> {
     // One query for the batch PR and its members: the members must still be open at the head that was batched.
     const checks = await refreshChecks(db, d.querier, repo, [b.pr_number!, ...members.map((m) => m.number)]);
@@ -1046,9 +1098,7 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
         log(`  ${b.branch}: fork runs: ${await approveBatchRuns(db, { w, exec: d.exec, live: liveRead }, { repo, number: b.pr_number!, head: b.commit_sha }, members.map((m) => ({ number: m.number, head: m.head_oid })))}`);
         waiting = await runsAt();
       }
-      // A car the default branch outran MOVED_REBUILDS times in a row says that the repo's direct merges wait for it (directHold).
-      const outrun = !await belowOf(b) && await rebuildsInRow(db, b, MOVED_REBUILT) >= MOVED_REBUILDS;
-      const note = waiting && (waiting.runs.length || waiting.reread) ? RUNS_WAIT_NOTE : outrun ? MOVED_HOLD_NOTE : buildNote;
+      const note = waiting && (waiting.runs.length || waiting.reread) ? RUNS_WAIT_NOTE : buildNote;
       if ((b.summary ?? null) !== note) await updateBatch(db, b.id, at(), { summary: note });
       s.waiting.push(b.branch);
       return;
@@ -1056,6 +1106,13 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
     // A car lands only after every car below it landed: its tip holds theirs.
     if (await belowOf(b)) {
       if (b.summary !== CAR_BELOW_NOTE) await updateBatch(db, b.id, at(), { summary: CAR_BELOW_NOTE });
+      s.waiting.push(b.branch);
+      return;
+    }
+    // A car that failed for our own check at this tip waits out its backoff before the check is posted and the merge called again.
+    const tries = await checkTries(b);
+    if (tries.retryAt && d.now().toISOString() < tries.retryAt) {
+      log(`  ${b.branch}: tried again at ${tries.retryAt} (${tries.lastReason})`);
       s.waiting.push(b.branch);
       return;
     }
@@ -1135,6 +1192,24 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
       const g = await source.batchGrant({ number: b.pr_number!, head: b.commit_sha }, members.map((m) => ({ number: m.number, head: m.head_oid })), liveRead);
       if ("refused" in g) { log(`  ${b.branch}: not merged: ${g.refused}`); s.waiting.push(b.branch); return; }
       const extra = await allowFailedArgs(db, repo, d.mergeCommand, { number: b.pr_number!, head: b.commit_sha, base: rootOf(b), targets });
+      // The check a ruleset may require, as success on exactly the batch tip merged now (src/merge/check.ts). Without it the car waits.
+      let checkUp = false;
+      const tipAttempt = (method: string | null, reason: string): AttemptInput => ({
+        repo, number: b.pr_number!, head: b.commit_sha, runId, at: at(), path: "rule", method, outcome: "refused", reason, ci, mergeable: ch.mergeable ?? null, batch: b.branch,
+      });
+      if (await mergeCheckOn(db, repo)) {
+        const posted = await postMergeSuccess(db, w, g, d.exec, { repo, number: b.pr_number!, head: b.commit_sha, text: t("AutoCraft is merging this batch"), details: { run: runId, batch: b.branch } });
+        if (!posted.ok) {
+          const why = `${CHECK_NOT_POSTED}: ${posted.reason}`;
+          await recordAttempts(db, [tipAttempt(null, why)]);
+          if (b.summary !== why) await updateBatch(db, b.id, at(), { summary: why.slice(0, 400) });
+          s.checkHeld.push({ batch: b.id, reason: why, retryAt: retryAfter(tries.inRow(notPosted)), ask: false });
+          log(`  ${b.branch}: not merged: ${why}`);
+          s.waiting.push(b.branch);
+          return;
+        }
+        checkUp = true;
+      }
       s.landing.push(b.id);
       await params.onLanding?.(b, members);
       const r = await mergeViaCommand(w, d.run, d.mergeCommand, g, { method: "merge", extra }, { run: runId, head: b.commit_sha, batch: b.branch }, async () => {
@@ -1143,13 +1218,29 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
       });
       if (r.code !== 0) {
         // The merge may have gone through although the command failed afterwards.
-        if (after?.state === "MERGED") return await bookLanded(b, members, q);
+        if (after?.state === "MERGED") {
+          if (checkUp) await clearMergeCheckUnseen(db, repo);
+          return await bookLanded(b, members, q);
+        }
+        // The success posted for this tip is taken back at once: it must not let anyone's merge of that commit through.
+        if (checkUp) await reopenMergeCheck(db, w, g, d.exec, { repo, number: b.pr_number!, head: b.commit_sha, details: { run: runId, batch: b.branch } }, log);
         const why = (oneLine(r.stderr) || oneLine(r.stdout) || `exit code ${r.code}`) + await commandNote(db, repo, d.mergeCommand, { number: b.pr_number!, head: b.commit_sha, base: rootOf(b), targets });
-        await updateBatch(db, b.id, at(), { summary: `${d.mergeCommand}: ${why}`.slice(0, 400) });
+        const summary = `${d.mergeCommand}: ${why}`.slice(0, 400);
+        await updateBatch(db, b.id, at(), { summary });
+        // GitHub refused the merge for our own check: tried again after a backoff, and refused that often in a row with the check posted,
+        // the ruleset does not take it: the instance warns and the members ask a person (as a direct merge does).
+        if (OWN_CHECK_REFUSAL.test(why)) {
+          const n = tries.inRow(ownRefused);
+          const ask = checkUp && n + 1 >= OWN_CHECK_TRIES;
+          await recordAttempts(db, [tipAttempt("merge", summary)]);
+          if (ask) await saveMergeCheckUnseen(db, repo, at());
+          s.checkHeld.push({ batch: b.id, reason: summary, retryAt: ask ? null : retryAfter(n), ask });
+        }
         log(`  ${b.branch}: refused: ${why}`);
         s.waiting.push(b.branch);
         return;
       }
+      if (checkUp) await clearMergeCheckUnseen(db, repo);
       // The merge command prints `<repo>#<pr> MERGED <merge commit>`.
       await bookLanded(b, members, q, MERGED_SHA.exec(r.stdout)?.[1] ?? null);
 
@@ -1390,6 +1481,34 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
       log(`  ${b.branch}: ended with its PR still open; closing it`);
       await closePr(b, "Closing: this batch ended. Its pull requests went back to the queue.");
     }
+  }
+
+  /**
+   * The car a live pass would start now (as `extend` would, at the train's stored depth, with no rules read from GitHub), or null:
+   * the train is full, nothing may merge, or the repo waits out its publish backoff.
+   */
+  async function dryCar(): Promise<DryCar | null> {
+    const st = await trainState();
+    const mine = (await batchesNow()).mine;
+    if (mine.length >= st.depth || (st.note && mine.length >= 1) || mine.length >= MAX_ACTIVE) { log(`merge ${repo}: dry run: the train is full; no car would start`); return null; }
+    const { taken, reserved } = await batched([]);
+    const pool = await eligibleNow(taken, reserved);
+    if (pool.backoff !== null) { log(`merge ${repo}: dry run: the next car would start after ${new Date(pool.backoff).toISOString()}`); return null; }
+    if (!pool.cands.length) return null;
+    const top = trainOf(mine).top;
+    const key = [await d.mainHead(repo, branch), top?.id ?? "", pool.max, ...pool.cands.map((c) => `${c.number}@${c.head}`)].join(" ");
+    const last = dryCars.get(repo);
+    if (last?.key === key) return last.car;
+    const built = await chainOf(pool.cands, pool.max, { place: top ? { below: top, side: false } : ON_MAIN });
+    const car = built.chain.length ? { base: built.base, below: built.place.below?.branch ?? null, members: built.chain.map((x) => ({ number: x.cand.number, head: x.cand.head })) } : null;
+    dryCars.set(repo, { key, car });
+    if (car) log(`merge ${repo}: dry run: would build car: ${car.members.map((m) => `#${m.number}`).join(" ")} on ${car.below ? `${car.below} at ` : ""}${short(car.base)}`);
+    return car;
+  }
+  if (params.dryRun) {
+    s.wouldBuild = await dryCar();
+    log(`merge ${repo}: dry run, nothing pushed, opened or merged; run ${runId}`);
+    return s;
   }
 
   await sweepEnded();

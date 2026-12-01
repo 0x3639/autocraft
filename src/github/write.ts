@@ -26,6 +26,7 @@ import { resumedRun } from "../runner/resuming.ts";
 import { createHash } from "node:crypto";
 import { filterSeq, forEachSeq } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
+import { getBatch } from "../data/merge/index.ts";
 import { abandonWrites, addOwnCommits, addOwnPush, beginWrite, finishWrite, landOwnPush, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries } from "../data/control/index.ts";
 import { openDb } from "../db/open.ts";
 import { effect } from "../db/effects.ts";
@@ -141,7 +142,7 @@ async function laneQuery(w: Writer, g: Guarded | Grant, q: Querier, kind: WriteK
 // identities) are exempt.
 export const PACE_PER_MINUTE = 60;
 /** Bulk writes (the label writes of the labels-apply step, the PR status comments) start only while the key has used less than a share of each limit, so they leave room for the writes that move PRs. */
-const BULK_ACTIONS = new Set(["labels-apply", "pr-status-comment", "pr-status-comment-edit"]);
+const BULK_ACTIONS = new Set(["labels-apply", "pr-status-comment", "pr-status-comment-edit", "merge-check-update"]);
 /** The longest a write waits for the budget; past it the write is refused as paced and the caller retries later. */
 export const PACE_MAX_WAIT_MS = 15_000;
 
@@ -842,6 +843,36 @@ export async function ghRerunMainFailed(w: Writer, g: GuardedRepo, exec: Exec, o
 const RUN_OPEN = new Set(["queued", "in_progress", "waiting", "requested", "pending"]);
 
 /**
+ * Cancels the workflow runs still open at the tip of one of AutoCraft's own batches that ended (a superseded or closed car): its CI no
+ * longer decides anything. Part of the close-own cleanup, so a close-own grant makes it too. A run waiting for a maintainer's approval
+ * uses no runner and is left alone.
+ */
+export async function ghCancelOwnRuns(w: Writer, g: Grant, exec: Exec, b: { id: number; repo: string; commit_sha: string }, details: Details = {}): Promise<{ cancelled: number[] } | { off: ExecResult }> {
+  covers(g, b.repo, undefined, { closeOwn: true });
+  // Only the tip of one of our own cars, as its batch row has it now: never the runs of another commit.
+  const car = await getBatch(w.db, b.id);
+  if (!car || car.repo !== b.repo || car.commit_sha !== b.commit_sha) throw new Error(`batch ${b.id} of ${b.repo} is not at ${b.commit_sha.slice(0, 8)}`);
+  const o = { repo: car.repo, head: car.commit_sha };
+  if (!/^[0-9a-f]{40}$/.test(o.head)) throw new Error("not a commit id");
+  exec = await laneExec(w, g, exec);
+  const identity = await idOf(w, g);
+  const r = await exec("gh", ["api", `repos/${slugOf(o.repo)}/actions/runs?head_sha=${o.head}&per_page=100`], identity === "legacy" ? { inherit: true } : undefined);
+  if (r.code !== 0) return { off: r };
+  type Reply = { workflow_runs?: { id: number; head_sha?: string; status?: string | null }[] };
+  let reply: Reply;
+  try { reply = JSON.parse(r.stdout) as Reply; } catch { return { off: { code: 1, stdout: "", stderr: "GitHub's list of workflow runs did not parse" } }; }
+  const open = (reply.workflow_runs ?? []).filter((x) => x.head_sha === o.head && RUN_OPEN.has(x.status ?? ""));
+  const cancelled: number[] = [];
+  for (const run of open) {
+    const c = await viaGh(w, identity, exec, "ci-cancel", `${o.repo}:${o.head.slice(0, 8)}`, { ...details, run: run.id, head: o.head },
+      ["api", "-X", "POST", `repos/${slugOf(o.repo)}/actions/runs/${run.id}/cancel`], undefined, onceKey("cancel", run.id));
+    if (c.code !== 0) return { off: c };
+    cancelled.push(run.id);
+  }
+  return { cancelled };
+}
+
+/**
  * Restarts CI at a PR's head commit that never reported a check (design 5.1): each first-attempt workflow run still open is
  * cancelled, and each first-attempt run that ended cancelled is rerun in full, once (the rerun is attempt 2, which a later call
  * leaves alone). A run whose cancel has not ended yet is left in `waiting`: the caller sends again. Runs waiting for a
@@ -877,6 +908,49 @@ export async function ghRestartRuns(w: Writer, exec: Exec, g: Guarded<"cifix">, 
     rerun.push(run.id);
   }
   return { runs: before.length, cancelled, rerun, waiting };
+}
+
+// ---- check runs -----------------------------------------------------------------
+
+/** One check run of the app at a PR's commit, as written. */
+export type CheckRunWrite = {
+  repo: string; number: number; head: string; name: string;
+  status: "in_progress" | "completed"; conclusion?: "success" | "neutral";
+  title: string; summary: string; detailsUrl: string | null;
+  /** The run to update; absent or null: a new run is created at `head`. */
+  checkRunId?: string | null;
+};
+
+const checkRunIdOf = (r: ExecResult): string | null => {
+  try { const id = (JSON.parse(r.stdout) as { id?: unknown }).id; return typeof id === "number" || typeof id === "string" ? String(id) : null; } catch { return null; }
+};
+
+/**
+ * Creates or updates one check run of the app at a PR's commit (`action`: the audit action). Only a GitHub App writes check runs,
+ * so the write always takes an installation token, whatever the instance's identity. `checkRunId` of the result: the run's id.
+ */
+export async function ghCheckRun(w: Writer, g: Guarded<"merge"> | GuardedRepo, exec: Exec, action: string, o: CheckRunWrite, details: Details = {}): Promise<ExecResult & { checkRunId: string | null }> {
+  covers(g, o.repo, g.scope === "pr" ? o.number : undefined);
+  if (!/^[0-9a-f]{40,64}$/.test(o.head)) throw new Error("a check run needs a full commit id");
+  const update = !!o.checkRunId && /^\d+$/.test(o.checkRunId);
+  const body = {
+    ...(update ? {} : { name: o.name, head_sha: o.head }), status: o.status, ...(o.status === "completed" ? { conclusion: o.conclusion ?? "neutral" } : {}),
+    ...(o.detailsUrl ? { details_url: o.detailsUrl } : {}), external_id: refOf(o.repo, o.number), output: { title: o.title, summary: o.summary },
+  };
+  const path = `repos/${slugOf(o.repo)}/check-runs${update ? `/${o.checkRunId}` : ""}`;
+  // The grant's identity for a write that is not a person's merge or close: the app, also while other writes use the box account,
+  // since a ruleset requires the check from the app.
+  const identity = identityFor(g);
+  const r = await recorded(w, identity, action, refOf(o.repo, o.number),
+    { ...details, head: o.head, status: o.status, ...(o.conclusion ? { conclusion: o.conclusion } : {}), text: o.summary, ...(update ? { checkRun: o.checkRunId } : {}) },
+    async () => {
+      let env: Record<string, string>;
+      try { env = await appEnv(w, g); } catch (e) { return failedResult(e); }
+      return await exec("gh", ["api", "-X", update ? "PATCH" : "POST", path, "--input", "-"], { input: JSON.stringify(body), env, replaceEnv: true });
+    },
+    (r) => ({ checkRun: checkRunIdOf(r) }),
+    (r) => (r.code === 0 ? null : oneLine(r.stderr || r.stdout) || `exit code ${r.code}`));
+  return { ...r, checkRunId: r.code === 0 ? checkRunIdOf(r) ?? (update ? o.checkRunId! : null) : null };
 }
 
 // ---- git pushes ---------------------------------------------------------------

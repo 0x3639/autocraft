@@ -146,6 +146,11 @@ export type TaskResult = {
   findings?: Finding[];
   /** Non-blocking work filed as follow-up issues. */
   followUps?: FollowUp[];
+  /**
+   * Reviews: changed files the review says it did not read (paths, as the report lists them). The automatic merge rule does not
+   * take the head until a later review reads every file; on a PR a person approved they are filed as a follow-up at the merge.
+   */
+  uncovered?: string[];
   /** `needs-decision`: the one question with its options. */
   question?: { kind: "decision" | "author-work"; text: string; recommendation: Command[]; options: { label: string; commands: Command[] }[] };
   /** Review (goal review, issue review): the recommendation a yes runs. */
@@ -262,7 +267,13 @@ export type StoppedEnd = { end: "stopped"; limit: SessionLimit; error: string; n
  * releases it (queuedHold, src/runner/core-health.ts).
  */
 export type FaultEnd = { end: "fault"; error: string };
-export type RunEnd = OutcomeEnd | FailedEnd | InfraEnd | StoppedEnd | FaultEnd;
+/**
+ * The PR's diff at `head` could be read from neither GitHub nor git (a review, before its seed): no work try and no layer's
+ * failure. The task is tried again after INFRA_BACKOFF_MS and the item's wait names the reason; the DIFF_UNREAD_MAX-th such end
+ * at one head asks a person `cannot` (rule `diff-unread`). A new head or an answer starts the count again.
+ */
+export type UnreadEnd = { end: "unread"; head: string; error: string };
+export type RunEnd = OutcomeEnd | FailedEnd | InfraEnd | StoppedEnd | FaultEnd | UnreadEnd;
 
 export type TaskRun = {
   id: number;
@@ -291,7 +302,9 @@ export type RetryDecision =
   | { type: "backoff"; until: string; infraFailures: number }
   | { type: "infra"; layer: InfraLayer; infraFailures: number }
   | { type: "fault" }
-  | { type: "failed-twice"; tries: number; why: string };
+  | { type: "failed-twice"; tries: number; why: string }
+  /** A diff read that failed DIFF_UNREAD_MAX times at one head: the task ends and the item asks `cannot`. */
+  | { type: "cannot"; block: CannotBlock };
 
 /**
  * Infra retries: infra failures 1, 2 and 3 at one head retry after 1, 5 and 15 minutes (wait backoff); the fourth is wait
@@ -300,6 +313,8 @@ export type RetryDecision =
 export const INFRA_BACKOFF_MS: readonly number[] = [60_000, 5 * 60_000, 15 * 60_000];
 /** The infra failure at one head that finds no retry left and gives wait infra. */
 export const INFRA_FAILURES_MAX = INFRA_BACKOFF_MS.length + 1;
+/** The diff read at one head that fails for this many runs of a kind in a row asks a person (UnreadEnd). */
+export const DIFF_UNREAD_MAX = 3;
 /** Two failed work tries of one kind at one head ask failed-twice. */
 export const WORK_TRIES_MAX = 2;
 /** Progress stops of one task that go on from the workspace; the task's next stop counts as a failed work try. */

@@ -6,9 +6,10 @@ import {
   type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type Wait, type WaitKind,
 } from "./contract.ts";
 import {
-  HARNESS_KINDS, INFRA_FAILURES_MAX, WORK_TRIES_MAX, pushesOf,
+  DIFF_UNREAD_MAX, HARNESS_KINDS, INFRA_FAILURES_MAX, WORK_TRIES_MAX, pushesOf,
   type HealthLayer, type InfraLayer, type Task, type TaskKind, type TaskScope, type TaskSpec, type TaskTrigger,
 } from "../task/contract.ts";
+import { unreadText } from "../task/retry.ts";
 import type { Command } from "../commands/contract.ts";
 import { isBotLogin } from "../github/bots.ts";
 import type { Effect } from "../effects/contract.ts";
@@ -177,8 +178,21 @@ export function nextPr(f: PrFacts): Next {
   }
   // The automatic rule merges no head that changes what a person looks at first (README, brand files, CI and build
   // configuration, third-party links): its intake checks the head it takes up, this every later one, before any model call.
-  if (f.sensitive === "unread") return githubWait(f, { what: "mirror", reason: `The sensitive-content check could not read ${short(head)} yet` }, "The rule-approved head's sensitive-content check is not read yet");
-  if (f.sensitive?.length) return { type: "ask", ask: sensitiveAsk(f, f.sensitive), why: `The automatic rule does not merge this head: ${f.sensitive.join("; ")}` };
+  // A diff neither GitHub nor git gives backs off and, at the DIFF_UNREAD_MAX-th failure at the head, asks a person.
+  const sensitive = f.sensitive;
+  if (sensitive !== undefined && typeof sensitive === "object" && !Array.isArray(sensitive)) {
+    const text = unreadText(head, sensitive.diff);
+    if (sensitive.failures >= DIFF_UNREAD_MAX) {
+      return { type: "ask", ask: cannotAsk(f, "diff-unread", `${text}. The automatic merge rule checks the diff for content a person looks at first and tried ${DIFF_UNREAD_MAX} times at this head. Answer yes to try again, or review the pull request on GitHub yourself; AutoCraft goes on at a new head.`, [], text), why: `${text}, ${sensitive.failures} times` };
+    }
+    if (f.now < sensitive.retryAt) {
+      const ref = refs.item(f.item);
+      return wait({ kind: "backoff", ref, since: since(f, "backoff", ref), until: sensitive.retryAt, detail: { diff: { head, error: sensitive.diff } } }, [], `${text}; read again at ${sensitive.retryAt}`);
+    }
+    return githubWait(f, { what: "mirror", reason: `${text}; it is read again` }, `${text}; it is read again`);
+  }
+  if (sensitive === "unread") return githubWait(f, { what: "mirror", reason: `The sensitive-content check could not read ${short(head)} yet` }, "The rule-approved head's sensitive-content check is not read yet");
+  if (sensitive?.length) return { type: "ask", ask: sensitiveAsk(f, sensitive), why: `The automatic rule does not merge this head: ${sensitive.join("; ")}` };
   // 8. A head the author moved back under our push removed it: the delta review judges that like any other author move.
   if (!f.review.headAccepted) {
     const undone = f.review.ownPushUndone;
@@ -199,6 +213,14 @@ export function nextPr(f: PrFacts): Next {
   if (planned.length) return start(f, "fix", null, { parts: planned }, `Parts ${planned.join(", ")} are planned and not fixed`);
   // Goal review never reaches the merge checks: once its work is made it comes back with one recommendation.
   if (goal !== "merge") return { type: "ask", ask: recommendationAsk(f), why: "The planned work is made" };
+  // The automatic rule merges only a change its review read in full; a person's approval merges whatever the review left
+  // unread, which is filed as a follow-up. A later review that reads every file ends it.
+  const uncovered = f.row.approved?.login === AUTO_RULE ? f.review.uncovered : undefined;
+  if (uncovered) {
+    const reason = uncoveredReason(uncovered.files);
+    const ask = sensitiveAsk(f, [reason]);
+    return { type: "ask", ask: { ...ask, cause: { kind: "decision", head: f.github.head, taskId: uncovered.taskId, rule: "uncovered" } }, why: `The automatic rule does not merge this head: ${reason}` };
+  }
   // A PR that needs another item first (a pin on a PR of a tracked repo, or its text) is reviewed and fixed like any other, then
   // waits here before the merge steps, and is repinned once that PR merged.
   const linked = linkNext(f);
@@ -262,10 +284,13 @@ export function nextPr(f: PrFacts): Next {
   const refused = f.merge.refused;
   const staleNow = !!refused?.stale;
   if (ci.fresh === "unknown" && !batch && !staleNow && !ownSide) return githubWait(f, { what: "mirror", reason: "CI freshness cannot be read yet" }, "CI freshness is unknown");
-  if (ci.fresh === false || batch || staleNow || ownSide) {
+  // A fresh PR whose direct merge would make the CI of the car that lands next stale waits for that car, or joins the next one.
+  const held = f.merge.held;
+  if (ci.fresh === false || batch || staleNow || ownSide || held) {
     const why = batch ? `In batch ${batch.id}` : resolved ? "The conflict is resolved on AutoCraft's side: the next batch merges the head with it"
       : staleNow ? `The merge was refused (${refused!.reason}): the next batch`
-      : ownSide ? "The branch cannot take the default branch's merge from AutoCraft: the next batch" : "CI is green and stale: the next batch";
+      : ownSide ? "The branch cannot take the default branch's merge from AutoCraft: the next batch"
+      : ci.fresh === false ? "CI is green and stale: the next batch" : `Held for batch ${held!.batch}: ${held!.reason}`;
     return { type: "merge", mode: "batch", head, hold: mergeHold(f, "batch"), why };
   }
   // 20. A refusal with a time (GitHub or the network failed, or the reason says nothing yet) is tried again then; any other
@@ -455,7 +480,8 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
   // backoff
   if ("notBefore" in task && task.notBefore && task.notBefore > f.now) {
     const ref = refs.task(task.id);
-    return { kind: "backoff", ref, since: since(f, "backoff", ref), until: task.notBefore, detail: { taskId: task.id, infraFailures: task.infraFailures, layer: tries?.lastLayer } };
+    const unread = tries?.lastUnread !== undefined && tries.head ? { head: tries.head, error: tries.lastUnread } : undefined;
+    return { kind: "backoff", ref, since: since(f, "backoff", ref), until: task.notBefore, detail: { taskId: task.id, infraFailures: task.infraFailures, layer: tries?.lastLayer, ...(unread && { unread }) } };
   }
   // item: an autorepin waits on its open upstream pull request until it merges or closes; github: on what only GitHub can say,
   // the merge reaching its `via` branch or an upstream the mirror does not have, read by the registered poll (design 7.1).
@@ -510,21 +536,35 @@ function repinUpstream(task: Task | TaskSpec, f: Facts): RepinFacts | undefined 
 /**
  * What a queued merge waits on until the adapter reports `merge-started`: `direct` → `github` on `item:<repo>#<n>` (what
  * `mergeable`); `batch` → `ci` on `batch:<id>` once the queue placed it (MergeFacts.batch: its checks, and its one rerun
- * once made), else on `queue:<repo>`; a car behind another waits `item` on the item ahead (design 4.2). Pure.
+ * once made), else on `queue:<repo>`; a car behind another waits `item` on the item ahead (design 4.2), and a fresh PR held back
+ * from merging directly (MergeFacts.held) `item` on the car it waits for, until that car lands or ends. Pure.
  */
 export function mergeHold(facts: PrFacts, mode: "direct" | "batch"): Wait {
   const f = facts;
+  // A repo whose queue runs dry keeps its items queued, so each pass can say what it would do; the switch going off ends the hold.
+  if (f.merge.dryRun) {
+    const ref = refs.dryRun(f.item.repo);
+    return { kind: "paused", ref, since: since(f, "paused", ref), detail: { by: "dry-run", step: "merge" } };
+  }
   if (mode === "direct") return githubHold(f, { what: "mergeable" });
   const batch = f.merge.batch;
   if (batch && f.merge.behind) {
     const ref = itemId(f.merge.behind);
     return { kind: "item", ref, since: since(f, "item", ref), detail: { item: f.merge.behind, batch: batch.id, why: "car-ahead" } };
   }
+  if (!batch && f.merge.held && f.ci.fresh === true) {
+    const held = f.merge.held;
+    const ref = refs.batch(held.batch);
+    return { kind: "item", ref, since: since(f, "item", ref), detail: { ...(held.pr ? { item: held.pr } : {}), batch: held.batch, why: "car-landing" } };
+  }
   const ref = batch ? refs.batch(batch.id) : refs.queue(f.item.repo);
   const ci = batch?.ci;
+  // The car did not merge for AutoCraft's own merge check and is tried again at a time: the wait names it.
+  const r = f.merge.refused;
+  const held = batch && r?.batch === batch.id && r.retryAt && f.now < r.retryAt ? { held: r.reason, until: r.retryAt } : {};
   return {
     kind: "ci", ref, since: since(f, "ci", ref),
-    detail: { head: f.github.head, running: ci?.running ?? 0, total: ci?.total ?? 0, batch: batch?.id, ...(batch?.rerun ? { reruns: 1 } : {}) },
+    detail: { head: f.github.head, running: ci?.running ?? 0, total: ci?.total ?? 0, batch: batch?.id, ...held, ...(batch?.rerun ? { reruns: 1 } : {}) },
   };
 }
 
@@ -554,6 +594,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "upstream-closed": return (f.links?.waitsOn ?? []).some((l) => l.state === "closed" && itemId(l.item) === c.detail);
         // Until a link of the chain is gone (a push, an ignore, an item of it merged, closed or parked), or another PR of it asks.
         case "dependency-cycle": return !!f.links?.cycle?.asks;
+        // Until a later review, which reads the files again (next() asks once more when it too left some unread).
+        case "uncovered": return f.kind === "pr" && f.review.lastReviewTaskId === c.taskId;
         default: return true;
       }
     case "author-work":
@@ -568,8 +610,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "approver-access": return runsAs(f.row) !== null && !f.merge.approverCanWrite;
         case "base-not-default": return f.github.base !== f.github.defaultBranch;
         case "human-review": return f.merge.humanRule === "human-review";
-        // A new head withdraws it (the check above), and the review of that head reads its size again.
-        case "protected-file": case "too-large": return true;
+        // A new head withdraws it (the check above).
+        case "protected-file": return true;
         // Until the head moves, the author's fork now allows the edits the refusal named, or the tries were reset after it
         // was asked (permissions-granted: the app's permissions changed, so the push is tried again).
         case "cannot-push": return f.github.head === c.head && !(f.github.maintainerCanModify && /does not allow edits by maintainers/.test(c.detail ?? ""))
@@ -578,6 +620,10 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "fork-workflows": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
         // Until a check reports at the head (or AutoCraft's own build takes its place), or the head moves.
         case "ci-silent": return f.github.head === c.head && f.ci.total === 0 && !f.ci.build && (f.ci.state === "pending" || f.ci.state === "unreported");
+        // Until the head moves, or an answer reset the tries after it was asked (the read is tried again).
+        case "diff-unread": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
+        // A rule no longer asked: every change is reviewed whatever its size, so the review runs again.
+        case "too-large": return false;
       }
   }
 }
@@ -807,6 +853,14 @@ function issueRecommendationAsk(f: IssueFacts): Ask {
 }
 
 /** A write-maintainer decides a rule-approved PR whose head the rule may not merge: merge it in their name, release or close it. */
+/** The rule reason of changed files a review did not read, naming the first of them. */
+export const UNCOVERED_REASON = "has changed files its review did not read";
+const UNCOVERED_NAMED = 10;
+function uncoveredReason(files: readonly string[]): string {
+  const more = files.length - UNCOVERED_NAMED;
+  return `${UNCOVERED_REASON} (${files.slice(0, UNCOVERED_NAMED).join(", ")}${more > 0 ? ` and ${more} more` : ""})`;
+}
+
 function sensitiveAsk(f: PrFacts, reasons: string[]): Ask {
   const merge: Command = { word: "merge", fullReview: false };
   return {
