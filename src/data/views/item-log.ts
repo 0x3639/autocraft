@@ -35,6 +35,8 @@ export type ItemLog = {
   calls: Map<string, LogCall>;
   /** By the run's id: the running tries whose workspace is being prepared. */
   preparing: Map<number, LogPreparing>;
+  /** By the id of a run that has not ended: the session's tool calls in its workspace since the claim (seeding excluded). */
+  toolCalls: Map<number, number>;
   /** What the runs of every task of the item cost, not only the page's: the reported costs, and the turns that reported none. */
   cost: number;
   costUnreported: number;
@@ -82,6 +84,14 @@ export async function loadItemLog(db: Db, item: ItemKey, o: { atMost: string | n
     for (const r of rows) calls.set(String(r.id), { model: r.model ?? r.asked_model ?? null, agentRun: r.run_id === null ? null : Number(r.run_id), progress: r.state === "leased" ? r.progress ?? null : null });
   }
   const preparing = await preparingRuns(db, tasks, runs);
+  // A run's `turns` counts finished model turns; a turn can hold many tool calls, so a running run also shows its workspace's calls.
+  const toolCalls = new Map<number, number>();
+  for (const r of [...runs.values()].flat()) {
+    if (r.endedAt !== null || r.workspaceId === null || !/^\d{1,15}$/.test(r.workspaceId)) continue;
+    const row = await q.get(q.k.selectFrom("main.workspace_calls").select((eb) => eb.fn.countAll().as("n"))
+      .where("workspace_id", "=", Number(r.workspaceId)).where("created_at", ">=", r.claimedAt).where("tool", "!=", "seed"));
+    toolCalls.set(r.id, Number(row?.n ?? 0));
+  }
   return {
     events: events.map((r) => ({
       id: Number(r.id), key: r.event_key, item, at: r.at, kind: r.kind as EventKind, actor: r.actor, via: r.via as Via | null, data: parse(r.data),
@@ -98,7 +108,7 @@ export async function loadItemLog(db: Db, item: ItemKey, o: { atMost: string | n
     }),
     comments: comments.map((r) => ({ id: r.id, kind: r.kind === "review" ? "review" : "comment", author: r.author, at: r.created_at!, body: r.body ?? "", reviewState: r.review_state, url: r.url })),
     activity: activity.map((r) => ({ id: r.id, kind: r.kind, at: r.at, actor: r.actor, label: r.label, afterOid: r.after_oid })),
-    calls, preparing, cost: cost.cost, costUnreported: cost.costUnreported,
+    calls, preparing, toolCalls, cost: cost.cost, costUnreported: cost.costUnreported,
   };
 }
 

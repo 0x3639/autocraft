@@ -1,6 +1,7 @@
 // Task kind `ci-fix` (design 3.3): read the failing logs, find the cause, fix it; say so when the failure is not the PR's.
-// A failure that is not the PR's ends as nothing-to-do, so while CI stays red it counts as a try and the second asks a person
-// instead of the same task starting again. On a red-main PR (design 4.4) the failure is the task, never someone else's.
+// A failure that is not the PR's ends as nothing-to-do, which is no failed try: next() merges the default branch into the PR or
+// reruns the failed jobs, and asks a person only when a further CI fix finds the same (next.ts afterNotOurs). On a red-main PR
+// (design 4.4) the failure is the task, never someone else's.
 // The workspace holds the tree CI tested: a failing pull_request run tests the head merged with the default branch, and a merge
 // batch the PR failed alone in tested its changes on the default-branch commit the batch was built on, so the harness makes
 // that merge (clean only) and seeds the session there, and the push is the merge with the session's change on top; a failure

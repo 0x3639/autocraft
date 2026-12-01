@@ -1217,7 +1217,8 @@ CREATE TABLE IF NOT EXISTS build_pod_runs (
   reserved_mem_bytes INTEGER,
   disruptions INTEGER NOT NULL DEFAULT 0, -- stage pods the cluster took away (preemption, eviction) and that were recreated
   replaces INTEGER NOT NULL DEFAULT 0, -- first pods no node had room for, deleted and placed again
-  log_positions TEXT NOT NULL DEFAULT '{}' -- JSON {"<pod>/<container>": LogPos}: how far a running container's output reached the task log
+  log_positions TEXT NOT NULL DEFAULT '{}', -- JSON {"<pod>/<container>": LogPos}: how far a running container's output reached the task log
+  image TEXT                          -- the AutoCraft image of every pod of the run, fixed when its first pod is created; null on runs of before it
 );
 
 -- What an operator set, or an OOM kill taught, for a repository's build step pods (src/build/sizing.ts); without a row
@@ -1272,6 +1273,22 @@ CREATE TABLE IF NOT EXISTS workspaces (
   toolchain TEXT NOT NULL DEFAULT 'rust-stable' -- the toolchain image the workspace was made with (src/build/toolchain-choice.ts); a repo whose toolchain changed gets a new workspace
 );
 CREATE INDEX IF NOT EXISTS workspaces_env ON workspaces(env_id, state);
+
+-- When each pod of a build task's stages and of a workspace reached each phase, as its status showed (src/build/pod-phases.ts):
+-- written once per pod and phase, read by the self-evaluation's slow-start and slow-build detectors. Pruned with the build tasks.
+CREATE TABLE IF NOT EXISTS pod_phases (
+  pod TEXT NOT NULL,
+  pod_created_at TEXT NOT NULL,       -- when the launcher created this pod (a workspace's pod keeps its name across resumes)
+  phase TEXT NOT NULL,                -- created | scheduled | sandbox | initialized | ready | container:<name> | seeded (a workspace's tree is in place)
+  kind TEXT NOT NULL,                 -- build (ref_id: build_tasks.id) | workspace (ref_id: workspaces.id)
+  ref_id INTEGER NOT NULL,
+  stage INTEGER,                      -- build: the run's stage (src/build/pods.ts)
+  started_at TEXT NOT NULL,
+  ended_at TEXT,                      -- a container's end
+  PRIMARY KEY (pod, pod_created_at, phase)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS pod_phases_ref ON pod_phases(kind, ref_id);
+CREATE INDEX IF NOT EXISTS pod_phases_started ON pod_phases(started_at);
 
 -- Every exec in a workspace: the session's tool calls and the launcher's own seeding and checkpoints. Text is untrusted.
 CREATE TABLE IF NOT EXISTS workspace_calls (

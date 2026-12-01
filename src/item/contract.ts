@@ -544,6 +544,13 @@ export type Tries = {
   /** Runs that ended because the diff could not be read (UnreadEnd), and the newest one's reason when it is the newest run. */
   unread?: number; lastUnread?: string;
   lastTaskId?: number;
+  /**
+   * `ci-fix`: its ends at the head that found nothing of the PR's to fix (`notOursEnd`), oldest first, each with the failing tests
+   * its trigger named. They are no failed tries: next() check 17 updates the branch or reruns the failed jobs after one instead.
+   */
+  notOurs?: { taskId: number; tests: string[] }[];
+  /** `update`: the default-branch heads (as the mirror read them) of the updates next() started at the head after such an end (TaskTrigger.notOurs). */
+  updatedFor?: (string | null)[];
 };
 /** The key of `FactsBase.tries`: the kind, or `do:<taskId>` for a do task. */
 export type TriesKey = Exclude<TaskKind, "do"> | `do:${number}`;
@@ -621,6 +628,8 @@ export type CiFacts = {
    */
   knownFlakes?: { entries: string[]; reruns: number };
   rerunsAtHead: number;
+  /** The CI fix tasks whose finding that the failure is not the PR's got its rerun of the failed jobs at the head (check 17). */
+  rerunAfter?: number[];
   /**
    * AutoCraft CI ended at the head without a verdict on the code (conclusion timed_out: its build could not run, or a networked
    * fetch failed; or cancelled): why (`reason`, the run's summary), when its last run ended (`at`), its reruns at the head since
@@ -632,11 +641,12 @@ export type CiFacts = {
   /** Every failing test also fails on the default branch at the CI's base or its current head (4.3); unknown while a log is unread. */
   noNewFailures: boolean | "unknown";
   /**
-   * The failures came in with the default branch (design 4.3): none is in the default branch's set at its current head, which is
-   * green, and every one is in the set of an earlier red default-branch head, this sha (a check whose log names no test or location
-   * failed there by its name). The tree CI tested at the head holds that red head and not the current one (unknown counts as
-   * holding the red head only), so the next merge car, built on the current head, tests the PR without them (next.ts check 17).
-   * Absent otherwise, and when the tested tree holds the current head: the failures are the PR's.
+   * The failures came in with the default branch and it has fixed them since (design 4.3): the newest default-branch run that
+   * ended (at the current head, or the newest settled one while the current one runs) does not fail them all, whether it is
+   * green or red for other reasons, and every one is in the set of an older red default-branch head, this sha (a check whose log
+   * names no test or location failed there by its name). The tree CI tested at the head holds that red head and neither the
+   * newest ended head nor the current one (unknown counts as holding the red head only), so the next merge car, built on the
+   * current head, tests the PR without them (next.ts check 17). Absent otherwise: the failures are the PR's.
    */
   fromDefault?: string;
   /**

@@ -7,7 +7,7 @@ import { ciMedianMsOf, fullReviewedAtHead, issueOfPr, loadItemRow, loadItemRows,
 import { liveTasks, planTasksOf, runsOf } from "../data/task/index.ts";
 import { currentPlan, planRevisions } from "../task/plan.ts";
 import { liveBoundCalls, loadWorkspaces } from "../data/build/index.ts";
-import { loadCalls, loadQueue } from "../data/runners/index.ts";
+import { loadQueue } from "../data/runners/index.ts";
 import { queueViewIn } from "../remote/queue-view.ts";
 import { loadView } from "../remote/view.ts";
 import { t } from "../i18n/index.ts";

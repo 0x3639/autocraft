@@ -129,6 +129,8 @@ export type EventRunShape = ItemRunShape & {
   progress: string | null;
   /** While the try runs: its workspace is installing the dependencies (`packages`, also beside the model call) or being made or seeded (`workspace`). */
   preparing: "packages" | "workspace" | null;
+  /** While the try runs: the tool calls its session has made in the workspace so far; `turns` counts only finished model turns. */
+  toolCalls?: number;
 };
 
 export type EventTaskShape = {

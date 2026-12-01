@@ -94,9 +94,9 @@ export async function cancelTasks(db: Db, sel: { ids: number[] } | { step: strin
 /**
  * Compare-and-set claim of a queued task for a pod environment: the task goes to `running` in the same transaction that inserts
  * its pod run (`claimed_at` and `started_at` are equal). Null when the task was no longer queued. A warm task's `heads` replace its
- * head, base and plan. 3 statements.
+ * head, base and plan; `image` is the AutoCraft image all of the run's pods use. 3 statements.
  */
-export async function claimRun(db: Db, a: { envId: string; taskId: number; keyHash: string; pvc: string | null; stage: number; at: string; heads?: { head: string; base: string | null; plan: unknown } }): Promise<{ task: TaskRecord; run: PodRun } | null> {
+export async function claimRun(db: Db, a: { envId: string; taskId: number; keyHash: string; pvc: string | null; stage: number; at: string; image?: string | null; heads?: { head: string; base: string | null; plan: unknown } }): Promise<{ task: TaskRecord; run: PodRun } | null> {
   const q = queryDb(db);
   return await db.write(async () => {
     const won = await q.get(q.k.updateTable("build_tasks").set((eb) => ({
@@ -104,7 +104,7 @@ export async function claimRun(db: Db, a: { envId: string; taskId: number; keyHa
       ...(a.heads ? { head_sha: a.heads.head, base_sha: a.heads.base, plan: JSON.stringify(a.heads.plan) } : {}),
     })).where("id", "=", a.taskId).where("state", "=", "queued").returning("id"));
     if (!won) return null;
-    const run = await q.get(q.k.insertInto("build_pod_runs").values({ task_id: a.taskId, env_id: a.envId, key_hash: a.keyHash, pvc: a.pvc ?? "", stage: a.stage, started_at: a.at }).returningAll());
+    const run = await q.get(q.k.insertInto("build_pod_runs").values({ task_id: a.taskId, env_id: a.envId, key_hash: a.keyHash, pvc: a.pvc ?? "", stage: a.stage, started_at: a.at, image: a.image ?? null }).returningAll());
     const task = (await loadTasks(db, [a.taskId])).get(a.taskId)!;
     return { task, run: run! };
   });
@@ -283,8 +283,8 @@ export async function reapStaleTasks(db: Db, nowMs: number, seen?: number[]): Pr
 
 /**
  * One batch of up to 200 tasks: those whose artifacts expired (rows removed), else those whose rows expired (artifact rows, logs and
- * tasks removed). The caller loops until both lists are empty and removes the artifact directories of `artifactIds` after each
- * batch. 5 statements.
+ * tasks removed, with the pod phase times of that age). The caller loops until both lists are empty and removes the artifact
+ * directories of `artifactIds` after each batch. 6 statements.
  */
 export async function pruneTaskBatch(db: Db, a: { nowMs: number }): Promise<{ artifactIds: number[]; deleted: number[] }> {
   const q = queryDb(db);
@@ -300,6 +300,8 @@ export async function pruneTaskBatch(db: Db, a: { nowMs: number }): Promise<{ ar
     const artifactIds = await removeArtifactRows(db, expired);
     await q.run(q.k.deleteFrom("build_task_logs").where(kx.inList(db, "task_id", expired, "bigint")));
     await q.run(q.k.deleteFrom("build_tasks").where(kx.inList(db, "id", expired, "bigint")));
+    // Build and workspace pods' phase times go with the tasks of their age.
+    await q.run(q.k.deleteFrom("pod_phases").where("started_at", "<", before));
     return { artifactIds, deleted: expired };
   });
 }

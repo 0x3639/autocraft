@@ -53,7 +53,7 @@ export const TASK_CHOICES: readonly TaskChoice[] = [
     ? CORE_CHOICES.map(({ prompts, ...c }) => ({ ...c, models: CLAUDE_MODELS.filter((m) => prompts.some((id) => (CLAUDE_PROMPTS[id].models as readonly string[]).includes(m))) }))
     : [{ id: s.id, title: s.title, about: firstSentence(s.description), models: CLAUDE_MODELS.filter((m) => s.models.some((x) => x.model === m)) }]),
   {
-    id: OTHER_TASK, title: "Other", about: "Calls of steps outside the stages above: the security scan's checks and private fixes, Discord mentions, searches and issue drafts, and any call whose step is not known.",
+    id: OTHER_TASK, title: "Other", about: "Calls of steps outside the stages above: the security scan's checks and private fixes, Discord mentions, searches and issue drafts, the self-evaluation's investigations, and any call whose step is not known.",
     models: CLAUDE_MODELS.filter((m) => Object.values(CLAUDE_PROMPTS).some((p) => /^(security|discord)\./.test(p.id) && (p.models as readonly string[]).includes(m))),
   },
 ];

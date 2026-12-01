@@ -6,6 +6,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { CORE_TIMERS, stagesInOrder, type StageDef } from "../src/stages/registry.ts";
 import { WAIT_KINDS, WAIT_TABLE, type WaitBound } from "../src/item/contract.ts";
 import { REGISTRY, type RegistryEntry } from "../src/skills/registry.ts";
+import { CAUSE_KEYS, DETECTOR_RULES, type Detector } from "../src/eval/rules.ts";
 
 export type Target = { file: string; blocks: Record<string, () => string> };
 
@@ -82,8 +83,13 @@ function stageTable(): string {
   }));
 }
 
+/** The self-evaluation's detectors: name, rule and cause keys. */
+function evalDetectors(): string {
+  return table(["Detector", "Rule", "Cause key"], (Object.keys(DETECTOR_RULES) as Detector[]).map((d) => [`\`${d}\``, DETECTOR_RULES[d], CAUSE_KEYS[d].split(", ").map((k) => `\`${k}\``).join(", ")]));
+}
+
 export const TARGETS: Target[] = [
-  { file: "docs/pipeline.md", blocks: { "stage-list": stageList, "commands-table": commandsTable, "model-table": modelTable, "limits-table": limitsTable, waits } },
+  { file: "docs/pipeline.md", blocks: { "stage-list": stageList, "commands-table": commandsTable, "model-table": modelTable, "limits-table": limitsTable, waits, "eval-detectors": evalDetectors } },
   { file: "README.md", blocks: { "stage-table": stageTable } },
 ];
 

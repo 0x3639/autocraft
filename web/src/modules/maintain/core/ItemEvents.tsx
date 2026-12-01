@@ -132,7 +132,7 @@ function EventLine({ e, open, focused, onToggle }: { e: ItemEntry; open: boolean
                     <td className="num">{r.try}</td>
                     <td>{r.runner ?? "–"}</td>
                     <td>{r.model ?? "–"}</td>
-                    <td className="num">{r.turns}</td>
+                    <td className="num">{r.turns}{r.toolCalls !== undefined && r.durationMs === null && t(" · {n} tool calls", { n: r.toolCalls })}</td>
                     <td>
                       {r.durationMs !== null ? span(r.durationMs) : t("running")}
                       {r.durationMs === null && r.progress && <span className="block max-w-[10rem] break-words text-ink/65">{r.progress}</span>}

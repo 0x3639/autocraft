@@ -171,6 +171,7 @@ export function entriesOf(log: ItemLog, staff: boolean, own: (login: string | nu
         model: call?.model ?? null, durationMs: run.endedAt ? Math.max(0, Date.parse(run.endedAt) - Date.parse(run.claimedAt)) : null,
         error: staff ? endText(run.end) : null, agentRun: staff ? call?.agentRun ?? null : null, progress: staff && !run.endedAt ? call?.progress ?? null : null,
         preparing: run.endedAt ? null : log.preparing.get(run.id) ?? null,
+        ...(!run.endedAt && log.toolCalls.has(run.id) && { toolCalls: log.toolCalls.get(run.id)! }),
       };
     });
     const cost = runs.reduce((s, x) => s + x.cost, 0), unreported = runs.reduce((s, x) => s + (x.costUnreported ?? 0), 0);
