@@ -89,11 +89,17 @@ test("approved work binds to a shared runner first and to the approver's runner 
   // Both busy: the wait names the approver's runner and says the shared ones are busy too.
   const both = runnerRoute(v({ slots: 2, leased: 1 }, { slots: 2, leased: 1 }), { row: review.row, repo: "app", kind: "review" });
   assert.deepEqual([both.ready, both.first, both.shared], [false, "mira", true]);
-  // A review never goes to a runner of the item's author, shared or the approver's.
-  assert.deepEqual(routed(v(), review), { 1: "lee" });
-  assert.deepEqual(Object.fromEntries([...routeTasks(v(), [{ ...review, authors: new Set(["lee"]) }])].map(([id, r]) => [id, r.login])), { 1: "mira" });
-  assert.deepEqual(Object.fromEntries([...routeTasks(v(), [{ ...review, authors: new Set(["lee", "mira"]) }])].map(([id, r]) => [id, r.login])), {});
-  assert.equal(runnerRoute(v(), { row: review.row, repo: "app", kind: "review", authors: new Set(["lee", "mira"]) }).ready, false);
+  // A review goes to a runner of the item's author, shared or the approver's, only when no other runner can take it now.
+  const authored = (view: RouteView, ...authors: string[]) => Object.fromEntries([...routeTasks(view, [{ ...review, authors: new Set(authors) }])].map(([id, r]) => [id, r.login]));
+  assert.deepEqual(authored(v(), "lee"), { 1: "mira" });
+  assert.deepEqual(authored(v({}, { slots: 2, leased: 1 }), "lee"), { 1: "lee" });
+  assert.deepEqual(authored(v(), "lee", "mira"), { 1: "lee" });
+  assert.equal(runnerRoute(v(), { row: review.row, repo: "app", kind: "review", authors: new Set(["lee", "mira"]) }).ready, true);
+  // A self-approved PR whose only runner is its author's: it takes the review, and while it cannot, the wait says it is the author's.
+  const solo = (o: Partial<RunnerRow> = {}) => view([runner("mira", o)], set);
+  assert.deepEqual(authored(solo(), "mira"), { 1: "mira" });
+  const waits = runnerRoute(solo({ slots: 2, leased: 1 }), { row: review.row, repo: "app", kind: "review", authors: new Set(["mira"]) });
+  assert.deepEqual([waits.ready, waits.first, waits.why, waits.author], [false, "mira", "busy", true]);
   // A task a person asked for goes to the shared runner first as well.
   assert.deepEqual(routed(v(), { task: task(2, "fix", { requestedBy: by("mira") }), row: row(2, auto) }), { 2: "lee" });
 });
