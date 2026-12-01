@@ -19,7 +19,7 @@ import type { Git } from "../src/github/git.ts";
 import { emit } from "../src/item/events.ts";
 import { loadItemRow } from "../src/data/item/index.ts";
 import { addResolution, recordRefusal } from "../src/data/landing/index.ts";
-import { sha, SIM_APP, SIM_CHECK, simRunId, type Sim } from "./sim/world.ts";
+import { reaches, sha, SIM_APP, SIM_CHECK, simRunId, type Sim } from "./sim/world.ts";
 import { trainMerge, type RealMerge, type TrainPassRunner } from "./sim/merge-real.ts";
 import type { HeadRead } from "../src/mainci/no-new.ts";
 
@@ -190,11 +190,12 @@ export async function coreSimDeps(world: Sim, o: { realMerge?: boolean; forkWork
     kinds: standIns(world, opened, o.forkWorkflows === true),
   };
   // The simulated commits touch no workflow file: the own-diff reader the fork-run check uses needs no git. Nor does the
-  // tested-tree containment: CI at a simulated head tested every default-branch head it is compared with.
+  // tested-tree containment: CI at a simulated head tested every earlier default-branch head it is compared with, and the
+  // current one only when the head holds it.
   const real = o.train || o.realMerge ? trainMerge(world.state, world.github, o.trainPass ? { pass: o.trainPass } : {}) : null;
   if (real) world.deps = { ...world.deps, merge: real.adapter };
   installFactsDeps({ readHead: simHeadRead(world), ownDiffs: async () => ({ ok: true, before: "", after: "" }),
-    tested: async (_repo, _n, _head, shas) => new Set(shas), sensitive: async () => [],
+    tested: async (repo, _n, head, shas) => new Set(shas.filter((s) => s !== world.state.repos.get(repo)?.mainHead || reaches(world.state, head, s))), sensitive: async () => [],
     // The simulated build pods run AutoCraft's build and test at every head.
     knownBuild: async () => true,
   });

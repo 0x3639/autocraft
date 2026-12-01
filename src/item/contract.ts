@@ -166,7 +166,7 @@ export const refs = {
   head: (sha: string) => `head:${sha}` as const,
   batch: (id: number) => `batch:${id}` as const,
   queue: (repo: string) => `queue:${repo}` as const,
-  /** `main:<repo>`: the repo's default branch, whose `main-ci` event re-checks it. */
+  /** `main:<repo>`: the repo's default branch, whose `main-ci` and `main-moved` events re-check it. */
   main: (repo: string) => `main:${repo}` as const,
   login: (login: string) => `login:${login}` as const,
   repo: (repo: string) => `repo:${repo}` as const,
@@ -187,7 +187,7 @@ type WaitBase<K extends WaitKind, D> = { kind: K; ref: WaitRefs[K]; since: strin
  * `reportBy`: while no check has reported at the head, when its report bound ends (`ciReportBoundMs`); the CI report timer
  * (waitsDue) re-plans the item then. `restart`: the head's workflow runs were cancelled and rerun once because none reported.
  * `build`: the repo has no CI, and the check is AutoCraft's build and test of the head (design Q5). `main` (ref `main:<repo>`): the
- * head's failing `checks` are the default branch's, red at `sha` (CiFacts.onDefault); a `main-ci` event re-checks it. `redMainPr`:
+ * head's failing `checks` are the default branch's, red at `sha` (CiFacts.onDefault); a `main-ci` or `main-moved` event re-checks it. `redMainPr`:
  * the repo's red-main PR is open or opening. `close` (ref `queue:<repo>`): what the merge train's close rule waits for before a car
  * takes the PR (MergeEvent `car-place`). `car` (ref `batch:<id>`): the car is car `index` of `of` in the train, counting from the
  * bottom, with about `minutesLeft` of CI left (rounded to 5; null before its CI started).
@@ -199,11 +199,8 @@ export type CiWait = WaitBase<"ci", {
 /** Why a runner wait waits: busy means every slot of a ready runner is in use. */
 /** `no-model`: the runner offers no accepted model of a tier the task needs. */
 export type RunnerWhy = "offline" | "busy" | "quota-held" | "login-refresh" | "not-ready" | "no-model" | "not-opted-in" | "manual-only";
-/**
- * `shared`: shared runners are tried first and all their slots are taken; `login`'s runner is the fallback. `author`: `login` is an
- * author of the item, whose runner takes its review only because no other runner can.
- */
-export type RunnerWait = WaitBase<"runner", { task: TaskKind; taskId?: number; login?: string; offlineSince?: string; why?: RunnerWhy; shared?: true; author?: true }>;
+/** `shared`: shared runners are tried first and all their slots are taken; `login`'s runner is the fallback. */
+export type RunnerWait = WaitBase<"runner", { task: TaskKind; taskId?: number; login?: string; offlineSince?: string; why?: RunnerWhy; shared?: true }>;
 export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId?: string; unhealthy?: string }>;
 /**
  * `subject`: which call GitHub refused, for `what: "refused"`. `what: "upstream"`: an autorepin's upstream pull request that only
@@ -570,8 +567,6 @@ export type RunnerFacts = {
   first: string | null;
   /** Not ready, and some shared runner would take it but has all its slots taken: it goes to whichever runner frees first. */
   shared?: true;
-  /** Not ready, and `first` is an author of the item, whose runner takes a judging task only because no other runner can. */
-  author?: true;
   /** A runner that may take a model task of this item is ready now. */
   ready: boolean;
   offlineSince?: string;
@@ -639,17 +634,20 @@ export type CiFacts = {
   /**
    * The failures came in with the default branch (design 4.3): none is in the default branch's set at its current head, which is
    * green, and every one is in the set of an earlier red default-branch head, this sha (a check whose log names no test or location
-   * failed there by its name). The branch took in a red default branch
-   * (or its CI tested one), so merging the current default branch clears them. Absent otherwise.
+   * failed there by its name). The tree CI tested at the head holds that red head and not the current one (unknown counts as
+   * holding the red head only), so the next merge car, built on the current head, tests the PR without them (next.ts check 17).
+   * Absent otherwise, and when the tested tree holds the current head: the failures are the PR's.
    */
   fromDefault?: string;
   /**
    * The failures are the default branch's, which is still red (design 4.3): its red head `sha` fails every one, a check whose log
    * names no test or location by its name. `checks` are the PR's failing checks. The item waits for the default branch (next.ts
-   * mainWait) instead of a CI fix; once it is green, `fromDefault` takes over. `redMainPr`: the repo's red-main PR is open or
-   * opening (src/item/red-main.ts redMainState), which carries the default branch's delay. Absent otherwise.
+   * mainWait) instead of a CI fix; once it is green, `fromDefault` takes over. `newer`: the default branch's current head, past
+   * `sha`, whose CI has not ended, when the tree CI tested at the PR head is known not to hold it: nothing waits for that CI, and
+   * the next merge car, built on it, tests the PR there. `redMainPr`: the repo's red-main PR is open or opening
+   * (src/item/red-main.ts redMainState), which carries the default branch's delay. Absent otherwise.
    */
-  onDefault?: { sha: string; checks: string[]; redMainPr?: true };
+  onDefault?: { sha: string; checks: string[]; newer?: string; redMainPr?: true };
   /** Fork runs wait for approval at this head. */
   forkRunsAwaiting: boolean;
   /** The approve-runs effect at this head failed for good (GitHub refused it): check 14 waits `github` instead of approving again. */
@@ -1057,6 +1055,8 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
  * - `batch-changed`: `{ kind: "ci", ref: "batch:<id>" }` and `{ kind: "item", ref: "batch:<id>" }` (members and the cars
  *   behind it), and `{ kind: "ci", ref: "queue:<repo>" }` when a batch forms.
  * - `main-ci`: `{ kind: "ci", ref: "main:<repo>" }`; also opens or closes the repo's red-main PR (src/item/red-main.ts).
+ * - `main-moved`: `{ kind: "ci", ref: "main:<repo>" }`, once per new default-branch head whose CI has not ended (its `main-ci`
+ *   follows when it does): a PR red with an older head's failures goes on at once (CiFacts.onDefault `newer`).
  * - `runner-changed`, `opt-in-changed`: `{ kind: "runner", ref: "login:<login>" }`, and `repo:<repo>` for each repo it serves.
  * - `pod-ready`, `capacity-freed`: `{ kind: "pod", ref: "<pool>:<repo>" }`; a ready workspace also `{ kind: "infra", ref: "workspace" }`.
  * - `signed-in`: `{ kind: "access", ref: "login:<login>" }`.
@@ -1073,6 +1073,7 @@ export type RecheckEvent = { at: string; keys: RecheckKey[] } & (
   | { kind: "item-moved"; other: ItemKey; state: State }
   | { kind: "batch-changed"; repo: string; batch: number; change: BatchChange }
   | { kind: "main-ci"; repo: string; head: string; red: boolean; failing: FailingTest[] }
+  | { kind: "main-moved"; repo: string; head: string }
   | { kind: "runner-changed"; login: string }
   | { kind: "opt-in-changed"; repo: string }
   | { kind: "pod-ready"; repo: string; pool: "workspace" | "build" }

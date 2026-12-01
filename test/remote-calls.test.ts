@@ -1,5 +1,5 @@
 // The user-local inference mode: askClaude queues a remote call, a helper claims it, fetches the bundle and submits, and
-// askClaude returns the reply. A lease without heartbeats goes back to the queue; the item's authors never get a judging call.
+// askClaude returns the reply. A lease without heartbeats goes back to the queue.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
@@ -77,12 +77,8 @@ describe("user-local remote calls", async () => {
   const done = async (secret: string, text: string) => await submitCall(db, secret, { ok: true, text, model: "claude-opus-4-5", usage: { inputTokens: 100, outputTokens: 20 }, modelUsage: { "claude-opus-4-5": { inputTokens: 90, outputTokens: 15 }, "claude-haiku-4-5": { inputTokens: 10, outputTokens: 5 } }, costUsd: 0.25,
     tools: [{ name: "mcp__items__item", args: '{"ref":"photocraft#1"}', resultBytes: 300, isError: false, startedAt: "2026-11-19T10:00:00.000Z", endedAt: "2026-11-19T10:00:01.000Z" }], durationMs: 1000 });
 
-  test("a helper claims, fetches the bundle and submits; authors and co-authors give way while another helper is idle", async () => {
+  test("a helper claims, fetches the bundle and submits", async () => {
     const ask = askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db);
-    await idle("bob");
-    assert.equal(await leaseFor("alice"), null, "the PR's author");
-    assert.equal(await leaseFor("carol"), null, "a committer on the PR");
-    assert.equal(await leaseFor("dave"), null, "a co-author of a commit");
     await assert.rejects(claimCall(db, callers.bob!, { ...claim(), helperVersion: "0.9.0" }, canWrite), /older than/);
     const lease = (await leaseFor("bob"))!;
     assert.match(lease.title, /^dupes\.compare-prs\.opus on photocraft#1287/);
@@ -110,24 +106,13 @@ describe("user-local remote calls", async () => {
     assert.deepEqual({ ...tool }, { seq: 1, tool: "mcp__items__item", args: '{"ref":"photocraft#1"}', result_bytes: 300, started_at: "2026-11-19T10:00:00.000Z" });
   });
 
-  test("with no other helper asking for work, the PR's author gets the review", async () => {
-    await noneIdle();
-    const ask = askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db);
-    const lease = (await leaseFor("alice"))!;
-    assert.ok(lease, "the author's helper takes it");
-    await done(lease.secret, "by the author");
-    assert.equal((await ask)?.text, "by the author");
-  });
-
-  test("the author does not give way to a helper whose write permission is not known", async () => {
+  test("the PR's author's helper takes the review of its own PR while another helper is idle", async () => {
     const ask = askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db);
     await idle("bob");
-    await db.run(db.k.deleteFrom("repo_permissions").where("login", "=", "bob"));
     const lease = (await leaseFor("alice"))!;
-    assert.ok(lease, "nobody else is known to be able to take it");
+    assert.ok(lease, "the author's helper takes it like any other helper's");
     await done(lease.secret, "by the author");
     assert.equal((await ask)?.text, "by the author");
-    await noneIdle();
   });
 
   const queue = async () => await enqueueCall(db, {
@@ -290,7 +275,7 @@ describe("user-local remote calls", async () => {
     const ask = askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db);
     while (!await db.get(db.k.selectFrom("remote_calls").select((eb) => eb.lit(1).as("one")).where("state", "=", "queued"))) await sleep(5);
     await idle("bob");
-    assert.match((await call(env("alice"), "next_task")).text, /^No call is queued/, "the PR's author, while bob's helper is idle");
+    assert.match((await call(env("alice"), "next_task")).text, /^1 call is queued/, "the PR's author, like any helper");
     assert.match((await call(env("bob"), "next_task", { tiers: ["mid"] })).text, /^No call is queued/, "wrong tier");
     assert.match((await call(env("bob"), "next_task", { models: { top: "gpt-5" } })).text, /^No call is queued/, "a model outside the accepted families");
     assert.match((await call(env("bob"), "next_task", { models: { top: "claude-opus-4-5" } })).text, /^1 call is queued/);

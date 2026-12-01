@@ -240,14 +240,14 @@ test("two workflows with a same-named check are each compared: a new failure in 
   assert.deepEqual(await excusedChecks(db, "app", { head: "p3", base: null }, ["build"], null, Date.parse(later) + 1000, read), []);
 });
 
-test("a failure that names nothing waits while the default branch fails the same check (bounded with no red-main PR), updates once it is green, and a PR-only one is ci-fix", async () => {
+test("a failure that names nothing waits while the default branch is red at its head (bounded with no red-main PR), goes to a car once the branch moved past that head, and a PR-only one is ci-fix", async () => {
   const { world, CHECK } = await import("./world-db.ts");
   const { loadFacts } = await import("../src/item/facts.ts");
   const { next } = await import("../src/item/next.ts");
   const { waitLine } = await import("../src/item/line.ts");
   const w = await (await world()).repo();
   const t0 = "2026-11-29T00:00:00.000Z", t1 = "2026-11-29T01:00:00.000Z", t2 = "2026-11-29T03:00:00.000Z";
-  const red = "c".repeat(40), green = "d".repeat(40);
+  const red = "c".repeat(40), fix = "d".repeat(40);
   const head = (sha: string, state: string, seen: string, failing: string[]) =>
     w.db.run(w.db.k.insertInto("main_ci").values({ ...mainRow(sha, state, seen), failing: JSON.stringify(failing.map((name) => ({ name, url: null }))) }));
   await head(main, "green", t0, []);
@@ -267,7 +267,8 @@ test("a failure that names nothing waits while the default branch fails the same
   await failsIn(5, CHECK);
   await failsIn(6, "unit");
   const readHead = async (_db: unknown, _repo: string, h: string) => ({ kind: "failure" as const, failure: { head: h, checks: [{ name: h === "sha5" ? CHECK : "unit", conclusion: "failure", runId: 25, run: { attempt: 1, createdAt: "2026-11-29T01:30:00.000Z" }, steps: [{ job: "j", step: "Run ./check.sh", tail: "Error: Process completed with exit code 1.\n" }] }] } });
-  const deps = { readHead, tested: async (_r: string, _n: number, _h: string, shas: readonly string[]) => new Set(shas), freshness: async () => ({ fresh: true as const }), sensitive: async () => [] };
+  // The PRs' CI merged them with the red head, before the fix landed.
+  const deps = { readHead, tested: async (_r: string, _n: number, _h: string, shas: readonly string[]) => new Set(shas.filter((s) => s !== fix)), freshness: async () => ({ fresh: true as const }), sensitive: async () => [] };
   const plan = async (n: number, now: string) => next((await loadFacts(w.db, { repo: "app", number: n }, now, deps))!);
 
   const waits = await plan(5, t2);
@@ -279,7 +280,11 @@ test("a failure that names nothing waits while the default branch fails the same
   const own = await plan(6, t2);
   assert.ok(own.type === "start-task" && own.task.kind === "ci-fix", `a check red only on the PR is the PR's to fix: ${own.why}`);
 
-  await head(green, "green", "2026-11-29T04:00:00.000Z", []);
-  const updates = await plan(5, "2026-11-29T05:00:00.000Z");
-  assert.ok(updates.type === "start-task" && updates.task.kind === "update", `the default branch is green again: ${updates.why}`);
+  // A fix lands and the default branch's CI runs on it: nothing waits for that run, the next car tests the PR on the new head.
+  await head(fix, "running", "2026-11-29T04:00:00.000Z", []);
+  const carNow = await plan(5, "2026-11-29T04:30:00.000Z");
+  assert.ok(carNow.type === "merge", `the failures are an older head's: ${carNow.why}`);
+  await w.db.prepare("UPDATE main_ci SET state = 'green' WHERE head_sha = ?").run(fix);
+  const carGreen = await plan(5, "2026-11-29T05:00:00.000Z");
+  assert.ok(carGreen.type === "merge", `the default branch is green again: no update and no second CI run of the PR: ${carGreen.why}`);
 });

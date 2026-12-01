@@ -81,7 +81,7 @@ export const LIVE_LEASE_MS = 3 * scaled(30 * 1000);
 export const DROP_WINDOW_MS = scaled(2 * 3600_000);
 export const FAILURE_WINDOW_MS = scaled(30 * 60_000);
 
-/** Prompts that judge an item: an author or co-author of an item they judge gets their calls only when no other runner that could take them asks for work. */
+/** Prompts that judge an item: a lower tier never answers them. */
 const JUDGING = new Set(["task.review.full", "task.review.delta", "task.review.final", "task.review.issue", "task.review.post-merge", "task.push-check", "classify.haiku", "security.verify", "security.fixcheck"]);
 export const judges = (promptId: string): boolean => JUDGING.has(promptId) || promptId.startsWith("dupes.compare-");
 
@@ -167,7 +167,7 @@ export function takeFromQueueCache(db: Db, id: number): void {
 }
 
 /** The parsed texts of queued calls by id; they never change. */
-export type Parsed = { refs: import("./types.ts").QueuedCall["refs"]; repos: string[]; authors: ReadonlySet<string>; workspace: boolean };
+export type Parsed = { refs: import("./types.ts").QueuedCall["refs"]; repos: string[]; workspace: boolean };
 const parsedCalls = new WeakMap<Db, Map<number, Parsed>>();
 export const parsedOf = (db: Db): ReadonlyMap<number, Parsed> => parsedCalls.get(db) ?? new Map();
 export const keepParsed = (db: Db, m: Map<number, Parsed>): void => void parsedCalls.set(db, m);

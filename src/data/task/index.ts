@@ -267,7 +267,8 @@ type RunDbRow = {
   workspace_id: string | null; claimed_at: string; ended_at: string | null; end_kind: string | null; outcome: string | null; layer: string | null;
   fault: string | null; error: string | null; end_data: string | null; gate: string | null; turns: number | string; cost: number | string; cost_unreported: number | string; transcript: string | null;
 };
-const RUN_COLS = kx.cols("task_runs");
+/** Every column but pass_record, which only a resumed try reads (loadPassRecord). */
+const RUN_COLS = kx.cols("task_runs").filter((c) => c !== "pass_record");
 
 /** What `end_data` holds for an outcome end: the parts of a RunEnd the table has no column for. `error` holds a failed end's `why`. */
 type OutcomeData = { why?: string; result?: TaskResult; cannot?: CannotBlock; pushedHead?: string };
@@ -347,6 +348,8 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
     ended_at: o.at, end_kind: end.end === "fault" || end.end === "stopped" || end.end === "unread" ? "infra" : end.end, outcome: end.end === "outcome" ? end.outcome : null,
     layer: end.end === "infra" ? end.layer : end.end === "stopped" ? STOP_LAYERS.stopped : end.end === "unread" ? UNREAD_LAYER : own ? "harness" : null, fault: own ? "own" : null, error, end_data: endData,
     ...(o.turns !== undefined && { turns: o.turns }), ...(o.cost !== undefined && { cost: o.cost }), transcript: o.transcript ?? null,
+    // A run the task goes on from (a stop, an infra end) keeps its passes record for the next try; any other end drops it.
+    ...(end.end !== "stopped" && end.end !== "infra" && { pass_record: null }),
   }).where("id", "=", id).where("ended_at", "is", null))).changes === 1);
 }
 

@@ -31,11 +31,16 @@ export type WorkspaceToolResult = { text: string; isError?: boolean; images?: To
 export const WORKSPACE_TOOLS: readonly unknown[] = TOOL_DEFINITIONS;
 
 /**
- * Per-session limits, counted from the workspace's call rows so a job restart keeps them. Calls, shell time and images are
- * each model run's own (the rows' run_id): a run that goes on in a stopped run's workspace starts with its whole budget.
- * Exec slots and running background commands are the workspace's.
+ * Per-session limits, counted from the workspace's call rows so a job restart keeps them. Calls, shell time, images, exec slots
+ * and running background commands are each model run's own (the rows' run_id): a run that goes on in a stopped run's
+ * workspace starts with its whole budget, and a review's specialist passes, which share one workspace, each have theirs.
  */
 export const SESSION_LIMITS = { calls: 2000, shellMs: 3 * 3600_000, execs: 4, background: 4 } as const;
+/**
+ * What all the runs in one workspace hold at once: exec slots and running background commands. A review's passes (up to
+ * PASSES_MAX of a large change, most of them reading files) share them; builds wait on cargo's lock in the pod anyway.
+ */
+export const WORKSPACE_LIMITS = { execs: 16, background: 16 } as const;
 
 /** The job's own deadline for an exec, past the pod's `timeout`: then it closes the stream and kills the command. */
 const JOB_GRACE_MS = 15_000;
@@ -140,7 +145,9 @@ export class WorkspaceSession {
   private readonly cmds = new Map<number, Cmd>();
   /** Log bytes of each shell call the session has seen, so shell_status returns only what is new. */
   private readonly seen = new Map<number, number>();
-  private readonly gate = new Gate(SESSION_LIMITS.execs);
+  private readonly gate = new Gate(WORKSPACE_LIMITS.execs);
+  /** Each model run's exec slots, inside the workspace's. */
+  private readonly runGates = new Map<number | null, Gate>();
   private readonly pathLocks = new Map<string, Promise<void>>();
   /** The wait for the workspace to be ready that the session's calls share. */
   private ready: Promise<void> | null = null;
@@ -290,8 +297,16 @@ export class WorkspaceSession {
     return await execHelper(this.db, this.api, this.workspaceId, argv, opts);
   }
 
+  /** Runs `f` holding one of its run's exec slots, then one of the workspace's. */
+  private async slot<T>(row: number, f: () => Promise<T>): Promise<T> {
+    const run = this.runs.get(row) ?? null;
+    let g = this.runGates.get(run);
+    if (!g) this.runGates.set(run, g = new Gate(SESSION_LIMITS.execs));
+    return await g.run(async () => await this.gate.run(f));
+  }
+
   /** Runs `f` holding the path's lock (writes and edits to one path never overlap), then an exec slot. */
-  private async onPath<T>(path: string, f: () => Promise<T>): Promise<T> {
+  private async onPath<T>(path: string, row: number, f: () => Promise<T>): Promise<T> {
     const prev = this.pathLocks.get(path) ?? Promise.resolve();
     let release!: () => void;
     const held = new Promise<void>((r) => { release = r; });
@@ -299,7 +314,7 @@ export class WorkspaceSession {
     this.pathLocks.set(path, mine);
     await prev;
     try {
-      return await this.gate.run(f);
+      return await this.slot(row, f);
     } finally {
       release();
       if (this.pathLocks.get(path) === mine) this.pathLocks.delete(path);
@@ -308,17 +323,17 @@ export class WorkspaceSession {
 
   private async run(name: WorkspaceToolName, a: Args, row: number): Promise<Out> {
     switch (name) {
-      case "shell": return await this.gate.run(() => this.shell(a, row));
-      case "shell_status": return await this.gate.run(() => this.shellStatus(a, row));
-      case "shell_kill": return await this.gate.run(() => this.shellKill(a, row));
-      case "read": return await this.gate.run(() => this.read(a, row));
-      case "write": { const p = podPath(a.path as string); return await this.onPath(p, () => this.write(p, a, row)); }
-      case "edit": { const p = podPath(a.path as string); return await this.onPath(p, () => this.edit(p, a, row)); }
-      case "glob": return await this.gate.run(() => this.glob(a, row));
-      case "grep": return await this.gate.run(() => this.grep(a, row));
-      case "app_start": return await this.gate.run(() => this.appStart(a, row));
-      case "app_stop": return await this.gate.run(() => this.appStop(a, row));
-      case "screenshot": return await this.gate.run(() => this.screenshot(a, row));
+      case "shell": return await this.slot(row, () => this.shell(a, row));
+      case "shell_status": return await this.slot(row, () => this.shellStatus(a, row));
+      case "shell_kill": return await this.slot(row, () => this.shellKill(a, row));
+      case "read": return await this.slot(row, () => this.read(a, row));
+      case "write": { const p = podPath(a.path as string); return await this.onPath(p, row, () => this.write(p, a, row)); }
+      case "edit": { const p = podPath(a.path as string); return await this.onPath(p, row, () => this.edit(p, a, row)); }
+      case "glob": return await this.slot(row, () => this.glob(a, row));
+      case "grep": return await this.slot(row, () => this.grep(a, row));
+      case "app_start": return await this.slot(row, () => this.appStart(a, row));
+      case "app_stop": return await this.slot(row, () => this.appStop(a, row));
+      case "screenshot": return await this.slot(row, () => this.screenshot(a, row));
       // Every exec slot: no foreground command or other call runs while cargo fetch rewrites Cargo.lock and CARGO_HOME.
       case "fetch_dependencies": return await this.gate.runAll(() => this.fetchDependencies(a, row));
     }
@@ -345,10 +360,18 @@ export class WorkspaceSession {
     return c.endMs;
   }
 
-  private runningBackground(): number {
+  /** Background commands running in the workspace, or of one run when `run` is given. */
+  private runningBackground(run?: number | null): number {
     let k = 0;
-    for (const c of this.cmds.values()) if (c.background && c.endMs === null) k++;
+    for (const c of this.cmds.values()) if (c.background && c.endMs === null && (run === undefined || c.run === run)) k++;
     return k;
+  }
+
+  /** Why a new background command of `run` may not start now, or null. */
+  private backgroundFull(run: number | null): string | null {
+    if (this.runningBackground(run) >= SESSION_LIMITS.background) return `${SESSION_LIMITS.background} background commands of this session are running`;
+    if (this.runningBackground() >= WORKSPACE_LIMITS.background) return `${WORKSPACE_LIMITS.background} background commands are running in this workspace`;
+    return null;
   }
 
   /** Asks the pod which commands not seen ending have ended, for the limits. */
@@ -367,13 +390,12 @@ export class WorkspaceSession {
     const attached = await this.reattach(a, row, background);
     if (attached) return attached;
     const run = this.runs.get(row) ?? null;
-    if (this.usedMs(run, true) >= SESSION_LIMITS.shellMs - 1000 || (background && this.runningBackground() >= SESSION_LIMITS.background)) await this.refresh();
+    if (this.usedMs(run, true) >= SESSION_LIMITS.shellMs - 1000 || (background && this.backgroundFull(run))) await this.refresh();
     // No await from these checks until the command is in `cmds`, so parallel calls count each other.
     const leftSec = Math.floor((SESSION_LIMITS.shellMs - this.usedMs(run, true)) / 1000);
     if (leftSec < 1) throw new Refused(`the session's ${SESSION_LIMITS.shellMs / 3600_000} h of shell time are used up; submit your work`);
-    if (background && this.runningBackground() >= SESSION_LIMITS.background) {
-      throw new Refused(`${SESSION_LIMITS.background} background commands are running; wait for one with shell_status or end one with shell_kill`);
-    }
+    const full = background ? this.backgroundFull(run) : null;
+    if (full) throw new Refused(`${full}; wait for one with shell_status or end one with shell_kill`);
     const limitSec = background ? leftSec : Math.min(Number(a.timeout_sec ?? 120), leftSec);
     const cmd: Cmd = { n: 0, run, startMs: Date.now(), limitMs: limitSec * 1000, endMs: null, background };
     this.cmds.set(row, cmd);
