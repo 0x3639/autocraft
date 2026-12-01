@@ -5224,6 +5224,7 @@ export const CLI_COMMANDS = [
   { path: ["settings"], tool: "my_settings", usage: "", summary: "your reserve, repos, calls at once, interactive slots, manual only and Fix red main", why: () => "only maintainers and operators have settings" },
   { path: ["settings", "set"], tool: "set_my_settings", usage: "[--reserve <5h> <weekly>] [--max-calls N | --no-max-calls] [--repos <a,b>|all] [--interactive-slots N] [--manual-only on|off] [--fix-red-main on|off] [--fix-red-main-repos <a,b>|all]", summary: "change them, as the Connect page does", why: () => "only maintainers and operators have settings" },
   { path: ["do"], tool: "command", args: ["item", "text"], usage: "<item> \"<command>\" [--asked Q]", summary: "send AutoCraft a command on an item, as on GitHub: \"fix-up and merge\", \"yes\", \"stop\"; --asked: the question id `item` showed, so an answer to a question replaced since runs nothing", why: commandWhy },
+  { path: ["skill"], tool: "run_skill", args: ["item", "skill"], flags: { merge: "approveMerge" }, usage: "<item> <skill> [--instructions T] [--parts 1,3] [--merge]", summary: "start one skill on an item without free text, with its instructions, part numbers and merge approval; `commands` lists the skills", why: commandWhy },
   { path: ["item"], tool: "get_item", args: ["item"], usage: "<item>", summary: "an item's workflow: state, open recommendation, who started and approved it" },
   { path: ["history"], tool: "item_history", args: ["item"], usage: "<item> [--github] [--limit N] [--before C]", summary: "an item's history, oldest first (--before: the page before); --github: its body, comments and CI" },
   { path: ["notes", "read"], tool: "mark_notes_read", args: ["item"], usage: "<item>", summary: "mark the notes to you on an item read" },
@@ -5644,7 +5645,7 @@ const TASK_HELP = [
 const GROUP_TITLES = /** @type {const} */ ({ queue: "Merge queue", calls: "Model calls", settings: "Settings", prompts: "Prompts" });
 
 /** The workflow commands: send a command, read an item, list your items, list the commands. */
-const ITEM_GROUPS = ["do", "item", "history", "notes", "items", "commands"];
+const ITEM_GROUPS = ["do", "skill", "item", "history", "notes", "items", "commands"];
 /** The other server commands: repositories, the overview, pipeline jobs and build tasks, your tokens and Task Runners. */
 const OTHER_GROUPS = ["repos", "stats", "jobs", "tasks", "tokens", "runners"];
 

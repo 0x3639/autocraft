@@ -14,6 +14,7 @@ Key directories:
 - `src/data/item/`, `src/data/task/`: Reads and writes of the item core's tables (`item_state`, `questions`, `item_events`, `effects`, `tasks`, `task_runs`).
 - `src/runner/`: Pipeline execution: the jobs of every step, the item core's among them.
 - `src/stages/registry.ts`: Stage definitions.
+- `src/skills/registry.ts`: The skills people start on an item, their sequences and the lists generated from them.
 - `src/github/write.ts`: GitHub API writes.
 - `src/dash/` and `web/`: Dashboard and frontend.
 - `test/`: Test suite.

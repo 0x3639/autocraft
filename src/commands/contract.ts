@@ -49,8 +49,11 @@ export type Command =
 
 export type CommandWord = Command["word"];
 
-/** Who reads text the parser cannot (design 6.3): the parser, then Jev, then Haiku for what Jev is unsure of. */
-export type Reader = "parser" | "jev" | "haiku";
+/**
+ * Who reads text the parser cannot (design 6.3): the parser, then Jev, then Haiku for what Jev is unsure of. `skill`: a structured
+ * request (Request.commands) that nobody read.
+ */
+export type Reader = "parser" | "jev" | "haiku" | "skill";
 
 /** Free text read into commands. Ambiguous text runs nothing; AutoCraft replies with what it understood. */
 export type Reading =
@@ -67,6 +70,11 @@ export type Request = {
   /** Selected rows of a list, or items named in the text; empty means `on`. */
   items: ItemKey[];
   text: string;
+  /**
+   * A structured request (an agent's run_skill): the commands it applies, which no reader reads from `text`; `text` is only
+   * recorded, as the request's words on the item.
+   */
+  commands?: Command[];
   via: Surface;
   /** Where a reply goes back on the surface (a Discord interaction, a comment id). */
   replyTo?: string;

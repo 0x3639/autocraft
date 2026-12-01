@@ -55,7 +55,7 @@ const closeText = (r: CloseReason): string =>
 const CLOSE_RE = /^close\s+(?:as\s+)?(?:(completed)|(not[-\s]planned)|(?:a\s+)?duplicate\s+of\s+(\S+))$/i;
 
 /** The reason after `close`, or null for anything else. */
-function readClose(seg: string): CloseReason | null {
+export function readClose(seg: string): CloseReason | null {
   const m = CLOSE_RE.exec(seg);
   if (!m) return null;
   if (m[1]) return { as: "completed" };

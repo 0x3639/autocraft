@@ -327,6 +327,7 @@ export async function readText(db: Db, req: Request, o: RequestOptions = {}): Pr
 }
 
 async function readTargets(db: Db, req: Request, s: RequestStore, o: RequestOptions, targets: Target[], waits?: Pick<ReadText, "waitMs" | "takeWaitMs">): Promise<Reading> {
+  if (req.commands) return { kind: "commands", commands: req.commands, items: [], reader: "skill" };
   const repo = targets[0]?.key.repo ?? req.on?.repo;
   const plain = classifyOf(req.text, { ...o, notes: false }, repo);
   if (plain.kind === "do") return { kind: "commands", commands: [{ word: "do", instructions: plain.instructions, form: plain.form }], items: [], reader: "parser" };
@@ -379,12 +380,13 @@ export async function request(db: Db, req: Request, o: RequestOptions = {}): Pro
   const now = req.at ?? o.now?.() ?? new Date().toISOString();
   const by: By = { login, at: now, via: req.via };
 
-  const first = classifyOf(req.text, o, req.on?.repo);
-  if (first.kind === "note") return await noteOn(db, req, s, o, first.to, by);
+  // A structured request's text is only recorded: it is no note and names no items.
+  const first = req.commands ? null : classifyOf(req.text, o, req.on?.repo);
+  if (first?.kind === "note") return await noteOn(db, req, s, o, first.to, by);
 
   // The items: a list in the text, else the selected rows, else the item the text was written on.
   const tracked = await s.tracked(db);
-  const written = first.kind === "parsed" && first.items.length ? first.items : req.items.length ? req.items : req.on ? [req.on] : [];
+  const written = first?.kind === "parsed" && first.items.length ? first.items : req.items.length ? req.items : req.on ? [req.on] : [];
   if (!written.length) return refused("not-found", t("Name the item: write the command on it, or list it after a colon (merge: repo#12)."));
   const results: ItemResult[] = [];
   const targets: Target[] = [];
@@ -402,7 +404,7 @@ export async function request(db: Db, req: Request, o: RequestOptions = {}): Pro
   if (!targets.length) return refused((results[0] as Extract<ItemResult, { ok: false }>).code, results.map((x) => x.line).join(" "));
 
   // A surface that takes a late reply never waits on a model reading: the message is recorded now and its `read` job reads it.
-  if (o.replyLater && o.readers !== false && classifyOf(req.text, { ...o, notes: false }, targets[0]!.key.repo).kind === "ambiguous") {
+  if (o.replyLater && o.readers !== false && !req.commands && classifyOf(req.text, { ...o, notes: false }, targets[0]!.key.repo).kind === "ambiguous") {
     const talk = await s.talk(db, login, targets.map((x) => x.key));
     const key = `${MESSAGE_PREFIX}${messageId(req)}`;
     const first = targets[0]!.key;
@@ -524,7 +526,7 @@ async function applyReading(db: Db, req: Request, by: By, s: RequestStore, o: Re
     return { kind: "ambiguous", reading, line: reading.reply };
   }
 
-  const note = reading.reader === "parser" ? "" : ` ${t("Read from your words as {commands}.", { commands: reading.commands.map((c) => c.word).join(", ") })}`;
+  const note = reading.reader === "parser" || reading.reader === "skill" ? "" : ` ${t("Read from your words as {commands}.", { commands: reading.commands.map((c) => c.word).join(", ") })}`;
   const asks = reading.commands.filter((c): c is Extract<Command, { word: "do" }> => c.word === "do");
   const checkRunner = asks.length > 0 && o.refuseWithoutRunner === true;
   const quiet = checkRunner ? await s.quiet(db, targets.map((x) => x.key)) : new Set<string>();
