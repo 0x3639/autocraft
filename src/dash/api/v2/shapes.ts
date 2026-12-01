@@ -4,6 +4,7 @@
 import type { Command, RequestResult } from "../../../commands/contract.ts";
 import type { EventKind, Goal, ItemKey, ItemKind, Part, QuestionKind, QuestionOption, State, Talk, Via, View, ViewLabel, ViewPlan } from "../../../item/contract.ts";
 import type { InfraLayer, Outcome, TaskKind, TaskState } from "../../../task/contract.ts";
+import type { Rates } from "../../../../web/src/api/types.ts";
 
 /** The state fields every surface shows, copied from `View`. */
 export type StateFields = Pick<View, "label" | "line" | "delayed" | "state" | "goal" | "fullReview" | "weight" | "people" | "queue" | "task">;
@@ -243,6 +244,21 @@ export type { State, Goal };
 export type StatsTaskKind = { kind: TaskKind; done: number; pushed: number; replied: number; nothing: number; needsDecision: number; failed: number; cancelled: number; infraFailures: number };
 /** `GET /api/v2/stats`: the work of the last 7 days over the repos the reader sees. The item numbers of the Stats page are in `GET /api/progress`. */
 export type StatsResponse = { now: string; days: number; kinds: StatsTaskKind[]; queued: number; running: number; /** Staff only: the reported cost of the runs; null for other readers. */ cost: number | null; /** Staff only: their turns that reported no cost (absent: none). */ costUnreported?: number };
+
+/** Calls, tokens and reported spend in USD of a group of model calls; `unpriced` counts the calls that reported no cost. */
+export type SpendTotals = { calls: number; input: number; output: number; cacheRead: number; cacheWrite: number; usd: number; unpriced: number };
+/** One UTC day's spend, with each model's share (models with spend only, most first). */
+export type SpendDay = { day: string; usd: number; calls: number; models: { model: string; usd: number }[] };
+/**
+ * `GET /api/v2/stats/cost?days=7|30|90`, operators and maintainers: the model calls that ended since `from` (the start of the UTC day
+ * `days - 1` days ago) over the repos the reader sees, per day, model, step and repo, most spend first. `repo` is null for calls without items.
+ */
+export type CostResponse = {
+  now: string; days: number; from: string; total: SpendTotals; perDay: SpendDay[];
+  models: ({ model: string } & SpendTotals)[]; steps: ({ step: string; title: string } & SpendTotals)[]; repos: ({ repo: string | null } & SpendTotals)[];
+};
+/** `GET /api/v2/stats/rates?window=24h|7d`: model calls per step per UTC hour or day; steps with no call are left out. */
+export type RatesResponse = Rates;
 
 // ---- GitHub side of an item ------------------------------------------------------------------------------------------------------
 
