@@ -128,8 +128,6 @@ export class SqliteAdapter {
 /** A connection as the driver hands it out, over a SqliteAdapter: what Kysely's SqliteConnection (not exported) does. */
 class Connection implements K.DatabaseConnection {
   readonly adapter: SqliteAdapter;
-  /** Whether a reader carries the scope's TEMP views. */
-  scoped = false;
 
   constructor(adapter: SqliteAdapter) {
     this.adapter = adapter;
@@ -148,45 +146,121 @@ class Connection implements K.DatabaseConnection {
   }
 }
 
-/** Idle reader connections kept open; more open while that many read snapshots run at once, and close as they end. */
-const IDLE_READERS = 2;
+/** Idle snapshot readers kept open. */
+const IDLE_READERS = 4;
+
+/** The most read snapshots open at once on reader connections; more wait for one to end. */
+const MAX_SNAPSHOTS = 16;
 
 /** A raw statement that only reads, which may run on a reader connection (read-only, so a misjudged write fails there). */
 const READ_ONLY = /^\s*select\b/i;
 
+interface ReaderPool {
+  /** Runs a read outside any transaction on the plain reader, which never opens one, so it never waits. */
+  read<T>(f: (a: SqliteAdapter) => T): T;
+  /** A reader for a read snapshot, of its own until `give`. */
+  take(): Promise<Connection>;
+  give(c: Connection): void;
+  /** Applies the scope's TEMP views to every reader, those in an open snapshot too, and to every reader opened later. */
+  scope(sql: string): void;
+  close(): void;
+}
+
 /**
  * Read-only connections to `sync`'s file. None for a database in memory, which another connection cannot open, or one
- * not in WAL mode, where a reader holding a snapshot would make the writer's COMMIT wait synchronously.
+ * not in WAL mode, where a reader holding a snapshot would make the writer's COMMIT wait synchronously. The pool closes
+ * with the engine, or at its first use after `sync` was closed.
  */
-function readerPool(sync: DatabaseSync, ctx: EngineContext): { take(): Connection; give(c: Connection): void; scope(sql: string): void; close(): void } | undefined {
+function readerPool(sync: DatabaseSync, ctx: EngineContext): ReaderPool | undefined {
   const path = sync.location();
   if (!path) return undefined;
   const mode = (sync.prepare("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode;
   if (mode.toLowerCase() !== "wal") return undefined;
   const timeout = (sync.prepare("PRAGMA busy_timeout").get() as { timeout: number }).timeout;
+  let plain: Connection | undefined;
+  /** Every snapshot reader open, idle or handed out. */
+  const live = new Set<Connection>();
   const idle: Connection[] = [];
+  const waiting: { resolve(c: Connection): void; reject(e: unknown): void }[] = [];
   let scopeSql: string | undefined;
   let closed = false;
+
+  const notOpen = () => new Error("database is not open");
+  const close = (): void => {
+    closed = true;
+    for (const c of idle.splice(0)) {
+      live.delete(c);
+      c.adapter.close();
+    }
+    plain?.adapter.close();
+    plain = undefined;
+    for (const w of waiting.splice(0)) w.reject(notOpen());
+  };
+  const check = (): void => {
+    if (closed) throw notOpen();
+    if (!sync.isOpen) {
+      close();
+      throw notOpen();
+    }
+  };
+  const open = (): Connection => {
+    check();
+    const c = new Connection(new SqliteAdapter(new DatabaseSync(path, { readOnly: true, timeout }), ctx));
+    try {
+      if (scopeSql !== undefined) c.adapter.exec(scopeSql);
+    } catch (e) {
+      c.adapter.close();
+      throw e;
+    }
+    return c;
+  };
+  const fresh = (): Connection => {
+    const c = open();
+    live.add(c);
+    return c;
+  };
+
   return {
-    take() {
-      const c = idle.pop() ?? new Connection(new SqliteAdapter(new DatabaseSync(path, { readOnly: true, timeout }), ctx));
-      if (scopeSql !== undefined && !c.scoped) {
-        c.adapter.exec(scopeSql);
-        c.scoped = true;
-      }
-      return c;
+    read(f) {
+      check();
+      plain ??= open();
+      return f(plain.adapter);
+    },
+    async take() {
+      check();
+      const c = idle.pop();
+      if (c) return c;
+      if (live.size < MAX_SNAPSHOTS) return fresh();
+      return await new Promise<Connection>((resolve, reject) => waiting.push({ resolve, reject }));
     },
     give(c) {
-      if (!closed && idle.length < IDLE_READERS && !c.adapter.sync.isTransaction) idle.push(c);
-      else c.adapter.close();
+      if (closed || !sync.isOpen || c.adapter.sync.isTransaction) {
+        live.delete(c);
+        c.adapter.close();
+        if (!closed && !sync.isOpen) close();
+        const w = closed ? undefined : waiting.shift();
+        if (w) {
+          try {
+            w.resolve(fresh());
+          } catch (e) {
+            w.reject(e);
+          }
+        }
+        return;
+      }
+      const w = waiting.shift();
+      if (w) w.resolve(c);
+      else if (idle.length < IDLE_READERS) idle.push(c);
+      else {
+        live.delete(c);
+        c.adapter.close();
+      }
     },
     scope(sql) {
       scopeSql = sql;
+      for (const c of [...(plain ? [plain] : []), ...live]) c.adapter.exec(sql);
     },
-    close() {
-      closed = true;
-      for (const c of idle.splice(0)) c.adapter.close();
-    },
+    close,
   };
 }
 
@@ -213,7 +287,7 @@ export function sqliteEngine(k: typeof K, sync: DatabaseSync, ctx: EngineContext
     // A read snapshot that is opening takes a reader of its own; everything else takes the writer.
     override async acquireConnection(): Promise<K.DatabaseConnection> {
       const tx = ctx.tx();
-      if (readers && tx?.mode === "read" && tx.state === "opening") return readers.take();
+      if (readers && tx?.mode === "read" && tx.state === "opening") return await readers.take();
       return await takeWriter();
     }
 
@@ -274,25 +348,16 @@ export function sqliteEngine(k: typeof K, sync: DatabaseSync, ctx: EngineContext
   // Inside a transaction a statement runs at once on the connection the transaction holds; outside one a read runs at
   // once on a reader, and anything else takes the writer first, and so waits for an open write transaction to end.
   const held = <T>(tx: Tx | undefined, f: (a: SqliteAdapter) => T): Promise<T> => (tx ? (async () => f((tx.conn as Connection | undefined)?.adapter ?? adapter))() : kysely.getExecutor().provideConnection(async () => f(adapter)));
-  const read = <T>(f: (a: SqliteAdapter) => T): T => {
-    const c = readers!.take();
-    try {
-      return f(c.adapter);
-    } finally {
-      readers!.give(c);
-    }
-  };
-
   const engine: Engine = {
     dialect: "sqlite",
     kysely,
     sync,
     exec: async (op: Op, text: string, args: Args, tx: Tx | undefined) => {
-      if (!tx && readers && op !== "run" && READ_ONLY.test(text)) return read((a) => a[op](text, args));
+      if (!tx && readers && op !== "run" && READ_ONLY.test(text)) return readers.read((a) => a[op](text, args));
       return await held(tx, (a) => a[op](text, args));
     },
     script: (text, tx) => held(tx, (a) => a.exec(text)),
-    ...(readers && { read: async (text: string, args: readonly unknown[]) => read((a) => a.all(text, args as Args)) }),
+    ...(readers && { read: async (text: string, args: readonly unknown[]) => readers.read((a) => a.all(text, args as Args)) }),
     scope: async () => {
       const text = sqliteScopeSql();
       await held(undefined, (a) => a.exec(text));

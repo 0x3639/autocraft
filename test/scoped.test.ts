@@ -35,3 +35,29 @@ test("a scoped handle sees tracked repos only and writes through main. to every 
     await db.close();
   }
 });
+
+test("a SQLite read snapshot open while the handle is scoped sees tracked repos only from then on", async (t) => {
+  const db = await connectDb(join(SCRATCH, `scoped-snapshot-${process.pid}.db`));
+  try {
+    if (db.dialect !== "sqlite") return t.skip("SQLite reader connections");
+    await db.run(db.k.insertInto("tracked_repos").values({ name: "app", pipeline: 1 }));
+    const item = db.prepare("INSERT INTO main.items (repo, number, kind, state, title, updated_at) VALUES (?, ?, 'issue', 'OPEN', 't', '2026-01-01')");
+    await item.run("app", 1);
+    await item.run("other", 2);
+    const repos = async () => (await db.prepare("SELECT repo FROM items").all() as { repo: string }[]).map((r) => r.repo).sort();
+    let opened!: () => void, scoped!: () => void;
+    const isOpen = new Promise<void>((r) => (opened = r)), isScoped = new Promise<void>((r) => (scoped = r));
+    const seen = db.read(async () => {
+      const before = await repos();
+      opened();
+      await isScoped;
+      return [before, await repos()];
+    });
+    await isOpen;
+    await db.scope();
+    scoped();
+    assert.deepEqual(await seen, [["app", "other"], ["app"]]);
+  } finally {
+    await db.close();
+  }
+});

@@ -877,6 +877,8 @@ The first argument picks the process, exactly as the systemd units start them:
 
 Run one dashboard and one runner per database, on one host (SQLite). The runner and sync hold lock files holding a process id. A lock left by a crashed container is recognised as stale, but a process id check cannot see another container: two runners on one volume are not excluded. Run one replica with the Recreate strategy (or a StatefulSet with one replica).
 
+On SQLite each process reads through read-only connections beside its one writer connection, so reads never wait for a write; a checkpoint cannot pass a read that is still open, so under heavy writes the `-wal` file next to the database grows while reads run and keeps that size afterwards (SQLite reuses the space but does not shrink the file).
+
 ### Volumes
 
 | Mount | Holds | Access |

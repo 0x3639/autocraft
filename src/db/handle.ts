@@ -220,6 +220,12 @@ function jsonRows(v: unknown): Record<string, unknown>[] {
   return rows;
 }
 
+/** Kysely statements that write, also when they return rows. */
+const WRITE_NODE = /^(?:Insert|Update|Delete|Merge)QueryNode$/;
+
+/** Raw statement text that only reads. */
+const SELECT_TEXT = /^\s*select\b/i;
+
 /** Copies, so a caller that changes its rows does not change another's. */
 const copies = (rows: readonly unknown[]): unknown[] => rows.map((r) => ({ ...(r as object) }));
 
@@ -274,6 +280,14 @@ export class Handle implements QueryDb {
     return undefined;
   }
 
+  /**
+   * Refuses a statement that may write inside `db.read`, before it reaches the connection: Postgres refuses it in a read-only
+   * transaction, and SQLite's snapshot may run on the writer connection (in memory, or not in WAL mode), where it would write.
+   */
+  #refuseInRead(reads: boolean): void {
+    if (!reads && this.#current()?.mode === "read") throw new Error("a write inside db.read: a read snapshot cannot write");
+  }
+
   get k(): Kysely<DB> {
     return this.#current()?.trx ?? this.#engine.kysely;
   }
@@ -284,6 +298,7 @@ export class Handle implements QueryDb {
 
   async all<O>(q: Compilable<O>, o?: QueryOpts): Promise<O[]> {
     const c = q.compile();
+    this.#refuseInRead(!WRITE_NODE.test(c.query.kind));
     const shared = this.#sharedReads();
     if (!shared || this.#current()) return [...(await this.#query(q, c, this.k, o))] as O[];
     if (c.query.kind !== "SelectQueryNode") return [...(await this.#forgetting(() => this.#query(q, c, this.k, o)))] as O[];
@@ -557,6 +572,7 @@ export class Handle implements QueryDb {
 
   async run(q: Compilable<unknown>): Promise<RunResult> {
     const compiled = q.compile();
+    this.#refuseInRead(compiled.query.kind === "SelectQueryNode");
     const m = this.#meters.getStore();
     if (m) m.statements++;
     const r = await this.#settingsWrite(compiled.sql, () => this.#forgetting(() => this.k.executeQuery(compiled)));
@@ -566,6 +582,7 @@ export class Handle implements QueryDb {
 
   prepare(text: string): Statement {
     const exec = async (op: Op, args: Args) => {
+      if (op === "run") this.#refuseInRead(SELECT_TEXT.test(text));
       const m = this.#meters.getStore();
       if (m) m.statements++;
       const go = () => this.#engine.exec(op, text, args, this.#current());
@@ -621,10 +638,11 @@ export class Handle implements QueryDb {
     await old.close();
   }
 
-  script(text: string): Promise<void> {
+  async script(text: string): Promise<void> {
+    this.#refuseInRead(SELECT_TEXT.test(text));
     const m = this.#meters.getStore();
     if (m) m.statements++;
-    return this.#forgetting(() => this.#engine.script(text, this.#current()));
+    return await this.#forgetting(() => this.#engine.script(text, this.#current()));
   }
 
   async read<T>(fn: () => Promise<T>): Promise<T> {
