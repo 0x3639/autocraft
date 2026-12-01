@@ -1,15 +1,17 @@
 {
  "natural-01": {
   "choose": null,
-  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"merge\", \"instructions\": \"please go ahead and merge it\", \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.95}",
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"merge\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.97}",
   "scores": {
-   "exact:merge: please go ahead and merge it": null
+   "exact:merge": null
   }
  },
  "answers-02": {
   "choose": null,
-  "translate": "{\"kind\": \"unclear\", \"text\": \"yes but drop 3\", \"confidence\": 0.9}",
-  "scores": {}
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": null, \"parts\": [1, 2, 4]}, {\"skill\": \"merge\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": true, \"confidence\": 0.9}",
+  "scores": {
+   "exact:fix 1, 2, 4, merge": null
+  }
  },
  "questions-01": {
   "choose": null,
@@ -17,5 +19,865 @@
   "scores": {
    "question:ask why does this touch the exporter?": null
   }
+ },
+ "plain-01": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "plain-02": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "plain-03": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "plain-04": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "plain-05": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "plain-06": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "plain-07": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "plain-08": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "plain-09": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "plain-10": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "plain-11": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "plain-12": {
+  "choose": null,
+  "translate": "{\"kind\": \"request\", \"text\": \"plan\", \"confidence\": 0.6}",
+  "scores": {
+   "exact:do plan": null
+  }
+ },
+ "plain-13": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "plain-14": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "plain-15": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "plain-16": {
+  "choose": null,
+  "translate": "{\"kind\": \"unclear\", \"text\": \"review and plan\", \"confidence\": 0.6}",
+  "scores": {}
+ },
+ "plain-17": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "plain-18": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "plain-19": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "plain-20": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "plain-21": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "instructions-01": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "instructions-02": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "instructions-03": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "instructions-04": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": \"when merging the two layers in flatten(), keep the top layer's blend mode. Also rename `mergeLayers` to `flattenLayers` everywhere in src/canvas.\", \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.93}",
+  "scores": {
+   "exact:fix-up: when merging the two layers in flatten(), keep the top layer's blend mode. Also rename `mergeLayers` to `flattenLayers` everywhere in src/canvas.": null
+  }
+ },
+ "instructions-05": {
+  "choose": null,
+  "translate": "{\"kind\": \"unclear\", \"text\": \"Please do the fix-up but while you are in there, review the parse_header function, it looks off by one for files with a BOM.\", \"confidence\": 0.6}",
+  "scores": {}
+ },
+ "instructions-06": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "instructions-07": {
+  "choose": null,
+  "translate": "{\"kind\": \"unclear\", \"confidence\": 0.85}",
+  "scores": {}
+ },
+ "instructions-08": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "instructions-09": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "instructions-10": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "instructions-11": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "instructions-12": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "instructions-13": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "instructions-14": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": \"stop the exporter from resetting zoom when the page closes. review the call in onPageClose and make sure it only runs for the active tab\", \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.9}",
+  "scores": {
+   "exact:fix-up: stop the exporter from resetting zoom when the page closes. review the call in onPageClose and make sure it only runs for the active tab": null
+  }
+ },
+ "instructions-15": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "instructions-16": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "instructions-17": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"implement\", \"instructions\": \"when the user closes the last tab in the CAD viewer we should keep the empty window with the open dialog rather than quitting. This is how the other platforms behave.\", \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.93}",
+  "scores": {}
+ },
+ "instructions-18": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": \"The loader should resume from the last chunk instead of restarting, check chunk_index in src/import/stream.ts.\", \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.9}",
+  "scores": {
+   "exact:fix-up: The loader should resume from the last chunk instead of restarting, check chunk_index in src/import/stream.ts.": null
+  }
+ },
+ "instructions-19": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "instructions-20": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "instructions-21": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "instructions-22": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "instructions-23": {
+  "choose": null,
+  "translate": "{\"kind\": \"question\", \"text\": \"plan: backlog grooming for the exporter. Which of the open issues about PDF output could be done together? List them by weight.\", \"confidence\": 0.9}",
+  "scores": {
+   "question:ask plan: backlog grooming for the exporter. Which of the open issues about PDF output could be done together? List them by weight.": null
+  }
+ },
+ "instructions-24": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "instructions-25": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "natural-02": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "natural-03": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"review\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.95}",
+  "scores": {
+   "exact:review": null
+  }
+ },
+ "natural-04": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"backlog\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.95}",
+  "scores": {
+   "exact:backlog": null
+  }
+ },
+ "natural-05": {
+  "choose": null,
+  "translate": "{\"kind\": \"unclear\", \"text\": \"let's not merge until Marta's change lands\", \"confidence\": 0.85}",
+  "scores": {}
+ },
+ "natural-06": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "natural-07": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"hold\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.97}",
+  "scores": {
+   "exact:hold": null
+  }
+ },
+ "natural-08": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"hold\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.85}",
+  "scores": {
+   "exact:hold": null
+  }
+ },
+ "natural-09": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "natural-10": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"close\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.85}",
+  "scores": {
+   "exact:close": null
+  }
+ },
+ "natural-11": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"close\", \"instructions\": null, \"parts\": null, \"reason\": \"duplicate of #88\"}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.95}",
+  "scores": {
+   "exact:close as duplicate of #88": null
+  }
+ },
+ "natural-12": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"review\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.97}",
+  "scores": {
+   "exact:review": null
+  }
+ },
+ "natural-13": {
+  "choose": null,
+  "translate": "{\"kind\": \"unclear\", \"text\": \"prioritize this one\", \"confidence\": 0.6}",
+  "scores": {}
+ },
+ "natural-14": {
+  "choose": null,
+  "translate": "{\"kind\": \"unclear\", \"text\": \"no rush on this one\", \"confidence\": 0.3}",
+  "scores": {}
+ },
+ "natural-15": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"backlog\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.95}",
+  "scores": {
+   "exact:backlog": null
+  }
+ },
+ "natural-16": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": null, \"parts\": null}, {\"skill\": \"merge\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.9}",
+  "scores": {
+   "exact:fix-up, merge": null
+  }
+ },
+ "natural-17": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "natural-18": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"hold\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.85}",
+  "scores": {
+   "exact:hold": null
+  }
+ },
+ "natural-19": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"hold\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.9}",
+  "scores": {
+   "exact:hold": null
+  }
+ },
+ "natural-20": {
+  "choose": null,
+  "translate": "{\"kind\": \"unclear\", \"text\": \"all good from my side, thanks!\", \"confidence\": 0.8}",
+  "scores": {}
+ },
+ "answers-01": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "answers-03": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": null, \"parts\": [1, 2]}], \"weight\": null, \"answersQuestion\": true, \"confidence\": 0.85}",
+  "scores": {
+   "exact:fix 1, 2": null
+  }
+ },
+ "answers-04": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"close\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": true, \"confidence\": 0.9}",
+  "scores": {
+   "exact:close": null
+  }
+ },
+ "answers-05": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": true, \"confidence\": 0.85}",
+  "scores": {
+   "exact:fix-up": null
+  }
+ },
+ "answers-06": {
+  "choose": null,
+  "translate": "{\"kind\": \"answer-yes\", \"text\": \"\", \"confidence\": 0.95}",
+  "scores": {
+   "exact:yes": null
+  }
+ },
+ "answers-07": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "answers-08": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "answers-09": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"merge\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": true, \"confidence\": 0.95}",
+  "scores": {
+   "exact:merge": null
+  }
+ },
+ "answers-10": {
+  "choose": null,
+  "translate": "{\"kind\": \"unclear\", \"confidence\": 0.8}",
+  "scores": {}
+ },
+ "answers-11": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "answers-12": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": null, \"parts\": [1, 2, 3]}], \"weight\": null, \"answersQuestion\": true, \"confidence\": 0.8}",
+  "scores": {
+   "exact:fix 1, 2, 3": null
+  }
+ },
+ "answers-13": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "answers-14": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "answers-15": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "answers-16": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"implement\", \"instructions\": \"use the existing metadata helper instead of a new one\", \"parts\": null}], \"weight\": null, \"answersQuestion\": true, \"confidence\": 0.85}",
+  "scores": {}
+ },
+ "answers-17": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"close\", \"instructions\": null, \"parts\": null, \"reason\": \"not planned\"}], \"weight\": null, \"answersQuestion\": true, \"confidence\": 0.9}",
+  "scores": {
+   "exact:close as not planned": null
+  }
+ },
+ "answers-18": {
+  "choose": null,
+  "translate": "{\"kind\": \"unclear\", \"text\": \"{\\\"message\\\": \\\"no, we want this. plan it\\\", \\\"items\\\": [{\\\"ref\\\": \\\"photocraft#812\\\", \\\"kind\\\": \\\"issue\\\", \\\"work\\\": \\\"waiting\\\", \\\"question\\\": \\\"Out of scope for this repo? Recommendation: close as not planned.\\\", \\\"parts\\\": []}]}\", \"confidence\": 0.8}",
+  "scores": {}
+ },
+ "answers-19": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": null, \"parts\": [1, 2]}, {\"skill\": \"merge\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": true, \"confidence\": 0.85}",
+  "scores": {
+   "exact:fix 1, 2, merge": null
+  }
+ },
+ "answers-20": {
+  "choose": null,
+  "translate": "{\"kind\": \"unclear\", \"text\": \"hmm not sure, let me think\", \"confidence\": 0.97}",
+  "scores": {}
+ },
+ "questions-02": {
+  "choose": null,
+  "translate": "{\"kind\": \"question\", \"text\": \"is this safe for large files?\", \"confidence\": 0.95}",
+  "scores": {
+   "question:ask is this safe for large files?": null
+  }
+ },
+ "questions-03": {
+  "choose": null,
+  "translate": "{\"kind\": \"question\", \"text\": \"does this change the file format version?\", \"confidence\": 0.95}",
+  "scores": {
+   "question:ask does this change the file format version?": null
+  }
+ },
+ "questions-04": {
+  "choose": null,
+  "translate": "{\"kind\": \"question\", \"text\": \"what would break if we dropped support for the old preset names?\", \"confidence\": 0.95}",
+  "scores": {
+   "question:ask what would break if we dropped support for the old preset names?": null
+  }
+ },
+ "questions-05": {
+  "choose": null,
+  "translate": "{\"kind\": \"question\", \"text\": \"how does finding 2 differ from the existing check in validate.ts?\", \"confidence\": 0.95}",
+  "scores": {
+   "question:ask how does finding 2 differ from the existing check in validate.ts?": null
+  }
+ },
+ "questions-06": {
+  "choose": null,
+  "translate": "{\"kind\": \"question\", \"text\": \"what are you working on right now?\", \"confidence\": 0.97}",
+  "scores": {
+   "question:ask what are you working on right now?": null
+  }
+ },
+ "questions-07": {
+  "choose": null,
+  "translate": "{\"kind\": \"question\", \"text\": \"are there tests for the zero-length path case?\", \"confidence\": 0.97}",
+  "scores": {
+   "question:ask are there tests for the zero-length path case?": null
+  }
+ },
+ "questions-08": {
+  "choose": null,
+  "translate": "{\"kind\": \"question\", \"text\": \"which modules would this affect?\", \"confidence\": 0.97}",
+  "scores": {
+   "question:ask which modules would this affect?": null
+  }
+ },
+ "questions-09": {
+  "choose": null,
+  "translate": "{\"kind\": \"question\", \"text\": \"whats the performance impact of the new cache?\", \"confidence\": 0.95}",
+  "scores": {
+   "question:ask whats the performance impact of the new cache?": null
+  }
+ },
+ "questions-10": {
+  "choose": null,
+  "translate": "{\"kind\": \"question\", \"text\": \"why was the timeout raised from 5s to 30s?\", \"confidence\": 0.95}",
+  "scores": {
+   "question:ask why was the timeout raised from 5s to 30s?": null
+  }
+ },
+ "questions-11": {
+  "choose": null,
+  "translate": "{\"kind\": \"question\", \"text\": \"what happens to the layer order if we fix 3 first?\", \"confidence\": 0.95}",
+  "scores": {
+   "question:ask what happens to the layer order if we fix 3 first?": null
+  }
+ },
+ "questions-12": {
+  "choose": null,
+  "translate": "{\"kind\": \"question\", \"text\": \"does the third finding also apply to the Windows build?\", \"confidence\": 0.95}",
+  "scores": {
+   "question:ask does the third finding also apply to the Windows build?": null
+  }
+ },
+ "questions-13": {
+  "choose": null,
+  "translate": "{\"kind\": \"question\", \"text\": \"can you explain the second step of the plan again?\", \"confidence\": 0.95}",
+  "scores": {
+   "question:ask can you explain the second step of the plan again?": null
+  }
+ },
+ "questions-14": {
+  "choose": null,
+  "translate": "{\"kind\": \"question\", \"text\": \"is this a breaking change for plugins?\", \"confidence\": 0.95}",
+  "scores": {
+   "question:ask is this a breaking change for plugins?": null
+  }
+ },
+ "questions-15": {
+  "choose": null,
+  "translate": "{\"kind\": \"question\", \"text\": \"could this leak memory when the viewer is closed repeatedly?\", \"confidence\": 0.95}",
+  "scores": {
+   "question:ask could this leak memory when the viewer is closed repeatedly?": null
+  }
+ },
+ "requests-01": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": \"rename the flag to --strict and update the docs\", \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.85}",
+  "scores": {
+   "exact:fix-up: rename the flag to --strict and update the docs": null
+  }
+ },
+ "requests-02": {
+  "choose": null,
+  "translate": "{\"kind\": \"request\", \"text\": \"add a unit test for the empty-document case\", \"confidence\": 0.9}",
+  "scores": {
+   "exact:do add a unit test for the empty-document case": null
+  }
+ },
+ "requests-03": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": \"squash the commits and rewrite the message to follow our convention\", \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.7}",
+  "scores": {
+   "exact:fix-up: squash the commits and rewrite the message to follow our convention": null
+  }
+ },
+ "requests-04": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix\", \"instructions\": \"move the helper from utils.ts into src/canvas/geometry.ts\", \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.6}",
+  "scores": {
+   "exact:fix: move the helper from utils.ts into src/canvas/geometry.ts": null
+  }
+ },
+ "requests-05": {
+  "choose": null,
+  "translate": "{\"kind\": \"request\", \"text\": \"write a short migration note for the changelog\", \"confidence\": 0.9}",
+  "scores": {
+   "exact:do write a short migration note for the changelog": null
+  }
+ },
+ "requests-06": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": \"update the screenshots in docs/export.md to the new dialog\", \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.8}",
+  "scores": {
+   "exact:fix-up: update the screenshots in docs/export.md to the new dialog": null
+  }
+ },
+ "requests-07": {
+  "choose": null,
+  "translate": "{\"kind\": \"request\", \"text\": \"split this into two PRs, one for the parser and one for the UI\", \"confidence\": 0.95}",
+  "scores": {
+   "exact:do split this into two PRs, one for the parser and one for the UI": null
+  }
+ },
+ "requests-08": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": \"also add the same check to the DXF importer\", \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.6}",
+  "scores": {
+   "exact:fix-up: also add the same check to the DXF importer": null
+  }
+ },
+ "requests-09": {
+  "choose": null,
+  "translate": "{\"kind\": \"request\", \"text\": \"bump the minimum supported version to 2.4 in the manifest\", \"confidence\": 0.8}",
+  "scores": {
+   "exact:do bump the minimum supported version to 2.4 in the manifest": null
+  }
+ },
+ "requests-10": {
+  "choose": null,
+  "translate": "{\"kind\": \"request\", \"text\": \"reproduce this on the latest build and attach the output to the issue\", \"confidence\": 0.85}",
+  "scores": {
+   "exact:do reproduce this on the latest build and attach the output to the issue": null
+  }
+ },
+ "requests-11": {
+  "choose": null,
+  "translate": "{\"kind\": \"request\", \"text\": \"change the default dpi from 72 to 96 in export settings\", \"confidence\": 0.9}",
+  "scores": {
+   "exact:do change the default dpi from 72 to 96 in export settings": null
+  }
+ },
+ "requests-12": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": \"add a comment in glyph_cache.rs explaining why the eviction runs twice\", \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.8}",
+  "scores": {
+   "exact:fix-up: add a comment in glyph_cache.rs explaining why the eviction runs twice": null
+  }
+ },
+ "requests-13": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": \"delete the unused feature flag EXPORT_V1\", \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.8}",
+  "scores": {
+   "exact:fix-up: delete the unused feature flag EXPORT_V1": null
+  }
+ },
+ "requests-14": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"implement\", \"instructions\": \"convert the sketch tests to use the new fixtures helper\", \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.7}",
+  "scores": {}
+ },
+ "requests-15": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": \"rebase on the release branch instead of main\", \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.8}",
+  "scores": {
+   "exact:fix-up: rebase on the release branch instead of main": null
+  }
+ },
+ "conditions-01": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "conditions-02": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"merge\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.93}",
+  "scores": {
+   "exact:merge": null
+  }
+ },
+ "conditions-03": {
+  "choose": null,
+  "translate": "{\"kind\": \"unclear\", \"text\": \"merge after Friday\", \"confidence\": 0.9}",
+  "scores": {}
+ },
+ "conditions-04": {
+  "choose": null,
+  "translate": "{\"kind\": \"unclear\", \"text\": \"only fix the first one\", \"confidence\": 0.55}",
+  "scores": {}
+ },
+ "conditions-05": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"merge\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.8}",
+  "scores": {
+   "exact:merge": null
+  }
+ },
+ "conditions-06": {
+  "choose": null,
+  "translate": "{\"kind\": \"unclear\", \"text\": \"fix everything but do not merge\", \"confidence\": 0.85}",
+  "scores": {}
+ },
+ "conditions-07": {
+  "choose": null,
+  "translate": "{\"kind\": \"unclear\", \"text\": \"do not close this\", \"confidence\": 0.9}",
+  "scores": {}
+ },
+ "conditions-08": {
+  "choose": null,
+  "translate": "{\"kind\": \"unclear\", \"text\": \"merge when Dario approves the design\", \"confidence\": 0.9}",
+  "scores": {}
+ },
+ "conditions-09": {
+  "choose": null,
+  "translate": "{\"kind\": \"unclear\", \"text\": \"don't merge this, just review it again\", \"confidence\": 0.85}",
+  "scores": {}
+ },
+ "conditions-10": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"drop\", \"instructions\": null, \"parts\": [2]}, {\"skill\": \"fix-up\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.8}",
+  "scores": {
+   "exact:drop 2, fix-up": null
+  }
+ },
+ "conditions-11": {
+  "choose": null,
+  "translate": "{\"kind\": \"unclear\", \"text\": \"merge but only if nothing else is queued for that file\", \"confidence\": 0.9}",
+  "scores": {}
+ },
+ "conditions-12": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"hold\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.7}",
+  "scores": {
+   "exact:hold": null
+  }
+ },
+ "conditions-13": {
+  "choose": null,
+  "translate": "{\"kind\": \"unclear\", \"confidence\": 0.85}",
+  "scores": {}
+ },
+ "conditions-14": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": null, \"parts\": null}, {\"skill\": \"merge\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.8}",
+  "scores": {
+   "exact:fix-up, merge": null
+  }
+ },
+ "conditions-15": {
+  "choose": null,
+  "translate": "{\"kind\": \"unclear\", \"text\": \"dont merge until the docs PR is in\", \"confidence\": 0.9}",
+  "scores": {}
+ },
+ "sequences-01": {
+  "choose": null,
+  "translate": "{\"kind\": \"unclear\", \"text\": \"review it, fix what you find, leave the merge to me\", \"confidence\": 0.8}",
+  "scores": {}
+ },
+ "sequences-02": {
+  "choose": null,
+  "translate": "{\"kind\": \"request\", \"text\": \"plan it and then implement\", \"confidence\": 0.6}",
+  "scores": {
+   "exact:do plan it and then implement": null
+  }
+ },
+ "sequences-03": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "sequences-04": {
+  "choose": null,
+  "translate": "{\"kind\": \"request\", \"text\": \"review it then plan it\", \"confidence\": 0.8}",
+  "scores": {
+   "exact:do review it then plan it": null
+  }
+ },
+ "sequences-05": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "sequences-06": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"review\", \"instructions\": null, \"parts\": null}, {\"skill\": \"fix-up\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.9}",
+  "scores": {
+   "exact:review, fix-up": null
+  }
+ },
+ "sequences-07": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "sequences-08": {
+  "choose": null,
+  "translate": "{\"kind\": \"unclear\", \"text\": \"plan, implement and then fix up whatever the review finds\", \"confidence\": 0.7}",
+  "scores": {}
+ },
+ "sequences-09": {
+  "choose": null,
+  "translate": null,
+  "scores": {}
+ },
+ "sequences-10": {
+  "choose": null,
+  "translate": "{\"kind\": \"unclear\", \"text\": \"ask the author to rebase, then merge when they push\", \"confidence\": 0.7}",
+  "scores": {}
+ },
+ "unclear-01": {
+  "choose": null,
+  "translate": "{\"kind\": \"unclear\", \"text\": \"maybe merge? not sure\", \"confidence\": 0.95}",
+  "scores": {}
+ },
+ "unclear-02": {
+  "choose": null,
+  "translate": "{\"kind\": \"unclear\", \"text\": \"merge it and do not merge it until the docs are done\", \"confidence\": 0.9}",
+  "scores": {}
+ },
+ "unclear-03": {
+  "choose": null,
+  "translate": "{\"kind\": \"unclear\", \"text\": \"do what we agreed on the call\", \"confidence\": 0.9}",
+  "scores": {}
+ },
+ "unclear-04": {
+  "choose": null,
+  "translate": "{\"kind\": \"unclear\", \"text\": \"see the other PR\", \"confidence\": 0.9}",
+  "scores": {}
+ },
+ "unclear-05": {
+  "choose": null,
+  "translate": "{\"kind\": \"unclear\", \"confidence\": 0.9}",
+  "scores": {}
+ },
+ "unclear-06": {
+  "choose": null,
+  "translate": "{\"kind\": \"unclear\", \"confidence\": 0.9}",
+  "scores": {}
+ },
+ "unclear-07": {
+  "choose": null,
+  "translate": "{\"kind\": \"unclear\", \"text\": \"fix the thing from yesterday\", \"confidence\": 0.85}",
+  "scores": {}
+ },
+ "unclear-08": {
+  "choose": null,
+  "translate": "{\"kind\": \"unclear\", \"text\": \"probably fine to merge I guess\", \"confidence\": 0.9}",
+  "scores": {}
+ },
+ "unclear-09": {
+  "choose": null,
+  "translate": "{\"kind\": \"unclear\", \"confidence\": 0.85}",
+  "scores": {}
+ },
+ "unclear-10": {
+  "choose": null,
+  "translate": "{\"kind\": \"unclear\", \"text\": \"same as the last one\", \"confidence\": 0.9}",
+  "scores": {}
  }
 }

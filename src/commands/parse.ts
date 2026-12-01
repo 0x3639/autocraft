@@ -91,7 +91,9 @@ function instructionTail(words: string): boolean {
   while (lead.length && TAIL_LEAD.has(lead[0]!)) lead.shift();
   const first = lead[0] ?? "";
   const rest = lead.join(" ");
-  return !(CONDITION.test(first) || GUARD.test(first) || REFUSES.test(first) || HOLD_WORDS.includes(first) || HOLD_WORDS.includes(rest) || YES_WORDS.includes(rest) || LEADING_CONDITION.test(rest));
+  // "stop the exporter from resetting zoom" describes code; "stop" alone, or "wait for me", holds.
+  const holds = HOLD_WORDS.includes(rest) || (HOLD_WORDS.includes(first) && first !== "stop");
+  return !(CONDITION.test(first) || GUARD.test(first) || REFUSES.test(first) || holds || YES_WORDS.includes(rest) || LEADING_CONDITION.test(rest));
 }
 
 /** Reads text written to AutoCraft: commands in the registry's words, or `ambiguous` for the router. */
