@@ -199,11 +199,8 @@ export type CiWait = WaitBase<"ci", {
 /** Why a runner wait waits: busy means every slot of a ready runner is in use. */
 /** `no-model`: the runner offers no accepted model of a tier the task needs. */
 export type RunnerWhy = "offline" | "busy" | "quota-held" | "login-refresh" | "not-ready" | "no-model" | "not-opted-in" | "manual-only";
-/**
- * `shared`: shared runners are tried first and all their slots are taken; `login`'s runner is the fallback. `author`: `login` is an
- * author of the item, whose runner takes its review only because no other runner can.
- */
-export type RunnerWait = WaitBase<"runner", { task: TaskKind; taskId?: number; login?: string; offlineSince?: string; why?: RunnerWhy; shared?: true; author?: true }>;
+/** `shared`: shared runners are tried first and all their slots are taken; `login`'s runner is the fallback. */
+export type RunnerWait = WaitBase<"runner", { task: TaskKind; taskId?: number; login?: string; offlineSince?: string; why?: RunnerWhy; shared?: true }>;
 export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId?: string; unhealthy?: string }>;
 /**
  * `subject`: which call GitHub refused, for `what: "refused"`. `what: "upstream"`: an autorepin's upstream pull request that only
@@ -570,8 +567,6 @@ export type RunnerFacts = {
   first: string | null;
   /** Not ready, and some shared runner would take it but has all its slots taken: it goes to whichever runner frees first. */
   shared?: true;
-  /** Not ready, and `first` is an author of the item, whose runner takes a judging task only because no other runner can. */
-  author?: true;
   /** A runner that may take a model task of this item is ready now. */
   ready: boolean;
   offlineSince?: string;

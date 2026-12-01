@@ -1,10 +1,11 @@
 // Workspace tool calls (`workspace_calls`) (package build-b).
-// reads: runners.remote_calls (through runners/fragments.ts: callSince, leasedRunOf, leasedRunsOf, runOfCall)
+// reads: runners.remote_calls (through runners/fragments.ts: callSince, leasedRunOf, leasedRunsOf, runOfCall), inference.agent_runs (through inference/fragments.ts: runsOfCall)
 import { createHash } from "node:crypto";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { callSince, leasedRunOf, leasedRunsOf, runOfCall } from "../runners/fragments.ts";
+import { runsOfCall } from "../inference/fragments.ts";
 import { patchRows } from "./row-patch.ts";
 import type { CallAccounting, NewWorkspaceCall, ToolCallQuery, WorkspaceCallRow } from "./types.ts";
 
@@ -21,12 +22,14 @@ const createdMs = (eb: any) => eb(eb.parens(eb.fn("julianday", [eb.ref("created_
 
 /**
  * When the bound call's work started (the first call not in `ownTools` since the call was queued) and the tool and result of each such
- * call. `since` is `runners.fragments.callSince` embedded; a call never queued gives no rows. 2 statements in one wave.
+ * call. `since` is `runners.fragments.callSince` embedded; a call never queued gives no rows. `own`: only the calls the call's own
+ * leases made, not those of sibling calls in the same workspace. 2 statements in one wave.
  */
-export async function loadWorkspaceCallSince(db: Db, workspaceId: number, callId: number, ownTools: string[]): Promise<{ firstWorkAt: string | null; stats: { tool: string; result: string | null }[] }> {
+export async function loadWorkspaceCallSince(db: Db, workspaceId: number, callId: number, ownTools: string[], o: { own?: boolean } = {}): Promise<{ firstWorkAt: string | null; stats: { tool: string; result: string | null }[] }> {
   const q = queryDb(db);
   const since = (b: any) => b.where("workspace_id", "=", workspaceId).where(kx.inList(db, "tool", ownTools, "text", true))
-    .where((eb: any) => eb(createdMs(eb), ">=", eb(callSince(eb, eb.lit(callId)), "-", eb.lit(0.5))));
+    .where((eb: any) => eb(createdMs(eb), ">=", eb(callSince(eb, eb.lit(callId)), "-", eb.lit(0.5))))
+    .$if(o.own === true, (x: any) => x.where("run_id", "in", runsOfCall(db, callId)));
   const [first, stats] = await db.together(() => Promise.all([
     q.get(since(q.k.selectFrom("main.workspace_calls").select("created_at")).orderBy("id").limit(1)) as Promise<{ created_at: string } | undefined>,
     q.all(since(q.k.selectFrom("main.workspace_calls").select(["tool", "result"])).orderBy("id")) as Promise<{ tool: string; result: string | null }[]>,

@@ -4,7 +4,7 @@ import type { By, CannotRule, ItemKey, ItemRow, Part, Question } from "../item/c
 import type { Command } from "../commands/contract.ts";
 import type { Db } from "../db/index.ts";
 import type { GateDeps } from "./gate.ts";
-import type { InputDeps, SessionDeps } from "./session.ts";
+import type { InputDeps, SessionDeps, TurnAs, TurnReply } from "./session.ts";
 import type { UpstreamClones } from "./upstreams.ts";
 
 // ---- kinds (3.3) ----------------------------------------------------------------------------------------------------------
@@ -166,6 +166,25 @@ export type Placement = { upstream: string; issueIn: "upstream" | "here" };
 export type Finding = { title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number; unread?: true; n?: number; placement?: Placement };
 export type FollowUp = { title: string; body: string };
 
+/**
+ * One model call of a review variant: its step, lens and area (a number of the plan's areas), model and effort, time, cost (null:
+ * none reported), candidates it gave, and why it gave none.
+ */
+export type PassCall = { step: "specialist" | "integrator"; lens?: string; area?: number; model: string; effort: string; ms: number; cost: number | null; candidates?: number; stopped?: string; error?: string };
+/** A review variant's run: the variant and its configuration, every call, the totals per step and model, and what the integrator did with the candidates. */
+export type ReviewPasses = {
+  variant: string; config: unknown; calls: PassCall[];
+  /** Under the `auto` plan (src/task/review/plan.ts): its tier, the change's counted size, each area's size and lenses, and what the pass cap changed. */
+  plan?: { tier: "small" | "normal" | "large"; lines: number; files: number; areas: { name: string; files: number; lines: number; lenses: string[] }[]; capped?: "lenses" | "areas" };
+  /** A pass changed the review's tree, which was put back at the seed commit before the integrator's turn. */
+  treeChanged?: true;
+  /** Listed candidates the integrator gave no verdict and no finding: shown to staff, never posted. */
+  unjudged?: { title: string; file?: string; line?: number }[];
+  totals: { step: PassCall["step"]; model: string; calls: number; ms: number; cost: number }[];
+  /** Candidates after the merge, those left out of the integrator's list past its limit, and the verdicts it gave. */
+  candidates: number; cut: number; rejected: number; unsure: number;
+};
+
 export const PLAN_SIZES = ["S", "M", "L", "XL"] as const;
 export type PlanSize = (typeof PLAN_SIZES)[number];
 /**
@@ -225,6 +244,8 @@ export type TaskResult = {
   resolution?: { commit: string | null; base: string; remote?: string; branch?: string };
   /** Review: the owner statements the change goes against, each with the review's one-line reason. Staff only; never posted. */
   conflicts?: StatementConflict[];
+  /** Review run as a variant other than the production review (src/task/review/variant.ts): its calls with time and cost. */
+  passes?: ReviewPasses;
   /** Outcome `failed` on a decision that could not be read: the question as the model reported it, so the history shows what it asked. */
   unreadQuestion?: unknown;
   /** Outcome `failed` on a person-only blocker (`FailedEnd.cannot`), kept for the reducer's `cannot` question. */
@@ -542,7 +563,45 @@ export type KindModule = {
   strip?(report: SessionReport, problems: TextProblem[]): SessionReport;
   /** The kind's own run when it is more than a seed and a prompt (`update`, `conflict`); the task step dispatches `run ?? runTask`. */
   run?(db: Db, task: Task, run: TaskRun, deps: { session: SessionDeps; gate: GateDeps }): Promise<RunEnd>;
+  /**
+   * Turns a try makes in its workspace before its turn loop (a review variant's specialist passes). A plan gives the loop's
+   * first prompt, the kind whose end reads its report, the prompt its turns run with (`as`) and what to tell of each of them
+   * (`onTurn`), and what it adds to the loop's end (`finish`); an end is the run's end; null runs the kind's own prompt. A try a
+   * restart cut off, or a run going on from a stop, calls it again only when the run kept a record (PassContext.saved).
+   */
+  passes?(db: Db, c: PassContext): Promise<PassPlan | null>;
 };
+
+/**
+ * What a kind's passes get: the try's task and inputs, more input files placed under /work/inputs (`place`), and one turn in its
+ * workspace, a fresh harness session unless `resume` names an earlier pass call. The turn is counted on the run and the session
+ * but is not the run's call; a turn with a `key` has its call noted on the run's passes record under that key as soon as it is
+ * queued. A try a restart cut off takes a keyed turn's earlier call instead of asking again: its reply when the call is open,
+ * the report asked again of its harness session when the reply was read; only a key with no call, or one whose call ended, asks
+ * afresh. `ms`: the turn's time. A `sibling` turn is a read-only call beside other siblings in the workspace, routed to any
+ * runner that takes the task (src/task/session.ts). `saved`: the plan state `save` kept on the run, which a try a restart cut
+ * off or a run going on from a progress stop gets back (null for a fresh try): the kind rebuilds its plan from it.
+ */
+export type PassContext = {
+  task: Task; input: SessionInput;
+  place(files: { path: string; text: string }[]): Promise<void>;
+  turn(prompt: string, as: TurnAs, resume?: string | null, o?: { sibling?: boolean; key?: string }): Promise<TurnReply & { ms: number }>;
+  saved: unknown;
+  save(state: unknown): Promise<void>;
+  /**
+   * Whether a pass changed the tree. Before the plan's loop the session puts the tree back at the seed commit and places the
+   * inputs again (the try's and those `place` added), once per try whose passes ran; the record keeps what it found.
+   */
+  treeChanged(): boolean;
+};
+/** `as` absent: the plan's turns run with the task's own prompt, model and effort. */
+export type PassPlan = { prompt: string; kind: KindModule; as?: TurnAs; onTurn?(reply: TurnReply, ms: number): void | Promise<void>; finish?(end: RunEnd): RunEnd } | { end: RunEnd };
+/**
+ * A run's passes as task_runs.pass_record keeps them: the kind's plan state (PassContext.save); each keyed pass's latest call
+ * with the Task Runner login and model a sibling was routed to; and whether the tree was put back at the seed after the passes
+ * (`restored`), and found changed.
+ */
+export type PassRecord = { plan: unknown; calls: Record<string, { call: string; login?: string; model?: string }>; restored?: true; treeChanged?: true };
 
 /** The report a session returns (design 3.1). */
 export type SessionReport = { outcome: Outcome; summary: string; reply?: string; findings?: Finding[]; followUps?: FollowUp[]; question?: TaskResult["question"]; recommendation?: TaskResult["recommendation"]; accepted?: boolean; notThePrs?: boolean; cannot?: CannotBlock };

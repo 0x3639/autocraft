@@ -8,7 +8,7 @@ import type { ItemKey } from "../item/contract.ts";
 import type { ItemSession, Task } from "./contract.ts";
 import { endSessionRow, liveTasks, loadTask, runsOf, sessionsOf } from "../data/task/index.ts";
 import { withdrawWorkCalls } from "../data/runners/index.ts";
-import { cancelTasks, loadOpenTasks, loadWorkspaces } from "../data/build/index.ts";
+import { cancelTasks, liveBoundCalls, loadOpenTasks, loadWorkspaces } from "../data/build/index.ts";
 import { endWorkspace } from "../build/workspaces.ts";
 import { LICENCES_STEP, LINT_STEP } from "./build-check.ts";
 import { PUSH_CHECK_ID } from "./push-check.ts";
@@ -17,11 +17,11 @@ import { PUSH_CHECK_ID } from "./push-check.ts";
 const BY = "AutoCraft";
 const GATE_STEPS: readonly string[] = [LINT_STEP, LICENCES_STEP];
 
-/** The open model call bound to each workspace (workspaces.remote_call_id). */
+/** The open model calls bound to each workspace: the session's call and its read-only siblings (liveBoundCalls). */
 async function boundCalls(db: Db, workspaceIds: readonly number[]): Promise<number[]> {
   if (!workspaceIds.length) return [];
   const rows = await loadWorkspaces(db, { ids: [...new Set(workspaceIds)] });
-  return [...rows.values()].flatMap((w) => (w.remote_call_id === null ? [] : [Number(w.remote_call_id)]));
+  return [...(await liveBoundCalls(db, [...rows.values()])).values()].flat().map((c) => c.id);
 }
 
 /**
