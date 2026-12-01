@@ -15,6 +15,7 @@ import { openDb } from "../db/open.ts";
 import { warmPass } from "../build/warm-queue.ts";
 import { refreshMirrorSources } from "../build/mirror-sources.ts";
 import type { RedMain } from "./no-new.ts";
+import { CI_CHECK_NAME } from "../autoci/report.ts";
 
 /**
  * Repos whose default branch counts as red (derive()), also while its newest head's checks run after a red result: the settled red
@@ -108,9 +109,11 @@ export function parseHeads(repos: string[], data: Record<string, RepoNode | unde
 
 /** Stores heads: a new row, or the row of a head seen before with its current checks; state_changed_at moves only when the state does. Returns the state of each head, keyed `repo@sha`. */
 export async function saveHeads(db: Db, heads: Head[], at: string): Promise<Map<string, MainCiState>> {
-  const optional = await optionalChecksOf(db);
+  // Loaded here: the runner's tick loads AutoCraft CI only when its pass runs.
+  const [optional, ours] = await Promise.all([optionalChecksOf(db), import("../autoci/index.ts").then((m) => m.ciRepos(db))]);
   const saved = await saveMainHeads(db, heads.map((h) => ({
-    repo: h.repo, sha: h.sha, branch: h.branch, state: classify(h.checks, optional(h.repo)),
+    // A head of a repo whose CI AutoCraft runs gets its check from AutoCraft: until it is posted the head's CI runs.
+    repo: h.repo, sha: h.sha, branch: h.branch, state: classify(h.checks, optional(h.repo), ours.has(h.repo) ? [CI_CHECK_NAME] : []),
     failing: JSON.stringify(h.checks.filter((c) => c.state === "failure").map((c) => ({ name: c.name, url: c.url }))),
     checks: JSON.stringify(h.checks), committed_at: h.committedAt, headline: h.headline,
   })), at);
