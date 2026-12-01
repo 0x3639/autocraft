@@ -1,7 +1,7 @@
 // next(facts): the one pure, total decision for an item (design 2.7 for a PR, 2.8 for an issue). Every path returns one of
 // the five Next variants (I6); nothing here reads a clock other than `facts.now` or writes anything.
 import {
-  AUTO_RULE, autoRepinText, type AfterUpdate, BUILD_CHECK_LOSSES, ciReportBoundMs, INFRA_RECHECK_MS, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, runsAs, triesKey,
+  AUTO_RULE, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, ciReportBoundMs, INFRA_RECHECK_MS, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, runsAs, triesKey,
   type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type LinkRule, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type Part, type Pause, type RepinFacts,
   type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type Wait, type WaitKind,
 } from "./contract.ts";
@@ -38,7 +38,7 @@ function pacedHold(f: Facts, n: Next): Next {
 // ---- checks a PR and an issue share (2.7 checks 2–6a; 2.8 check 2) -------------------------------------------------------
 
 function common(f: Facts): Next | null {
-  if (f.row.parked) return { type: "done", state: "parked", why: `Parked (${f.row.parked.kind}) by ${f.row.parked.by}` };
+  if (f.row.parked) return { type: "done", state: "parked", why: `Parked (${f.row.parked.kind}) by ${f.row.parked.by}${f.row.updateFirst?.why ? `: ${f.row.updateFirst.why}` : ""}` };
   // A proposal (the router's reading of an unclear message) is an offer beside the workflow: it holds nothing.
   if (f.question && f.question.state === "open" && !proposalOf(f.question) && causeHolds(f.question, f)) {
     return { type: "done", state: "asking", why: `Question ${f.question.id} (${f.question.kind}) is open and its cause holds` };
@@ -65,6 +65,8 @@ function common(f: Facts): Next | null {
     }
     return startSpec(f, { ...request, headAtStart: headOf(f) }, `${request.requestedBy?.login ?? "A person"} asked for ${request.kind}`);
   }
+  const first = updateFirstHold(f);
+  if (first) return first;
   if (!f.row.goal) {
     // An item with no goal has nothing else to wait on, so a queued chat holds it (idle has no live task, I5).
     const chat = queuedChat(f);
@@ -90,8 +92,32 @@ function common(f: Facts): Next | null {
  */
 export function afterUpdateOf(f: Facts, request: TaskSpec): AfterUpdate | null {
   const key = request.trigger.afterUpdate;
-  if (!key) return null;
-  return (f.kind === "pr" ? f.afterUpdate?.[key] : undefined) ?? { state: "dropped", why: "the update did not run" };
+  return key ? updateState(f, key) : null;
+}
+
+const updateState = (f: Facts, key: string): AfterUpdate => (f.kind === "pr" ? f.afterUpdate?.[key] : undefined) ?? { state: "dropped", why: "the update did not run" };
+
+/**
+ * Goal work a person set after their `update` (ItemRow.updateFirst): it waits for the update's push to show, goes on once the head
+ * holds the merge, and holds when the head will not hold it (the step parks the item with the reason, afterUpdateHeld). Null: no
+ * such work waits.
+ */
+function updateFirstHold(f: Facts): Next | null {
+  const tie = f.row.updateFirst;
+  if (!tie || tie.why !== undefined) return null;
+  const after = updateState(f, tie.key);
+  if (after.state === "holds") return null;
+  if (after.state === "dropped") return { type: "done", state: "parked", why: `The work ${tie.by} asked for after the update holds: ${after.why}` };
+  const reason = after.state === "unseen" ? `The update's push ${short(after.head)} is not in the mirror yet` : "The update this work waits for has not pushed yet";
+  return githubWait(f, { what: "mirror", reason }, `${tie.by} asked for work after an update: ${reason}`);
+}
+
+/** Goal work held because its update will not reach the head (updateFirstHold), with why; null when none is. */
+export function afterUpdateHeld(f: Facts): { tie: UpdateFirst; why: string } | null {
+  const tie = f.row.updateFirst;
+  if (!tie || tie.why !== undefined) return null;
+  const after = updateState(f, tie.key);
+  return after.state === "dropped" ? { tie, why: after.why } : null;
 }
 
 /** The requests next() leaves out because their head will not hold their update's merge, each with why (afterUpdateOf). */

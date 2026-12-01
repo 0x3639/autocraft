@@ -558,6 +558,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["item_state", "after_review", "TEXT"],
   // JSON MergeHeld: a fresh PR kept from merging directly while a car lands (src/item/contract.ts ItemRow.mergeHeld).
   ["item_state", "merge_held", "TEXT"],
+  // JSON UpdateFirst: the goal work a person set after their `update`, waiting for its merge or held when it will not come (src/item/contract.ts ItemRow.updateFirst).
+  ["item_state", "update_first", "TEXT"],
   // Whose fault a run's failure was: 'own' for AutoCraft's own (FaultEnd, FailedEnd.own), null otherwise.
   ["task_runs", "fault", "TEXT"],
   // The lane a call runs on: 'interactive' on its user's Interactive slots (CallLane), null in the ordinary slots.

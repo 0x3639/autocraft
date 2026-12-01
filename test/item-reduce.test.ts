@@ -122,6 +122,7 @@ function world(rows: ItemRow[], decide: (f: Facts) => Next) {
     prefetchReads: async () => new Map(),
     fetchFreshness: async () => false,
     trackedRepos: async () => [],
+    endItemSessions: async () => 0,
   };
   return { s, deps };
 }
@@ -539,6 +540,27 @@ test("work asked after an update starts only on a head that holds its merge, and
       s.head = "h2";
       await reduceItem(db, { item: key(3), at: at(4), kind: "head-moved", head: "h2", own: true, pusher: null }, deps);
       assert.deepEqual(doTasks(s).map((t) => t.headAtStart), ["h2"], "the work starts on the merged head");
+    }
+
+    // Goal work set after the update (a fix-up) holds, with the reason, when the merge does not reach the branch; a person's next
+    // command lifts the hold.
+    {
+      const applied = applyCommands(rowOf(4), [{ word: "update" }, { word: "fix", parts: null }], by, { question: null, head: "h1", live: { pushing: null, readOnly: [] } });
+      assert.equal(applied.row.updateFirst?.key, applied.tasks[0]!.trigger.update, "the fix-up waits for that update");
+      const { s, deps } = world([applied.row], next);
+      deps.applyCommands = applyCommands;
+      const merge = await deps.insertTask!(db, applied.tasks[0]!, at(1));
+      s.tasks.get(merge.id)!.state = "running";
+      const landing = { why: "push-denied" as const, detail: "the fork allows no edits by maintainers" };
+      await endWith(s, deps, 4, merge.id, 80, { end: "outcome", outcome: "nothing-to-do", result: { summary: "Nothing was pushed", landing } });
+      const row = s.rows.get(itemId(key(4)))!;
+      assert.equal(row.state, "parked", "the fix-up holds instead of running on the unmerged head");
+      assert.match(row.updateFirst?.why ?? "", /no edits by maintainers/, "the hold names why");
+      assert.equal([...s.tasks.values()].filter((t) => t.kind !== "conflict").length, 0, "nothing else runs");
+      assert.ok(s.effects.some((e) => e.kind === "comment" && "body" in e && /on hold/.test(e.body)), "the reply says the work is held");
+      await reduceItem(db, { item: key(4), at: at(5), key: "comment:w4", kind: "command", by: { ...by, at: at(5) }, commands: [{ word: "weight", weight: 8 }], text: "high" }, deps);
+      const after = s.rows.get(itemId(key(4)))!;
+      assert.ok(after.parked === null && !after.updateFirst, "a new command lifts the hold");
     }
   } finally {
     await db.close();

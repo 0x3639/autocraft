@@ -3,7 +3,7 @@
 import type { Db } from "../db/index.ts";
 import { AUTO_RULE, itemId, proposalOf, triesKey } from "./contract.ts";
 import { t } from "../i18n/index.ts";
-import type { Ask, Cause, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, Reduced, State, Tries, Via, Wait } from "./contract.ts";
+import type { Ask, Cause, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, Reduced, State, Tries, UpdateFirst, Via, Wait } from "./contract.ts";
 import { DIFF_UNREAD_MAX, HARNESS_KINDS, INFRA_LAYERS, WORK_TRIES_MAX, type CannotBlock, type FailedEnd, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState, type UnreadEnd } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import * as itemData from "../data/item/index.ts";
@@ -13,7 +13,7 @@ import { loadTrackedRepos } from "../data/control/index.ts";
 import { releaseFailedBatch } from "../data/merge/index.ts";
 import { resolutionBranches } from "../data/landing/index.ts";
 import { droppedPushes, fetchFreshness, headAccepted, loadFacts, prefetchFreshness, prefetchReads, prefetchSensitive, readPins, type FreshWant } from "./facts.ts";
-import { afterUpdateDropped, causeHolds, failedTwiceAsk, next } from "./next.ts";
+import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, next } from "./next.ts";
 import { answersQuestion, applyCommands, recommendedImplement, reviewedOf, withInstructions } from "../commands/apply.ts";
 import { answer, ask, goneWhy, withdraw } from "./questions.ts";
 import { resetTries, retryRule } from "../task/retry.ts";
@@ -340,7 +340,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       row.triesSince = event.at;
       break;
     case "reopened":
-      Object.assign(row, { goal: null, fullReview: false, afterReview: null, started: null, approved: null, authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, mergeHeld: null, parked: null, triesSince: event.at });
+      Object.assign(row, { goal: null, fullReview: false, afterReview: null, started: null, approved: null, authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, mergeHeld: null, parked: null, updateFirst: null, triesSince: event.at });
       it.cancel = "all";
       break;
     case "auto-eligible": {
@@ -478,6 +478,7 @@ function commandsAt(fns: PureFns, row: ItemRow, commands: Parameters<typeof appl
     question: o.question, head, seenHead: o.seenHead, live: f?.live ?? { pushing: null, readOnly: [] }, author: f?.github.author ?? null,
     linked: f?.links?.waitsOn.map((l) => ({ item: l.item, head: l.head })) ?? [], ...(o.tracked ? { tracked: o.tracked } : {}),
     reviewed: reviewedOf(f),
+    updateDropped: !!row.updateFirst && f?.kind === "pr" && f.afterUpdate?.[row.updateFirst.key]?.state === "dropped",
   });
   if (under === null || applied.row.acceptedHead !== under) return applied;
   return { ...applied, row: { ...applied.row, acceptedHead: row.acceptedHead } };
@@ -629,14 +630,19 @@ function updateRefused(it: Intent, task: Task, result: TaskResult, landing: NonN
  * The replies for work a person asked for after their `update` that next() left out, as the head will not hold the update's merge
  * (afterUpdateDropped): one per update, on the item and on the surface that asked.
  */
-function afterUpdateReplies(item: ItemKey, gone: readonly { request: TaskSpec; why: string }[]): Effect[] {
+function afterUpdateReplies(item: ItemKey, gone: readonly { request: TaskSpec; why: string }[], held: { tie: UpdateFirst; why: string } | null): Effect[] {
   const out: Effect[] = [];
-  for (const key of new Set(gone.map((g) => g.request.trigger.afterUpdate ?? ""))) {
-    const first = gone.find((g) => (g.request.trigger.afterUpdate ?? "") === key)!;
-    const body = t("The work asked for after the update did not run and was dropped, as it needs the default branch merged into the pull request: {why}. Send it again once the branch holds the default branch.", { why: first.why });
+  const keys = new Set([...gone.map((g) => g.request.trigger.afterUpdate ?? ""), ...(held ? [held.tie.key] : [])]);
+  for (const key of keys) {
+    const first = gone.find((g) => (g.request.trigger.afterUpdate ?? "") === key);
+    const holds = held?.tie.key === key;
+    const why = first?.why ?? held!.why;
+    const body = !first ? t("The work asked for after the update is on hold, as it needs the default branch merged into the pull request: {why}. Send update again, or any other command, to go on.", { why })
+      : holds ? t("The work asked for after the update did not run, as it needs the default branch merged into the pull request: {why}. Its queued changes were dropped and the rest is on hold. Send update again, or any other command, to go on.", { why })
+      : t("The work asked for after the update did not run and was dropped, as it needs the default branch merged into the pull request: {why}. Send it again once the branch holds the default branch.", { why });
     const k = `after-update-dropped:${itemId(item)}:${key}`;
     out.push({ item, as: null, key: k, kind: "comment", body });
-    const to = first.request.trigger.replyTo;
+    const to = first?.request.trigger.replyTo;
     if (to && (to.via === "discord" || to.via === "agent" || to.via === "dashboard")) out.push({ item, as: null, key: `${k}:reply`, kind: "reply", via: to.via, ref: to.ref ?? null, body });
   }
   return out;
@@ -1002,12 +1008,16 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     // 4. The result's writes.
     let row2: ItemRow = { ...row1, version };
     const effects: Effect[] = [...it.effects];
-    // Work asked for after an update whose merge the head will not hold: next() left it out, and it is dropped with a reply.
+    // Work asked for after an update whose merge the head will not hold: next() left the queued work out, and it is dropped; the
+    // goal work set with it holds (next() parks the item). One reply per update says which, and why.
     const gone = afterUpdateDropped(facts);
-    if (gone.length) {
-      row2 = { ...row2, requests: row2.requests.filter((r) => !gone.some((g) => sameSpec(g.request, r))) };
-      effects.push(...afterUpdateReplies(item, gone));
-    }
+    const held = n.type === "done" && n.state === "parked" && !row2.parked ? afterUpdateHeld(facts) : null;
+    if (gone.length) row2 = { ...row2, requests: row2.requests.filter((r) => !gone.some((g) => sameSpec(g.request, r))) };
+    if (held) row2 = { ...row2, parked: { kind: "hold", by: held.tie.by, at }, updateFirst: { ...held.tie, why: held.why, at } };
+    if (gone.length || held) effects.push(...afterUpdateReplies(item, gone, held));
+    // The goal work's update reached the head: the tie ends.
+    const tie = row2.updateFirst;
+    if (tie && tie.why === undefined && facts.kind === "pr" && facts.afterUpdate?.[tie.key]?.state === "holds") row2 = { ...row2, updateFirst: null };
     if (task && task.kind === "review" && task.scope === "post-merge" && end?.end === "outcome" && end.outcome === "replied" && original.state === "merged") {
       const filed = await postMergeEffects(db, item, task.id, end.result);
       effects.push(...filed);

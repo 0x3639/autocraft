@@ -58,6 +58,12 @@ export type AfterReview = "fix-up" | "implement" | "plan";
 
 export type ParkedKind = "hold" | "backlog";
 export type Parked = { kind: ParkedKind; by: string; at: string };
+/**
+ * Goal work (a review, fix, fix-up, merge or implementation) a person set after their `update` in the same message. `key`: the update
+ * (TaskTrigger.update), `by`: who sent it. It waits while the update runs; once the head holds its merge the tie ends. When the head
+ * will not hold it, the item goes on hold (`parked` by `by`) with `why` and `at`, until a person's next command (src/commands/apply.ts).
+ */
+export type UpdateFirst = { key: string; by: string; why?: string; at?: string };
 
 // ---- parts (2.1) ----------------------------------------------------------------------------------------------------------
 
@@ -446,6 +452,8 @@ export type ItemRow = {
   wait: Wait | null;
   /** Set exactly in state parked (I5). */
   parked: Parked | null;
+  /** Goal work a person set in the same message after an `update`: it waits for that update's merge (UpdateFirst). */
+  updateFirst?: UpdateFirst | null;
   /** An issue's implementation PR. */
   prNumber: number | null;
   /** A red-main PR's targets, set by the reducer from `PrFacts.redMain`; null for any other item. `queueOf` reads it. */

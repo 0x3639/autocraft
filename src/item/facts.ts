@@ -369,13 +369,14 @@ export function acceptedBy(edges: readonly OwnEdge[], accepted: string | null, h
 const UPDATE_WHY_CHARS = 300;
 
 /**
- * PrFacts.afterUpdate: for each update the row's requests wait on (TaskTrigger.afterUpdate), whether `head` holds the merge of the
- * default branch it made. The update's task carries the same key (TaskTrigger.update), and its result the default-branch head the
+ * PrFacts.afterUpdate: for each update the row's requests or goal work wait on (TaskTrigger.afterUpdate, ItemRow.updateFirst),
+ * whether `head` holds the merge of the default branch it made. The update's task carries the same key (TaskTrigger.update), and its result the default-branch head the
  * branch holds after it (`mergedDefault`), at its pushed head or, when the branch held it already, its start head. `readAt`: the
- * start of the mirror's last read of the item (aheadOfMirror). Undefined when no request waits on an update.
+ * start of the mirror's last read of the item (aheadOfMirror). Undefined when nothing waits on an update.
  */
 export function afterUpdateOf(row: ItemRow, tasks: readonly Task[], edges: readonly OwnEdge[], head: string, readAt: string | null): Record<string, AfterUpdate> | undefined {
   const keys = new Set(row.requests.flatMap((s) => (s.trigger.afterUpdate ? [s.trigger.afterUpdate] : [])));
+  if (row.updateFirst && row.updateFirst.why === undefined) keys.add(row.updateFirst.key);
   if (!keys.size) return undefined;
   const out: Record<string, AfterUpdate> = {};
   for (const key of keys) out[key] = updateHeld(key, row, tasks, edges, head, readAt);
