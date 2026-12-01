@@ -20,7 +20,7 @@ import { emit } from "../src/item/events.ts";
 import { loadItemRow } from "../src/data/item/index.ts";
 import { addResolution, recordRefusal } from "../src/data/landing/index.ts";
 import { pairKey, sha, SIM_APP, SIM_CHECK, simRunId, type Sim } from "./sim/world.ts";
-import { realMerge, type RealMerge } from "./sim/merge-real.ts";
+import { realMerge, trainMerge, type RealMerge, type TrainPassRunner } from "./sim/merge-real.ts";
 import type { HeadRead } from "../src/mainci/no-new.ts";
 import type { FreshnessRead } from "../src/merge/fresh.ts";
 
@@ -168,8 +168,9 @@ export function worldFreshness(world: Sim): FreshnessRead {
  * `freshness` adds a rule to the world's own (the simulated day's stale CI); without both every head's CI is fresh. `realMerge`
  * runs the real merge mechanics (src/merge) over the simulated GitHub instead of the simulator's stand-in merge queue.
  * `forkWorkflows` makes every fork PR's branch one that cannot take the default branch (its update and conflict push nothing).
+ * `train` runs the merge train (src/merge/train) over the simulated GitHub instead (`trainPass` replaces its pass, for tests).
  */
-export async function coreSimDeps(world: Sim, o: { freshness?: FreshnessRead; realMerge?: boolean; forkWorkflows?: boolean } = {}): Promise<RealMerge | null> {
+export async function coreSimDeps(world: Sim, o: { freshness?: FreshnessRead; realMerge?: boolean; forkWorkflows?: boolean; train?: boolean; trainPass?: TrainPassRunner } = {}): Promise<RealMerge | null> {
   const { q, clock } = world.state;
   const opened = new Map<ItemId, number>();
   const push = world.deps.gate.push;
@@ -214,7 +215,7 @@ export async function coreSimDeps(world: Sim, o: { freshness?: FreshnessRead; re
     const w = await own(...a);
     return "fresh" in w && !w.fresh ? w : extra ? await extra(...a) : w;
   };
-  const real = o.realMerge ? realMerge(world.state, world.github, freshness) : null;
+  const real = o.train ? trainMerge(world.state, world.github, o.trainPass ? { pass: o.trainPass } : {}) : o.realMerge ? realMerge(world.state, world.github, freshness) : null;
   if (real) world.deps = { ...world.deps, merge: real.adapter };
   installFactsDeps({ readHead: simHeadRead(world), ownDiffs: async () => ({ ok: true, before: "", after: "" }),
     tested: async (_repo, _n, _head, shas) => new Set(shas), sensitive: async () => [],
