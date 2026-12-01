@@ -338,17 +338,26 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
     return { ok: true, head: input.commit };
   };
 
-  // A carry opens AutoCraft's own PR at the carried head and closes the carried one.
+  // A carry opens AutoCraft's own PR at the carried head and closes the carried one, only while the carried PR is at that head.
   const carryGithub: CarryGithub = {
+    async liveHead(_db, item) {
+      const it = itemOf(item);
+      return it.state === "open" ? it.head : null;
+    },
+    authorChanges: async () => ["src/lib.rs"],
+    openOn: async (_db, item, branch) => [...state.items.values()]
+      .filter((x) => x.key.repo === item.repo && x.branch === branch && x.state === "open")
+      .map((x) => ({ pr: { number: x.key.number, url: `https://github.com/sim/${x.key.repo}/pull/${x.key.number}` }, head: x.head ?? "" })),
+    push: async () => {},
     async open(_db, c) {
-      const open = [...state.items.values()].find((x) => x.key.repo === c.item.repo && x.branch === c.branch && x.state === "open");
-      const pr = open ?? await newItem({ repo: c.item.repo, author: SIM_APP, kind: "pr", branch: c.branch, title: c.title, body: c.body, head: c.head });
+      const pr = await newItem({ repo: c.item.repo, author: SIM_APP, kind: "pr", branch: c.branch, title: c.title, body: c.body, head: c.head });
       return { number: pr.key.number, url: `https://github.com/sim/${pr.key.repo}/pull/${pr.key.number}` };
     },
     mirror: async (_db, pr) => state.items.has(itemId(pr)),
-    async close(_db, item) {
+    async close(_db, item, head) {
       const it = itemOf(item);
       if (it.state !== "open") return "not-open";
+      if (it.head !== head) return { moved: `${itemId(item)}: the head moved` };
       await ended(it, "closed", SIM_APP, null);
       return "closed";
     },

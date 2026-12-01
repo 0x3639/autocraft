@@ -274,10 +274,12 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
     item: row.item, kind: "do", scope: form, pushes: pushesOf("do", form), instruction,
     trigger: { ...(preset ? { preset, ...repinOf(instruction, o.tracked) } : {}), replyTo }, requestedBy: by, headAtStart: o.head,
   });
+  // A hold, backlog, release or close also stops a carry that has not ended (ItemRow.carry); an ended one stays at its head.
   const clearWork = (): void => {
     all = true;
     r.requests = [];
     r.updateFirst = null;
+    if (r.carry && r.carry.off === undefined) r.carry = null;
   };
 
   for (const c of list) {

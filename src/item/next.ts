@@ -1,7 +1,7 @@
 // next(facts): the one pure, total decision for an item (design 2.7 for a PR, 2.8 for an issue). Every path returns one of
 // the five Next variants (I6); nothing here reads a clock other than `facts.now` or writes anything.
 import {
-  AUTO_RULE, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, INFRA_RECHECK_MS, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, runsAs, triesKey,
+  AUTO_RULE, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, INFRA_RECHECK_MS, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, runsAs, startedByPerson, triesKey,
   type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type LinkRule, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type Part, type Pause, type RepinFacts,
   type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type Wait, type WaitKind,
 } from "./contract.ts";
@@ -212,9 +212,11 @@ export function nextPr(f: PrFacts): Next {
   // 1
   if (gh.state === "merged") return { type: "done", state: "merged", why: "GitHub says merged" };
   if (gh.state === "closed") return { type: "done", state: "closed", why: "GitHub says closed" };
-  // A PR AutoCraft carries (ItemRow.carry) waits while the carrying PR is opened and this one closed; its work goes on there.
+  // A PR AutoCraft carries (ItemRow.carry) waits while the carrying PR is opened and this one closed; its work goes on there. The
+  // wait ends when the carry does: this PR closed, a new head, a hold, backlog or release, or the writer's `carry-ended` (the carry
+  // refused or failed), each of which re-runs this step. Without a person's start or approval it carries nothing.
   const carry = f.row.carry;
-  if (carry) {
+  if (carry && carry.off === undefined && !f.row.parked && startedByPerson(f.row)) {
     const send: Effect = { item: f.item, as: null, key: carryKey(f.item, carry.head), kind: "carry-pr", head: carry.head, branch: carryBranch(f.item.number) };
     return wait(githubHold(f, { what: "carry", reason: carry.why, head: carry.head }), [send], `AutoCraft cannot push to the author's fork (${carry.why}): it carries the pull request`);
   }

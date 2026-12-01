@@ -369,7 +369,7 @@ export function acceptedBy(edges: readonly OwnEdge[], accepted: string | null, h
  * The author AutoCraft addresses on a PR: the carried PR's author on a PR that carries one (ItemRow.carriedFrom), whose GitHub
  * author is AutoCraft itself; else GitHub's.
  */
-export const prAuthor = (row: Pick<ItemRow, "carriedFrom">, github: string | null | undefined): string | null => row.carriedFrom?.author || github || null;
+export const prAuthor = (row: Pick<ItemRow, "carriedFrom">, github: string | null | undefined): string | null => (row.carriedFrom ? row.carriedFrom.author : github || null);
 
 /** How much of a failed update's summary the reply on the work dropped after it quotes. */
 const UPDATE_WHY_CHARS = 300;
@@ -509,6 +509,7 @@ export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], 
     aheadOfMirror: aheadOfMirror(edges, row.acceptedHead, head, readAt),
     ownPushUndone: ownPushUndone(edges, row.acceptedHead, head, readAt),
     fullCovered: full.length > 0,
+    fullHeads: full.flatMap((t) => (t.headAtStart ? [t.headAtStart] : [])),
     finalCovered: final.length > 0,
     reviewDone: row.goal === "review" && full.some((t) => t.outcome === "replied"),
     lastReviewTaskId: reviews[0]?.id ?? null,
@@ -1512,8 +1513,9 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       github: {
         state: prState(it.state), draft: !!(atHead ? atHead.is_draft : it.is_draft), head, base: it.base_ref ?? "", defaultBranch, defaultHead: latestMain.get(k.repo)?.head_sha ?? null, author,
         authorActiveAt: maxIso(pushedAt, commented), fork: isFork({ repo: k.repo, head_repo: it.head_repo }),
-        maintainerCanModify: !!(atHead ? atHead.maintainer_can_modify : it.maintainer_can_modify),
+        maintainerCanModify: !!(atHead ? atHead.maintainer_can_modify : it.maintainer_can_modify), ownHead: ownHeadRepo(k.repo, it.head_repo, cfg.pipelineLogin),
       },
+      app: identity === "app",
       ...(afterUpdate ? { afterUpdate } : {}),
       landing: landingOf(landings.get(key), {
         fork: isFork({ repo: k.repo, head_repo: it.head_repo }), editsOff: !(atHead ? atHead.maintainer_can_modify : it.maintainer_can_modify), app: identity === "app", triesSince: row.triesSince,
@@ -1529,6 +1531,10 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   }
   return out;
 }
+
+/** The PR's head repository is the pipeline account's fork of the repo: a PR AutoCraft opened on the legacy identity. */
+const ownHeadRepo = (repo: string, headRepo: string | null, pipelineLogin: string | null): boolean =>
+  !!pipelineLogin && !!headRepo && isFork({ repo, head_repo: headRepo }) && headRepo.split("/")[0]!.toLowerCase() === pipelineLogin.toLowerCase();
 
 /**
  * Where AutoCraft's merge of the default branch lands for a PR (PrFacts.landing): on AutoCraft's side while a refusal of that merge

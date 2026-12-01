@@ -2,7 +2,7 @@
 import type { Db } from "../db/index.ts";
 import { claimEffect, dueEffects, hasEarlierPending, insertEffects, recordEffectFailed, settleEffect } from "../data/effects/index.ts";
 import { loadItemRow, lockItemRow, writeItemRow } from "../data/item/index.ts";
-import { itemId, type ItemKey } from "../item/contract.ts";
+import { carryEndedKey, itemId, type ItemKey } from "../item/contract.ts";
 import { setting, SETTINGS } from "../data/control/index.ts";
 import { onRegression } from "./followups.ts";
 import { EFFECT_BACKOFF_MS, type Effect, type EffectKind, type EffectOutcome, type EffectRow } from "./contract.ts";
@@ -98,6 +98,7 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
       if (failed) {
         out.failed++;
         if (wasPaced(row)) await recheckHeld(db, row, now);
+        if (row.effect.kind === "carry-pr") await carryFailed(db, row.effect, outcome.error, now);
       }
     }
   }
@@ -117,6 +118,15 @@ async function settleDone(db: Db, row: EffectRow, now: string, result: unknown):
     if (row.effect.kind === "rerun-failed") await markChecksRerun(db, row.effect.item, row.effect.head, now);
     return true;
   });
+}
+
+/**
+ * A carry that failed for good ends: the carried PR's wait on it would otherwise never end, so its refusal is asked or answered
+ * there as without a carry (ItemEvent `carry-ended`).
+ */
+async function carryFailed(db: Db, e: Extract<Effect, { kind: "carry-pr" }>, error: string, now: string): Promise<void> {
+  await emit(db, { kind: "carry-ended", item: e.item, at: now, key: carryEndedKey(e.item, e.head), head: e.head, why: `the carry failed: ${error}` })
+    .catch((x) => console.error(`core: ${itemId(e.item)}'s failed carry not ended: ${x instanceof Error ? x.message : String(x)}`));
 }
 
 /** Kinds no next() wait sends (bookkeeping, often in bulk): their holding back changes no item's step. */
