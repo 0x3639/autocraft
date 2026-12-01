@@ -23,6 +23,8 @@ const EXEMPT: Record<string, string> = {
   // Linking a Discord account to the GitHub login is an identity step of the signed-in user.
   "POST /api/account/discord/code": "browser only: the Discord link code",
   "POST /api/account/discord/unlink": "browser only: unlinking the Discord account",
+  // The dashboard page reports its own errors; an agent has no page.
+  "POST /api/web-errors": "browser only: the dashboard's own error reports",
 };
 
 test("every mutating dashboard route a maintainer may call has an MCP tool or a listed reason", () => {
