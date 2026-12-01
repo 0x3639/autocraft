@@ -82,13 +82,16 @@ export async function gitPrDiff(repo: string, number: number, at: { head: string
 }
 
 /**
- * The PR's diff at `head` (the live head when none): GitHub's, cached by head, or git's when GitHub does not serve it. A diff
- * neither gives is a plain read failure (`tooLarge` false): no size makes a diff unreadable.
+ * `fetch` with git in its place when GitHub does not serve the diff (`tooLarge`): a diff neither gives is a plain read failure
+ * (`tooLarge` false), since no size makes a diff unreadable.
  */
-export const prDiffOrGit: DiffFetcher = async (repo, number, head) => {
-  const r = head ? await cachedDiff(repo, number, head, ghDiff) : await ghDiff(repo, number);
+export const orGit = (fetch: DiffFetcher, fromGit: typeof gitPrDiff = gitPrDiff): DiffFetcher => async (repo, number, head) => {
+  const r = await fetch(repo, number, head);
   if (r.ok || !r.tooLarge) return r;
   if (!r.at) return { ok: false, tooLarge: false, error: r.error };
-  const g = await gitPrDiff(repo, number, r.at);
+  const g = await fromGit(repo, number, r.at);
   return g.ok ? g : { ok: false, tooLarge: false, error: `GitHub does not serve the diff (${r.error}); git: ${g.error}` };
 };
+
+/** The PR's diff at `head` (the live head when none), GitHub's or git's (orGit), cached by head. */
+export const prDiffOrGit: DiffFetcher = async (repo, number, head) => (head ? await cachedDiff(repo, number, head, orGit(ghDiff)) : await orGit(ghDiff)(repo, number));
