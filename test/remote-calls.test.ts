@@ -386,19 +386,21 @@ describe("user-local remote calls", async () => {
     mkdirSync(checkout, { recursive: true });
     const lint: Lint = (text, stage) => (stage === "first" && text.includes("leaky") ? [{ field: "public.points[0]", message: "mentions the reference folder", text: "a leaky point" }] : []);
     const reply = (secret: string, text: string) => submitCall(db, secret, { ok: true, text, model: "claude-opus-4-5", usage: { inputTokens: 10, outputTokens: 5 }, sessionId: "s1", durationMs: 10 });
-    const wait = 100;
-    const opts = { checkout, lint, itemTools: null, forLogin: "alice", firstWaitMs: wait };
+    // A short limit for the call nobody takes; a long one for the call a runner takes at once, so a slow database cannot expire it before the lease (the fix turn must outlast it).
+    const opts = { checkout, lint, itemTools: null, forLogin: "alice" };
+    const wait = 1000;
     try {
-      await assert.rejects(askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db, opts), WaitLimitError, "no runner took the first call in time");
-      const ask = askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db, opts);
+      await assert.rejects(askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db, { ...opts, firstWaitMs: 50 }), WaitLimitError, "no runner took the first call in time");
+      const ask = askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db, { ...opts, firstWaitMs: wait });
       const first = (await leaseFor("alice"))!;
       await reply(first.secret, JSON.stringify({ verdict: "take", summary: "s", why: "w", public: { summary: "ok", points: ["a leaky point", "second"] } }));
       // The fix turn on the session waits longer than the first call could.
       let fix: { id: number; secret: string } | null = null;
-      for (let i = 0; i < 100 && !fix; i++) {
-        await sleep(wait / 2);
+      const deadline = Date.now() + 60_000;
+      while (!fix && Date.now() < deadline) {
+        await sleep(50);
         const queued = await db.get(db.k.selectFrom("remote_calls").select(["since"]).where("parent_id", "=", first.id).where("state", "=", "queued"));
-        if (queued && Date.now() - Number(queued.since) > wait * 2) fix = (await claimCall(db, callers.alice!, { ...claim(), sessions: [first.id] }, canWrite)).lease;
+        if (queued && Date.now() - Number(queued.since) > wait) fix = (await claimCall(db, callers.alice!, { ...claim(), sessions: [first.id] }, canWrite)).lease;
       }
       assert.ok(fix, "the fix turn was still queued past firstWaitMs");
       await reply(fix.secret, JSON.stringify({ "public.points[0]": "clean point" }));
