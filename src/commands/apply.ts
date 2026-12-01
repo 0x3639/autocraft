@@ -4,6 +4,7 @@ import { t } from "../i18n/index.ts";
 import { parsePinRef, parsePrRef, repinTarget, trackedDep } from "../task/kinds/repin-manifest.ts";
 import { AUTO_RULE, itemId, proposalOf, WEIGHT_MAX, WEIGHT_MIN, type By, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type OffDefaultPin, type Part, type Question, type Recommendation } from "../item/contract.ts";
 import type { Effect } from "../effects/contract.ts";
+import { ownedBy } from "../owners.ts";
 import { pushesOf, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
 import type { Command } from "./contract.ts";
 import { partsMatching } from "./parts.ts";
@@ -170,10 +171,10 @@ const refText = (row: ItemRow): string => `${row.item.repo}#${row.item.number}`;
 /** A link the item waits on: the other item, and the head a pin was read at (null: a text link). */
 export type Linked = { item: ItemKey; head: string | null };
 
-/** The pins among `pins` a target `[owner/]<repo>@<commit>` names, by the repo's name (parsePinRef). */
+/** The pins among `pins` a target `[owner/]<repo>@<commit>` names, by the repo's name and, when written, its owner (parsePinRef). */
 function pinsNamed(pins: readonly OffDefaultPin[], target: string): OffDefaultPin[] {
   const m = parsePinRef(target);
-  return m ? pins.filter((p) => p.upstream.toLowerCase() === m.name.toLowerCase() && p.commit.startsWith(m.commit)) : [];
+  return m ? pins.filter((p) => p.upstream.toLowerCase() === m.name.toLowerCase() && (m.owner === null || ownedBy(p.upstream, m.owner)) && p.commit.startsWith(m.commit)) : [];
 }
 
 /** The links among `linked` to the pull request a target as written names. */

@@ -13,10 +13,12 @@ export type DepPin = { repo: string; how: "rev" | "branch" | "tag" | "default"; 
 /**
  * Whether a tracked repo's pinned commit (src/deps/on-default.ts pinCommit) is on that repo's default branch, as read when its
  * default branch head was `main`; `upstream` is the tracked repo's name. Only on a PR head's pins of tracked repos; absent where nothing was checked.
- * `on` null: GitHub gave no answer yet (`main` is then the mirror's head at the try, "" when it has none). `fails`: tries in a
- * row without an answer, the last at `at`. `moves`: how often the check after a move of the default branch still found it off.
+ * `main` is the head GitHub compared the commit with ("" while it gave no answer). `on` null: GitHub gave no answer yet.
+ * `seen`: the mirror's head of that branch at the try, which may be behind `main`; the check is made again when the mirror's head
+ * is neither. `fails`: tries in a row without an answer, the last at `at`. `moves`: how often the check after a move of the
+ * default branch still found it off.
  */
-export type OnDefault = { upstream: string; main: string; on: boolean | null; fails?: number; at?: string; moves?: number };
+export type OnDefault = { upstream: string; main: string; on: boolean | null; seen?: string; fails?: number; at?: string; moves?: number };
 
 export type DepReader = {
   ecosystem: string;

@@ -642,7 +642,9 @@ describe("next() on a pull request", () => {
 
     // "Go on with the pin as it is": an ignore of the pin at this head lets it go to the merge queue.
     const f5 = await factsOf(app5);
-    const said = applyCommands(f5.row, [{ word: "ignore", target: `lib@${UP.slice(0, 7)}` }], MIRA, { question: null, head: H, live: { pushing: null, readOnly: [] }, offDefault: f5.links?.offDefault ?? [] });
+    const elsewhere = applyCommands(f5.row, [{ word: "ignore", target: `someone-else/lib@${UP.slice(0, 7)}` }], MIRA, { question: null, head: H, live: { pushing: null, readOnly: [] }, offDefault: f5.links?.offDefault ?? [] });
+    assert.deepEqual(elsewhere.row.ignored, f5.row.ignored, "a pin of another owner's lib is not this one");
+    const said = applyCommands(f5.row, [{ word: "ignore", target: `acme/lib@${UP.slice(0, 7)}` }], MIRA, { question: null, head: H, live: { pushing: null, readOnly: [] }, offDefault: f5.links?.offDefault ?? [] });
     const r5 = (await loadItemRow(db, app5))!;
     await writeItemRow(db, { ...r5, ignored: said.row.ignored }, r5.version);
     assert.equal((await decideAt(app5)).type, "merge", "the ignored pin no longer holds the merge");

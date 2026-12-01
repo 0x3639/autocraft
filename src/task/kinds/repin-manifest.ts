@@ -18,12 +18,12 @@ export function parsePrRef(s: string): PrRef | null {
   return number > 0 ? { owner: m[1] ?? m[4] ?? null, name: (m[2] ?? m[5])!, number } : null;
 }
 
-const PIN = new RegExp(`^(?:${OWNER}/)?(${NAME})@([0-9a-f]{7,40})$`, "i");
+const PIN = new RegExp(`^(?:(${OWNER})/)?(${NAME})@([0-9a-f]{7,40})$`, "i");
 
-/** A pin as `ignore` names it, `[owner/]<repo>@<commit>` (the commit's first 7 or more characters): the repo's name and the commit. */
-export function parsePinRef(s: string): { name: string; commit: string } | null {
+/** A pin as `ignore` names it, `[owner/]<repo>@<commit>` (the commit's first 7 or more characters): the owner (null: whichever owner the tracked repo has), the repo's name and the commit. */
+export function parsePinRef(s: string): { owner: string | null; name: string; commit: string } | null {
   const m = PIN.exec(s);
-  return m ? { name: m[1]!, commit: m[2]!.toLowerCase() } : null;
+  return m ? { owner: m[1] ?? null, name: m[2]!, commit: m[3]!.toLowerCase() } : null;
 }
 
 /** The pull request an autorepin follows, and the branch it pins through. */
