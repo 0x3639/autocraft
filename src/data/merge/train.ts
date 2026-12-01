@@ -292,3 +292,33 @@ export async function markCarBranchesGone(db: Db, ids: readonly number[]): Promi
   const q = queryDb(db);
   await db.write(() => q.run(q.k.updateTable("merge_batches").set({ branch_gone: 1 }).where(kx.inList(db, "id", [...ids], "bigint"))));
 }
+
+/**
+ * The newest ejection at each PR head that the train did not find wrong, by `<repo>#<n>@<head>`; ejections with no car are left
+ * out. The item core reads them as the PR's car failure to fix (MergeFacts.ejected). 1 statement.
+ */
+export async function loadEjectionsAt(db: Db, heads: readonly { repo: string; number: number; head: string }[]): Promise<Map<string, Ejection & { car: number }>> {
+  if (!heads.length) return new Map();
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("merge_ejections").select(["id", "repo", "number", "head", "batch_id", "at", "source", "reason", "outcome"])
+    .where((eb) => kx.tupleIn(db, [eb.ref("repo"), eb.ref("number"), eb.ref("head")], heads.map((h) => [h.repo, h.number, h.head]), ["text", "bigint", "text"]))
+    .where("batch_id", "is not", null).where((eb) => eb.or([eb("outcome", "is", null), eb("outcome", "<>", "wrong")]))
+    .orderBy("at").orderBy("id"), { label: "merge.ejectionsAt" });
+  const out = new Map<string, Ejection & { car: number }>();
+  // Oldest first, so a newer ejection replaces an older one at the same head.
+  for (const r of rows) {
+    out.set(`${r.repo}#${Number(r.number)}@${r.head}`, {
+      id: Number(r.id), repo: r.repo, number: Number(r.number), head: r.head, car: Number(r.batch_id), at: r.at, source: r.source as EjectSource, reason: r.reason,
+      outcome: r.outcome === "held" ? "held" : null,
+    });
+  }
+  return out;
+}
+
+/**
+ * Sets aside the PR's ejection at `head` (car `car`): its CI fix found the failure is not the PR's, or a person said to put it in a
+ * car again. Written as the `batch-again` audit row the item core reads for both cars and batch-era batches. 1 statement.
+ */
+export async function releaseEjection(db: Db, by: string, key: { repo: string; number: number; head: string }, car: number, why: string): Promise<void> {
+  await db.write(() => addAudit(db, [{ login: by, action: "batch-again", target: refOf(key.repo, key.number), at: new Date().toISOString(), details: { head: key.head, batch: car, summary: null, why } }]));
+}

@@ -6,6 +6,7 @@ import type { Db } from "../db/index.ts";
 import { readConfig, SETTINGS } from "../data/control/index.ts";
 import { addInbox, claimDueInbox, removeInbox, retryInbox } from "../data/item/index.ts";
 import { INFRA_BACKOFF_MS } from "../task/contract.ts";
+import type { CloseWaitKind } from "../merge/train/types.ts";
 import { noteEmit, underEmitter } from "./step-stats.ts";
 import { INBOX_LEASE_MS, type Event, type EventKind, type ItemEvent, type RecheckEvent, type State, type Wait } from "./contract.ts";
 
@@ -133,6 +134,17 @@ export function actorOf(event: ItemEvent): string | null {
 
 const short = (sha: string) => sha.slice(0, 7);
 
+/** What the merge train's close rule waits for (CloseWait), as words. */
+export function closeWords(kind: CloseWaitKind): string {
+  switch (kind) {
+    case "quiet": return "a quiet time after the last approval";
+    case "hold": return "the oldest PR's hold limit";
+    case "pace": return "the pace between cars";
+    case "value": return "enough PRs to be worth a car";
+    case "slots": return "a running car to finish";
+  }
+}
+
 const STATE_WORDS: Record<State, string> = {
   idle: "Not started", working: "Working", waiting: "Waiting", asking: "Needs answer", parked: "Parked", merged: "Merged", closed: "Closed",
 };
@@ -178,6 +190,11 @@ function what(event: ItemEvent): string {
         case "failed-alone": return `Failed alone in merge batch ${m.batch}`;
         case "held": return `Not merged directly while merge batch ${m.batch} lands: ${m.reason}`;
         case "dry-run": return `Dry run: ${m.would}`;
+        case "joined-car": return `Joined merge car ${m.car} (car ${m.place.index} of ${m.place.of})`;
+        case "left-car": return `Left merge car ${m.car}: ${m.reason}`;
+        case "ejected": return `Ejected from merge car ${m.car}: ${m.reason}`;
+        case "needs-resolution": return `Does not merge onto ${short(m.base)} in the merge train: its conflict is resolved there`;
+        case "car-place": return m.place.in === "car" ? `Car ${m.place.index} of ${m.place.of} in the merge train` : `In the merge queue: the next car waits for ${closeWords(m.place.wait.kind)}`;
       }
     }
   }

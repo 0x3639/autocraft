@@ -229,33 +229,38 @@ export function nextPr(f: PrFacts): Next {
   if (linked) return linked;
   // 13. The PR's landing (PrFacts.landing) decides where the merge of the default branch goes. On the branch: `update`, and
   // `conflict` once git cannot merge cleanly. On AutoCraft's side (the branch cannot take that merge from AutoCraft): the conflict
-  // is resolved there and a merge batch merges the head with the resolved tree (`ownSideConflict`); only when that fails is the
-  // author asked.
+  // is resolved there and a car merges the head with the resolved tree (`ownSideConflict`); only when that fails is the author
+  // asked. The train found the head, or its resolution, not merging onto a car's base (MergeRefused `conflict`): a resolution is
+  // made onto that base on AutoCraft's side, whatever GitHub says of the default branch.
   const ownSide = f.landing.to === "own-side";
   const resolved = resolutionHolds(f);
+  const onto = f.merge.refused?.conflict;
+  if (onto && !resolved) return ownSideConflict(f, onto.main);
   if (f.merge.mergeable === "conflicting" && !resolved) {
-    if (ownSide) return ownSideConflict(f);
+    if (ownSide) return ownSideConflict(f, null);
     if ((f.tries.update?.work ?? 0) > 0) return start(f, "conflict", null, {}, "The default branch does not merge cleanly");
     return start(f, "update", null, {}, "The branch conflicts with the default branch");
   }
   const ci = f.ci;
-  // A landing on AutoCraft's side means the PR's own CI tested a default branch the branch cannot take, so a merge batch tests
-  // the PR on the current one instead (19). Its own red CI starts no CI fix; a failure in the batch does (18a). A PR whose
-  // conflict was resolved on AutoCraft's side has no CI of its own that says anything (GitHub runs none on a conflicting PR):
-  // only the batch's does.
-  const own = resolved ? null : ownCi(f, ownSide);
+  // A landing on AutoCraft's side means the PR's own CI tested a default branch the branch cannot take, so its car tests the PR on
+  // the current one instead (19). Its own red CI starts no CI fix; a failure in the car does (18a). A resolved PR's own CI still
+  // has to pass, except a fork's with no CI at its head (GitHub runs none on a conflicting PR): its car's own run tests the exact
+  // commit that lands.
+  const forkUnrun = resolved && f.github.fork && !ci.build && ci.total === 0 && (ci.state === "pending" || ci.state === "unreported");
+  const own = forkUnrun ? null : ownCi(f, ownSide);
   if (own) return own;
-  // 18a. The PR's own CI passes, but it failed alone in a batch on the default branch at this head: the batch's failures are
-  // its to fix. It ends with a new head; a ci-fix that finds the failure is not the PR's, or a person's yes on its failed-twice
-  // question, sets the batch aside (reduce.ts); and after a ci-fix, the default branch moving past the batch's base (facts).
-  const alone = f.merge.failedAlone;
-  if (alone && !f.merge.batch) {
-    const checks = [...new Set(alone.failing.flatMap((t) => (t.check ? [t.check] : [])))];
+  // 18a. The PR's own CI passes, but the train ejected it at this head as a culprit of a car's failure: the car's failures are its
+  // to fix, with its merge approval kept. It ends with a new head; a ci-fix that finds the failure is not the PR's, or a person's
+  // yes on its failed-twice question, sets the ejection aside (reduce.ts); and after a ci-fix, the default branch moved past the
+  // car's base (facts).
+  const ejected = f.merge.ejected;
+  if (ejected && !f.merge.batch) {
+    const checks = [...new Set(ejected.failing.flatMap((t) => (t.check ? [t.check] : [])))];
     const trigger: TaskTrigger = {
-      failingChecks: checks, failingTests: alone.failing.map((t) => t.id), failedBatch: { id: alone.batch, summary: alone.summary },
-      ...(alone.commit ? { ciAt: alone.commit } : {}), ...(f.redMain ? { redMain: true as const } : {}),
+      failingChecks: checks, failingTests: ejected.failing.map((t) => t.id), failedBatch: { id: ejected.car, summary: ejected.reason },
+      ...(ejected.commit ? { ciAt: ejected.commit } : {}), ...(f.redMain ? { redMain: true as const } : {}),
     };
-    return start(f, "ci-fix", null, trigger, `Failed alone in merge batch ${alone.batch}`);
+    return start(f, "ci-fix", null, trigger, `Ejected from merge car ${ejected.car}${ejected.reason ? `: ${ejected.reason}` : ""}`);
   }
   // 18b. A red-main PR merges only a change. One with none is closed once the default branch is green (above); while it is red,
   // its CI fix starts from the default branch's failures.
@@ -264,8 +269,8 @@ export function nextPr(f: PrFacts): Next {
     if (!change || change.change === "unread") return githubWait(f, { what: "mirror", head, reason: `Whether ${short(head)} changes anything is not read yet` }, "The red-main PR's change is not read yet");
     if (change.change === "none") return noChangeFix(f, change);
   }
-  // CI is green, or red with no new failures. A rule only a person can satisfy refuses a batched merge as well as a direct
-  // one, so check 22 and the approver's access come before the queue.
+  // CI is green, or red with no new failures. A rule only a person can satisfy refuses a car's landing, so check 22 and the
+  // approver's access come before the queue.
   const as = runsAs(f.row);
   if (as && !f.merge.approverCanWrite) {
     return { type: "ask", ask: cannotAsk(f, "approver-access", `${as} no longer has write access to ${f.item.repo}. A yes approves the merge in your name.`, [{ word: "merge", fullReview: f.row.fullReview }]), why: "The approver lost write access" };
@@ -280,50 +285,13 @@ export function nextPr(f: PrFacts): Next {
   // A head whose pins on tracked repos are not read yet may pin an open PR: it merges only once they are (src/deps/links.ts).
   // Past the bound of failed reads it goes on: CI built the pins the head holds (depsGaveUp, noted in the history).
   if (f.links?.depsUnread) return githubWait(f, { what: "deps", head, reason: `The dependency pins at ${short(head)} are not read yet` }, "The head's dependency manifests are not read yet");
-  // 19. A merge refused because the PR is behind a default branch that must be up to date, or because its CI ran on an older
-  // default branch, goes to the next batch at once: the live read outran the mirror's default-branch head the freshness rule reads.
+  // 19. Every merge goes through the train: the PR waits in the repo's queue for the close rule, then in its car, which lands it
+  // once the car's own CI is green on the exact commit that lands (MergeEvent `car-place`, `joined-car`).
   const batch = f.merge.batch;
-  const refused = f.merge.refused;
-  const staleNow = !!refused?.stale;
-  if (ci.fresh === "unknown" && !batch && !staleNow && !ownSide) return githubWait(f, { what: "mirror", reason: "CI freshness cannot be read yet" }, "CI freshness is unknown");
-  // A fresh PR whose direct merge would make the CI of the car that lands next stale waits for that car, or joins the next one.
-  const held = f.merge.held;
-  if (ci.fresh === false || batch || staleNow || ownSide || held) {
-    const why = batch ? `In batch ${batch.id}` : resolved ? "The conflict is resolved on AutoCraft's side: the next batch merges the head with it"
-      : staleNow ? `The merge was refused (${refused!.reason}): the next batch`
-      : ownSide ? "The branch cannot take the default branch's merge from AutoCraft: the next batch"
-      : ci.fresh === false ? "CI is green and stale: the next batch" : `Held for batch ${held!.batch}: ${held!.reason}`;
-    return { type: "merge", mode: "batch", head, hold: mergeHold(f, "batch"), why };
-  }
-  // 20. A refusal with a time (GitHub or the network failed, or the reason says nothing yet) is tried again then; any other
-  // waits for the event that clears it. A CI refusal ends on the PR's next checks or on the default branch's CI event.
-  if (refused && !refused.missingToken) {
-    if (refused.main !== undefined && refused.retryAt === undefined) {
-      const ref = refs.main(f.item.repo);
-      return wait({ kind: "ci", ref, since: since(f, "ci", ref), detail: { head, running: ci.running, total: ci.total, refused: refused.reason, ...(refused.required?.length ? { required: refused.required } : {}) } }, [],
-        refused.required?.length ? `GitHub requires ${refused.required.join(", ")}, red on the default branch` : `The merge found CI not ready: ${refused.reason}`);
-    }
-    if (refused.retryAt === undefined) return githubWait(f, { what: "refused", subject: "merge", reason: refused.reason }, `GitHub refused the merge: ${refused.reason}`);
-    if (f.now < refused.retryAt) {
-      const ref = refs.item(f.item);
-      return wait({ kind: "backoff", ref, since: since(f, "backoff", ref), until: refused.retryAt, detail: { merge: refused.reason } }, [], `The merge is tried again at ${refused.retryAt}: ${refused.reason}`);
-    }
-  }
-  if (f.merge.mergeable !== "mergeable") {
-    // GitHub did not compute the state when asked (src/merge/mergeable.ts): an update of the branch gives it a new head to compute, once.
-    if (f.merge.mergeableStuck && f.merge.mergeable === "unknown") {
-      if (workTries(f.tries.update) === 0) return start(f, "update", null, {}, "GitHub did not compute the mergeable state when asked: the branch is updated for a new head");
-      return githubWait(f, { what: "mergeable", reason: "GitHub did not compute it when asked, nor after the branch update" }, "GitHub still does not say mergeable");
-    }
-    return githubWait(f, { what: "mergeable" }, "GitHub does not yet say mergeable");
-  }
-  // 21
-  if (as && (!f.merge.approverToken || refused?.missingToken)) {
-    const ref = refs.login(as);
-    return wait({ kind: "access", ref, since: since(f, "access", ref), detail: { login: as, write: "merge" } }, [], `The merge runs as ${as}, whose token is missing`);
-  }
-  // 23
-  return { type: "merge", mode: "direct", head, hold: mergeHold(f, "direct"), why: "CI is green and fresh" };
+  const why = batch ? `In merge car ${batch.id}` : resolved ? "The conflict is resolved on AutoCraft's side: the next car merges the head with it"
+    : ownSide ? "The branch cannot take the default branch's merge from AutoCraft: the next car tests it on the current one"
+    : "CI is green: the next car";
+  return { type: "merge", head, hold: mergeHold(f), why };
 }
 
 /** Checks 14–18: the PR's own CI at its head. `ownSide`: a merge batch tests the PR instead (19), so its own red CI gets no fix. */
@@ -364,6 +332,13 @@ function ownCi(f: PrFacts, ownSide: boolean): Next | null {
         const reruns = ci.rerunsAtHead + 1;
         const rerun: Effect = { item: f.item, as: null, key: `rerun-failed:${itemId(f.item)}:${head}:${reruns}`, kind: "rerun-failed", head, runIds: ci.failingRunIds };
         return wait(ciWait(f, reruns), [rerun], "CI failed transiently: rerun the failed jobs");
+      }
+      // Failures that are all the repo's known flakes (src/merge/flakes.ts) are rerun at once, up to their limit at a head.
+      if (ci.knownFlakes && ci.rerunsAtHead < ci.knownFlakes.reruns && ci.failingRunIds.length > 0) {
+        const reruns = ci.rerunsAtHead + 1;
+        const rerun: Effect = { item: f.item, as: null, key: `rerun-failed:${itemId(f.item)}:${head}:${reruns}`, kind: "rerun-failed", head, runIds: ci.failingRunIds };
+        const shown = ci.knownFlakes.entries.slice(0, 3).join(", ") + (ci.knownFlakes.entries.length > 3 ? ", …" : "");
+        return wait(ciWait(f, reruns), [rerun], `Only known flakes of the repo failed (${shown}): rerun the failed jobs (${reruns} of ${ci.knownFlakes.reruns} at this head)`);
       }
       // Failed tests nothing in the log ties to the PR's changes look flaky: the failed jobs are rerun once before a CI fix.
       if (ci.flakyTests?.length && ci.rerunsAtHead === 0 && ci.failingRunIds.length > 0) {
@@ -587,37 +562,32 @@ function repinUpstream(task: Task | TaskSpec, f: Facts): RepinFacts | undefined 
 }
 
 /**
- * What a queued merge waits on until the adapter reports `merge-started`: `direct` → `github` on `item:<repo>#<n>` (what
- * `mergeable`); `batch` → `ci` on `batch:<id>` once the queue placed it (MergeFacts.batch: its checks, and its one rerun
- * once made), else on `queue:<repo>`; a car behind another waits `item` on the item ahead (design 4.2), and a fresh PR held back
- * from merging directly (MergeFacts.held) `item` on the car it waits for, until that car lands or ends. Pure.
+ * What a queued merge waits on until the train reports `merge-started`: `ci` on `batch:<id>` once a car holds it (MergeFacts.batch:
+ * the car's checks, its rerun once made, and its place in the train), else `ci` on `queue:<repo>` with the close rule's wait the
+ * train last told (MergeFacts.place). Pure.
  */
-export function mergeHold(facts: PrFacts, mode: "direct" | "batch"): Wait {
+export function mergeHold(facts: PrFacts): Wait {
   const f = facts;
   // A repo whose queue runs dry keeps its items queued, so each pass can say what it would do; the switch going off ends the hold.
   if (f.merge.dryRun) {
     const ref = refs.dryRun(f.item.repo);
     return { kind: "paused", ref, since: since(f, "paused", ref), detail: { by: "dry-run", step: "merge" } };
   }
-  if (mode === "direct") return githubHold(f, { what: "mergeable" });
   const batch = f.merge.batch;
-  if (batch && f.merge.behind) {
-    const ref = itemId(f.merge.behind);
-    return { kind: "item", ref, since: since(f, "item", ref), detail: { item: f.merge.behind, batch: batch.id, why: "car-ahead" } };
+  const place = f.merge.place;
+  if (!batch) {
+    const ref = refs.queue(f.item.repo);
+    return { kind: "ci", ref, since: since(f, "ci", ref), detail: { head: f.github.head, running: 0, total: 0, ...(place?.in === "queue" ? { close: place.wait } : {}) } };
   }
-  if (!batch && f.merge.held && f.ci.fresh === true) {
-    const held = f.merge.held;
-    const ref = refs.batch(held.batch);
-    return { kind: "item", ref, since: since(f, "item", ref), detail: { ...(held.pr ? { item: held.pr } : {}), batch: held.batch, why: "car-landing" } };
-  }
-  const ref = batch ? refs.batch(batch.id) : refs.queue(f.item.repo);
-  const ci = batch?.ci;
-  // The car did not merge for AutoCraft's own merge check and is tried again at a time: the wait names it.
+  const ref = refs.batch(batch.id);
+  const ci = batch.ci;
+  // The car did not land for AutoCraft's own check and is tried again at a time: the wait names it.
   const r = f.merge.refused;
-  const held = batch && r?.batch === batch.id && r.retryAt && f.now < r.retryAt ? { held: r.reason, until: r.retryAt } : {};
+  const held = r?.batch === batch.id && r.retryAt && f.now < r.retryAt ? { held: r.reason, until: r.retryAt } : {};
+  const car = place?.in === "car" && place.car === batch.id ? { car: { index: place.index, of: place.of, minutesLeft: place.minutesLeft } } : {};
   return {
     kind: "ci", ref, since: since(f, "ci", ref),
-    detail: { head: f.github.head, running: ci?.running ?? 0, total: ci?.total ?? 0, batch: batch?.id, ...held, ...(batch?.rerun ? { reruns: 1 } : {}) },
+    detail: { head: f.github.head, running: ci?.running ?? 0, total: ci?.total ?? 0, batch: batch.id, ...held, ...(batch.rerun ? { reruns: 1 } : {}), ...car },
   };
 }
 
@@ -778,8 +748,8 @@ function neededByAsk(f: PrFacts, needed: readonly ItemKey[]): Ask {
 function triggerHolds(f: Facts, kind: TaskKind): boolean {
   if (f.kind === "issue") return kind === "implement" ? f.implementationPr === null : true;
   switch (kind) {
-    case "ci-fix": return f.ci.state === "red" || f.merge.failedAlone !== null;
-    case "conflict":
+    case "ci-fix": return f.ci.state === "red" || f.merge.ejected !== null;
+    case "conflict": return f.merge.mergeable === "conflicting" || !!f.merge.refused?.conflict;
     case "update": return f.merge.mergeable === "conflicting";
     case "fix": return f.row.parts.some((p) => p.state === "planned");
     default: return true;
@@ -833,17 +803,17 @@ function resolutionHolds(f: PrFacts): boolean {
 
 /**
  * Check 13 for a branch that conflicts with the default branch and whose landing is on AutoCraft's side: a conflict task resolves it
- * there (its push target is AutoCraft's own branch), and a merge batch merges the head with the resolved tree (19), which lands the
- * PR's own commits unchanged. Two failed tries at the head ask the author (`ownSideConflictRoute`), unless both were AutoCraft's own
+ * there (its push target is AutoCraft's own branch), and a car merges the head with the resolved tree (19), which lands the PR's own
+ * commits unchanged. `onto`: the car base the train found the head not merging onto (MergeRefused `conflict`); null: the default
+ * branch. Two failed tries at the head ask the author (`ownSideConflictRoute`), unless both were AutoCraft's own
  * fault, which the failed-twice question names (new code tries again).
  */
-function ownSideConflict(f: PrFacts): Next {
+function ownSideConflict(f: PrFacts, onto: string | null): Next {
   const t = f.tries.conflict;
   if (workTries(t) >= WORK_TRIES_MAX && (t?.own ?? 0) < workTries(t)) return ownSideConflictRoute(f);
-  const stale = f.landing.resolution && f.merge.refused?.conflict;
-  const why = stale ? `The conflict's resolution no longer merges with the default branch at ${short(f.merge.refused!.conflict!.main)}: it is resolved again`
-    : "The branch conflicts with the default branch and cannot take its merge from AutoCraft: the conflict is resolved for a merge batch";
-  return start(f, "conflict", null, { batchResolve: true }, why);
+  const why = onto ? `${f.landing.resolution ? "The conflict's resolution" : "The branch"} does not merge onto ${short(onto)} in the merge train: it is resolved onto it`
+    : "The branch conflicts with the default branch and cannot take its merge from AutoCraft: the conflict is resolved for a merge car";
+  return start(f, "conflict", null, { batchResolve: true, ...(onto ? { base: onto } : {}) }, why);
 }
 
 /**

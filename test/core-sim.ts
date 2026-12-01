@@ -216,7 +216,7 @@ export async function coreSimDeps(world: Sim, o: { freshness?: FreshnessRead; re
   };
   const real = o.realMerge ? realMerge(world.state, world.github, freshness) : null;
   if (real) world.deps = { ...world.deps, merge: real.adapter };
-  installFactsDeps({ freshness, readHead: simHeadRead(world), ownDiffs: async () => ({ ok: true, before: "", after: "" }),
+  installFactsDeps({ readHead: simHeadRead(world), ownDiffs: async () => ({ ok: true, before: "", after: "" }),
     tested: async (_repo, _n, _head, shas) => new Set(shas), sensitive: async () => [],
     // The simulated build pods run AutoCraft's build and test at every head.
     knownBuild: async () => true,

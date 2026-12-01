@@ -28,7 +28,7 @@ const runnerWait = (login: string): Wait => ({ kind: "runner", ref: `login:${log
 function rowOf(n: number, patch: Partial<ItemRow> = {}): ItemRow {
   return {
     item: key(n), kind: "pr", state: "idle", goal: null, fullReview: false, started: null, approved: null, acceptedHead: null, seenHead: null, weight: 5,
-    parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, mergeHeld: null, triesSince: null, wait: null,
+    parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, triesSince: null, wait: null,
     parked: null, prNumber: null, redMain: null, ignored: [], afterReview: null, version: 0, updatedAt: T0, ...patch,
   };
 }
@@ -94,7 +94,7 @@ function world(rows: ItemRow[], decide: (f: Facts) => Next) {
         landing: { to: "branch", why: null, resolution: null },
         redMain: null,
         review: reviewFacts(row, "h1", live, ownEdges([], live)),
-        merge: { batch: null, behind: null, held: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null },
+        merge: { batch: null, place: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, humanRule: null, ejected: null },
       } as unknown as Facts;
     },
     next: (f) => { s.nextCalls.push(itemId(f.item)); return s.decide(f); },
@@ -112,10 +112,8 @@ function world(rows: ItemRow[], decide: (f: Facts) => Next) {
     postMergeReviewDue: async () => false,
     onMainCi: async () => null,
     emit: async () => {},
-    prefetchFreshness: async () => [],
     prefetchSensitive: async () => {},
     prefetchReads: async () => new Map(),
-    fetchFreshness: async () => false,
     trackedRepos: async () => [],
   };
   return { s, deps };
@@ -224,9 +222,9 @@ function realDeps(o: { optedIn: boolean; runs: Map<number, TaskRun>; conflicting
         github: { state: "open", draft: false, head, base: "main", defaultBranch: "main", defaultHead: null, author: "alice", authorActiveAt: null, fork: false, maintainerCanModify: true },
         landing: { to: "branch", why: null, resolution: null },
         redMain: null,
-        ci: { head, state: "green", total: 1, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, fresh: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
+        ci: { head, state: "green", total: 1, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
         review: reviewFacts(row, head, tasks, ownEdges([], tasks)),
-        merge: { batch: null, behind: null, held: null, mergeable: o.conflicting ? "conflicting" : "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null },
+        merge: { batch: null, place: null, mergeable: o.conflicting ? "conflicting" : "mergeable", inFlight: null, refused: null, approverCanWrite: true, humanRule: null, ejected: null },
       } satisfies Facts;
     },
   };
@@ -493,7 +491,7 @@ test("a run's end and a review move only what they prove", () => {
   assert.equal(posted(task("fix", { parts: [1] }), replied("nothing-to-do")).length, 0);
 
   // A refusal only a person can clear goes with their approval, not with a comment review.
-  const refused = rowOf(1, { state: "asking", goal: "merge", mergeRefused: { head: "h1", at: T0, reason: "review required", canClear: false, missingToken: false } });
+  const refused = rowOf(1, { state: "asking", goal: "merge", mergeRefused: { head: "h1", at: T0, reason: "review required", canClear: false } });
   const review = (state: string): ItemEvent => ({ item: key(1), at: at(1), key: `review:${state}`, kind: "review-submitted", reviewer: "zoe", state });
   assert.equal(applyIntent(refused, review("COMMENTED"), { facts: null }).row.mergeRefused?.reason, "review required");
   assert.equal(applyIntent(refused, review("APPROVED"), { facts: null }).row.mergeRefused, null);

@@ -67,7 +67,7 @@ test("a goal PR with no stored checks is read from GitHub by the effects job and
   assert.ok((await taskWork(db, now)).some((t) => t.id === ask.id), "an ask on an item waiting for CI is scheduled");
 
   // The merge pass of the repo, which a request-merge wakes, throws.
-  await enqueue(db, [{ item: { repo: "app", number: 1 }, as: null, key: "rm:1", kind: "request-merge", head: HEAD, mode: "direct" }], now);
+  await enqueue(db, [{ item: { repo: "app", number: 1 }, as: null, key: "rm:1", kind: "request-merge", head: HEAD }], now);
   const gh = greenQuerier();
   const merge = { run: async () => { throw new Error("the batch did not form"); } };
   const logs: string[] = [];
