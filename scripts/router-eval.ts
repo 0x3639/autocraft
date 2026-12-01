@@ -5,11 +5,16 @@
 //   node scripts/router-eval.ts            replays the recorded Jev and Haiku answers (test/fixtures/router-eval/recorded.json)
 //   node scripts/router-eval.ts --live     asks Jev (`jev ask`) and Haiku (`claude -p`, the arguments a Task Runner runs the call
 //                                          with) for every case and writes the answers to the recording
-//   node scripts/router-eval.ts --jev 0.99 replays the recording with every Jev score forced to that value (a stand-in for Jev
-//                                          until it is recorded): what the gates beyond Jev let run when Jev agrees with everything
-//   --only <id,id>  --verbose
-import { spawnSync } from "node:child_process";
+//   node scripts/router-eval.ts --live-jev asks Jev for every choice and score, takes Haiku's plans from the recording, and writes
+//                                          Jev's answers to the recording; run it where production's Jev configuration is (Workers AI
+//                                          or the `jev` command, as askJev reaches it)
+//   node scripts/router-eval.ts --jev 0.99 replays the recording with every Jev score forced to that value: what the gates beyond
+//                                          Jev let run when Jev agrees with everything
+//   --only <id,id>  --verbose  --concurrency <n> (live modes, default 4)
+import { spawn, spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
+import { askJevCloudflare, jevCloudflareConfig } from "../src/agents/jev-cloudflare.ts";
+import { jevEnv } from "../src/agents/jev.ts";
 import { classifyText } from "../src/commands/classify.ts";
 import type { Command } from "../src/commands/contract.ts";
 import { planCommands, planFromReply, type PlanItem } from "../src/commands/plan.ts";
@@ -17,7 +22,7 @@ import { readingRuns, routeMessage, routerJevBodies, type ReadContext, type Read
 import { jevScore, type ReadAsk, type ReadItem } from "../src/commands/read-ask.ts";
 import { jevChoice, type Distribution } from "../src/commands/read-choice.ts";
 import { commandsOf } from "../src/commands/request.ts";
-import { claudeArgs, CLAUDE_PROMPTS, renderClaude } from "../src/prompts/index.ts";
+import { claudeArgs, CLAUDE_PROMPTS, JEV_ARGS, JEV_PROMPTS, renderClaude } from "../src/prompts/index.ts";
 
 export type EvalSkill = { skill: string; instructions: string | null; parts: number[] | null };
 export type EvalPlan = { kind: "skills" | "question" | "request" | "answer-yes" | "unclear"; skills?: EvalSkill[]; weight?: number | null };
@@ -153,15 +158,40 @@ export function replay(rec: Recorded | undefined, o: { jev?: number } = {}): Rea
   };
 }
 
+/**
+ * Jev's answers to a request body, reached as askJev reaches Jev (Workers AI when configured, else `jev ask` with jevEnv), without a
+ * database: no run is recorded. null on a failed call or an unreadable answer.
+ */
+async function askJevAnswers(body: string): Promise<unknown> {
+  const timeoutMs = JEV_PROMPTS["command.read.jev"].limits.timeoutSeconds * 1000;
+  const cf = jevCloudflareConfig();
+  const r = cf ? await askJevCloudflare(cf, body, timeoutMs) : await new Promise<{ code: number | null; stdout: string }>((resolve) => {
+    const child = spawn("jev", JEV_ARGS, { env: jevEnv(), timeout: timeoutMs, stdio: ["pipe", "pipe", "ignore"] });
+    let stdout = "";
+    child.stdout.on("data", (d: Buffer) => { stdout += d.toString("utf8"); });
+    child.on("error", () => resolve({ code: -1, stdout: "" }));
+    child.on("close", (code) => resolve({ code, stdout }));
+    child.stdin.end(body);
+  });
+  if (r.code !== 0) return null;
+  try { return (JSON.parse(r.stdout) as { answers?: unknown }).answers ?? null; } catch { return null; }
+}
+
+/** Jev's readers, asked for real, writing what Jev answers into `rec`. */
+const liveJev = (rec: Recorded): Pick<ReadDeps, "choose" | "score"> => ({
+  choose: async (_db, a) => (rec.choose = jevChoice(await askJevAnswers(routerJevBodies.choose(a)), a.candidates)),
+  score: async (_db, a) => (rec.scores[`${a.field}:${a.command}`] = jevScore(await askJevAnswers(routerJevBodies.score(a)), a.field)),
+});
+
+/** Readers that ask Jev for real and take Haiku's plan from the recording `was`, writing Jev's answers into `rec`. */
+export function liveJevOnly(rec: Recorded, was: Recorded | undefined): ReadDeps {
+  return { ...liveJev(rec), translate: replay(was).translate! };
+}
+
 /** Readers that ask Jev and Haiku for real, writing what they answer into `rec`. */
 export function live(rec: Recorded): ReadDeps {
-  const jev = (body: string): unknown => {
-    const r = spawnSync("jev", ["ask"], { input: body, encoding: "utf8", timeout: 60_000 });
-    if (r.status !== 0) return null;
-    try { return (JSON.parse(r.stdout) as { answers?: unknown }).answers ?? null; } catch { return null; }
-  };
   return {
-    choose: async (_db, a) => (rec.choose = jevChoice(jev(routerJevBodies.choose(a)), a.candidates)),
+    ...liveJev(rec),
     translate: async (_db, a: ReadAsk): Promise<Translation | null> => {
       const model = CLAUDE_PROMPTS["command.read"].models[0]!;
       const r = spawnSync("claude", claudeArgs("command.read", model), { input: renderClaude("command.read", [a]), encoding: "utf8", timeout: 120_000 });
@@ -175,7 +205,6 @@ export function live(rec: Recorded): ReadDeps {
       rec.translate = text;
       return text ? planFromReply(text) : null;
     },
-    score: async (_db, a) => (rec.scores[`${a.field}:${a.command}`] = jevScore(jev(routerJevBodies.score(a)), a.field)),
   };
 }
 
@@ -195,22 +224,34 @@ export const loadCases = (): EvalCase[] => JSON.parse(readFileSync(new URL("../t
 const RECORDED = new URL("../test/fixtures/router-eval/recorded.json", import.meta.url);
 export const loadRecording = (): Recording => { try { return JSON.parse(readFileSync(RECORDED, "utf8")) as Recording; } catch { return {}; } };
 
+/** Runs `run` over `items`, `n` at a time, keeping their order in the result. */
+async function pooled<T, R>(items: readonly T[], n: number, run: (x: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = new Array(items.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(n, items.length)) }, async () => {
+    while (next < items.length) { const k = next++; out[k] = await run(items[k]!); }
+  }));
+  return out;
+}
+
 async function main(args: string[]): Promise<void> {
-  const isLive = args.includes("--live");
+  const mode = args.includes("--live") ? "live" : args.includes("--live-jev") ? "live-jev" : "replay";
   const jev = args.includes("--jev") ? Number(args[args.indexOf("--jev") + 1]) : undefined;
   const only = args.includes("--only") ? new Set(args[args.indexOf("--only") + 1]!.split(",")) : null;
+  const width = mode === "replay" ? 1 : args.includes("--concurrency") ? Number(args[args.indexOf("--concurrency") + 1]) : 4;
   const cases = loadCases().filter((c) => !only || only.has(c.id));
   const recording = loadRecording();
-  const results: CaseResult[] = [];
-  for (const c of cases) {
-    const rec: Recorded = isLive ? { choose: null, translate: null, scores: {} } : recording[c.id]!;
-    const { got, reader, proposed } = await runCase(c, isLive ? live(rec) : replay(rec, jev === undefined ? {} : { jev }));
-    if (isLive) recording[c.id] = rec;
+  const results = await pooled(cases, width, async (c) => {
+    const was = recording[c.id];
+    const rec: Recorded = mode === "live" ? { choose: null, translate: null, scores: {} } : mode === "live-jev" ? { choose: null, translate: was?.translate ?? null, scores: {} } : was!;
+    const deps = mode === "live" ? live(rec) : mode === "live-jev" ? liveJevOnly(rec, was) : replay(rec, jev === undefined ? {} : { jev });
+    const { got, reader, proposed } = await runCase(c, deps);
+    if (mode !== "replay") recording[c.id] = rec;
     const r = score(c, got, reader, proposed);
-    results.push(r);
     if (args.includes("--verbose") || r.outcome !== "correct") console.log(`${r.outcome.padEnd(7)} ${c.id.padEnd(16)} ${JSON.stringify(c.message.slice(0, 70))} -> ${got.kind === "skills" ? got.skills!.map((s) => s.skill + (s.parts ? `[${s.parts}]` : "") + (s.instructions ? "(I)" : "")).join("+") : got.kind}  want ${c.expect.kind === "skills" ? c.expect.skills!.map((s) => s.skill + (s.parts ? `[${s.parts}]` : "") + (s.instructions ? "(I)" : "")).join("+") : c.expect.kind}  [${reader}]`);
-  }
-  if (isLive) writeFileSync(RECORDED, `${JSON.stringify(recording, null, 1)}\n`);
+    return r;
+  });
+  if (mode !== "replay") writeFileSync(RECORDED, `${JSON.stringify(Object.fromEntries(loadCases().flatMap((c) => (recording[c.id] ? [[c.id, recording[c.id]]] : []))), null, 1)}\n`);
   const rep = report(results);
   console.log(JSON.stringify(rep.byRisk));
   const total = results.length, correct = results.filter((r) => r.outcome === "correct").length;

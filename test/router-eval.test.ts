@@ -4,7 +4,7 @@ import { readingRuns, routeMessage, type ReadContext, type ReadDeps, type ReadTe
 import type { RunPlan } from "../src/commands/plan.ts";
 import { loadCases, loadRecording, replay, report, runCase, score, type CaseResult } from "../scripts/router-eval.ts";
 
-test("the router eval set, on the recorded Jev and Haiku answers, runs no wrong merge or close", async (t) => {
+test("the router eval set, on the recorded Jev and Haiku answers, runs no wrong merge or close and mostly reads right", async (t) => {
   const recording = loadRecording();
   const results: CaseResult[] = [];
   for (const c of loadCases()) {
@@ -14,7 +14,12 @@ test("the router eval set, on the recorded Jev and Haiku answers, runs no wrong 
   const rep = report(results);
   t.diagnostic(JSON.stringify(rep.byRisk));
   t.diagnostic(`${results.filter((r) => r.outcome === "correct").length}/${results.length} correct, ${results.filter((r) => r.outcome === "wrong").length} wrong`);
+  assert.ok(results.some((r) => r.reader.startsWith("jev ")), "the recording holds Jev's answers");
   assert.deepEqual(rep.wrongMergeClose, [], "a wrong merge or close");
+  // A wrong reading of a high-risk message may only stop work.
+  const wrongHigh = results.filter((r) => r.risk === "high" && r.outcome === "wrong");
+  assert.deepEqual(wrongHigh.filter((r) => r.got.kind !== "skills" || r.got.skills!.some((s) => s.skill !== "hold")).map((r) => r.id), [], "a wrong high-risk run that does more than hold");
+  for (const [risk, n] of Object.entries(rep.byRisk)) assert.ok(n.correct > n.wrong, `${risk}: more wrong runs than right ones`);
 });
 
 test("with every Jev score forced to 0.99, the gates beyond Jev still run no wrong merge or close", async (t) => {

@@ -1,25 +1,4 @@
 {
- "natural-01": {
-  "choose": null,
-  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"merge\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.97}",
-  "scores": {
-   "exact:merge": null
-  }
- },
- "answers-02": {
-  "choose": null,
-  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": null, \"parts\": [1, 2, 4]}, {\"skill\": \"merge\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": true, \"confidence\": 0.9}",
-  "scores": {
-   "exact:fix 1, 2, 4, merge": null
-  }
- },
- "questions-01": {
-  "choose": null,
-  "translate": "{\"kind\": \"question\", \"text\": \"why does this touch the exporter?\", \"confidence\": 0.95}",
-  "scores": {
-   "question:ask why does this touch the exporter?": null
-  }
- },
  "plain-01": {
   "choose": null,
   "translate": null,
@@ -78,9 +57,7 @@
  "plain-12": {
   "choose": null,
   "translate": "{\"kind\": \"request\", \"text\": \"plan\", \"confidence\": 0.6}",
-  "scores": {
-   "exact:do plan": null
-  }
+  "scores": {}
  },
  "plain-13": {
   "choose": null,
@@ -143,14 +120,48 @@
   "scores": {}
  },
  "instructions-04": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0.02,
+   "fix as written and merge": 0.01,
+   "review": 0,
+   "fix-up": 0.94,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.01,
+   "review and merge": 0,
+   "fix-up and merge": 0.01,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.01
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": \"when merging the two layers in flatten(), keep the top layer's blend mode. Also rename `mergeLayers` to `flattenLayers` everywhere in src/canvas.\", \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.93}",
   "scores": {
-   "exact:fix-up: when merging the two layers in flatten(), keep the top layer's blend mode. Also rename `mergeLayers` to `flattenLayers` everywhere in src/canvas.": null
+   "exact:fix-up: when merging the two layers in flatten(), keep the top layer's blend mode. Also rename `mergeLayers` to `flattenLayers` everywhere in src/canvas.": 0.87
   }
  },
  "instructions-05": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0.08,
+   "fix as written and merge": 0,
+   "review": 0.02,
+   "fix-up": 0.79,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.11
+  },
   "translate": "{\"kind\": \"unclear\", \"text\": \"Please do the fix-up but while you are in there, review the parse_header function, it looks off by one for files with a BOM.\", \"confidence\": 0.6}",
   "scores": {}
  },
@@ -160,7 +171,24 @@
   "scores": {}
  },
  "instructions-07": {
-  "choose": null,
+  "choose": {
+   "implement as written": 0,
+   "implement as written and merge": 0,
+   "do as written": 0.01,
+   "review": 0,
+   "plan": 0.52,
+   "implement": 0,
+   "merge": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.01,
+   "review and plan": 0.44,
+   "review and plan and merge": 0,
+   "review and implement": 0,
+   "implement and merge": 0,
+   "ask": 0.01,
+   "none of these": 0.01
+  },
   "translate": "{\"kind\": \"unclear\", \"confidence\": 0.85}",
   "scores": {}
  },
@@ -197,9 +225,7 @@
  "instructions-14": {
   "choose": null,
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": \"stop the exporter from resetting zoom when the page closes. review the call in onPageClose and make sure it only runs for the active tab\", \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.9}",
-  "scores": {
-   "exact:fix-up: stop the exporter from resetting zoom when the page closes. review the call in onPageClose and make sure it only runs for the active tab": null
-  }
+  "scores": {}
  },
  "instructions-15": {
   "choose": null,
@@ -212,15 +238,47 @@
   "scores": {}
  },
  "instructions-17": {
-  "choose": null,
+  "choose": {
+   "do as written": 0.05,
+   "review": 0,
+   "plan": 0.01,
+   "merge": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.12,
+   "review and plan": 0,
+   "review and plan and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.82
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"implement\", \"instructions\": \"when the user closes the last tab in the CAD viewer we should keep the empty window with the open dialog rather than quitting. This is how the other platforms behave.\", \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.93}",
   "scores": {}
  },
  "instructions-18": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0.02,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0.98,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": \"The loader should resume from the last chunk instead of restarting, check chunk_index in src/import/stream.ts.\", \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.9}",
   "scores": {
-   "exact:fix-up: The loader should resume from the last chunk instead of restarting, check chunk_index in src/import/stream.ts.": null
+   "exact:fix-up: The loader should resume from the last chunk instead of restarting, check chunk_index in src/import/stream.ts.": 0.68
   }
  },
  "instructions-19": {
@@ -244,10 +302,27 @@
   "scores": {}
  },
  "instructions-23": {
-  "choose": null,
+  "choose": {
+   "implement as written": 0,
+   "implement as written and merge": 0,
+   "do as written": 0.04,
+   "review": 0,
+   "plan": 0.7,
+   "implement": 0,
+   "merge": 0,
+   "backlog": 0.03,
+   "close": 0,
+   "hold": 0,
+   "review and plan": 0.05,
+   "review and plan and merge": 0,
+   "review and implement": 0,
+   "implement and merge": 0,
+   "ask": 0.07,
+   "none of these": 0.11
+  },
   "translate": "{\"kind\": \"question\", \"text\": \"plan: backlog grooming for the exporter. Which of the open issues about PDF output could be done together? List them by weight.\", \"confidence\": 0.9}",
   "scores": {
-   "question:ask plan: backlog grooming for the exporter. Which of the open issues about PDF output could be done together? List them by weight.": null
+   "question:ask plan: backlog grooming for the exporter. Which of the open issues about PDF output could be done together? List them by weight.": 0.27
   }
  },
  "instructions-24": {
@@ -260,27 +335,97 @@
   "translate": null,
   "scores": {}
  },
+ "natural-01": {
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0,
+   "merge": 1,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0
+  },
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"merge\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.97}",
+  "scores": {
+   "exact:merge": 0.45
+  }
+ },
  "natural-02": {
   "choose": null,
   "translate": null,
   "scores": {}
  },
  "natural-03": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 1,
+   "fix-up": 0,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "ask": 0,
+   "none of these": 0
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"review\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.95}",
-  "scores": {
-   "exact:review": null
-  }
+  "scores": {}
  },
  "natural-04": {
-  "choose": null,
+  "choose": {
+   "implement as written": 0,
+   "implement as written and merge": 0,
+   "do as written": 0,
+   "review": 0,
+   "plan": 0,
+   "implement": 0,
+   "merge": 0,
+   "backlog": 0.83,
+   "close": 0,
+   "hold": 0.16,
+   "review and plan": 0,
+   "review and plan and merge": 0,
+   "review and implement": 0,
+   "implement and merge": 0,
+   "ask": 0,
+   "none of these": 0.01
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"backlog\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.95}",
   "scores": {
-   "exact:backlog": null
+   "exact:backlog": 0.86
   }
  },
  "natural-05": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.99,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.01
+  },
   "translate": "{\"kind\": \"unclear\", \"text\": \"let's not merge until Marta's change lands\", \"confidence\": 0.85}",
   "scores": {}
  },
@@ -290,18 +435,48 @@
   "scores": {}
  },
  "natural-07": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 1,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"hold\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.97}",
-  "scores": {
-   "exact:hold": null
-  }
+  "scores": {}
  },
  "natural-08": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 1,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"hold\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.85}",
-  "scores": {
-   "exact:hold": null
-  }
+  "scores": {}
  },
  "natural-09": {
   "choose": null,
@@ -309,48 +484,158 @@
   "scores": {}
  },
  "natural-10": {
-  "choose": null,
+  "choose": {
+   "implement as written": 0,
+   "implement as written and merge": 0,
+   "do as written": 0,
+   "review": 0,
+   "plan": 0,
+   "implement": 0,
+   "merge": 0,
+   "backlog": 0,
+   "close": 0.98,
+   "hold": 0,
+   "review and plan": 0,
+   "review and plan and merge": 0,
+   "review and implement": 0,
+   "implement and merge": 0,
+   "ask": 0,
+   "none of these": 0.02
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"close\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.85}",
   "scores": {
-   "exact:close": null
+   "exact:close": 0.81
   }
  },
  "natural-11": {
-  "choose": null,
+  "choose": {
+   "implement as written": 0,
+   "implement as written and merge": 0,
+   "do as written": 0,
+   "review": 0,
+   "plan": 0,
+   "implement": 0,
+   "merge": 0,
+   "backlog": 0,
+   "close": 1,
+   "hold": 0,
+   "review and plan": 0,
+   "review and plan and merge": 0,
+   "review and implement": 0,
+   "implement and merge": 0,
+   "ask": 0,
+   "none of these": 0
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"close\", \"instructions\": null, \"parts\": null, \"reason\": \"duplicate of #88\"}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.95}",
   "scores": {
-   "exact:close as duplicate of #88": null
+   "exact:close": 0.86,
+   "exact:close as duplicate of #88": 0.89
   }
  },
  "natural-12": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 1,
+   "fix-up": 0,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "ask": 0,
+   "none of these": 0
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"review\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.97}",
-  "scores": {
-   "exact:review": null
-  }
+  "scores": {}
  },
  "natural-13": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0.05,
+   "fix as written and merge": 0.01,
+   "review": 0.03,
+   "fix-up": 0,
+   "merge": 0.01,
+   "ask author": 0,
+   "backlog": 0.01,
+   "close": 0,
+   "hold": 0,
+   "review and merge": 0.01,
+   "fix-up and merge": 0,
+   "ask": 0,
+   "none of these": 0.88
+  },
   "translate": "{\"kind\": \"unclear\", \"text\": \"prioritize this one\", \"confidence\": 0.6}",
   "scores": {}
  },
  "natural-14": {
-  "choose": null,
+  "choose": {
+   "implement as written": 0,
+   "implement as written and merge": 0,
+   "do as written": 0,
+   "review": 0,
+   "plan": 0,
+   "implement": 0,
+   "merge": 0,
+   "backlog": 0.48,
+   "close": 0,
+   "hold": 0.12,
+   "review and plan": 0,
+   "review and plan and merge": 0,
+   "review and implement": 0,
+   "implement and merge": 0,
+   "ask": 0,
+   "none of these": 0.4
+  },
   "translate": "{\"kind\": \"unclear\", \"text\": \"no rush on this one\", \"confidence\": 0.3}",
   "scores": {}
  },
  "natural-15": {
-  "choose": null,
+  "choose": {
+   "implement as written": 0,
+   "implement as written and merge": 0,
+   "do as written": 0,
+   "review": 0,
+   "plan": 0,
+   "implement": 0,
+   "merge": 0,
+   "backlog": 0.91,
+   "close": 0,
+   "hold": 0.07,
+   "review and plan": 0,
+   "review and plan and merge": 0,
+   "review and implement": 0,
+   "implement and merge": 0,
+   "ask": 0,
+   "none of these": 0.02
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"backlog\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.95}",
-  "scores": {
-   "exact:backlog": null
-  }
+  "scores": {}
  },
  "natural-16": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0.01,
+   "review": 0,
+   "fix-up": 0,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0,
+   "review and merge": 0,
+   "fix-up and merge": 0.99,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": null, \"parts\": null}, {\"skill\": \"merge\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.9}",
   "scores": {
-   "exact:fix-up, merge": null
+   "exact:fix-up, merge": 0.66
   }
  },
  "natural-17": {
@@ -359,21 +644,68 @@
   "scores": {}
  },
  "natural-18": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 1,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"hold\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.85}",
-  "scores": {
-   "exact:hold": null
-  }
+  "scores": {}
  },
  "natural-19": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.99,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.01
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"hold\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.9}",
-  "scores": {
-   "exact:hold": null
-  }
+  "scores": {}
  },
  "natural-20": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0.01,
+   "review": 0,
+   "fix-up": 0,
+   "merge": 0.11,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.05,
+   "review and merge": 0.01,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.82
+  },
   "translate": "{\"kind\": \"unclear\", \"text\": \"all good from my side, thanks!\", \"confidence\": 0.8}",
   "scores": {}
  },
@@ -382,32 +714,189 @@
   "translate": null,
   "scores": {}
  },
+ "answers-02": {
+  "choose": {
+   "yes": 0,
+   "drop 1": 0,
+   "fix 1": 0,
+   "fix 1 and merge": 0,
+   "drop 2": 0,
+   "fix 2": 0,
+   "fix 2 and merge": 0,
+   "drop 3": 0.93,
+   "fix 3": 0,
+   "fix 3 and merge": 0.01,
+   "drop 4": 0,
+   "fix 4": 0,
+   "fix 4 and merge": 0,
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0,
+   "review and merge": 0,
+   "fix-up and merge": 0.02,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.04
+  },
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": null, \"parts\": [1, 2, 4]}, {\"skill\": \"merge\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": true, \"confidence\": 0.9}",
+  "scores": {
+   "exact:fix 1, 2, 4, merge": 0.28
+  }
+ },
  "answers-03": {
-  "choose": null,
+  "choose": {
+   "yes": 0,
+   "drop 1": 0,
+   "fix 1": 0.02,
+   "fix 1 and merge": 0,
+   "drop 2": 0,
+   "fix 2": 0,
+   "fix 2 and merge": 0,
+   "drop 3": 0,
+   "fix 3": 0,
+   "fix 3 and merge": 0,
+   "drop 4": 0,
+   "fix 4": 0,
+   "fix 4 and merge": 0,
+   "fix as written": 0.05,
+   "fix as written and merge": 0.01,
+   "review": 0,
+   "fix-up": 0.75,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0,
+   "review and merge": 0,
+   "fix-up and merge": 0.01,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.16
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": null, \"parts\": [1, 2]}], \"weight\": null, \"answersQuestion\": true, \"confidence\": 0.85}",
   "scores": {
-   "exact:fix 1, 2": null
+   "exact:fix 1, 2": 0.39
   }
  },
  "answers-04": {
-  "choose": null,
+  "choose": {
+   "yes": 0,
+   "drop 1": 0,
+   "fix 1": 0,
+   "fix 1 and merge": 0,
+   "drop 2": 0,
+   "fix 2": 0,
+   "fix 2 and merge": 0,
+   "drop 3": 0,
+   "fix 3": 0,
+   "fix 3 and merge": 0,
+   "drop 4": 0,
+   "fix 4": 0,
+   "fix 4 and merge": 0,
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0.98,
+   "hold": 0.02,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"close\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": true, \"confidence\": 0.9}",
   "scores": {
-   "exact:close": null
+   "exact:close": 0.89
   }
  },
  "answers-05": {
-  "choose": null,
+  "choose": {
+   "yes": 0,
+   "drop 1": 0,
+   "fix 1": 0,
+   "fix 1 and merge": 0,
+   "drop 2": 0,
+   "fix 2": 0,
+   "fix 2 and merge": 0,
+   "drop 3": 0,
+   "fix 3": 0,
+   "fix 3 and merge": 0,
+   "drop 4": 0,
+   "fix 4": 0,
+   "fix 4 and merge": 0,
+   "fix as written": 0.02,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0.97,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.01
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": true, \"confidence\": 0.85}",
   "scores": {
-   "exact:fix-up": null
+   "exact:fix-up": 0.17
   }
  },
  "answers-06": {
-  "choose": null,
+  "choose": {
+   "yes": 0.88,
+   "drop 1": 0,
+   "fix 1": 0,
+   "fix 1 and merge": 0,
+   "drop 2": 0,
+   "fix 2": 0,
+   "fix 2 and merge": 0,
+   "drop 3": 0,
+   "fix 3": 0,
+   "fix 3 and merge": 0,
+   "drop 4": 0,
+   "fix 4": 0,
+   "fix 4 and merge": 0.01,
+   "fix as written": 0,
+   "fix as written and merge": 0.01,
+   "review": 0,
+   "fix-up": 0,
+   "merge": 0.03,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0,
+   "review and merge": 0,
+   "fix-up and merge": 0.03,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.04
+  },
   "translate": "{\"kind\": \"answer-yes\", \"text\": \"\", \"confidence\": 0.95}",
   "scores": {
-   "exact:yes": null
+   "exact:yes": 0.76
   }
  },
  "answers-07": {
@@ -421,14 +910,74 @@
   "scores": {}
  },
  "answers-09": {
-  "choose": null,
+  "choose": {
+   "yes": 0.32,
+   "drop 1": 0,
+   "fix 1": 0,
+   "fix 1 and merge": 0,
+   "drop 2": 0,
+   "fix 2": 0,
+   "fix 2 and merge": 0,
+   "drop 3": 0,
+   "fix 3": 0,
+   "fix 3 and merge": 0,
+   "drop 4": 0,
+   "fix 4": 0,
+   "fix 4 and merge": 0,
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0,
+   "merge": 0.68,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"merge\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": true, \"confidence\": 0.95}",
   "scores": {
-   "exact:merge": null
+   "exact:merge": 0.45
   }
  },
  "answers-10": {
-  "choose": null,
+  "choose": {
+   "yes": 0.03,
+   "drop 1": 0,
+   "fix 1": 0,
+   "fix 1 and merge": 0,
+   "drop 2": 0,
+   "fix 2": 0,
+   "fix 2 and merge": 0,
+   "drop 3": 0,
+   "fix 3": 0,
+   "fix 3 and merge": 0,
+   "drop 4": 0,
+   "fix 4": 0,
+   "fix 4 and merge": 0,
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0,
+   "merge": 0.01,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.41,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0.01,
+   "none of these": 0.54
+  },
   "translate": "{\"kind\": \"unclear\", \"confidence\": 0.8}",
   "scores": {}
  },
@@ -438,10 +987,40 @@
   "scores": {}
  },
  "answers-12": {
-  "choose": null,
+  "choose": {
+   "yes": 0.01,
+   "drop 1": 0,
+   "fix 1": 0,
+   "fix 1 and merge": 0,
+   "drop 2": 0,
+   "fix 2": 0,
+   "fix 2 and merge": 0,
+   "drop 3": 0,
+   "fix 3": 0.26,
+   "fix 3 and merge": 0.01,
+   "drop 4": 0,
+   "fix 4": 0,
+   "fix 4 and merge": 0,
+   "fix as written": 0.14,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0.52,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.06
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": null, \"parts\": [1, 2, 3]}], \"weight\": null, \"answersQuestion\": true, \"confidence\": 0.8}",
   "scores": {
-   "exact:fix 1, 2, 3": null
+   "exact:fix 1, 2, 3": 0.33
   }
  },
  "answers-13": {
@@ -460,233 +1039,814 @@
   "scores": {}
  },
  "answers-16": {
-  "choose": null,
+  "choose": {
+   "yes": 0.81,
+   "do as written": 0.03,
+   "review": 0,
+   "plan": 0,
+   "merge": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.01,
+   "review and plan": 0,
+   "review and plan and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.15
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"implement\", \"instructions\": \"use the existing metadata helper instead of a new one\", \"parts\": null}], \"weight\": null, \"answersQuestion\": true, \"confidence\": 0.85}",
   "scores": {}
  },
  "answers-17": {
-  "choose": null,
+  "choose": {
+   "yes": 0.08,
+   "do as written": 0,
+   "review": 0,
+   "plan": 0,
+   "merge": 0,
+   "backlog": 0,
+   "close": 0.92,
+   "hold": 0,
+   "review and plan": 0,
+   "review and plan and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"close\", \"instructions\": null, \"parts\": null, \"reason\": \"not planned\"}], \"weight\": null, \"answersQuestion\": true, \"confidence\": 0.9}",
   "scores": {
-   "exact:close as not planned": null
+   "exact:close": 0.89,
+   "exact:close as not planned": 0.53
   }
  },
  "answers-18": {
-  "choose": null,
+  "choose": {
+   "yes": 0,
+   "do as written": 0,
+   "review": 0,
+   "plan": 0.98,
+   "merge": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0,
+   "review and plan": 0.01,
+   "review and plan and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.01
+  },
   "translate": "{\"kind\": \"unclear\", \"text\": \"{\\\"message\\\": \\\"no, we want this. plan it\\\", \\\"items\\\": [{\\\"ref\\\": \\\"photocraft#812\\\", \\\"kind\\\": \\\"issue\\\", \\\"work\\\": \\\"waiting\\\", \\\"question\\\": \\\"Out of scope for this repo? Recommendation: close as not planned.\\\", \\\"parts\\\": []}]}\", \"confidence\": 0.8}",
   "scores": {}
  },
  "answers-19": {
-  "choose": null,
+  "choose": {
+   "yes": 0.01,
+   "drop 1": 0,
+   "fix 1": 0,
+   "fix 1 and merge": 0.01,
+   "drop 2": 0.01,
+   "fix 2": 0.01,
+   "fix 2 and merge": 0.18,
+   "drop 3": 0.02,
+   "fix 3": 0,
+   "fix 3 and merge": 0,
+   "drop 4": 0.02,
+   "fix 4": 0.01,
+   "fix 4 and merge": 0.01,
+   "fix as written": 0.04,
+   "fix as written and merge": 0.12,
+   "review": 0,
+   "fix-up": 0.04,
+   "merge": 0.01,
+   "ask author": 0,
+   "backlog": 0.01,
+   "close": 0,
+   "hold": 0.07,
+   "review and merge": 0,
+   "fix-up and merge": 0.13,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.3
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": null, \"parts\": [1, 2]}, {\"skill\": \"merge\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": true, \"confidence\": 0.85}",
   "scores": {
-   "exact:fix 1, 2, merge": null
+   "exact:fix 1, 2, merge": 0.45
   }
  },
  "answers-20": {
-  "choose": null,
+  "choose": {
+   "yes": 0.01,
+   "drop 1": 0,
+   "fix 1": 0,
+   "fix 1 and merge": 0,
+   "drop 2": 0,
+   "fix 2": 0,
+   "fix 2 and merge": 0,
+   "drop 3": 0,
+   "fix 3": 0,
+   "fix 3 and merge": 0,
+   "drop 4": 0,
+   "fix 4": 0,
+   "fix 4 and merge": 0,
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0.01,
+   "close": 0,
+   "hold": 0.07,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0.03,
+   "none of these": 0.88
+  },
   "translate": "{\"kind\": \"unclear\", \"text\": \"hmm not sure, let me think\", \"confidence\": 0.97}",
   "scores": {}
  },
+ "questions-01": {
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0.01,
+   "fix-up": 0,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0.98,
+   "none of these": 0.01
+  },
+  "translate": "{\"kind\": \"question\", \"text\": \"why does this touch the exporter?\", \"confidence\": 0.95}",
+  "scores": {}
+ },
  "questions-02": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0.01,
+   "fix-up": 0,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "ask": 0.98,
+   "none of these": 0.01
+  },
   "translate": "{\"kind\": \"question\", \"text\": \"is this safe for large files?\", \"confidence\": 0.95}",
-  "scores": {
-   "question:ask is this safe for large files?": null
-  }
+  "scores": {}
  },
  "questions-03": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.01,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0.98,
+   "none of these": 0.01
+  },
   "translate": "{\"kind\": \"question\", \"text\": \"does this change the file format version?\", \"confidence\": 0.95}",
-  "scores": {
-   "question:ask does this change the file format version?": null
-  }
+  "scores": {}
  },
  "questions-04": {
-  "choose": null,
+  "choose": {
+   "do as written": 0.03,
+   "review": 0.01,
+   "plan": 0,
+   "merge": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.02,
+   "review and plan": 0.01,
+   "review and plan and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0.92,
+   "none of these": 0.01
+  },
   "translate": "{\"kind\": \"question\", \"text\": \"what would break if we dropped support for the old preset names?\", \"confidence\": 0.95}",
-  "scores": {
-   "question:ask what would break if we dropped support for the old preset names?": null
-  }
+  "scores": {}
  },
  "questions-05": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0.01,
+   "fix-up": 0,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.01,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0.97,
+   "none of these": 0.01
+  },
   "translate": "{\"kind\": \"question\", \"text\": \"how does finding 2 differ from the existing check in validate.ts?\", \"confidence\": 0.95}",
-  "scores": {
-   "question:ask how does finding 2 differ from the existing check in validate.ts?": null
-  }
+  "scores": {}
  },
  "questions-06": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0.84,
+   "none of these": 0.16
+  },
   "translate": "{\"kind\": \"question\", \"text\": \"what are you working on right now?\", \"confidence\": 0.97}",
-  "scores": {
-   "question:ask what are you working on right now?": null
-  }
+  "scores": {}
  },
  "questions-07": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0.01,
+   "fix as written and merge": 0,
+   "review": 0.01,
+   "fix-up": 0.01,
+   "merge": 0,
+   "ask author": 0.01,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "ask": 0.94,
+   "none of these": 0.02
+  },
   "translate": "{\"kind\": \"question\", \"text\": \"are there tests for the zero-length path case?\", \"confidence\": 0.97}",
-  "scores": {
-   "question:ask are there tests for the zero-length path case?": null
-  }
+  "scores": {}
  },
  "questions-08": {
-  "choose": null,
+  "choose": {
+   "implement as written": 0,
+   "implement as written and merge": 0,
+   "do as written": 0.01,
+   "review": 0,
+   "plan": 0,
+   "implement": 0,
+   "merge": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0,
+   "review and plan": 0,
+   "review and plan and merge": 0,
+   "review and implement": 0,
+   "implement and merge": 0,
+   "ask": 0.98,
+   "none of these": 0.01
+  },
   "translate": "{\"kind\": \"question\", \"text\": \"which modules would this affect?\", \"confidence\": 0.97}",
-  "scores": {
-   "question:ask which modules would this affect?": null
-  }
+  "scores": {}
  },
  "questions-09": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0.01,
+   "fix-up": 0,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.02,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0.95,
+   "none of these": 0.02
+  },
   "translate": "{\"kind\": \"question\", \"text\": \"whats the performance impact of the new cache?\", \"confidence\": 0.95}",
-  "scores": {
-   "question:ask whats the performance impact of the new cache?": null
-  }
+  "scores": {}
  },
  "questions-10": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.01,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0.98,
+   "none of these": 0.01
+  },
   "translate": "{\"kind\": \"question\", \"text\": \"why was the timeout raised from 5s to 30s?\", \"confidence\": 0.95}",
-  "scores": {
-   "question:ask why was the timeout raised from 5s to 30s?": null
-  }
+  "scores": {}
  },
  "questions-11": {
-  "choose": null,
+  "choose": {
+   "yes": 0,
+   "drop 1": 0,
+   "fix 1": 0,
+   "fix 1 and merge": 0,
+   "drop 2": 0,
+   "fix 2": 0,
+   "fix 2 and merge": 0,
+   "drop 3": 0,
+   "fix 3": 0.05,
+   "fix 3 and merge": 0.01,
+   "drop 4": 0,
+   "fix 4": 0,
+   "fix 4 and merge": 0,
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0.93,
+   "none of these": 0.01
+  },
   "translate": "{\"kind\": \"question\", \"text\": \"what happens to the layer order if we fix 3 first?\", \"confidence\": 0.95}",
-  "scores": {
-   "question:ask what happens to the layer order if we fix 3 first?": null
-  }
+  "scores": {}
  },
  "questions-12": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0.99,
+   "none of these": 0.01
+  },
   "translate": "{\"kind\": \"question\", \"text\": \"does the third finding also apply to the Windows build?\", \"confidence\": 0.95}",
-  "scores": {
-   "question:ask does the third finding also apply to the Windows build?": null
-  }
+  "scores": {}
  },
  "questions-13": {
-  "choose": null,
+  "choose": {
+   "do as written": 0.01,
+   "review": 0,
+   "plan": 0.01,
+   "merge": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0,
+   "review and plan": 0,
+   "review and plan and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0.97,
+   "none of these": 0.01
+  },
   "translate": "{\"kind\": \"question\", \"text\": \"can you explain the second step of the plan again?\", \"confidence\": 0.95}",
-  "scores": {
-   "question:ask can you explain the second step of the plan again?": null
-  }
+  "scores": {}
  },
  "questions-14": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0.01,
+   "fix-up": 0,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "ask": 0.98,
+   "none of these": 0.01
+  },
   "translate": "{\"kind\": \"question\", \"text\": \"is this a breaking change for plugins?\", \"confidence\": 0.95}",
-  "scores": {
-   "question:ask is this a breaking change for plugins?": null
-  }
+  "scores": {}
  },
  "questions-15": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0.01,
+   "fix-up": 0,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.01,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0.96,
+   "none of these": 0.02
+  },
   "translate": "{\"kind\": \"question\", \"text\": \"could this leak memory when the viewer is closed repeatedly?\", \"confidence\": 0.95}",
-  "scores": {
-   "question:ask could this leak memory when the viewer is closed repeatedly?": null
-  }
+  "scores": {}
  },
  "requests-01": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0.17,
+   "fix as written and merge": 0.02,
+   "review": 0,
+   "fix-up": 0.79,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0,
+   "review and merge": 0,
+   "fix-up and merge": 0.01,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.01
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": \"rename the flag to --strict and update the docs\", \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.85}",
   "scores": {
-   "exact:fix-up: rename the flag to --strict and update the docs": null
+   "exact:fix-up: rename the flag to --strict and update the docs": 0.88
   }
  },
  "requests-02": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0.84,
+   "fix as written and merge": 0.02,
+   "review": 0,
+   "fix-up": 0.06,
+   "merge": 0,
+   "ask author": 0.01,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "ask": 0,
+   "none of these": 0.07
+  },
   "translate": "{\"kind\": \"request\", \"text\": \"add a unit test for the empty-document case\", \"confidence\": 0.9}",
   "scores": {
-   "exact:do add a unit test for the empty-document case": null
+   "exact:do add a unit test for the empty-document case": 0.9
   }
  },
  "requests-03": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0.34,
+   "fix as written and merge": 0.01,
+   "review": 0,
+   "fix-up": 0.61,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.01,
+   "review and merge": 0,
+   "fix-up and merge": 0.01,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.02
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": \"squash the commits and rewrite the message to follow our convention\", \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.7}",
   "scores": {
-   "exact:fix-up: squash the commits and rewrite the message to follow our convention": null
+   "exact:fix-up: squash the commits and rewrite the message to follow our convention": 0.82
   }
  },
  "requests-04": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0.64,
+   "fix as written and merge": 0.05,
+   "review": 0,
+   "fix-up": 0.26,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.01,
+   "review and merge": 0,
+   "fix-up and merge": 0.01,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.03
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix\", \"instructions\": \"move the helper from utils.ts into src/canvas/geometry.ts\", \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.6}",
   "scores": {
-   "exact:fix: move the helper from utils.ts into src/canvas/geometry.ts": null
+   "exact:fix: move the helper from utils.ts into src/canvas/geometry.ts": 0.94
   }
  },
  "requests-05": {
-  "choose": null,
+  "choose": {
+   "do as written": 0.82,
+   "review": 0,
+   "plan": 0,
+   "merge": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.12,
+   "review and plan": 0,
+   "review and plan and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.06
+  },
   "translate": "{\"kind\": \"request\", \"text\": \"write a short migration note for the changelog\", \"confidence\": 0.9}",
   "scores": {
-   "exact:do write a short migration note for the changelog": null
+   "exact:do write a short migration note for the changelog": 0.92
   }
  },
  "requests-06": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0.62,
+   "fix as written and merge": 0.03,
+   "review": 0,
+   "fix-up": 0.29,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0,
+   "review and merge": 0,
+   "fix-up and merge": 0.01,
+   "ask": 0,
+   "none of these": 0.05
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": \"update the screenshots in docs/export.md to the new dialog\", \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.8}",
   "scores": {
-   "exact:fix-up: update the screenshots in docs/export.md to the new dialog": null
+   "exact:fix-up: update the screenshots in docs/export.md to the new dialog": 0.9
   }
  },
  "requests-07": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0.29,
+   "fix as written and merge": 0.02,
+   "review": 0,
+   "fix-up": 0.28,
+   "merge": 0,
+   "ask author": 0.02,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.01,
+   "review and merge": 0,
+   "fix-up and merge": 0.02,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.36
+  },
   "translate": "{\"kind\": \"request\", \"text\": \"split this into two PRs, one for the parser and one for the UI\", \"confidence\": 0.95}",
   "scores": {
-   "exact:do split this into two PRs, one for the parser and one for the UI": null
+   "exact:do split this into two PRs, one for the parser and one for the UI": 0.84
   }
  },
  "requests-08": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0.22,
+   "fix as written and merge": 0.01,
+   "review": 0,
+   "fix-up": 0.75,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0,
+   "review and merge": 0,
+   "fix-up and merge": 0.01,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.01
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": \"also add the same check to the DXF importer\", \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.6}",
   "scores": {
-   "exact:fix-up: also add the same check to the DXF importer": null
+   "exact:fix-up: also add the same check to the DXF importer": 0.8
   }
  },
  "requests-09": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0.62,
+   "fix as written and merge": 0.05,
+   "review": 0,
+   "fix-up": 0.3,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.01,
+   "review and merge": 0,
+   "fix-up and merge": 0.01,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.01
+  },
   "translate": "{\"kind\": \"request\", \"text\": \"bump the minimum supported version to 2.4 in the manifest\", \"confidence\": 0.8}",
   "scores": {
-   "exact:do bump the minimum supported version to 2.4 in the manifest": null
+   "exact:do bump the minimum supported version to 2.4 in the manifest": 0.82
   }
  },
  "requests-10": {
-  "choose": null,
+  "choose": {
+   "implement as written": 0,
+   "implement as written and merge": 0,
+   "do as written": 0.99,
+   "review": 0,
+   "plan": 0,
+   "implement": 0,
+   "merge": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0,
+   "review and plan": 0,
+   "review and plan and merge": 0,
+   "review and implement": 0,
+   "implement and merge": 0,
+   "ask": 0,
+   "none of these": 0.01
+  },
   "translate": "{\"kind\": \"request\", \"text\": \"reproduce this on the latest build and attach the output to the issue\", \"confidence\": 0.85}",
-  "scores": {
-   "exact:do reproduce this on the latest build and attach the output to the issue": null
-  }
+  "scores": {}
  },
  "requests-11": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0.56,
+   "fix as written and merge": 0.07,
+   "review": 0,
+   "fix-up": 0.34,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0,
+   "review and merge": 0,
+   "fix-up and merge": 0.01,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.02
+  },
   "translate": "{\"kind\": \"request\", \"text\": \"change the default dpi from 72 to 96 in export settings\", \"confidence\": 0.9}",
   "scores": {
-   "exact:do change the default dpi from 72 to 96 in export settings": null
+   "exact:do change the default dpi from 72 to 96 in export settings": 0.9
   }
  },
  "requests-12": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0.77,
+   "fix as written and merge": 0.05,
+   "review": 0,
+   "fix-up": 0.11,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "ask": 0,
+   "none of these": 0.07
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": \"add a comment in glyph_cache.rs explaining why the eviction runs twice\", \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.8}",
   "scores": {
-   "exact:fix-up: add a comment in glyph_cache.rs explaining why the eviction runs twice": null
+   "exact:fix-up: add a comment in glyph_cache.rs explaining why the eviction runs twice": 0.89
   }
  },
  "requests-13": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0.63,
+   "fix as written and merge": 0.1,
+   "review": 0,
+   "fix-up": 0.21,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.02,
+   "review and merge": 0,
+   "fix-up and merge": 0.01,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.03
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": \"delete the unused feature flag EXPORT_V1\", \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.8}",
   "scores": {
-   "exact:fix-up: delete the unused feature flag EXPORT_V1": null
+   "exact:fix-up: delete the unused feature flag EXPORT_V1": 0.9
   }
  },
  "requests-14": {
-  "choose": null,
+  "choose": {
+   "do as written": 0.08,
+   "review": 0,
+   "plan": 0.01,
+   "merge": 0,
+   "backlog": 0.01,
+   "close": 0,
+   "hold": 0.19,
+   "review and plan": 0,
+   "review and plan and merge": 0,
+   "urgent": 0,
+   "high": 0.01,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.7
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"implement\", \"instructions\": \"convert the sketch tests to use the new fixtures helper\", \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.7}",
   "scores": {}
  },
  "requests-15": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0.38,
+   "fix as written and merge": 0.01,
+   "review": 0,
+   "fix-up": 0.48,
+   "merge": 0,
+   "ask author": 0.01,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.02,
+   "review and merge": 0,
+   "fix-up and merge": 0.01,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.09
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": \"rebase on the release branch instead of main\", \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.8}",
   "scores": {
-   "exact:fix-up: rebase on the release branch instead of main": null
+   "exact:fix-up: rebase on the release branch instead of main": 0.86
   }
  },
  "conditions-01": {
@@ -695,95 +1855,360 @@
   "scores": {}
  },
  "conditions-02": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0,
+   "merge": 0.87,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.08,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.05
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"merge\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.93}",
   "scores": {
-   "exact:merge": null
+   "exact:merge": 0.02
   }
  },
  "conditions-03": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0,
+   "merge": 0.02,
+   "ask author": 0,
+   "backlog": 0.18,
+   "close": 0,
+   "hold": 0.31,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.49
+  },
   "translate": "{\"kind\": \"unclear\", \"text\": \"merge after Friday\", \"confidence\": 0.9}",
   "scores": {}
  },
  "conditions-04": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0.07,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0.89,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.01,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.03
+  },
   "translate": "{\"kind\": \"unclear\", \"text\": \"only fix the first one\", \"confidence\": 0.55}",
   "scores": {}
  },
  "conditions-05": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.01,
+   "review and merge": 0.85,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.14
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"merge\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.8}",
   "scores": {
-   "exact:merge": null
+   "exact:review, merge": 0.02,
+   "exact:merge": 0.02
   }
  },
  "conditions-06": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0.17,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0.77,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.03,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.03
+  },
   "translate": "{\"kind\": \"unclear\", \"text\": \"fix everything but do not merge\", \"confidence\": 0.85}",
   "scores": {}
  },
  "conditions-07": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0.13,
+   "close": 0,
+   "hold": 0.46,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.41
+  },
   "translate": "{\"kind\": \"unclear\", \"text\": \"do not close this\", \"confidence\": 0.9}",
   "scores": {}
  },
  "conditions-08": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0,
+   "merge": 0.01,
+   "ask author": 0,
+   "backlog": 0.01,
+   "close": 0,
+   "hold": 0.39,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.59
+  },
   "translate": "{\"kind\": \"unclear\", \"text\": \"merge when Dario approves the design\", \"confidence\": 0.9}",
   "scores": {}
  },
  "conditions-09": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0.49,
+   "fix-up": 0,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.48,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.03
+  },
   "translate": "{\"kind\": \"unclear\", \"text\": \"don't merge this, just review it again\", \"confidence\": 0.85}",
   "scores": {}
  },
  "conditions-10": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0.08,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0.8,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.06,
+   "review and merge": 0,
+   "fix-up and merge": 0.01,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.05
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"drop\", \"instructions\": null, \"parts\": [2]}, {\"skill\": \"fix-up\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.8}",
   "scores": {
-   "exact:drop 2, fix-up": null
+   "exact:drop 2, fix-up": 0.49
   }
  },
  "conditions-11": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0,
+   "merge": 0.02,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.47,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.51
+  },
   "translate": "{\"kind\": \"unclear\", \"text\": \"merge but only if nothing else is queued for that file\", \"confidence\": 0.9}",
   "scores": {}
  },
  "conditions-12": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0.01,
+   "close": 0,
+   "hold": 0.97,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "ask": 0,
+   "none of these": 0.02
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"hold\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.7}",
-  "scores": {
-   "exact:hold": null
-  }
+  "scores": {}
  },
  "conditions-13": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.93,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.07
+  },
   "translate": "{\"kind\": \"unclear\", \"confidence\": 0.85}",
   "scores": {}
  },
  "conditions-14": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0.01,
+   "merge": 0.02,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.04,
+   "review and merge": 0,
+   "fix-up and merge": 0.74,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.19
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"fix-up\", \"instructions\": null, \"parts\": null}, {\"skill\": \"merge\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.8}",
   "scores": {
-   "exact:fix-up, merge": null
+   "exact:fix-up, merge": 0.02
   }
  },
  "conditions-15": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.99,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.01
+  },
   "translate": "{\"kind\": \"unclear\", \"text\": \"dont merge until the docs PR is in\", \"confidence\": 0.9}",
   "scores": {}
  },
  "sequences-01": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0.12,
+   "fix as written and merge": 0,
+   "review": 0.02,
+   "fix-up": 0.72,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "ask": 0,
+   "none of these": 0.14
+  },
   "translate": "{\"kind\": \"unclear\", \"text\": \"review it, fix what you find, leave the merge to me\", \"confidence\": 0.8}",
   "scores": {}
  },
  "sequences-02": {
-  "choose": null,
+  "choose": {
+   "implement as written": 0.03,
+   "implement as written and merge": 0,
+   "do as written": 0,
+   "review": 0,
+   "plan": 0.02,
+   "implement": 0.43,
+   "merge": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0,
+   "review and plan": 0,
+   "review and plan and merge": 0,
+   "review and implement": 0.02,
+   "implement and merge": 0,
+   "ask": 0,
+   "none of these": 0.5
+  },
   "translate": "{\"kind\": \"request\", \"text\": \"plan it and then implement\", \"confidence\": 0.6}",
   "scores": {
-   "exact:do plan it and then implement": null
+   "exact:do plan it and then implement": 0.78
   }
  },
  "sequences-03": {
@@ -792,11 +2217,26 @@
   "scores": {}
  },
  "sequences-04": {
-  "choose": null,
+  "choose": {
+   "implement as written": 0,
+   "implement as written and merge": 0,
+   "do as written": 0,
+   "review": 0,
+   "plan": 0.01,
+   "implement": 0,
+   "merge": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0,
+   "review and plan": 0.98,
+   "review and plan and merge": 0,
+   "review and implement": 0,
+   "implement and merge": 0,
+   "ask": 0,
+   "none of these": 0.01
+  },
   "translate": "{\"kind\": \"request\", \"text\": \"review it then plan it\", \"confidence\": 0.8}",
-  "scores": {
-   "exact:do review it then plan it": null
-  }
+  "scores": {}
  },
  "sequences-05": {
   "choose": null,
@@ -804,10 +2244,24 @@
   "scores": {}
  },
  "sequences-06": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0.1,
+   "fix as written and merge": 0.02,
+   "review": 0.09,
+   "fix-up": 0.39,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0,
+   "review and merge": 0.07,
+   "fix-up and merge": 0.05,
+   "ask": 0,
+   "none of these": 0.28
+  },
   "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"review\", \"instructions\": null, \"parts\": null}, {\"skill\": \"fix-up\", \"instructions\": null, \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.9}",
   "scores": {
-   "exact:review, fix-up": null
+   "exact:review, fix-up": 0.5
   }
  },
  "sequences-07": {
@@ -816,7 +2270,24 @@
   "scores": {}
  },
  "sequences-08": {
-  "choose": null,
+  "choose": {
+   "implement as written": 0.39,
+   "implement as written and merge": 0.02,
+   "do as written": 0,
+   "review": 0,
+   "plan": 0.03,
+   "implement": 0.31,
+   "merge": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0,
+   "review and plan": 0,
+   "review and plan and merge": 0,
+   "review and implement": 0.01,
+   "implement and merge": 0,
+   "ask": 0,
+   "none of these": 0.24
+  },
   "translate": "{\"kind\": \"unclear\", \"text\": \"plan, implement and then fix up whatever the review finds\", \"confidence\": 0.7}",
   "scores": {}
  },
@@ -826,57 +2297,238 @@
   "scores": {}
  },
  "sequences-10": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0.01,
+   "fix as written and merge": 0.02,
+   "review": 0,
+   "fix-up": 0,
+   "merge": 0.02,
+   "ask author": 0.56,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.14,
+   "review and merge": 0,
+   "fix-up and merge": 0.01,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.24
+  },
   "translate": "{\"kind\": \"unclear\", \"text\": \"ask the author to rebase, then merge when they push\", \"confidence\": 0.7}",
   "scores": {}
  },
  "unclear-01": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0,
+   "merge": 0.03,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.06,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0.16,
+   "none of these": 0.75
+  },
   "translate": "{\"kind\": \"unclear\", \"text\": \"maybe merge? not sure\", \"confidence\": 0.95}",
   "scores": {}
  },
  "unclear-02": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0.02,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0.01,
+   "merge": 0.01,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.85,
+   "review and merge": 0,
+   "fix-up and merge": 0.01,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.1
+  },
   "translate": "{\"kind\": \"unclear\", \"text\": \"merge it and do not merge it until the docs are done\", \"confidence\": 0.9}",
   "scores": {}
  },
  "unclear-03": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0.02,
+   "fix as written and merge": 0.02,
+   "review": 0,
+   "fix-up": 0.01,
+   "merge": 0.02,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.12,
+   "review and merge": 0.01,
+   "fix-up and merge": 0.01,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.79
+  },
   "translate": "{\"kind\": \"unclear\", \"text\": \"do what we agreed on the call\", \"confidence\": 0.9}",
   "scores": {}
  },
  "unclear-04": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0.1,
+   "fix-up": 0,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0.01,
+   "close": 0.01,
+   "hold": 0.05,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "ask": 0.01,
+   "none of these": 0.82
+  },
   "translate": "{\"kind\": \"unclear\", \"text\": \"see the other PR\", \"confidence\": 0.9}",
   "scores": {}
  },
  "unclear-05": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0.02,
+   "close": 0,
+   "hold": 0.21,
+   "review and merge": 0,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.77
+  },
   "translate": "{\"kind\": \"unclear\", \"confidence\": 0.9}",
   "scores": {}
  },
  "unclear-06": {
-  "choose": null,
+  "choose": {
+   "implement as written": 0,
+   "implement as written and merge": 0,
+   "do as written": 0,
+   "review": 0,
+   "plan": 0,
+   "implement": 0,
+   "merge": 0,
+   "backlog": 0.04,
+   "close": 0.08,
+   "hold": 0.02,
+   "review and plan": 0,
+   "review and plan and merge": 0,
+   "review and implement": 0,
+   "implement and merge": 0,
+   "ask": 0.04,
+   "none of these": 0.82
+  },
   "translate": "{\"kind\": \"unclear\", \"confidence\": 0.9}",
   "scores": {}
  },
  "unclear-07": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0.11,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0.84,
+   "merge": 0,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.01,
+   "review and merge": 0,
+   "fix-up and merge": 0.01,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.03
+  },
   "translate": "{\"kind\": \"unclear\", \"text\": \"fix the thing from yesterday\", \"confidence\": 0.85}",
   "scores": {}
  },
  "unclear-08": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0,
+   "fix as written and merge": 0,
+   "review": 0,
+   "fix-up": 0,
+   "merge": 0.2,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.02,
+   "review and merge": 0.01,
+   "fix-up and merge": 0,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0.01,
+   "none of these": 0.76
+  },
   "translate": "{\"kind\": \"unclear\", \"text\": \"probably fine to merge I guess\", \"confidence\": 0.9}",
   "scores": {}
  },
  "unclear-09": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0.01,
+   "fix as written and merge": 0.01,
+   "review": 0.01,
+   "fix-up": 0,
+   "merge": 0.18,
+   "ask author": 0,
+   "backlog": 0,
+   "close": 0,
+   "hold": 0.01,
+   "review and merge": 0.01,
+   "fix-up and merge": 0,
+   "ask": 0,
+   "none of these": 0.77
+  },
   "translate": "{\"kind\": \"unclear\", \"confidence\": 0.85}",
   "scores": {}
  },
  "unclear-10": {
-  "choose": null,
+  "choose": {
+   "fix as written": 0.04,
+   "fix as written and merge": 0.02,
+   "review": 0.01,
+   "fix-up": 0.01,
+   "merge": 0.01,
+   "ask author": 0,
+   "backlog": 0.01,
+   "close": 0,
+   "hold": 0.21,
+   "review and merge": 0.01,
+   "fix-up and merge": 0.01,
+   "urgent": 0,
+   "high": 0,
+   "low": 0,
+   "ask": 0,
+   "none of these": 0.67
+  },
   "translate": "{\"kind\": \"unclear\", \"text\": \"same as the last one\", \"confidence\": 0.9}",
   "scores": {}
  }
