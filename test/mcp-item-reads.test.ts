@@ -156,3 +156,17 @@ test("read_item with refresh asks again when the read under way at the call ends
   assert.equal(r.refreshQueued, true);
   assert.deepEqual(await requests(), ["photocraft#1"]);
 });
+
+test("read_item queues no second read when the one it queued ends without a copy, and says so", async () => {
+  await db.run(db.k.deleteFrom("main.sync_requests"));
+  // The runner's drain drops a request whose read gave no copy, and records no read.
+  const drain = (async () => {
+    while (!(await requests()).length) await new Promise((r) => setTimeout(r, 50));
+    await db.run(db.k.deleteFrom("main.sync_requests"));
+  })();
+  const r = await call("read_item", { item: "photocraft#99", refresh: true, wait_seconds: 2 });
+  await drain;
+  assert.equal(r.isError, true);
+  assert.match(r.text, /finished without a copy/);
+  assert.deepEqual(await requests(), []);
+});

@@ -22,7 +22,7 @@ import { AUTOCRAFT_STATES, PRESETS, STEPS, withTerm, type StepValue } from "../.
 import * as v2Items from "../api/v2/items.ts";
 import type { ItemsRow } from "../api/v2/shapes.ts";
 import { loadItemRows } from "../../data/item/index.ts";
-import { loadComments, loadItemReads, loadItems, loadPrMirror, requestReadsAfter } from "../../data/mirror/index.ts";
+import { hasSyncRequests, loadComments, loadItemReads, loadItems, loadPrMirror, requestReadsAfter } from "../../data/mirror/index.ts";
 import { reader, veiled } from "../api/v2/common.ts";
 import { setTimeout as sleep } from "node:timers/promises";
 import { callStatus, claimableCalls } from "../../remote/calls.ts";
@@ -1401,22 +1401,32 @@ const jsonList = (s: string | null | undefined): unknown[] => {
 
 /**
  * Queues a read of the item from GitHub that starts after `after` unless one is queued (the runner's webhook drain reads it), and waits
- * up to `waitMs` for it. A read that was already under way when the call came started too early: once it ends, another is queued. The
- * item's last read, whether it is that new, and `queued`: a read is still asked for.
+ * up to `waitMs` for it. A request that was there before may be a read under way at the call, which started too early: once it is
+ * gone, another is queued. A call queues at most one: the drain also drops a read that gave no copy, so once that one is gone the
+ * wait ends. The item's last read, whether it is that new, and `queued`: a read is still asked for.
  */
 async function readAfter(db: Db, r: { repo: string; number: number }, after: Date, waitMs: number): Promise<{ readAt: string | null; fresh: boolean; queued: boolean }> {
   const ref = refText(r);
-  const ask = async (): Promise<boolean> => (await db.fresh(() => requestReadsAfter(db, [{ ref, after: after.toISOString() }], new Date().toISOString()))).stale.length > 0;
+  const ask = () => db.fresh(() => requestReadsAfter(db, [{ ref, after: after.toISOString() }], new Date().toISOString()));
+  const lastRead = async (): Promise<string | null> => (await db.fresh(() => loadItemReads(db, [r]))).get(ref) ?? null;
+  // Freshness is by requestReadsAfter's rule: a read that started after `after`.
+  const isFresh = (at: string | null): boolean => at !== null && Date.parse(at) > after.getTime();
   const until = Date.now() + waitMs;
-  let stale = await ask();
-  while (stale && Date.now() < until) {
+  const first = await ask();
+  let queued = first.stale.length > 0, own = first.asked.length > 0;
+  while (queued && Date.now() < until) {
     await sleep(Math.min(500, until - Date.now()));
-    stale = await ask();
+    if (own) {
+      queued = (await db.fresh(() => hasSyncRequests(db, r))) && !isFresh(await lastRead());
+    } else {
+      const next = await ask();
+      queued = next.stale.length > 0;
+      own = next.asked.length > 0;
+    }
   }
-  // Freshness is that of the copy returned, by requestReadsAfter's rule: a read that started after `after`.
-  const readAt = (await db.fresh(() => loadItemReads(db, [r]))).get(ref) ?? null;
-  const fresh = readAt !== null && Date.parse(readAt) > after.getTime();
-  return { readAt, fresh, queued: !fresh && stale };
+  const readAt = await lastRead();
+  const fresh = isFresh(readAt);
+  return { readAt, fresh, queued: !fresh && queued };
 }
 
 /**
@@ -1441,11 +1451,15 @@ async function readItem(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const read = after ? await readAfter(env.db, r, after, wait * 1000) : { readAt: (await loadItemReads(env.db, [r])).get(ref) ?? null, fresh: null, queued: false };
   const row = (await loadItems(env.db, [r], "text")).get(ref);
   if (!row) {
-    const why = read.queued ? (read.fresh ? "GitHub has no such issue or pull request." : "A read from GitHub is asked for; if a later call still finds no copy, GitHub has no such issue or pull request, or AutoCraft could not read it.") : "Call again with refresh to read it from GitHub.";
+    const why = after === null ? "Call again with refresh to read it from GitHub."
+      : read.queued ? "A read from GitHub is asked for; if a later call still finds no copy, GitHub has no such issue or pull request, or AutoCraft could not read it."
+      : "The read from GitHub finished without a copy: GitHub has no such issue or pull request, or AutoCraft could not read it.";
     throw new HttpError(404, `AutoCraft has no copy of ${ref}. ${why}`);
   }
   const freshness = { readAt: read.readAt, fresh: read.fresh, refreshQueued: read.queued && !read.fresh };
-  const asked = after === null ? "" : read.fresh ? " It is as new as asked." : ` It is older than asked: a read from GitHub is queued but did not finish in ${wait} seconds; call again for it.`;
+  const asked = after === null ? "" : read.fresh ? " It is as new as asked."
+    : read.queued ? ` It is older than asked: a read from GitHub is queued but did not finish in ${wait} seconds; call again for it.`
+    : " It is older than asked: the read from GitHub finished without a newer copy.";
   const header = `${ref} from AutoCraft's copy of GitHub, last read from GitHub ${read.readAt ?? "at an unknown time"}.${asked}`;
   if (veiled(await reader(env.db, reqOf(user)), r)) return show(header, `item ${ref}`, { item: ref, kind: row.kind, state: row.state, ...freshness });
   const pr = row.kind === "pr" ? (await loadPrMirror(env.db, [r])).get(ref) : undefined;
