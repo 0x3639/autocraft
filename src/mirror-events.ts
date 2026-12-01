@@ -108,12 +108,13 @@ export async function emitMirrorChanges(db: Db, keys: ItemKey[], before: MirrorB
     // A writer's opinion that changed (a review, a dismissal, lost write access), or failed review reads a read ended: a
     // changes-requested hold may begin or end (src/merge/changes-requested.ts).
     const op0 = before.opinions.get(id), op1 = after.opinions.get(id);
-    if (op1) {
-      for (const login of new Set([...(op0?.states.keys() ?? []), ...op1.states.keys()])) {
+    // With no stored reading before (the first sync after the gate began, a new PR) the reading is the baseline: nothing changed.
+    if (op1 && op0) {
+      for (const login of new Set([...op0.states.keys(), ...op1.states.keys()])) {
         const state = op1.states.get(login) ?? "DISMISSED";
-        if ((op0?.states.get(login) ?? "DISMISSED") !== state) add({ item, at, key: `opinion:${login}:${state}:${at}`, kind: "review-submitted", reviewer: login, state });
+        if ((op0.states.get(login) ?? "DISMISSED") !== state) add({ item, at, key: `opinion:${login}:${state}:${at}`, kind: "review-submitted", reviewer: login, state });
       }
-      if (op0?.unread && !op1.unread) add({ item, at, key: `opinion-read:${at}`, kind: "review-submitted", reviewer: "GitHub", state: REVIEWS_READ });
+      if (op0.unread && !op1.unread) add({ item, at, key: `opinion-read:${at}`, kind: "review-submitted", reviewer: "GitHub", state: REVIEWS_READ });
     }
     if (known && now.state === "MERGED" && was?.state !== "MERGED") add({ item, at, kind: "merged", by: now.mergedBy, sha: null });
     if (known && now.state === "CLOSED" && was?.state !== "CLOSED") add({ item, at: now.closedAt ?? at, kind: "closed", by: null });

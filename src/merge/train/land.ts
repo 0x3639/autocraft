@@ -143,7 +143,9 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
       const out = [...reviews.out];
       ctx.log(`  ${repo}: not landed: ${[...out.map(([n, why]) => `#${n} ${why}`), ...reviews.unread.map((n) => `#${n} its reviews could not be read`)].join("; ")}`);
       if (plan.kind === "single") {
-        const why = out[0]?.[1] ?? "its reviews could not be read from GitHub";
+        // A read that failed fewer than REVIEW_READ_FAILURES times skips the pass and leaves the car as it is.
+        if (!out.length) return train;
+        const why = out[0]![1];
         await updateCars(ctx.db, [{ id: topCar.id, at, set: { state: "superseded", summary: `not landed: ${why}`.slice(0, 400) }, onlyIf: ACTIVE_BATCH }]);
         await ctx.emit({ kind: "left-car", item: { repo, number: plan.item.number }, car: topCar.id, reason: why });
         return train;

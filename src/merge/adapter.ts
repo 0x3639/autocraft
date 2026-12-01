@@ -8,6 +8,7 @@ import { loadJobs } from "../data/jobs/index.ts";
 import { loadLanding, type Resolution } from "../data/landing/index.ts";
 import { latestInstructions, mergeQueueRows } from "../data/item/index.ts";
 import { getBatch } from "../data/merge/index.ts";
+import { loadGates } from "../data/mirror/index.ts";
 import { ACTIVE_BATCH } from "../data/merge/types.ts";
 import { release, take } from "../runner/leases.ts";
 import { compareQueueRank } from "./rank.ts";
@@ -143,7 +144,12 @@ export async function queueOf(db: Db, repo: string): Promise<MergeQueue> {
  */
 async function rankedQueue(db: Db, repo: string, rows: readonly ItemRow[]): Promise<MergeQueue> {
   const landing = await loadLanding(db, rows.map((r) => ({ ...r.item, head: r.mergeQueued!.head })));
-  return rankQueue(repo, rows, landing, await latestInstructions(db, rows.map((r) => r.item), instructs));
+  // Only a PR whose stored reviews hold a changes-requested opinion needs its events read (src/item/facts.ts does the same).
+  const gates = await loadGates(db, rows.map((r) => r.item));
+  const crItems = rows.map((r) => r.item).filter((i) => {
+    try { return (JSON.parse(gates.get(refOf(repo, i.number))?.reviews ?? "[]") as { state?: string }[]).some((r) => r.state === "CHANGES_REQUESTED"); } catch { return false; }
+  });
+  return rankQueue(repo, rows, landing, crItems.length ? await latestInstructions(db, crItems, instructs) : new Map());
 }
 
 /** The queue of the repo's rows in the merge queue (`mergeQueueRows`), ranked as `queueOf` says, with each head's resolution. */

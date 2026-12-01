@@ -87,15 +87,24 @@ async function readReviews(q: Querier, repo: string, number: number, log: (line:
 }
 
 /**
- * Just before a merge lands: a live read of the PR's writer reviews, stored for the planner (a success resets the failure count,
- * a failure adds one). `blocked`: why a writer's review holds the PR (heldBy with `instructed`); the caller must not land it.
- * `failures`: on a failed read, the failed reads in a row so far; the caller skips the PR instead of merging blind.
+ * A live read of the PR's writer reviews, stored for the planner: a success resets the failure count and returns the reviews, a
+ * failure adds one and returns the failed reads in a row so far.
  */
-export async function liveGateChecked(db: Db, q: Querier, repo: string, number: number, log: (line: string) => void, o: { instructed?: Instructions; at?: string } = {}): Promise<{ blocked: string | null } | { failures: number }> {
-  const at = o.at ?? new Date().toISOString();
+export async function readGate(db: Db, q: Querier, repo: string, number: number, log: (line: string) => void, at: string): Promise<{ reviews: WriterReview[] } | { failures: number }> {
   const reviews = await readReviews(q, repo, number, log);
   if (!reviews) return { failures: await markGateFailures(db, repo, number, at) };
   await saveGates(db, [gateRow(repo, number, reviews, at)]);
-  const by = heldBy(reviews, o.instructed ?? new Map());
+  return { reviews };
+}
+
+/**
+ * Just before a merge lands: a live read of the PR's writer reviews (readGate). `blocked`: why a writer's review holds the PR
+ * (heldBy with `instructed`); the caller must not land it. `failures`: on a failed read, the failed reads in a row so far; the
+ * caller skips the PR instead of merging blind.
+ */
+export async function liveGateChecked(db: Db, q: Querier, repo: string, number: number, log: (line: string) => void, o: { instructed?: Instructions; at?: string } = {}): Promise<{ blocked: string | null } | { failures: number }> {
+  const r = await readGate(db, q, repo, number, log, o.at ?? new Date().toISOString());
+  if ("failures" in r) return r;
+  const by = heldBy(r.reviews, o.instructed ?? new Map());
   return { blocked: by.length ? heldReason(by) : null };
 }

@@ -367,10 +367,13 @@ export function nextPr(f: PrFacts): Next {
   if (held) return held;
   const unread = f.merge.reviewsUnread;
   if (unread) {
-    const until = iso(Date.parse(unread.at) + REVIEW_READ_RETRY_MS);
+    // Held until a read succeeds (the sync's or the landing's reads reset the failures; the read event re-plans it at once). The
+    // wait's period is the registered backoff: the planner checks again at each one, still held while the reads fail.
+    const k = Math.floor(Math.max(0, Date.parse(f.now) - Date.parse(unread.at)) / REVIEW_READ_RETRY_MS) + 1;
+    const until = iso(Date.parse(unread.at) + k * REVIEW_READ_RETRY_MS);
     const ref = refs.item(f.item);
     const reason = `its reviews could not be read from GitHub ${unread.failures} times in a row`;
-    if (f.now < until) return wait({ kind: "backoff", ref, since: since(f, "backoff", ref), until, detail: { merge: reason } }, [], `Not merged: ${reason}; tried again at ${until}`);
+    return wait({ kind: "backoff", ref, since: since(f, "backoff", ref), until, detail: { merge: reason } }, [], `Not merged: ${reason}; read again at ${until}`);
   }
   // A rule only a person can satisfy refuses a car's landing, so check 22 and the approver's access come before the queue.
   const as = runsAs(f.row);
