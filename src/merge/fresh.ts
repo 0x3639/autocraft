@@ -1,7 +1,7 @@
 // Whether a PR's green CI still holds on the default branch as it is now: the commits the default branch gained since the base the CI ran on
-// touch none of the PR's units and none of the shared build files. A unit is a Cargo workspace crate (with the crates it depends on directly
-// and those that depend on it directly) or, outside any crate, a top-level directory. Read from git in the shared repository cache: one fetch
-// of the default branch per merge run (and after each merge it makes), the rest local and cached by commit.
+// touch none of the PR's units and none of the shared build files. A unit is a Cargo workspace crate (with every crate it depends on,
+// directly or through others, and every crate that depends on it so) or, outside any crate, a top-level directory. Read from git in the
+// shared repository cache: one fetch of the default branch per merge run (and after each merge it makes), the rest local and cached by commit.
 import { exec, fixupDir, Git } from "../github/git.ts";
 import { joinPath } from "../core/cargo-manifest.ts";
 import { parseToml, type TomlTable } from "../core/toml.ts";
@@ -58,16 +58,27 @@ export function freshness(pr: readonly string[], main: readonly string[], ws: Wo
   const own = pr.find(sharedBuildFile);
   if (own) return { fresh: false, why: `the PR changes ${own}, which every part of the repo builds with, and the default branch moved` };
   const units = new Set(pr.map((p) => unitOf(p, ws)));
-  const reach = new Set(units);
-  if (ws) {
-    for (const u of units) for (const d of ws.deps.get(u) ?? []) reach.add(d);
-    for (const [crate, deps] of ws.deps) if ([...deps].some((d) => units.has(d))) reach.add(crate);
-  }
+  const reach = ws ? new Set([...closure(units, ws.deps), ...closure(units, dependents(ws.deps))]) : units;
   const hit = main.find((p) => !versions(p) && reach.has(unitOf(p, ws)));
   if (!hit) return { fresh: true };
   const u = unitOf(hit, ws);
-  const where = u === "" ? (ws?.dirs.includes("") ? "the root crate" : "the repo's root files") : units.has(u) ? u : `${u}, which a crate the PR changes depends on or is used by`;
+  const where = u === "" ? (ws?.dirs.includes("") ? "the root crate" : "the repo's root files") : units.has(u) ? u : `${u}, which a crate the PR changes depends on or is used by, directly or through other crates`;
   return { fresh: false, why: `the default branch changed ${where} (${hit})` };
+}
+
+/** Every unit reachable from `from` along `edges` (a unit → the units it points at), `from` included. */
+function closure(from: Iterable<string>, edges: ReadonlyMap<string, ReadonlySet<string>>): Set<string> {
+  const out = new Set(from);
+  const todo = [...out];
+  for (let u = todo.pop(); u !== undefined; u = todo.pop()) for (const d of edges.get(u) ?? []) if (!out.has(d)) { out.add(d); todo.push(d); }
+  return out;
+}
+
+/** The dependency edges turned around: a crate → the crates that depend on it directly. */
+function dependents(deps: ReadonlyMap<string, ReadonlySet<string>>): Map<string, Set<string>> {
+  const out = new Map<string, Set<string>>();
+  for (const [crate, ds] of deps) for (const d of ds) { const s = out.get(d) ?? new Set<string>(); s.add(crate); out.set(d, s); }
+  return out;
 }
 
 const isTable = (v: unknown): v is TomlTable => !!v && typeof v === "object" && !Array.isArray(v);

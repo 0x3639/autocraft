@@ -109,6 +109,7 @@ export function eventKeyOf(event: ItemEvent): string | null {
     case "merge-event": {
       const m = event.event;
       if (m.kind === "merged") return `merge:merged:${m.sha}`;
+      if (m.kind === "held") return `merge:held:${m.head}:batch:${m.batch}`;
       if (m.kind === "merge-started") return `merge:started:${m.head}:${m.call.by === "job" ? `job:${m.call.job.id}:${m.call.job.resumes}` : `batch:${m.call.batch}`}`;
       return null;
     }
@@ -174,6 +175,7 @@ function what(event: ItemEvent): string {
         case "behind-car": return `In merge batch ${m.batch}, behind batch ${m.ahead}`;
         case "left-batch": return `Left merge batch ${m.batch}: ${m.reason}`;
         case "failed-alone": return `Failed alone in merge batch ${m.batch}`;
+        case "held": return `Not merged directly while merge batch ${m.batch} lands: ${m.reason}`;
       }
     }
   }

@@ -27,7 +27,7 @@ const runnerWait = (login: string): Wait => ({ kind: "runner", ref: `login:${log
 function rowOf(n: number, patch: Partial<ItemRow> = {}): ItemRow {
   return {
     item: key(n), kind: "pr", state: "idle", goal: null, fullReview: false, started: null, approved: null, acceptedHead: null, seenHead: null, weight: 5,
-    parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, triesSince: null, wait: null,
+    parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, mergeHeld: null, triesSince: null, wait: null,
     parked: null, prNumber: null, redMain: null, ignored: [], afterReview: null, version: 0, updatedAt: T0, ...patch,
   };
 }
@@ -93,7 +93,7 @@ function world(rows: ItemRow[], decide: (f: Facts) => Next) {
         landing: { to: "branch", why: null, resolution: null },
         redMain: null,
         review: reviewFacts(row, "h1", live, ownEdges([], live)),
-        merge: { batch: null, behind: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null },
+        merge: { batch: null, behind: null, held: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null },
       } as unknown as Facts;
     },
     next: (f) => { s.nextCalls.push(itemId(f.item)); return s.decide(f); },
@@ -225,7 +225,7 @@ function realDeps(o: { optedIn: boolean; runs: Map<number, TaskRun>; conflicting
         redMain: null,
         ci: { head, state: "green", total: 1, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, fresh: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
         review: reviewFacts(row, head, tasks, ownEdges([], tasks)),
-        merge: { batch: null, behind: null, mergeable: o.conflicting ? "conflicting" : "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null },
+        merge: { batch: null, behind: null, held: null, mergeable: o.conflicting ? "conflicting" : "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null },
       } satisfies Facts;
     },
   };

@@ -243,6 +243,7 @@ function waitSaid(wait: Wait): Said {
       const other = d.hidden ? t("a private repository's PR") : d.item ? itemName(d.item) : d.batch !== undefined ? t("batch {n}", { n: d.batch }) : refTail(wait.ref);
       switch (d.why) {
         case "implementation-pr": return said(t("Waiting for the implementation PR {other}; ends when it merges or closes.", { other }), t("Waiting for the implementation PR {other}", { other }));
+        case "car-landing": return said(t("Waiting for {other} to land: merging this PR now would make that batch's CI stale; ends when the batch merges or ends.", { other }), t("Waiting for {other} to land", { other }));
         case "car-ahead": return said(t("Waiting for {other}, the car ahead in the batch; ends when it merges or leaves the batch.", { other }), t("Waiting for {other}, the car ahead in the batch", { other }));
         case "blocker": return said(t("Blocked by {other}; ends when it merges, closes or moves.", { other }), t("Blocked by {other}", { other }));
         case "upstream-pr": return said(t("Waiting for the upstream PR {other}; ends when it merges or closes.", { other }), t("Waiting for the upstream PR {other}", { other }));

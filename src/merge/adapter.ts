@@ -69,6 +69,8 @@ export type MergeEvent =
   | { kind: "refused"; item: ItemKey; head: string; reason: string; canClear: boolean; missingToken?: boolean; retryAt?: string; stale?: true; main?: string; required?: string[]; conflict?: ResolutionConflict }
   | { kind: "merge-started"; item: ItemKey; head: string; call: MergeCall }
   | { kind: "joined-batch"; item: ItemKey; batch: number; ref: string }
+  /** A fresh PR kept from merging directly while car `batch` lands, because the merge would make that car's CI stale (directHold). */
+  | { kind: "held"; item: ItemKey; head: string; batch: number; reason: string }
   /** Waiting behind the car ahead in the train. */
   | { kind: "behind-car"; item: ItemKey; batch: number; ahead: number }
   | { kind: "left-batch"; item: ItemKey; batch: number; reason: string }
@@ -137,15 +139,16 @@ export function queueSource(db: Db, queue: MergeQueue, active: readonly BatchVie
   return {
     discussionHolds: false,
     batchBuilds: true,
-    // A PR already in a car stays there: it lands with its car. A red-main PR goes first (design 4.2), whatever order the queue came in.
-    // A fresh PR whose merge would make the CI of the car that lands next stale once more (directHold) goes to the next car instead.
+    // A PR already in a car stays there: it lands with its car. A red-main PR goes first (design 4.2), whatever order the queue came in,
+    // and no car holds it. Any other fresh PR whose merge would make the CI of a car that lands next stale (directHold) goes to the next
+    // car instead.
     async direct() {
       const picks = queue.entries.filter((e) => e.fresh && !batched.has(e.item.number))
         .sort((a, b) => Number(b.redMain !== null) - Number(a.redMain !== null))
         .map((e): MergePick => ({ number: e.item.number, head: e.head, path: pathOf(e), staleOk: false, ci: "", mergeable: "" }));
       if (!hold) return picks;
       const out: MergePick[] = [];
-      for (const p of picks) if (await hold(p)) toCar.add(p.number); else out.push(p);
+      for (const p of picks) if (!at.get(p.number)?.redMain && await hold(p)) toCar.add(p.number); else out.push(p);
       return out;
     },
     async batchable(taken) {
@@ -246,8 +249,13 @@ async function onePass(db: Db, queue: MergeQueue, job: MergeJob, apply: ApplyMer
   const key = (number: number): ItemKey => ({ repo, number });
   const before = (await loadBatchRun(db, repo)).active;
   const was = membership(before);
-  const source = queueSource(db, queue, before, await directHold(db, repo, deps.batch, log));
+  const holds = await directHold(db, repo, deps.batch, log);
+  const held: { number: number; head: string; batch: number; why: string }[] = [];
+  const hold: DirectHold | null = holds && (async (p) => { const h = await holds(p); if (h) held.push({ ...p, ...h }); return h; });
+  const source = queueSource(db, queue, before, hold);
   await mergeDirect(db, source, { repo, dryRun: false, by: "pipeline", report: apply, call: { by: "job", job } }, log, deps.merge);
+  // Each fresh PR held back waits for its car: next() reads the hold until that car lands or ends, or the head moves.
+  for (const h of held) await apply({ kind: "held", item: key(h.number), head: h.head, batch: h.batch, reason: h.why });
   // A landing batch's members are working from right before its merge call until the batch ends.
   const onLanding = async (b: BatchView, members: readonly { number: number; head_oid: string }[]) => {
     for (const m of members) await apply({ kind: "merge-started", item: key(m.number), head: m.head_oid, call: { by: "batch", batch: b.id } });

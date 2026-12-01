@@ -27,7 +27,7 @@ import { rustPlan } from "../worker/rust.ts";
 import { CLI_BY, type By } from "../github/guard.ts";
 import { guardRepo, liveOf, type GuardedRepo } from "../github/guard.ts";
 import { claimForWork } from "../github/claim.ts";
-import { ghClosePr, ghOpenPr, ghRerunMainFailed, mergeViaCommand, pushOwnBranch, type Writer } from "../github/write.ts";
+import { ghCancelOwnRuns, ghClosePr, ghOpenPr, ghRerunMainFailed, mergeViaCommand, pushOwnBranch, type Writer } from "../github/write.ts";
 import { readFailure, type CiFailure } from "../task/ci-logs.ts";
 import { MAX_LOCATIONS, MAX_SUSPECTS, suspects } from "./batch-blame.ts";
 import { failureLocations } from "../core/failure-locations.ts";
@@ -90,13 +90,6 @@ export { BEHIND_REBUILDS, BEHIND_REBUILT };
 export const BEHIND_REBUILD_WAIT_MS = 30 * 60_000;
 /** The summary of a car closed because the default branch moved under its CI so that the CI no longer holds (movedAway). */
 export const MOVED_REBUILT = "the default branch moved since the batch's CI base";
-/**
- * Such rebuilds in a row of a car's lineage, after which the repo's fresh PRs whose direct merge would make its CI stale again go into the
- * next car instead, until it lands or ends (directHold): AutoCraft's own merges cannot keep a car from landing.
- */
-export const MOVED_REBUILDS = 3;
-/** The summary of a car that direct merges wait for (directHold). */
-export const MOVED_HOLD_NOTE = `${MOVED_REBUILT} ${MOVED_REBUILDS} times in a row; until it lands, PRs whose direct merge would make its CI stale go into the next car`;
 
 export type BatchDeps = {
   /** Every git and gh command. */
@@ -261,15 +254,15 @@ export async function defaultBatchDeps(): Promise<BatchDeps> {
   };
 }
 
-/** Why a fresh PR does not merge directly now but goes into the next car, or null when it merges directly. */
-export type DirectHold = (pick: { number: number; head: string }) => Promise<string | null>;
+/** The car a fresh PR waits for instead of merging directly now, and why; null when it merges directly. */
+export type DirectHold = (pick: { number: number; head: string }) => Promise<{ batch: number; why: string } | null>;
 
 /**
- * The repo's hold on its direct merges, or null when there is none: a car that lands next (no car below it in flight) whose lineage was
- * rebuilt MOVED_REBUILDS times in a row because the default branch moved under its CI. A fresh PR whose direct merge would make that car's
- * CI stale again (src/merge/fresh.ts; any merge, for a car of a failed batch's PRs) is batched instead: it lands in a car after it, or
- * merges directly once the car has landed or ended, so the repo's own direct merges never keep a car from landing. A comparison that
- * cannot be made holds too: the hold ends with the car either way.
+ * The repo's hold on its direct merges, or null when there is none: the cars in flight that land next (no car below them in flight). A
+ * fresh PR whose direct merge would make such a car's CI stale (src/merge/fresh.ts; any merge, for a car of a failed batch's PRs) is
+ * batched instead: it lands in a car after it, or merges directly once the car has landed or ended, so the repo's own direct merges never
+ * restart a car's CI. A fresh PR the car's CI does not care about merges directly beside it. A comparison that cannot be made holds too:
+ * the hold ends with the car either way.
  */
 export async function directHold(db: Db, repo: string, deps?: BatchDeps, log: (line: string) => void = console.log): Promise<DirectHold | null> {
   const active = (await loadBatchRun(db, repo)).active;
@@ -277,7 +270,7 @@ export async function directHold(db: Db, repo: string, deps?: BatchDeps, log: (l
   const cars: { car: BatchView; strict: boolean }[] = [];
   for (const b of active) {
     if (b.below_id !== null && b.below_id !== undefined && ids.has(b.below_id)) continue;
-    if (await rebuildsInRow(db, b, MOVED_REBUILT) >= MOVED_REBUILDS) cars.push({ car: b, strict: await fromFailed(db, b) });
+    cars.push({ car: b, strict: await fromFailed(db, b) });
   }
   if (!cars.length) return null;
   const d = deps ?? await defaultBatchDeps();
@@ -286,9 +279,9 @@ export async function directHold(db: Db, repo: string, deps?: BatchDeps, log: (l
   const branch = await branchOf(db, repo);
   const org = ownerOf(repo);
   let mainTip: Promise<string> | null = null;
-  const hold = async (pick: { number: number; head: string }): Promise<string | null> => {
+  const hold = async (pick: { number: number; head: string }): Promise<{ batch: number; why: string } | null> => {
     for (const { car, strict } of cars) {
-      const held = (why: string) => `not merged directly while batch ${car.branch} lands: ${branch} moved under its CI ${MOVED_REBUILDS} times in a row, and ${why}; it goes into the next car`;
+      const held = (why: string) => ({ batch: car.id, why: `not merged directly while batch ${car.branch} lands: ${why}; it goes into the next car, or merges once the batch has landed` });
       if (strict) return held("its PRs come from a failed batch, so any merge makes its CI stale");
       try {
         mainTip ??= git.fetchMain(org, repo, branch);
@@ -309,9 +302,9 @@ export async function directHold(db: Db, repo: string, deps?: BatchDeps, log: (l
     return null;
   };
   return async (pick) => {
-    const why = await hold(pick);
-    if (why) log(`  ${repo}#${pick.number}: ${why}`);
-    return why;
+    const h = await hold(pick);
+    if (h) log(`  ${repo}#${pick.number}: ${h.why}`);
+    return h;
   };
 }
 
@@ -371,13 +364,17 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
     if ("refused" in g) { log(`  ${g.refused}`); return null; }
     return g;
   };
-  // Closing the batch's own PR is cleanup: it passes whatever the switches say (close-own).
+  // Closing the batch's own PR, and cancelling its CI runs still going, is cleanup: it passes whatever the switches say (close-own).
+  // GitHub keeps running a closed PR's runs, which hold runners the next car needs.
   const closePr = async (b: BatchView, why: string) => {
     if (b.pr_number === null) return;
     const g = await guardRepo(db, repo, "close-own", by);
     if ("refused" in g) { log(`  ${g.refused}`); return; }
     const r = await ghClosePr(w, g, d.exec, { repo, number: b.pr_number }, { by: "fixed" }, why, { run: runId, batch: b.branch });
     if (r.code !== 0) log(`  ${b.branch}: could not close the batch PR: ${oneLine(r.stderr)}`);
+    const c = await ghCancelOwnRuns(w, g, d.exec, { repo, head: b.commit_sha }, { run: runId, batch: b.branch });
+    if ("off" in c) log(`  ${b.branch}: could not cancel its CI runs: ${oneLine(c.off.stderr || c.off.stdout)}`);
+    else if (c.cancelled.length) log(`  ${b.branch}: cancelled ${c.cancelled.length} CI run${c.cancelled.length === 1 ? "" : "s"} still going`);
   };
 
   /**
@@ -1046,9 +1043,7 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
         log(`  ${b.branch}: fork runs: ${await approveBatchRuns(db, { w, exec: d.exec, live: liveRead }, { repo, number: b.pr_number!, head: b.commit_sha }, members.map((m) => ({ number: m.number, head: m.head_oid })))}`);
         waiting = await runsAt();
       }
-      // A car the default branch outran MOVED_REBUILDS times in a row says that the repo's direct merges wait for it (directHold).
-      const outrun = !await belowOf(b) && await rebuildsInRow(db, b, MOVED_REBUILT) >= MOVED_REBUILDS;
-      const note = waiting && (waiting.runs.length || waiting.reread) ? RUNS_WAIT_NOTE : outrun ? MOVED_HOLD_NOTE : buildNote;
+      const note = waiting && (waiting.runs.length || waiting.reread) ? RUNS_WAIT_NOTE : buildNote;
       if ((b.summary ?? null) !== note) await updateBatch(db, b.id, at(), { summary: note });
       s.waiting.push(b.branch);
       return;

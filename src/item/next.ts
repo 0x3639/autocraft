@@ -262,10 +262,13 @@ export function nextPr(f: PrFacts): Next {
   const refused = f.merge.refused;
   const staleNow = !!refused?.stale;
   if (ci.fresh === "unknown" && !batch && !staleNow && !ownSide) return githubWait(f, { what: "mirror", reason: "CI freshness cannot be read yet" }, "CI freshness is unknown");
-  if (ci.fresh === false || batch || staleNow || ownSide) {
+  // A fresh PR whose direct merge would make the CI of the car that lands next stale waits for that car, or joins the next one.
+  const held = f.merge.held;
+  if (ci.fresh === false || batch || staleNow || ownSide || held) {
     const why = batch ? `In batch ${batch.id}` : resolved ? "The conflict is resolved on AutoCraft's side: the next batch merges the head with it"
       : staleNow ? `The merge was refused (${refused!.reason}): the next batch`
-      : ownSide ? "The branch cannot take the default branch's merge from AutoCraft: the next batch" : "CI is green and stale: the next batch";
+      : ownSide ? "The branch cannot take the default branch's merge from AutoCraft: the next batch"
+      : ci.fresh === false ? "CI is green and stale: the next batch" : `Held for batch ${held!.batch}: ${held!.reason}`;
     return { type: "merge", mode: "batch", head, hold: mergeHold(f, "batch"), why };
   }
   // 20. A refusal with a time (GitHub or the network failed, or the reason says nothing yet) is tried again then; any other
@@ -510,7 +513,8 @@ function repinUpstream(task: Task | TaskSpec, f: Facts): RepinFacts | undefined 
 /**
  * What a queued merge waits on until the adapter reports `merge-started`: `direct` → `github` on `item:<repo>#<n>` (what
  * `mergeable`); `batch` → `ci` on `batch:<id>` once the queue placed it (MergeFacts.batch: its checks, and its one rerun
- * once made), else on `queue:<repo>`; a car behind another waits `item` on the item ahead (design 4.2). Pure.
+ * once made), else on `queue:<repo>`; a car behind another waits `item` on the item ahead (design 4.2), and a fresh PR held back
+ * from merging directly (MergeFacts.held) `item` on the car it waits for, until that car lands or ends. Pure.
  */
 export function mergeHold(facts: PrFacts, mode: "direct" | "batch"): Wait {
   const f = facts;
@@ -519,6 +523,11 @@ export function mergeHold(facts: PrFacts, mode: "direct" | "batch"): Wait {
   if (batch && f.merge.behind) {
     const ref = itemId(f.merge.behind);
     return { kind: "item", ref, since: since(f, "item", ref), detail: { item: f.merge.behind, batch: batch.id, why: "car-ahead" } };
+  }
+  if (!batch && f.merge.held && f.ci.fresh === true) {
+    const held = f.merge.held;
+    const ref = refs.batch(held.batch);
+    return { kind: "item", ref, since: since(f, "item", ref), detail: { ...(held.pr ? { item: held.pr } : {}), batch: held.batch, why: "car-landing" } };
   }
   const ref = batch ? refs.batch(batch.id) : refs.queue(f.item.repo);
   const ci = batch?.ci;

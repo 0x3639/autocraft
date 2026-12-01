@@ -842,6 +842,32 @@ export async function ghRerunMainFailed(w: Writer, g: GuardedRepo, exec: Exec, o
 const RUN_OPEN = new Set(["queued", "in_progress", "waiting", "requested", "pending"]);
 
 /**
+ * Cancels the workflow runs still open at the tip of one of AutoCraft's own batches that ended (a superseded or closed car): its CI no
+ * longer decides anything. Part of the close-own cleanup, so a close-own grant makes it too. A run waiting for a maintainer's approval
+ * uses no runner and is left alone.
+ */
+export async function ghCancelOwnRuns(w: Writer, g: Grant, exec: Exec, o: { repo: string; head: string }, details: Details = {}): Promise<{ cancelled: number[] } | { off: ExecResult }> {
+  covers(g, o.repo, undefined, { closeOwn: true });
+  if (!/^[0-9a-f]{40}$/.test(o.head)) throw new Error("not a commit id");
+  exec = await laneExec(w, g, exec);
+  const identity = await idOf(w, g);
+  const r = await exec("gh", ["api", `repos/${slugOf(o.repo)}/actions/runs?head_sha=${o.head}&per_page=100`], identity === "legacy" ? { inherit: true } : undefined);
+  if (r.code !== 0) return { off: r };
+  type Reply = { workflow_runs?: { id: number; head_sha?: string; status?: string | null }[] };
+  let reply: Reply;
+  try { reply = JSON.parse(r.stdout) as Reply; } catch { return { off: { code: 1, stdout: "", stderr: "GitHub's list of workflow runs did not parse" } }; }
+  const open = (reply.workflow_runs ?? []).filter((x) => x.head_sha === o.head && RUN_OPEN.has(x.status ?? ""));
+  const cancelled: number[] = [];
+  for (const run of open) {
+    const c = await viaGh(w, identity, exec, "ci-cancel", `${o.repo}:${o.head.slice(0, 8)}`, { ...details, run: run.id, head: o.head },
+      ["api", "-X", "POST", `repos/${slugOf(o.repo)}/actions/runs/${run.id}/cancel`], undefined, onceKey("cancel", run.id));
+    if (c.code !== 0) return { off: c };
+    cancelled.push(run.id);
+  }
+  return { cancelled };
+}
+
+/**
  * Restarts CI at a PR's head commit that never reported a check (design 5.1): each first-attempt workflow run still open is
  * cancelled, and each first-attempt run that ended cancelled is rerun in full, once (the rerun is attempt 2, which a later call
  * leaves alone). A run whose cancel has not ended yet is left in `waiting`: the caller sends again. Runs waiting for a
