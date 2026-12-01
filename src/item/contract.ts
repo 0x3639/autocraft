@@ -257,8 +257,9 @@ export const OWN_CI_RERUNS = 2;
 /**
  * When AutoCraft CI that ended without a verdict at a head runs again past its OWN_CI_RERUNS reruns there (next.ts check 17,
  * src/autoci for the default branch): this long after its last end, one run per period. The effect retry series
- * (src/task/contract.ts INFRA_BACKOFF_MS), then an hour. Past the last period a PR asks a person (`ci-unrun`) and the default
- * branch's head stays red.
+ * (src/task/contract.ts INFRA_BACKOFF_MS), then an hour. Past the last period a PR waits `infra` on the layer it failed on while
+ * that layer's health check fails, and runs once more when it passes; with the layer healthy it asks a person (`ci-unrun`). The
+ * default branch's head stays red.
  */
 export const OWN_CI_BACKOFF_MS: readonly number[] = [...INFRA_BACKOFF_MS, INFRA_RECHECK_MS];
 /** How long an event a write transaction stored is left to that commit before the item step applies it (src/item/events.ts). */
@@ -284,7 +285,7 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
 /** `ci-silent`: no check reported at the head after the one restart of its workflow runs, or with no run to restart (design 5.1). */
 /**
  * `ci-unrun`: AutoCraft CI ended at the head without a verdict on the code through all its reruns there (next.ts check 17,
- * OWN_CI_BACKOFF_MS).
+ * OWN_CI_BACKOFF_MS) while the health check of the layer it failed on passes, so AutoCraft cannot tell why.
  */
 /**
  * `diff-unread`: neither GitHub nor git gave the PR's diff at the head DIFF_UNREAD_MAX times in a row (src/task/contract.ts), for
@@ -538,10 +539,11 @@ export type CiFacts = {
   /**
    * AutoCraft CI ended at the head without a verdict on the code (conclusion timed_out: its build could not run, or a networked
    * fetch failed; or cancelled): why (`reason`, the run's summary), when its last run ended (`at`), its reruns at the head since
-   * the tries were last reset (`tries`), and whether its build failed before any step ran because no environment can take it
-   * (`noEnv`). Check 17 reruns it and never starts a CI fix for it. Absent otherwise.
+   * the tries were last reset (`tries`), whether its build failed before any step ran because no environment can take it
+   * (`noEnv`), the layer it failed on (`layer`: the network for a failed fetch, else the pod layer) and whether that layer's
+   * health check passes now (`layerHealthy`). Check 17 reruns it and never starts a CI fix for it. Absent otherwise.
    */
-  ownCiUnrun?: { reason: string; at: string; tries: number; noEnv?: true };
+  ownCiUnrun?: { reason: string; at: string; tries: number; noEnv?: true; layer: "pod" | "network"; layerHealthy: boolean };
   /** Every failing test also fails on the default branch at the CI's base or its current head (4.3); unknown while a log is unread. */
   noNewFailures: boolean | "unknown";
   /**

@@ -393,8 +393,10 @@ function ownCi(f: PrFacts, ownSide: boolean): Next | null {
 /**
  * Check 17 for AutoCraft CI that ended without a verdict on the code (CiFacts.ownCiUnrun) as the only failing check: it never
  * starts a CI fix. A build no environment can take waits `infra` on the pod layer and runs again an hour after its end. Otherwise
- * it runs again OWN_CI_RERUNS times at once, then once after each period of OWN_CI_BACKOFF_MS from its last end; past those it
- * asks a person `cannot` (ci-unrun). The tries count from the last answer, so a yes starts the series again; a new head ends it.
+ * it runs again OWN_CI_RERUNS times at once, then once after each period of OWN_CI_BACKOFF_MS from its last end. Past those it
+ * waits `infra` on the layer it failed on while that layer's health check fails and runs once more when it passes; with the layer
+ * healthy only a person can find out why, so it asks `cannot` (ci-unrun). The tries count from the last answer, so a yes starts
+ * the series again; a new head ends it.
  */
 function ownCiAgain(f: PrFacts, unrun: NonNullable<PrFacts["ci"]["ownCiUnrun"]>): Next {
   const ci = f.ci, head = f.github.head;
@@ -408,8 +410,12 @@ function ownCiAgain(f: PrFacts, unrun: NonNullable<PrFacts["ci"]["ownCiUnrun"]>)
   if (unrun.tries >= OWN_CI_RERUNS) {
     const n = unrun.tries - OWN_CI_RERUNS;
     if (n >= OWN_CI_BACKOFF_MS.length) {
-      const text = `AutoCraft CI could not run at ${short(head)} in ${unrun.tries + 1} tries: ${unrun.reason}. Check the build environment, then reply yes to run it again; a new head ends this.`;
-      return { type: "ask", ask: cannotAsk(f, "ci-unrun", text, [], unrun.reason), why: `AutoCraft CI could not run at ${short(head)} in ${unrun.tries + 1} tries: ${unrun.reason}` };
+      // Past the series: the layer it failed on is waited on while its health check fails, and run once more when it passes.
+      const error = `AutoCraft CI could not run at ${short(head)} in ${unrun.tries + 1} tries: ${unrun.reason}`;
+      if (!unrun.layerHealthy) return wait(infraWait(f, unrun.layer, undefined, error), [], error);
+      if (f.row.wait?.kind === "infra" && f.row.wait.ref === unrun.layer) return wait(ciWait(f, reruns), [rerun], `${error}; the ${unrun.layer} layer's health check passes again: run it again`);
+      const text = `${error}, while the ${unrun.layer} layer's health check passes. Check the build environment, then reply yes to run it again; a new head ends this.`;
+      return { type: "ask", ask: cannotAsk(f, "ci-unrun", text, [], unrun.reason), why: error };
     }
     const until = iso(Date.parse(unrun.at) + OWN_CI_BACKOFF_MS[n]!);
     if (f.now < until) {

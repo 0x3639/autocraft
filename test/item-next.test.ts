@@ -130,7 +130,7 @@ describe("next() on a pull request", () => {
     const ended = "2026-11-29T09:59:30.000Z";
     const ownFailing = { state: "red" as const, transient: true, failingRunIds: ["autocraft-ci"], failingChecks: ["AutoCraft CI"], failing: [{ id: "check:AutoCraft CI", check: "AutoCraft CI" }], noNewFailures: false };
     const unrun = (reruns: number, now = NOW, extra: Partial<PrFacts["ci"]> = {}) => decide({ ...at({
-      ...ownFailing, rerunsAtHead: reruns, ownCiUnrun: { reason: "The build could not run", at: ended, tries: reruns }, ...extra,
+      ...ownFailing, rerunsAtHead: reruns, ownCiUnrun: { reason: "The build could not run", at: ended, tries: reruns, layer: "pod", layerHealthy: true }, ...extra,
     }), now });
     const reruns = (n: Next) => (n.type === "wait" ? n.effects.filter((e) => e.kind === "rerun-failed").length : 0);
     for (const n of [unrun(0), unrun(1)]) assert.ok(n.type === "wait" && n.wait.kind === "ci" && reruns(n) === 1, JSON.stringify(n));
@@ -140,17 +140,23 @@ describe("next() on a pull request", () => {
     assert.ok(again.type === "wait" && reruns(again) === 1, JSON.stringify(again));
     const later = unrun(3, waits.wait.until);
     assert.ok(later.type === "wait" && later.wait.kind === "backoff" && later.wait.until > waits.wait.until);
-    // The series ends: past its last period a person is asked, and a yes (the tries count from it) starts it again.
+    // The series ends. While the layer it failed on is unhealthy it waits `infra` there, and runs once more when the health check
+    // passes; with the layer healthy a person is asked, and a yes (the tries count from it) starts the series again.
     const late = "2026-11-29T13:00:00.000Z";
-    const runs = (n: number) => decide({ ...at({ ...ownFailing, rerunsAtHead: n, ownCiUnrun: { reason: "The build could not run", at: ended, tries: n } }), now: late });
+    const own = (tries: number, layerHealthy = true) => ({ reason: "The build could not run", at: ended, tries, layer: "network" as const, layerHealthy });
+    const runs = (n: number, layerHealthy = true, wait: ItemRow["wait"] = null) => decide({ ...at({ ...ownFailing, rerunsAtHead: n, ownCiUnrun: own(n, layerHealthy) }), now: late, row: { ...at({}).row, wait } });
     let n = 2;
     while (runs(n).type === "wait") n++;
+    const unhealthy = runs(n, false);
+    assert.ok(unhealthy.type === "wait" && unhealthy.wait.kind === "infra" && unhealthy.wait.ref === "network" && reruns(unhealthy) === 0, JSON.stringify(unhealthy));
+    const passes = runs(n, true, unhealthy.wait);
+    assert.ok(passes.type === "wait" && reruns(passes) === 1, JSON.stringify(passes));
     const stuck = runs(n);
     assert.ok(n > 2 && n < 10 && stuck.type === "ask" && stuck.ask.cause.kind === "cannot" && stuck.ask.cause.rule === "ci-unrun", JSON.stringify(stuck));
-    const yes = decide({ ...at({ ...ownFailing, rerunsAtHead: n, ownCiUnrun: { reason: "The build could not run", at: ended, tries: 0 } }), now: late });
+    const yes = decide({ ...at({ ...ownFailing, rerunsAtHead: n, ownCiUnrun: own(0) }), now: late });
     assert.ok(yes.type === "wait" && reruns(yes) === 1);
     // A build no environment can take waits on the pod layer, and runs again an hour after its end.
-    const noEnv = (now: string) => decide({ ...at({ ...ownFailing, ownCiUnrun: { reason: "The build could not run", at: ended, tries: 0, noEnv: true } }), now });
+    const noEnv = (now: string) => decide({ ...at({ ...ownFailing, ownCiUnrun: { reason: "The build could not run", at: ended, tries: 0, noEnv: true, layer: "pod", layerHealthy: true } }), now });
     const infra = noEnv(NOW);
     assert.ok(infra.type === "wait" && infra.wait.kind === "infra" && reruns(infra) === 0, JSON.stringify(infra));
     assert.ok(reruns(noEnv(late)) === 1);

@@ -531,10 +531,11 @@ const UNRUN_CONCLUSIONS: ReadonlySet<string> = new Set(["timed_out", "cancelled"
  * AutoCraft CI's failing check at `head`, read against its run's row, which decides. `running`: the run went on after the check
  * GitHub shows (a rerun restarted it, or its new end is not posted yet), so the check is pending, never rerun again. `unrun`
  * (CiFacts.ownCiUnrun): the check and the run ended timed_out or cancelled, without a verdict on the code; `tries` counts the
- * reruns at the head since the item's tries were last reset (`triesSince`, an answer), and `noEnv` says its build failed before
- * any step ran (no environment can take it). Nothing when the check is not failing, or is on the repo's optional list.
+ * reruns at the head since the item's tries were last reset (`triesSince`, an answer), `noEnv` says its build failed before
+ * any step ran (no environment can take it), and `layer` is where it failed (the network for a failed fetch, else the pod layer),
+ * with whether that layer's health check passes now. Nothing when the check is not failing, or is on the repo's optional list.
  */
-async function ownCiAt(db: Db, item: ItemKey, head: string, sum: Pick<CiFacts, "failingChecks">, checks: readonly StoredCheck[], o: { effects: readonly EffectRow[]; triesSince: string | null }): Promise<{ running?: true; unrun?: NonNullable<CiFacts["ownCiUnrun"]> }> {
+async function ownCiAt(db: Db, item: ItemKey, head: string, sum: Pick<CiFacts, "failingChecks">, checks: readonly StoredCheck[], o: { effects: readonly EffectRow[]; triesSince: string | null; healthy: (l: HealthLayer) => Promise<boolean> }): Promise<{ running?: true; unrun?: NonNullable<CiFacts["ownCiUnrun"]> }> {
   const shown = checks.find((c) => c.name === CI_CHECK_NAME && c.state === "failure");
   if (!sum.failingChecks.includes(CI_CHECK_NAME) || !shown) return {};
   const at = { repo: item.repo, number: item.number, head };
@@ -545,7 +546,9 @@ async function ownCiAt(db: Db, item: ItemKey, head: string, sum: Pick<CiFacts, "
   const task = run.taskId === null ? undefined : (await loadTasks(db, [run.taskId])).get(run.taskId);
   const reason = (run.summary ?? "").split("\n")[0]!.trim().replace(/\.$/, "").slice(0, 300) || "the build could not run";
   const tries = o.effects.filter((e) => e.effect.kind === "rerun-failed" && e.effect.head === head && (o.triesSince === null || e.createdAt > o.triesSince)).length;
-  return { unrun: { reason, at: run.endedAt, tries, ...(task?.state === "failed" && task.results.length === 0 ? { noEnv: true as const } : {}) } };
+  const bad = task?.results.find((r) => r.exitCode !== 0 || r.timedOut || r.oomKilled);
+  const layer = bad && !bad.oomKilled && task?.plan.find((p) => p.name === bad.step)?.network === "fetch" ? "network" : "pod";
+  return { unrun: { reason, at: run.endedAt, tries, layer, layerHealthy: await o.healthy(layer), ...(task?.state === "failed" && task.results.length === 0 ? { noEnv: true as const } : {}) } };
 }
 
 /** The stored check list (JSON text or parsed); none when unreadable. */
@@ -1371,7 +1374,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       head, optional: optionalOf(k.repo), noCi: noCi.has(k.repo), approvedRunsPending: !!approval?.approved.length,
       stored: stored ? { head: stored.head_oid, overall: stored.overall, checks: parseStoredChecks(stored.checks) } : null,
     });
-    const own = raw && atHead ? await ownCiAt(db, k, head, raw, parseStoredChecks(atHead.checks), { effects, triesSince: row.triesSince }) : {};
+    const own = raw && atHead ? await ownCiAt(db, k, head, raw, parseStoredChecks(atHead.checks), { effects, triesSince: row.triesSince, healthy }) : {};
     const sum = raw ? withRerun(raw, rerunInFlight || own.running === true) : buildSummary(head, build!);
     const fails = mainFails.get(key);
     const redMain = isRedMain ? (fails ? failuresOf(fails.keys) : []) : null;
@@ -1577,7 +1580,7 @@ export async function ciFacts(db: Db, item: ItemKey, head: string, redMain: Fail
     head, optional: optionalOf(item.repo), noCi: noCi.has(item.repo), approvedRunsPending: !!approval?.approved.length,
     stored: stored ? { head: stored.head_oid, overall: stored.overall, checks: parseStoredChecks(stored.checks) } : null,
   });
-  const own = stored?.head_oid === head ? await ownCiAt(db, item, head, raw, parseStoredChecks(stored.checks), { effects, triesSince: null }) : {};
+  const own = stored?.head_oid === head ? await ownCiAt(db, item, head, raw, parseStoredChecks(stored.checks), { effects, triesSince: null, healthy: (l) => (depsIn?.layerHealthy ?? realLayerHealthy)(l, db) }) : {};
   const sum = withRerun(raw, rerunInFlight || own.running === true);
   const fork = forkRuns(approval, head);
   return {
