@@ -1,7 +1,7 @@
 // next(facts): the one pure, total decision for an item (design 2.7 for a PR, 2.8 for an issue). Every path returns one of
 // the five Next variants (I6); nothing here reads a clock other than `facts.now` or writes anything.
 import {
-  AUTO_RULE, autoRepinText, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, INFRA_RECHECK_MS, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, runsAs, triesKey,
+  AUTO_RULE, autoRepinText, type AfterUpdate, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, INFRA_RECHECK_MS, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, runsAs, triesKey,
   type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type LinkRule, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type Part, type Pause, type RepinFacts,
   type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type Wait, type WaitKind,
 } from "./contract.ts";
@@ -54,9 +54,17 @@ function common(f: Facts): Next | null {
     return githubWait(f, { what: "mirror", reason: `Our push ${short(f.row.acceptedHead)} is not in the mirror yet` }, `The accepted head ${short(f.row.acceptedHead)} is ahead of the mirror's head ${short(f.github.head)}`);
   }
   // 5. The request waited behind a pushing task, which usually pushed: it starts from the current head, not the one it was
-  // asked at, so the session seeds that tree and the gate's head lease holds.
-  const request = f.row.requests[0];
-  if (request) return startSpec(f, { ...request, headAtStart: headOf(f) }, `${request.requestedBy?.login ?? "A person"} asked for ${request.kind}`);
+  // asked at, so the session seeds that tree and the gate's head lease holds. Work asked for after an `update` starts only on a
+  // head that holds the update's merge; the step drops it with a reply when the head will not hold it (afterUpdateDropped).
+  const request = f.row.requests.find((r) => afterUpdateOf(f, r)?.state !== "dropped");
+  if (request) {
+    const after = afterUpdateOf(f, request);
+    if (after && after.state !== "holds") {
+      const reason = after.state === "unseen" ? `The update's push ${short(after.head)} is not in the mirror yet` : "The update this work waits for has not pushed yet";
+      return githubWait(f, { what: "mirror", reason }, `${request.requestedBy?.login ?? "A person"} asked for ${request.kind} after an update: ${reason}`);
+    }
+    return startSpec(f, { ...request, headAtStart: headOf(f) }, `${request.requestedBy?.login ?? "A person"} asked for ${request.kind}`);
+  }
   if (!f.row.goal) {
     // An item with no goal has nothing else to wait on, so a queued chat holds it (idle has no live task, I5).
     const chat = queuedChat(f);
@@ -74,6 +82,24 @@ function common(f: Facts): Next | null {
     return wait({ kind: "author", ref, since: since(f, "author", ref), detail: { what: "reply", asked: asked.text, askedBy: asked.by.login } }, [], `${asked.by.login} asked the author; no push or comment since`);
   }
   return null;
+}
+
+/**
+ * Whether the PR's head holds the merge of the update a request was asked after (PrFacts.afterUpdate); null for a request asked
+ * after no update. A request whose update the facts do not know (an issue, or no reading) is dropped: nothing will merge for it.
+ */
+export function afterUpdateOf(f: Facts, request: TaskSpec): AfterUpdate | null {
+  const key = request.trigger.afterUpdate;
+  if (!key) return null;
+  return (f.kind === "pr" ? f.afterUpdate?.[key] : undefined) ?? { state: "dropped", why: "the update did not run" };
+}
+
+/** The requests next() leaves out because their head will not hold their update's merge, each with why (afterUpdateOf). */
+export function afterUpdateDropped(f: Facts): { request: TaskSpec; why: string }[] {
+  return f.row.requests.flatMap((request) => {
+    const after = afterUpdateOf(f, request);
+    return after?.state === "dropped" ? [{ request, why: after.why }] : [];
+  });
 }
 
 /**

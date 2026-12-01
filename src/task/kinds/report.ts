@@ -18,7 +18,7 @@ function commandsOfOne(v: unknown, repo: string): Command[] {
   if (!v || typeof v !== "object") return [];
   const c = v as Record<string, unknown>;
   switch (c.word) {
-    case "yes": case "review": case "hold": case "backlog": case "resume": case "take": case "release": return [{ word: c.word }];
+    case "yes": case "review": case "hold": case "backlog": case "resume": case "take": case "release": case "update": return [{ word: c.word }];
     case "merge": return [{ word: "merge", fullReview: c.fullReview === true }];
     case "fix": return c.parts === null || ints(c.parts) ? [{ word: "fix", parts: c.parts }] : [];
     case "drop": return Number.isInteger(c.part) || str(c.part) ? [{ word: "drop", part: c.part as number | string }] : [];
@@ -52,17 +52,21 @@ export const RECOMMENDED = /^\(?recommended\)?\s*[:.\-–—]?\s*/i;
 
 /**
  * `doOptions`: the options are the model's own next instructions, the recommended one first, as the do prompt asks: an option
- * whose commands do not read is `do <label>`, and with nothing marked the first option is the recommendation.
+ * whose commands do not read is `do <label>` in the task's form, and with nothing marked the first option is the recommendation.
  */
-export type QuestionRead = { doOptions?: true };
+export type QuestionRead = { doOptions?: "push" | "read-only" };
+
+/** Commands that end the item's work for good: a yes runs them only when the model marked their option (questionOf). */
+const FINAL: ReadonlySet<Command["word"]> = new Set(["merge", "close"]);
+const final = (commands: readonly Command[]): boolean => commands.some((c) => FINAL.has(c.word));
 
 /**
  * The report's question, checked. Maintainers answer in words (owner, 11-24), so a question is read whenever it has text: given
  * as plain text it is a decision with no options. An option's commands are its own, else its label read as plain commands, else
- * (`doOptions`) `do <label>`. When every option reads, the options are kept, so a later yes runs what they say; otherwise the
+ * (`doOptions`) `do <label>`; a label reads as merge or close only on the marked option. When every option reads, the options are kept, so a later yes runs what they say; otherwise the
  * question lists the options' labels in its text and the maintainer answers in words. The recommendation, which a yes runs, is the
  * report's own when it reads, else the option marked recommended (a `recommended` flag or a label that starts with Recommended),
- * else (`doOptions`) the first option. Null only when the question has no text.
+ * else (`doOptions`) the first option unless it merges or closes. Null only when the question has no text.
  */
 export function questionOf(r: SessionReport, repo: string, o: QuestionRead = {}): Question | null {
   const raw: unknown = r.question;
@@ -84,24 +88,29 @@ export function questionOf(r: SessionReport, repo: string, o: QuestionRead = {})
     if (!written) { readable = false; continue; }
     const label = written.replace(RECOMMENDED, "") || written;
     labels.push(label);
-    const commands = optionCommands(option?.commands, label, repo, o);
+    const isMarked = option?.recommended === true || RECOMMENDED.test(written);
+    const commands = optionCommands(option?.commands, label, repo, o, isMarked);
     if (commands === null) { readable = false; continue; }
     options.push({ label, commands });
     if (i === 0) first = commands;
-    if (!marked && (option?.recommended === true || RECOMMENDED.test(written))) marked = commands;
+    if (!marked && isMarked) marked = commands;
   }
-  const recommendation = own?.length ? own : marked ?? (o.doOptions ? first : null) ?? own ?? [];
+  const fallback = o.doOptions && first && !final(first) ? first : null;
+  const recommendation = own?.length ? own : marked ?? fallback ?? own ?? [];
   if (readable) return { kind, text, recommendation, options };
   return { kind, text: labels.length ? `${text}\n\n${labels.map((l) => `- ${l}`).join("\n")}` : text, recommendation, options: [] };
 }
 
-/** An option's commands: its own when they read and run something, else its label's (see questionOf); null when none read. */
-function optionCommands(v: unknown, label: string, repo: string, o: QuestionRead): Command[] | null {
+/**
+ * An option's commands: its own when they read and run something, else its label's (see questionOf), which merge or close only on
+ * the option the model marked (`marked`); null when none read.
+ */
+function optionCommands(v: unknown, label: string, repo: string, o: QuestionRead, marked: boolean): Command[] | null {
   const own = commandsFrom(v, repo);
   if (own?.length) return own;
   const said = commandsFrom(label, repo);
-  if (said?.length) return said;
-  if (o.doOptions) return [{ word: "do", instructions: label, form: "push" }];
+  if (said?.length) return final(said) && !marked ? null : said;
+  if (o.doOptions) return [{ word: "do", instructions: label, form: o.doOptions }];
   return own;
 }
 

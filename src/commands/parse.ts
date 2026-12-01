@@ -90,6 +90,11 @@ const TAIL_LEAD = new Set(["please", "pls", "just", "only", "so", "and", "then",
  * GUARD and MEANING_WORDS. After such a head they make the message the router's, wherever they stand in the tail.
  */
 const TAKES_BACK = /(?<![\w-])(?:cancel(?:led)?|wrong|sorry|oops|actually|hmm+|scratch|never\s*mind|nvm|ignore|undo|mistake|mistaken)(?![\w-])/i;
+/**
+ * A tail after `merge:` that names a branch to merge from ("merge: main", "merge: the default branch and rework it"): that reads
+ * as update as much as approval, so the router reads the message.
+ */
+const NAMES_BRANCH = /^(?:(?:please|pls|just|then|in|into|from|with)\s+)*(?:the\s+)?(?:main|master|trunk|develop|default\s+branch|origin\/\S+)(?![\w-])/i;
 
 const TRAILER_RE = new RegExp(String.raw`[\s,]*(?:${[...YES_TRAILERS, "pls"].map(escape).join("|")})[\s.!]*$`, "i");
 /** Politeness before or after a whole exact match: "please stop", "merge please", "yes, thanks". */
@@ -194,6 +199,9 @@ function colonForm(head: string, tail: string, whole: string, repo: string | und
   const plainTail = tail.replace(/`[^`\n]*`/g, " ");
   const final = r.parts.some((p) => p.word === "merge" || p.word === "close");
   if (final && (GUARD.test(plainTail) || MEANING_WORDS.test(plainTail) || TAKES_BACK.test(plainTail))) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
+  if (r.parts.some((p) => p.word === "merge") && NAMES_BRANCH.test(plainTail.trim())) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
+  // An update's instructions run as a change: words that take it back ("merge main: cancel that") leave it to the router too.
+  if (r.parts.some((p) => p.word === "update") && TAKES_BACK.test(plainTail)) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
   const plans = r.parts.length > 0 && r.parts.every((p) => p.word === "plan" || p.word === "review");
   if (r.items.length || r.yes || !r.parts.some((p) => ENTRY.has(p.word)) || !instructionTail(tail, { plans, final })) {
     return ambiguous(r.parts.length ? describe(withWeight(r.parts, r.weight)) : "", tail);

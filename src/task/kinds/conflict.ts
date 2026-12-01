@@ -15,7 +15,7 @@ import { changeContext, gate, gateDeps, isNodeRepo, lease, mechanical, pushResol
 import { runTask, type SessionDeps } from "../session.ts";
 import { workspaceDeps, type WorkspaceDeps } from "../workspace.ts";
 import { turnText } from "./prompt-text.ts";
-import { branchOf, defaultIdentity, harnessError, landsOwnSide, mergeDefault, mergeSource, mergeTitle, pushCleanMerge, pushTarget, reportEnd, type MergeDeps, type MergeSide } from "./update.ts";
+import { branchOf, defaultIdentity, harnessError, landsOwnSide, mergeDefault, mergeSource, mergeTitle, pushCleanMerge, pushTarget, reportEnd, upToDate, type MergeDeps, type MergeSide } from "./update.ts";
 import { addResolution } from "../../data/landing/index.ts";
 
 const SCOPE = SCOPE_SENTENCES.conflict!;
@@ -112,7 +112,7 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
   try {
     side = await (deps.source ?? mergeSource)(db, task);
     const m = await mergeDefault(side);
-    if (m.state === "up-to-date") return reportEnd({ outcome: "nothing-to-do", summary: `The branch already holds ${side.defaultBranch} at ${short(side.defaultHead)}.` }, task.item.repo);
+    if (m.state === "up-to-date") return upToDate(side);
     const target = await pushTarget(db, task, side, m.tree, deps.branch);
     if (target.to === "own-side" && target.found) return await landsOwnSide(db, task, target.found, now);
     own = target.to === "own-side";
@@ -198,7 +198,7 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
       const detail = (end as { cannot: { detail: string } }).cannot.detail;
       return await landsOwnSide(db, task, { why: rule === "fork-workflows" ? "fork-workflows" : "push-denied", detail: `GitHub refused the resolution on the pull request's branch (${detail})` }, now);
     }
-    return end;
+    return end.end === "outcome" && end.outcome === "pushed" ? { ...end, result: { ...end.result, mergedDefault: s.defaultHead } } : end;
   }
   const at = kept as { remote: string; branch: string } | null;
   if (!at || end.end !== "outcome" || end.outcome !== "pushed" || !end.pushedHead) return end;

@@ -45,10 +45,10 @@ function factsOf(row: ItemRow, task: Task | null): Facts {
 const reply = { via: "github" as const };
 /** A person's `update`, and the rework they asked after it. */
 const update: Task = {
-  id: 1, item: key(7), kind: "conflict", scope: null, pushes: true, instruction: null, trigger: { replyTo: reply }, requestedBy: mira, headAtStart: HEAD,
+  id: 1, item: key(7), kind: "conflict", scope: null, pushes: true, instruction: null, trigger: { update: "u1", replyTo: reply }, requestedBy: mira, headAtStart: HEAD,
   state: "running", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: T0, endedAt: null,
 } as Task;
-const rework: TaskSpec = { item: key(7), kind: "do", scope: "push", pushes: true, instruction: "rework it", trigger: { afterUpdate: true, replyTo: reply }, requestedBy: mira, headAtStart: HEAD };
+const rework: TaskSpec = { item: key(7), kind: "do", scope: "push", pushes: true, instruction: "rework it", trigger: { afterUpdate: "u1", replyTo: reply }, requestedBy: mira, headAtStart: HEAD };
 const refused: RunEnd = {
   end: "outcome", outcome: "nothing-to-do",
   result: { summary: "Nothing was pushed", landing: { why: "fork-workflows", detail: "merging main brings in CI workflow changes (.github/workflows/ci.yml), which GitHub lets no app push to a fork" } },
@@ -109,7 +109,8 @@ test("a requested update a fork refuses for good carries an approved PR to one o
     const taken = applyIntent(rowOf(8, { state: "idle", acceptedHead: null, seenHead: null }), moved, { facts: null }).row;
     assert.equal(taken.goal, "merge");
     assert.equal(taken.approved?.login, "mira");
-    assert.deepEqual(taken.requests.map((s) => [itemId(s.item), s.kind]), [[itemId(key(8)), "conflict"], [itemId(key(8)), "do"]]);
+    assert.deepEqual(taken.requests.map((s) => [itemId(s.item), s.kind, s.trigger.update ?? s.trigger.afterUpdate]), [[itemId(key(8)), "conflict", "u1"], [itemId(key(8)), "do", "u1"]],
+      "the update runs there first, and the rework waits for its merge");
   } finally {
     await db.close();
   }
