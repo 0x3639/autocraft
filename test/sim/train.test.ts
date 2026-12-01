@@ -17,7 +17,7 @@ import { land, planLanding } from "../../src/merge/train/land.ts";
 import { handleOutside, isOutsidePush } from "../../src/merge/train/outside.ts";
 import { loadParams } from "../../src/merge/train/params.ts";
 import type { PassCtx, Waiting } from "../../src/merge/train/types.ts";
-import { loadTrain, openBurst, recordEjections, updateCars } from "../../src/data/merge/train.ts";
+import { loadTrain, openBurst, recordEjections, releaseEjection, updateCars } from "../../src/data/merge/train.ts";
 import { saveSettings, SETTINGS } from "../../src/data/control/index.ts";
 import { computeChecks } from "../../src/health-checks.ts";
 import { UNREPORTED_NOTE } from "../../src/merge/train/pass.ts";
@@ -47,7 +47,10 @@ function testPass(bad: boolean): TrainPassRunner {
       const r = await ctx.ci.read(car);
       if (r.state === "green") landing.add(car.id);
       else if (bad && r.state === "failed" && r.runs.every((x) => x.completedAt !== null)) {
-        await recordEjections(db, [{ repo, number: car.members[0]!.number, head: car.members[0]!.head, car: car.id, at: now.toISOString(), source: "model", reason: "test" }]);
+        const m = car.members[0]!;
+        await recordEjections(db, [{ repo, number: m.number, head: m.head, car: car.id, at: now.toISOString(), source: "model", reason: "test" }]);
+        // The landing guard refuses an ejected head; set aside, it passes the guard and only the push invariant can catch it.
+        await releaseEjection(db, "test", { repo, number: m.number, head: m.head }, car.id, "test");
         landing.add(car.id);
       }
     }
