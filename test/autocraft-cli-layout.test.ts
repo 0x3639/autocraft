@@ -92,6 +92,6 @@ test("help prints the grouped overview; --all adds the task commands", async () 
   const headings = r.out.split("\n").filter((l) => /^[A-Z][a-z]+( [a-z]+)*$/.test(l));
   assert.deepEqual(headings, ["Setup", "Runner", "Merge queue", "Model calls", "Settings", "Prompts", "Builds", "Workspaces", "Items", "Other"]);
   assert.match(r.out, /^ {2}autocraft do <item> "<command>" /m);
-  assert.doesNotMatch(r.out, /autocraft work/);
+  assert.doesNotMatch(r.out, /autocraft work\b/);
   assert.match((await cli(null, ["help", "--all"])).out, /^Task commands[^\n]*\n {2}autocraft work /m);
 });
