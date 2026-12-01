@@ -24,27 +24,16 @@ const EXEMPT: Record<string, string> = {
   "POST /api/account/discord/unlink": "browser only: unlinking the Discord account",
 };
 
-/**
- * Maintainer actions that have no tool yet: each needs a read tool for its ids first (the Pipeline page's jobs, the build
- * tasks, the Connect page's Task Runners). Remove a line when its tool lands.
- */
-const NO_TOOL_YET: Record<string, string> = {
-  "POST /api/pipeline/jobs/:id/cancel": "cancel a pipeline job (Pipeline page)",
-  "POST /api/tasks/:id/cancel": "cancel a build task (Tasks page)",
-  "POST /api/runners/rename": "rename one of your Task Runners (Connect page)",
-  "POST /api/runners/revoke": "remove one of your Task Runners (Connect page)",
-};
-
 test("every mutating dashboard route a maintainer may call has an MCP tool or a listed reason", () => {
   const routes = apiRoutes({});
   const key = (r: { method: string; pattern: string }) => `${r.method} ${r.pattern}`;
   const all = new Set(routes.map(key));
   const served = new Map(Object.entries(TOOL_ROUTES).flatMap(([tool, rs]) => rs.map((r) => [r, tool] as const)));
   const open = routes.filter((r) => r.method !== "GET" && r.pattern.startsWith("/api/") && !r.operator).map(key);
-  const missing = open.filter((k) => !served.has(k) && !(k in EXEMPT) && !(k in NO_TOOL_YET));
+  const missing = open.filter((k) => !served.has(k) && !(k in EXEMPT));
   assert.deepEqual(missing, [], "add an MCP tool for each route (TOOL_ROUTES in src/dash/mcp/index.ts, and a CLI command), or list it in EXEMPT with the reason");
   // Every list names live routes and tools, and no route is both served and set aside.
-  assert.deepEqual([...served.keys(), ...Object.keys(EXEMPT), ...Object.keys(NO_TOOL_YET)].filter((k) => !all.has(k)), [], "a listed route no longer exists");
+  assert.deepEqual([...served.keys(), ...Object.keys(EXEMPT)].filter((k) => !all.has(k)), [], "a listed route no longer exists");
   assert.deepEqual([...served.values()].filter((t) => !ALL_TOOL_NAMES.includes(t)), [], "TOOL_ROUTES names a tool the server does not have");
-  assert.deepEqual([...served.keys()].filter((k) => k in EXEMPT || k in NO_TOOL_YET), [], "a route with a tool is also listed as without one");
+  assert.deepEqual([...served.keys()].filter((k) => k in EXEMPT), [], "a route with a tool is also exempt");
 });

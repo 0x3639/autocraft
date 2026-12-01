@@ -8,7 +8,7 @@ import type { AddressInfo } from "node:net";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ALL_TOOL_NAMES, PROMPT_EDIT_TOOLS, REPO_SETTING_TOOLS, TOOLS, WORKFLOW_COMMAND_TOOLS } from "../src/dash/mcp/index.ts";
+import { ALL_TOOL_NAMES, PROMPT_EDIT_TOOLS, REPO_CONTROL_TOOLS, TOOLS, WORKFLOW_COMMAND_TOOLS } from "../src/dash/mcp/index.ts";
 import { CLI_COMMANDS, MCP_ONLY, parseToolArgs } from "../worker/autocraft.mjs";
 
 const WORKER = new URL("../worker/autocraft.mjs", import.meta.url).pathname;
@@ -48,7 +48,7 @@ test("a boolean flag takes a following on/off only when no positional argument n
 
 test("commands send their tool with their arguments", async () => {
   const calls: { name: string; arguments: unknown }[] = [];
-  let tools: { name: string }[] = [...TOOLS, ...PROMPT_EDIT_TOOLS, ...WORKFLOW_COMMAND_TOOLS, ...REPO_SETTING_TOOLS];
+  let tools: { name: string }[] = [...TOOLS, ...PROMPT_EDIT_TOOLS, ...WORKFLOW_COMMAND_TOOLS, ...REPO_CONTROL_TOOLS];
   const server = createServer((req, res) => {
     let raw = "";
     req.on("data", (c) => (raw += c));

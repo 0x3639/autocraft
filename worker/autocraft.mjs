@@ -5201,7 +5201,7 @@ const commandWhy = (has) => (has.has("my_items")
 const LOCAL_WHY = "model calls run on the server's accounts here: the server is not in the user-local inference mode";
 /** @param {Set<string>} has */
 const repoWhy = (has) => (has.has("my_items")
-  ? "only operators, and maintainers with write access to the repository, change its settings, with a credential that sends commands (allow commands for this Task Runner on the Connect page)"
+  ? "only operators, and maintainers with write access to the repository, change its settings or cancel its work, with a credential that sends commands (allow commands for this Task Runner on the Connect page)"
   : "the server did not offer it");
 /** @param {Set<string>} has */
 const pickWhy = (has) => (has.has("list_model_calls") ? "only maintainers and operators pick model calls" : LOCAL_WHY);
@@ -5235,8 +5235,14 @@ export const CLI_COMMANDS = [
   { path: ["repos", "resume-breaker"], tool: "resume_breaker", args: ["breaker"], usage: "merge:<repo>|outside-surge", summary: "resume a tripped circuit breaker (outside-surge: operators only)", why: repoWhy },
   { path: ["stats"], tool: "stats", usage: "", summary: "items per state and repository, tasks running now, and the last 7 days of tasks" },
   { path: ["tokens"], tool: "list_tokens", usage: "", summary: "your MCP Connector tokens" },
-  { path: ["tokens", "create"], tool: "create_token", usage: "[--label L] [--answer]", summary: "make one (--answer: it also sends commands; needs a credential that sends commands); printed this once", why: () => "only maintainers and operators make tokens" },
-  { path: ["tokens", "revoke"], tool: "revoke_token", args: ["id"], usage: "<id>", summary: "revoke one of your tokens" },
+  { path: ["tokens", "revoke"], tool: "revoke_token", args: ["id"], usage: "<id>", summary: "revoke one of your tokens (make one on the Connect page)" },
+  { path: ["runners"], tool: "list_runners", usage: "", summary: "your Task Runners: id, name, machine, readiness, last seen" },
+  { path: ["runners", "rename"], tool: "rename_runner", args: ["id", "label"], usage: "<id> \"<name>\"", summary: "rename one" },
+  { path: ["runners", "revoke"], tool: "revoke_runner", args: ["id"], usage: "<id>", summary: "remove one: its credential ends" },
+  { path: ["jobs"], tool: "list_jobs", usage: "[--state S] [--step S] [--limit N] [--cursor C]", summary: "pipeline jobs as on the Pipeline page" },
+  { path: ["jobs", "cancel"], tool: "cancel_job", args: ["id"], usage: "<id>", summary: "cancel a pipeline job", why: repoWhy },
+  { path: ["tasks"], tool: "list_tasks", usage: "[--repo R] [--state S] [--limit N] [--cursor C]", summary: "build tasks as on the Tasks page (--state active: queued or running)" },
+  { path: ["tasks", "cancel"], tool: "cancel_task", args: ["task"], usage: "<task-id>|<item>", summary: "cancel a build task, or an item's queued and running ones", why: repoWhy },
   { path: ["prompts"], tool: "list_prompts", usage: "", summary: "the model prompts, each with its active revision and whether an edit runs; the repos with guidance" },
   { path: ["prompts", "show"], tool: "get_prompt", args: ["id"], usage: "<id> [--repo R] [--raw]", summary: "a prompt's text form with its locked blocks (--raw: only the text, to edit; repo.guidance --repo R: a repo's guidance)" },
   { path: ["prompts", "history"], tool: "prompt_history", args: ["id"], usage: "<id> [--repo R]", summary: "its revisions: who, when, why" },
@@ -5247,10 +5253,10 @@ export const CLI_COMMANDS = [
 ];
 
 /**
- * Server tools without a command: the task tools tell an MCP agent to run this runner's own commands.
- * `autocraft call <tool>` still reaches each one.
+ * Server tools without a command: the task tools tell an MCP agent to run this runner's own commands, and create_token is
+ * refused to a Task Runner credential, the one these commands use. `autocraft call <tool>` still reaches the task tools.
  */
-export const MCP_ONLY = ["next_task", "task_status"];
+export const MCP_ONLY = ["next_task", "task_status", "create_token"];
 
 const SERVER_GROUPS = new Set(CLI_COMMANDS.map((c) => c.path[0]));
 
@@ -5637,8 +5643,8 @@ const GROUP_TITLES = /** @type {const} */ ({ queue: "Merge queue", calls: "Model
 
 /** The workflow commands: send a command, read an item, list your items, list the commands. */
 const ITEM_GROUPS = ["do", "item", "history", "notes", "items", "commands"];
-/** The other server commands: repositories, the overview and your tokens. */
-const OTHER_GROUPS = ["repos", "stats", "tokens"];
+/** The other server commands: repositories, the overview, pipeline jobs and build tasks, your tokens and Task Runners. */
+const OTHER_GROUPS = ["repos", "stats", "jobs", "tasks", "tokens", "runners"];
 
 /** @param {string} group @returns {HelpLine[]} */
 const serverHelp = (group) => CLI_COMMANDS.filter((c) => c.path[0] === group).map((c) => [`autocraft ${[...c.path, c.usage].filter(Boolean).join(" ")}`, c.summary]);
