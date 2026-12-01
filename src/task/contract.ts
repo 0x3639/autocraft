@@ -83,6 +83,11 @@ export type TaskTrigger = {
    * (`pushTarget`), and a merge batch merges the PR's head with the resolved tree. Nothing is pushed to the PR's branch.
    */
   batchResolve?: true;
+  /**
+   * `conflict` with `batchResolve` for a merge train car (`needs-resolution`): the commit the resolution is made onto, the tip of the
+   * car's clean PRs, in place of the default branch head. The resolution is kept for that base (resolutions.base).
+   */
+  base?: string;
   /** The surface and message a `do` reply goes back to. */
   replyTo?: { via: By["via"]; ref?: string };
 };

@@ -403,3 +403,42 @@ export async function excusedChecks(db: Db, repo: string, at: { head: string; ba
   const r = await noNewFailures(db, repo, at, failing.map((c) => ({ id: `check:${c}`, check: c })), null, now, read);
   return r === "unknown" ? "unknown" : r ? [...failing] : [];
 }
+
+// ---- merge train cars -----------------------------------------------------------------------------------------------------
+// A car is compared with the commit it is built on: the tip of the car below (its failing set is that car's own tip read, a
+// pr_head_failures row like a PR head's) or, for the bottom car, the default branch head (main_ci_failures). So a red default branch
+// never stops a car, and a failure a car below brought in is not counted again in the cars above it.
+
+/** The failing tests and locations of default-branch head `sha` as failing entries: none when it is green or its log is gone, `unread` while a log is unread. */
+export async function mainFailingAt(db: Db, repo: string, sha: string, now: number = Date.now()): Promise<FailingTest[] | "unread"> {
+  const set = await setAt(db, repo, sha, now);
+  if (set === "unknown") return "unread";
+  // Unread past the bound: the head counts as failing nothing, so every failure of a car on it is new.
+  if (set === "late") return [];
+  return [...set].map((id) => ({ id: bare(id) }));
+}
+
+/** The failing tests and locations of a car tip (or PR head) as already read and stored, or `unread` when no read is stored. */
+export async function headFailingAt(db: Db, repo: string, sha: string): Promise<FailingTest[] | "unread"> {
+  const keys = await knownHeadRead(db, repo, sha);
+  if (!keys) return "unread";
+  const out: FailingTest[] = [];
+  for (const [check, c] of Object.entries(keys)) {
+    const e = entriesOf(c);
+    // A check that cannot be compared stays by its name, so it matches only the same check failing at the other commit.
+    out.push(...(e ?? [{ id: `check:${check}` }]).map((x) => ({ ...x, check })));
+  }
+  return out;
+}
+
+/**
+ * The entries of `tip` that `baseline` does not fail, by test or location (check names play no part, as in noNewFailures). A check
+ * stored by its name alone (`check:<name>`, no test or location named) cannot be compared and always counts as new, as do a red-main
+ * PR's `targets` whatever the baseline holds.
+ */
+export function newAgainst(tip: readonly FailingTest[], baseline: readonly FailingTest[], targets: readonly FailingTest[] = []): FailingTest[] {
+  const norm = (f: FailingTest): string[] => failureKey(f).map(bare);
+  const base = new Set(baseline.flatMap(norm));
+  const target = new Set(targets.flatMap(norm));
+  return tip.filter((f) => f.id.startsWith("check:") || norm(f).some((k) => target.has(k)) || !norm(f).some((k) => base.has(k)));
+}
