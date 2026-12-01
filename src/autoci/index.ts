@@ -21,11 +21,13 @@ import {
 import { listItems, loadItems, loadLatestMainHeads, loadRepos } from "../data/mirror/index.ts";
 import { createTask, warmKeyOf } from "../build/tasks.ts";
 import { BuildError } from "../build/envs.ts";
-import { buildTestPlanOf, repoToolchain } from "../build/toolchain-choice.ts";
+import { buildTestPlanOf, isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { envVar } from "../env.ts";
 import { knownOwner } from "../owners.ts";
 import { itemPath } from "../../web/src/lib/links.ts";
 import { CI_CHECK_NAME, CI_RERUN_ID, finalOutput, liveOutput, type FinalOutput } from "./report.ts";
+import { ciPlanOf, ciScriptsOf, setCiScripts } from "./scripts.ts";
+import { extraScriptsText } from "../worker/node.ts";
 
 export { CI_CHECK_NAME, CI_RERUN_ID };
 /** Least time between two live updates of a run's check while its step stays the same and its log grows; a new step is posted at once. */
@@ -267,12 +269,12 @@ async function finalOf(db: Db, t: TaskRecord): Promise<FinalOutput> {
   return finalOutput(t, tail);
 }
 
-/** Queues the run's build task: the repo's gate build in its toolchain, with the CI gate read at the default branch's head. */
+/** Queues the run's build task: the repo's gate build in its toolchain and its extra scripts (ciPlanOf), with the CI gate read at the default branch's head. */
 async function queueTask(db: Db, r: CiRunRow, base: string): Promise<number> {
   const tc = await repoToolchain(db, r.repo);
   return await createTask(db, {
     step: AUTOCRAFT_CI_STEP, repo: r.repo, number: r.number > 0 ? r.number : null, headSha: r.head, baseSha: base,
-    requires: { os: "linux", toolchains: [tc.toolchain] }, warm: { key: warmKeyOf(r.repo), role: "use" }, plan: buildTestPlanOf(tc),
+    requires: { os: "linux", toolchains: [tc.toolchain] }, warm: { key: warmKeyOf(r.repo), role: "use" }, plan: await ciPlanOf(db, r.repo, tc),
   });
 }
 
@@ -415,11 +417,12 @@ async function headOf(db: Db, spec: string): Promise<Target> {
 
 // ---- command line ------------------------------------------------------------------------------------------------------------
 
-const USAGE = "usage: ci [--repo R] | ci R autocraft|off | ci rerun <repo#n | repo@default>";
+const USAGE = "usage: ci [--repo R] | ci R autocraft|off | ci R scripts <name[@postgres],...|none> | ci rerun <repo#n | repo@default>";
 
 export const commands = {
   ci: {
-    summary: `ci [--repo R] | R autocraft|off | rerun <repo#n | repo@default>: show which repos AutoCraft runs CI for (the "${CI_CHECK_NAME}" check), switch it for R (off by default), or run it again at a PR's or the default branch's head`,
+    summary: `ci [--repo R] | R autocraft|off | R scripts <name[@postgres],...|none> | rerun <repo#n | repo@default>: show which repos AutoCraft runs CI for (the "${CI_CHECK_NAME}" check), switch it for R (off by default), ` +
+      "set the package.json scripts a Node repo's run adds after its gate steps (@postgres: beside a Postgres server), or run it again at a PR's or the default branch's head",
     async run(args: string[]): Promise<void> {
       const { openDb } = await import("../db/open.ts");
       const db = await openDb();
@@ -437,10 +440,18 @@ export const commands = {
         console.log(`${a}: ci ${b}${changed ? "" : " (unchanged)"}`);
         return;
       }
+      if (a && a !== "--repo" && b === "scripts" && args.length === 3) {
+        const r = await setCiScripts(db, "cli", a, args[2]!);
+        const tc = await repoToolchain(db, a);
+        console.log(`${a}: ci scripts ${extraScriptsText(r.scripts) || "none"}${r.changed ? "" : " (unchanged)"}` +
+          (r.scripts.length && !isNodeToolchain(tc.toolchain) ? `; they run only in a Node toolchain, and ${a} builds in ${tc.toolchain}` : ""));
+        return;
+      }
       if (args.length && !(a === "--repo" && b && args.length === 2)) throw new Error(USAGE);
       const on = await ciRepos(db);
       const repos = b ? [b] : [...(await loadTrackedRepos(db)).keys()].sort();
-      for (const r of repos) console.log(`${r}: ci ${on.has(r) ? "autocraft" : "off"}`);
+      const scripts = await ciScriptsOf(db, repos);
+      for (const r of repos) console.log(`${r}: ci ${on.has(r) ? "autocraft" : "off"}${scripts.get(r)!.length ? `, scripts ${extraScriptsText(scripts.get(r)!)}` : ""}`);
     },
   },
 };

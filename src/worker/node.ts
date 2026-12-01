@@ -475,3 +475,32 @@ export function nodePlan(scripts: readonly string[], o: { fetchTimeoutSec?: numb
   if (!run.length) steps.push({ name: "install", cmd: ["sh", "-c", `${NODE_OFFLINE_EXPORTS}\nexec ${nodeInstall(BUILD_DIRS)}`], network: "none", timeoutSec: o.stepTimeoutSec ?? 3600 });
   return steps;
 }
+
+/** An extra package.json script a repo's CI runs after the gate steps (the `ci_scripts` setting), and whether a Postgres server runs beside it. */
+export type ExtraScript = { script: string; postgres: boolean };
+export const MAX_EXTRA_SCRIPTS = 10;
+const SCRIPT_NAME = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,59}$/;
+// Gate scripts already have a step of that name, and `install` is the plan's own step and a lifecycle script.
+const TAKEN = new Set<string>([...NODE_GATE_SCRIPTS, "install"]);
+
+/** Reads a comma list of `name` or `name@postgres` entries; the first problem, if any. "" is no scripts. */
+export function parseExtraScripts(text: string): ExtraScript[] | { problem: string } {
+  const out: ExtraScript[] = [];
+  for (const raw of text.split(",").map((x) => x.trim()).filter(Boolean)) {
+    const [script = "", tag, ...rest] = raw.split("@");
+    if (rest.length || (tag !== undefined && tag !== "postgres")) return { problem: `${raw}: the only tag is @postgres` };
+    if (!SCRIPT_NAME.test(script)) return { problem: `${raw}: not a package.json script name` };
+    if (TAKEN.has(script)) return { problem: `${script} already runs as a step of its own` };
+    if (out.some((x) => x.script === script)) return { problem: `${script} is listed twice` };
+    out.push({ script, postgres: tag === "postgres" });
+  }
+  if (out.length > MAX_EXTRA_SCRIPTS) return { problem: `at most ${MAX_EXTRA_SCRIPTS} scripts` };
+  return out;
+}
+
+/** The setting's text for `scripts`, as parseExtraScripts reads it. */
+export const extraScriptsText = (scripts: readonly ExtraScript[]): string => scripts.map((x) => `${x.script}${x.postgres ? "@postgres" : ""}`).join(",");
+
+/** The offline steps of extra scripts, each named after its script, after a Node plan's gate steps. */
+export const extraScriptSteps = (scripts: readonly ExtraScript[], o: { stepTimeoutSec?: number } = {}): TaskStep[] =>
+  scripts.map((x) => ({ name: x.script, cmd: ["sh", "-c", runScript(x.script)], network: "none", timeoutSec: o.stepTimeoutSec ?? 3600, ...(x.postgres ? { postgres: true } : {}) }));

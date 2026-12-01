@@ -26,6 +26,7 @@ export function satisfies(caps: Capabilities, req: Requires): boolean {
   if (req.toolchains && !req.toolchains.every((t) => caps.toolchains.includes(t))) return false;
   if (req.minMemGb !== undefined && caps.memGb < req.minMemGb) return false;
   if (req.minDiskGb !== undefined && caps.diskGb < req.minDiskGb) return false;
+  if (req.services && !req.services.every((x) => caps.services?.includes(x))) return false;
   return true;
 }
 
