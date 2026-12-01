@@ -6,13 +6,13 @@
 import { allocation } from "../agents/call.ts";
 import type { Db } from "../db/index.ts";
 import {
-  addWorkspaceCalls, callWorkspaceId, claimQueuedCalls, countKeptImages, loadCallResult, loadFailedRunOf, loadRunningCalls, loadRunShells, loadWorkspaces, markCalls, pruneWorkspaceImageBatch, refuseQueuedCalls, stubbedImages, stubImages as stubRows,
+  addWorkspaceCalls, callWorkspaceId, claimQueuedCalls, countKeptImages, loadCallResult, loadFailedRunOf, loadRunningCalls, loadRunShells, loadWorkspaceCallSince, loadWorkspaces, markCalls, pruneWorkspaceImageBatch, refuseQueuedCalls, stubbedImages, stubImages as stubRows,
 } from "../data/build/index.ts";
 import { scaled } from "../remote/time-scale.ts";
 import { assertFence } from "../db/fence.ts";
 import { guardedApi, inClusterApi } from "./kube-api.ts";
-import { WorkspaceSession, type ToolImage, type WorkspaceToolResult } from "./workspace-tools.ts";
-import { capJson, LIVE_STATES } from "./workspaces.ts";
+import { OWN_CALLS, WorkspaceSession, type ToolImage, type WorkspaceToolResult } from "./workspace-tools.ts";
+import { capJson, isWorkspaceInfra, LIVE_STATES } from "./workspaces.ts";
 
 /** Dashboard to job: a tool call was queued. Payload: the workspace id. */
 export const CALL_CHANNEL = "workspace_call";
@@ -72,6 +72,32 @@ class Waker {
   }
 }
 
+/** Tool calls in a row, at the end of a model call, that the workspace's infrastructure failed before the call counts as the workspace having stopped. */
+export const STOPPED_STREAK = 3;
+
+/**
+ * Whether the workspace stopped answering a model call whose tool calls, in order, are `rows`: its last STOPPED_STREAK calls
+ * all failed in the workspace's infrastructure (the pod, the exec connection to it, or no job serving it; marked `infra` on the
+ * row). Returns the last failure's text, else null.
+ */
+export function workspaceStopped(rows: readonly { result: string | null }[]): string | null {
+  if (rows.length < STOPPED_STREAK) return null;
+  const tail = rows.slice(-STOPPED_STREAK).map((r) => {
+    try {
+      const o = JSON.parse(r.result ?? "") as { infra?: unknown; text?: unknown };
+      return o.infra === true && typeof o.text === "string" ? o.text : null;
+    } catch {
+      return null;
+    }
+  });
+  return tail.every((t) => t !== null) ? tail.at(-1)! : null;
+}
+
+/** workspaceStopped over the tool calls that model call `callId`'s own leases made in workspace `workspaceId`. */
+export async function workspaceStoppedFor(db: Db, workspaceId: number, callId: number): Promise<string | null> {
+  return workspaceStopped((await loadWorkspaceCallSince(db, workspaceId, callId, OWN_CALLS, { own: true })).stats);
+}
+
 /** The model-facing part of a settled row's result (the session's bookkeeping stays in the row). */
 export function parseResult(text: string): WorkspaceToolResult {
   try {
@@ -119,7 +145,7 @@ export async function relayWorkspaceCall(db: Db, lease: { id: number; runId: num
       if (r?.state === "queued" && Date.now() - queuedAt >= QUEUED_LIMIT_MS) {
         const why = `no job took the call within ${Math.round(QUEUED_LIMIT_MS / 60_000)} min, so nothing serves the workspace now; the call did not run`;
         // A job that claimed it meanwhile runs it: the wait goes on.
-        if ((await markCalls(db, [{ id, where: ["queued"], set: { state: "failed", result: JSON.stringify(refusal(why)), finished_at: iso() } }])).size) return refusal(why);
+        if ((await markCalls(db, [{ id, where: ["queued"], set: { state: "failed", result: JSON.stringify({ ...refusal(why), infra: true }), finished_at: iso() } }])).size) return refusal(why);
         continue;
       }
       const gone = opts.signal?.aborted ? "the request was cancelled" : !r ? "the call is gone" : !await opts.live() ? "the lease is gone" : null;
@@ -276,7 +302,7 @@ export class WorkspaceServer {
     this.#running.add(id);
     void this.session.call(tool, args, id)
       .then(async (res) => { await this.#settle(id, "done", res); }, async (e: unknown) => {
-        await this.#settle(id, "failed", { text: `failed: ${String((e as Error)?.message ?? e).slice(0, 200)}`, isError: true });
+        await this.#settle(id, "failed", { text: `failed: ${String((e as Error)?.message ?? e).slice(0, 200)}`, isError: true, ...(isWorkspaceInfra(e) && { infra: true as const }) });
       })
       .then(async () => await this.db.notify(REPLY_CHANNEL, String(id)))
       .catch(() => { /* the database is closed: the process is ending */ })
@@ -284,7 +310,7 @@ export class WorkspaceServer {
   }
 
   /** Settles a row that is still queued or running; true when it did. */
-  async #settle(id: number, state: "done" | "failed", res: WorkspaceToolResult): Promise<boolean> {
+  async #settle(id: number, state: "done" | "failed", res: WorkspaceToolResult & { infra?: true }): Promise<boolean> {
     return (await markCalls(this.db, [{ id, where: ["queued", "running"], set: { state, result: JSON.stringify(res), finished_at: iso() } }])).has(id);
   }
 
