@@ -57,6 +57,24 @@ test("a PR head read by an earlier process is judged from its stored read, witho
   assert.equal(await noNewFailures(db, "app", { head: "p5", base: main }, [{ id: "check:win / unit", check: "win / unit" }], null, Date.parse(at) + 1000, noRead), true);
 });
 
+test("an AutoCraft CI run that stopped at an earlier failed step than the default branch's is not excused by main's failures", async () => {
+  const db = await connectDb(":memory:");
+  await putRepos(db, { name: "app" });
+  await db.run(db.k.insertInto("main_ci").values({ repo: "app", head_sha: main, branch: "main", state: "red", failing: "[]", checks: "[]", committed_at: at, headline: null, first_seen_at: at, state_changed_at: at, updated_at: at }));
+  const failed = (step: string): CheckFailures => ({ steps: [{ step, keys: ["src/x.rs:3"], targets: [], crash: false }], tests: [], summary: null, bad: null, runId: null, stoppedAt: step });
+  await saveMainFailures(db, { repo: "app", headSha: main, state: "read", keys: { "AutoCraft CI": failed("test") }, reason: null, readAt: at });
+  const noRead = async (): Promise<never> => { throw new Error("read the logs again"); };
+  const byCheck = [{ id: "check:AutoCraft CI", check: "AutoCraft CI" }];
+  const now = Date.parse(at) + 1000;
+  // The PR stopped at lint, so its tests never ran: the same location failing in main's test step does not excuse it.
+  await savePrHeadFailures(db, { repo: "app", headSha: "p1", state: "read", keys: { "AutoCraft CI": failed("lint") }, reason: null, readAt: at });
+  assert.equal(await noNewFailures(db, "app", { head: "p1", base: main }, byCheck, null, now, noRead), false);
+  assert.equal(await noNewFailures(db, "app", { head: "p1", base: main }, byCheck, null, now, noRead, { byName: true }), false);
+  // Stopped at the same step as main, with main's failures: not new.
+  await savePrHeadFailures(db, { repo: "app", headSha: "p2", state: "read", keys: { "AutoCraft CI": failed("test") }, reason: null, readAt: at });
+  assert.equal(await noNewFailures(db, "app", { head: "p2", base: main }, byCheck, null, now, noRead), true);
+});
+
 test("a red PR whose failing check is named by the mirror passes when its log's failures are main's, whatever the check names", async () => {
   const { ciFacts } = await import("../src/item/facts.ts");
   const { saveChecks } = await import("../src/github/pr-checks.ts");

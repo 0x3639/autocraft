@@ -14,6 +14,13 @@ export type FailedCheck = {
   passed?: true;
   /** A PR head's comparison reading only: the check's workflow run (src/mainci/no-new.ts readHead). */
   run?: { attempt: number; createdAt: string } | null;
+  /**
+   * A comparison's reading of a check whose build stops at its first failed step (AutoCraft CI, CompareRead.ownLog): the step it
+   * stopped at. The steps after it never ran, so the check proves nothing about them.
+   */
+  stoppedAt?: string;
+  /** A comparison's reading only: why the check cannot be compared, when its log says so before any parse. */
+  bad?: string;
 };
 /** What the failed required checks of a head said. */
 export type CiFailure = { head: string; checks: FailedCheck[] };
@@ -206,7 +213,16 @@ export type Reading = { kind: "failure"; failure: CiFailure } | { kind: "skip"; 
  * whole up to `cap` characters per step instead of the tails a fix reads; a check whose steps reach it is marked `cut`. A name that
  * several check runs of the head carry is read from one of them (oneRunPerName).
  */
-export type CompareRead = { cap: number };
+export type CompareRead = {
+  cap: number;
+  /**
+   * The whole log of a check that no workflow runs, read where it is kept instead of from the check's output (which holds its tail):
+   * null for a check it does not know by name, which is then read from its output.
+   */
+  ownLog?: (c: { name: string; checkId: number | null }) => Promise<OwnLog | null>;
+};
+/** A check's log read by CompareRead.ownLog: its failed step (none when no step failed), the step its build stopped at, and why it cannot be compared. */
+export type OwnLog = { steps: FailedStep[]; stoppedAt: string | null; cut: boolean; bad?: string };
 
 /**
  * The check run a comparison reads for each check that several check runs of the head carry. A check is its name within one
@@ -324,11 +340,17 @@ export async function readFailure(gh: Gh, repo: string, head: string, optional: 
         else if (!steps.length) unread ??= `the log of run ${r.runId} has no failed step of ${r.name} yet`;
       }
     }
-    // A check that no workflow runs has no job log: its own output's text is the failed step's log, its title names the step.
-    if (r.runId === null && r.output?.text?.trim()) steps = [{ job: r.name, step: (r.output.title ?? "").trim() || UNKNOWN_STEP, tail: outputTail(r.output.text, cap) }];
+    // A check that no workflow runs has no job log: a comparison reads its whole log where it is kept; otherwise its own output's
+    // text is the failed step's log, its title names the step.
+    const own = r.runId === null && compare?.ownLog ? await compare.ownLog({ name: r.name, checkId: r.checkId }) : null;
+    if (own) steps = own.steps;
+    else if (r.runId === null && r.output?.text?.trim()) steps = [{ job: r.name, step: (r.output.title ?? "").trim() || UNKNOWN_STEP, tail: outputTail(r.output.text, cap) }];
     if (compare) {
       const size = steps.reduce((n, x) => n + x.tail.length, 0);
-      checks.push({ name: r.name, conclusion: r.conclusion, runId: r.runId, startedAt: r.startedAt, completedAt: r.completedAt, steps, ...(size >= compare.cap ? { cut: true } : {}) });
+      checks.push({
+        name: r.name, conclusion: r.conclusion, runId: r.runId, startedAt: r.startedAt, completedAt: r.completedAt, steps, ...(size >= compare.cap || own?.cut ? { cut: true } : {}),
+        ...(own?.stoppedAt ? { stoppedAt: own.stoppedAt } : {}), ...(own?.bad ? { bad: own.bad } : {}),
+      });
       continue;
     }
     const kept: FailedStep[] = [];

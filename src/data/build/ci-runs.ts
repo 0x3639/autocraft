@@ -3,6 +3,9 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { loadLogTails } from "./artifacts.ts";
+import { byteLen } from "./rows.ts";
+import { loadTasks } from "./tasks-load.ts";
 
 /** `neutral`: the head is not run any more for a reason other than a newer head; `timed_out`: the build could not run (lost pod, no room, a timeout or out of memory), which reads as transient. */
 export type CiConclusion = "success" | "failure" | "cancelled" | "neutral" | "timed_out";
@@ -117,17 +120,58 @@ export async function restartCiRun(db: Db, id: number, at: string): Promise<void
   }).where("id", "=", id));
 }
 
-/** A task's whole log in order, each step's part under a header line, at most `maxBytes` from its end. 1 statement. */
+/**
+ * The end of a task's log in order, each step's part under a header line: its newest chunks up to `maxBytes`, the only rows read,
+ * cut to `maxBytes` from the end. 1 statement.
+ */
 export async function loadTaskLog(db: Db, taskId: number, maxBytes: number): Promise<{ text: string; truncated: boolean }> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("build_task_logs").select(["step", "chunk"]).where("task_id", "=", taskId).orderBy("seq"), { label: "build.loadTaskLog" });
+  const rows = await q.all(q.k.selectFrom((eb) => eb.selectFrom("build_task_logs as l").where("l.task_id", "=", taskId)
+    .select((e) => ["l.seq", "l.step", "l.chunk", byteLen(db, "l.chunk").as("len"),
+      e.fn.sum(byteLen(db, "l.chunk")).over((w) => w.orderBy("l.seq", "desc")).as("cum"), e.fn.sum(byteLen(db, "l.chunk")).over().as("total")]).as("s"))
+    .select(["s.seq", "s.step", "s.chunk", "s.total"]).where((e) => e(e("s.cum", "-", e.ref("s.len")), "<", maxBytes)).orderBy("s.seq"), { label: "build.loadTaskLog" });
   const parts: string[] = [];
-  let step: string | null = null;
+  let step: string | null = null, kept = 0;
   for (const r of rows) {
     if (r.step !== step) { step = r.step; parts.push(`${parts.length ? "\n" : ""}==> ${step || "log"}\n`); }
     parts.push(r.chunk);
+    kept += Buffer.byteLength(r.chunk);
   }
   const all = parts.join("");
   const size = Buffer.byteLength(all);
-  return size > maxBytes ? { text: Buffer.from(all).subarray(-maxBytes).toString("utf8"), truncated: true } : { text: all, truncated: false };
+  const cut = rows.length > 0 && Number(rows[0]!.total) > kept;
+  return size > maxBytes ? { text: Buffer.from(all).subarray(-maxBytes).toString("utf8"), truncated: true } : { text: all, truncated: cut };
+}
+
+/**
+ * What a comparison reads of the AutoCraft CI run behind a check (src/mainci/no-new.ts): the run whose check run is `checkId`, else
+ * the newest ended run at the head. `stoppedAt`: the step its build stopped at, the failed one or else the first that has no result
+ * (the steps after it never ran); `failed`: the failed step and the end of its log, at most `maxBytes`. Null when no ended run with
+ * a build is known there. 3 statements.
+ */
+export async function loadCiStop(db: Db, o: { repo: string; head: string; checkId: string | null; maxBytes: number }): Promise<{ stoppedAt: string | null; failed: { step: string; text: string; cut: boolean } | null } | null> {
+  const q = queryDb(db);
+  const base = () => q.k.selectFrom("ci_runs").select(["task_id"]).where("repo", "=", o.repo).where("state", "=", "ended").where("task_id", "is not", null);
+  const run = (o.checkId ? await q.get(base().where("check_id", "=", o.checkId)) : undefined)
+    ?? await q.get(base().where("head", "=", o.head).orderBy("id", "desc").limit(1));
+  if (!run || run.task_id === null) return null;
+  const id = Number(run.task_id);
+  const task = (await loadTasks(db, [id])).get(id);
+  if (!task) return null;
+  const bad = task.results.find((x) => x.exitCode !== 0 || x.timedOut || x.oomKilled);
+  const done = new Set(task.results.map((x) => x.step));
+  const stoppedAt = bad?.step ?? task.plan.find((p) => !done.has(p.name))?.name ?? null;
+  if (!bad) return { stoppedAt, failed: null };
+  const text = (await loadLogTails(db, [{ id, step: bad.step }], { maxBytes: o.maxBytes })).get(id)?.text ?? "";
+  return { stoppedAt, failed: { step: bad.step, text, cut: Buffer.byteLength(text) >= o.maxBytes } };
+}
+
+/** Superseded runs (their head is not run any more) are kept this long after they ended. */
+export const CI_RUN_SUPERSEDED_KEEP_MS = 30 * 24 * 3600_000;
+
+/** Deletes the runs that were superseded and ended over CI_RUN_SUPERSEDED_KEEP_MS ago; returns how many. 1 statement. */
+export async function pruneCiRuns(db: Db, nowMs: number): Promise<number> {
+  const q = queryDb(db);
+  const before = new Date(nowMs - CI_RUN_SUPERSEDED_KEEP_MS).toISOString();
+  return (await q.run(q.k.deleteFrom("ci_runs").where("superseded", "=", 1).where("state", "=", "ended").where("ended_at", "<", before))).changes;
 }
