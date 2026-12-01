@@ -50,6 +50,7 @@ export const PRESETS: Record<string, VariantConfig> = {
   "arm-b": { ...ARM_A, specialists: { model: "sonnet", count: REVIEW_LENSES.length, lenses: "split" } },
   "arm-c": { ...ARM_A, specialists: { model: "haiku", count: 8, lenses: "split" } },
   "arm-c-prime": { ...ARM_A, specialists: { model: "haiku", count: 8, lenses: "split" }, integrator: { model: "sonnet", ownPass: true } },
+  "arm-mix": { ...ARM_A, specialists: { model: "haiku", count: 8, lenses: "split", models: { correctness: "sonnet" } } },
   "arm-c20": { ...ARM_A, specialists: { model: "haiku", count: 20, lenses: "split", lensSet: "fine" } },
 };
 
