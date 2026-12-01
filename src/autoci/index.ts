@@ -20,6 +20,7 @@ import {
 } from "../data/build/index.ts";
 import { listItems, loadItems, loadLatestMainHeads, loadRepos } from "../data/mirror/index.ts";
 import { createTask, warmKeyOf } from "../build/tasks.ts";
+import { BuildError } from "../build/envs.ts";
 import { buildTestPlanOf, repoToolchain } from "../build/toolchain-choice.ts";
 import { envVar } from "../env.ts";
 import { knownOwner } from "../owners.ts";
@@ -33,6 +34,8 @@ export const LIVE_EVERY_MS = 90_000;
 export const LIVE_PER_OWNER = 10;
 /** A repo's runs with a task queued or going at once; the others wait for room, oldest first, the default branch's before any PR's. */
 export const ACTIVE_MAX = 20;
+/** AutoCraft CI's share of the build queue (MAX_QUEUED in all): its runs wait for room past this many queued tasks, so other build work still queues. */
+export const QUEUED_MAX = 200;
 /** Tasks a run gets in all: a task whose pod was lost is run once more. */
 export const MAX_ATTEMPTS = 2;
 /**
@@ -212,18 +215,28 @@ export async function ciPass(db: Db, deps: CiDeps = {}): Promise<CiPassReport> {
     if (await patch(r, { state: "ended", conclusion: out.conclusion, summary: out.summary, endedAt: iso() })) report.ended++;
   }
   const going = new Map<string, number>();
-  for (const r of active()) if (r.taskId !== null) going.set(r.repo, (going.get(r.repo) ?? 0) + 1);
+  let queued = 0;
+  for (const r of active()) {
+    if (r.taskId === null) continue;
+    going.set(r.repo, (going.get(r.repo) ?? 0) + 1);
+    if (tasks.get(r.taskId)?.state === "queued") queued++;
+  }
   const waiting = active().filter((r) => r.taskId === null).sort((a, b) => (a.number === 0 ? 0 : 1) - (b.number === 0 ? 0 : 1) || a.id - b.id);
+  const failedRepos = new Set<string>();
   for (const r of waiting) {
-    if ((going.get(r.repo) ?? 0) >= ACTIVE_MAX) continue;
+    if (queued >= QUEUED_MAX) break;
+    if ((going.get(r.repo) ?? 0) >= ACTIVE_MAX || failedRepos.has(r.repo)) continue;
     try {
       const id = await queueTask(db, r, mains.get(r.repo) ?? r.head);
       if (!(await patch(r, { taskId: id, attempts: r.attempts + 1 }))) { await cancelTasks(db, { ids: [id] }, ACTOR, () => "The AutoCraft CI run changed while its build was queued."); continue; }
       going.set(r.repo, (going.get(r.repo) ?? 0) + 1);
+      queued++;
       report.queued++;
     } catch (e) {
       log(`autocraft ci: ${r.repo}#${r.number} at ${short(r.head)}: no build task yet: ${clip(String((e as Error).message ?? e))}`);
-      break;
+      // A full build queue stops the pass's queueing; any other error (the repo's toolchain, say) is the repo's own.
+      if (e instanceof BuildError && e.status === 429) break;
+      failedRepos.add(r.repo);
     }
   }
 
