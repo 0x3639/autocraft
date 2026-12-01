@@ -232,6 +232,12 @@ export const BUILD_CHECK_LOSSES = 3;
 /** The check name AutoCraft's build and test reads as in a repo with no CI. */
 export const BUILD_CHECK_NAME = "AutoCraft build and test";
 
+/**
+ * The check run AutoCraft posts on a PR it merges, in a repo whose merge check is on (src/merge/check.ts): a ruleset that requires
+ * it from the app lets only AutoCraft merge. It is never one of the PR's CI checks.
+ */
+export const MERGE_CHECK_NAME = "AutoCraft merge";
+
 /** The one recheck interval of an infra wait (design 3.5). */
 export const INFRA_RECHECK_MS = 60 * 60_000;
 /** How long an event a write transaction stored is left to that commit before the item step applies it (src/item/events.ts). */

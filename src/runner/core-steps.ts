@@ -9,6 +9,7 @@ import { effectWritersInstalled, installEffectWriters, runOutbox, sendEffect, ty
 import { coreWriters } from "../effects/writers.ts";
 import { mergeAdapter, type MergeAdapter, type MergeEvent, type MergeJob, type MergePass } from "../merge/adapter.ts";
 import { queueStatusEffects } from "../prstatus/write.ts";
+import { queueMergeCheckEffects } from "../merge/check.ts";
 import { KINDS } from "../task/kinds/index.ts";
 import { HARNESS_KINDS, type InfraLayer, type KindModule, type RunEnd, type Task, type TaskKind, type TaskRun } from "../task/contract.ts";
 import { itemId, refs, type Facts, type ItemKey, type ItemRow, type ItemEvent, type RecheckEvent, type RecheckKey } from "../item/contract.ts";
@@ -376,7 +377,7 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
   const touch = (item: ItemKey) => { if (item.number !== 0) touched.set(itemId(item), item); };
   // A request-merge only wakes the repo's pass; its outcome never reports a refusal (design 3.6).
   const wrapped: EffectSender = async (d, row) => {
-    if (row.effect.kind !== "status-comment") touch(row.effect.item);
+    if (row.effect.kind !== "status-comment" && row.effect.kind !== "merge-check") touch(row.effect.item);
     if (row.effect.kind !== "request-merge") return await send(d, row);
     woken.add(row.effect.item.repo);
     return { ok: true, result: null };
@@ -432,8 +433,10 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
       passes.push({ pass: "merge", repo, error });
     }
   };
+  const passed = new Set<string>();
   const mergePasses = async (): Promise<void> => {
     const repos = await queueRepos(db, woken);
+    for (const r of repos) passed.add(r);
     let nextRepo = 0;
     await Promise.all(Array.from({ length: Math.min(MERGE_PASSES_AT_ONCE, repos.length) }, async () => {
       while (!stopped && nextRepo < repos.length) await passOf(repos[nextRepo++]!);
@@ -446,6 +449,11 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
   await notePasses(db, faults, passes, ran, clock()).catch((e) => log(`pass faults: ${e instanceof Error ? e.message : String(e)}`));
   // Rows the pass itself changed (a batch's members, the cars behind it) and the items it touched.
   await queueStatusEffects(db, clock(), { changedSince: now, items: [...touched.values()] }).catch((e) => log(`status comments: ${e instanceof Error ? e.message : String(e)}`));
+  // The merge checks of the repos a pass ran in (places in the queue move with every merge) and of the items touched elsewhere.
+  if (!deps?.send) {
+    const repos = [...new Set([...passed, ...[...touched.values()].map((i) => i.repo)])];
+    await queueMergeCheckEffects(db, clock(), { repos }).catch((e) => log(`merge checks: ${e instanceof Error ? e.message : String(e)}`));
+  }
   return { did: did + applied };
 }
 
@@ -515,6 +523,8 @@ export async function sweepStep(db: Db, now: string, _deps?: Partial<CoreDeps>, 
   // Status comments whose state line changed without a row change (CI counts, a runner's state): open started items, and rows
   // changed since their comment's last write that an effects pass missed.
   await queueStatusEffects(db, now, { sweep: true }).catch((e) => log(`status comments: ${e instanceof Error ? e.message : String(e)}`));
+  // Merge checks whose line changed without a pass in their repo (a step's wait, a hold, the repo's check turned off).
+  await queueMergeCheckEffects(db, now).catch((e) => log(`merge checks: ${e instanceof Error ? e.message : String(e)}`));
   const notices = await queueNotices(db, now).catch((e) => (log(`overdue notices: ${e instanceof Error ? e.message : String(e)}`), 0));
   const sessions = await sweepSessions(db, now).catch((e) => (log(`item sessions: ${e instanceof Error ? e.message : String(e)}`), 0));
   const lost = await answerLostMessages(db, now).catch((e) => (log(`unread messages: ${e instanceof Error ? e.message : String(e)}`), 0));

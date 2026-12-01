@@ -3324,6 +3324,18 @@ CREATE TABLE IF NOT EXISTS merge_repo_state (
   train_depth INTEGER,                -- merge train: cars in flight at most (1-4); null: 1
   train_note TEXT                     -- why the train runs one car at a time whatever its depth (the branch must be up to date); null: it does not
 ) WITHOUT ROWID;
+-- The "AutoCraft merge" check run as last posted on a PR (an item, or a batch PR at its tip), src/merge/check.ts.
+CREATE TABLE IF NOT EXISTS merge_checks (
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  head TEXT NOT NULL,                 -- the commit the check run is on
+  check_id TEXT,                      -- GitHub's check run id; null when the create's answer named none
+  status TEXT NOT NULL CHECK (status IN ('in_progress', 'success', 'neutral')),
+  text TEXT NOT NULL,                 -- the summary as posted
+  final INTEGER NOT NULL DEFAULT 0,   -- 1 once the item merged or closed and the check says so: no more writes
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (repo, number)
+) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS merge_batches_pr ON merge_batches(repo, pr_number);
 -- The recent batches the merge queue's publish backoff reads on every planner pass (src/data/merge/batches.ts loadPublishFailures).
 CREATE INDEX IF NOT EXISTS merge_batches_updated ON merge_batches(updated_at);

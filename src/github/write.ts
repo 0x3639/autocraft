@@ -141,7 +141,7 @@ async function laneQuery(w: Writer, g: Guarded | Grant, q: Querier, kind: WriteK
 // identities) are exempt.
 export const PACE_PER_MINUTE = 60;
 /** Bulk writes (the label writes of the labels-apply step, the PR status comments) start only while the key has used less than a share of each limit, so they leave room for the writes that move PRs. */
-const BULK_ACTIONS = new Set(["labels-apply", "pr-status-comment", "pr-status-comment-edit"]);
+const BULK_ACTIONS = new Set(["labels-apply", "pr-status-comment", "pr-status-comment-edit", "merge-check-update"]);
 /** The longest a write waits for the budget; past it the write is refused as paced and the caller retries later. */
 export const PACE_MAX_WAIT_MS = 15_000;
 
@@ -877,6 +877,46 @@ export async function ghRestartRuns(w: Writer, exec: Exec, g: Guarded<"cifix">, 
     rerun.push(run.id);
   }
   return { runs: before.length, cancelled, rerun, waiting };
+}
+
+// ---- check runs -----------------------------------------------------------------
+
+/** One check run of the app at a PR's commit, as written. */
+export type CheckRunWrite = {
+  repo: string; number: number; head: string; name: string;
+  status: "in_progress" | "completed"; conclusion?: "success" | "neutral";
+  title: string; summary: string; detailsUrl: string | null;
+  /** The run to update; absent or null: a new run is created at `head`. */
+  checkRunId?: string | null;
+};
+
+const checkRunIdOf = (r: ExecResult): string | null => {
+  try { const id = (JSON.parse(r.stdout) as { id?: unknown }).id; return typeof id === "number" || typeof id === "string" ? String(id) : null; } catch { return null; }
+};
+
+/**
+ * Creates or updates one check run of the app at a PR's commit (`action`: the audit action). Only a GitHub App writes check runs,
+ * so the write always takes an installation token, whatever the instance's identity. `checkRunId` of the result: the run's id.
+ */
+export async function ghCheckRun(w: Writer, g: Guarded<"merge"> | GuardedRepo, exec: Exec, action: string, o: CheckRunWrite, details: Details = {}): Promise<ExecResult & { checkRunId: string | null }> {
+  covers(g, o.repo, g.scope === "pr" ? o.number : undefined);
+  if (!/^[0-9a-f]{40,64}$/.test(o.head)) throw new Error("a check run needs a full commit id");
+  const update = !!o.checkRunId && /^\d+$/.test(o.checkRunId);
+  const body = {
+    ...(update ? {} : { name: o.name, head_sha: o.head }), status: o.status, ...(o.status === "completed" ? { conclusion: o.conclusion ?? "neutral" } : {}),
+    ...(o.detailsUrl ? { details_url: o.detailsUrl } : {}), external_id: refOf(o.repo, o.number), output: { title: o.title, summary: o.summary },
+  };
+  const path = `repos/${slugOf(o.repo)}/check-runs${update ? `/${o.checkRunId}` : ""}`;
+  const r = await recorded(w, "app", action, refOf(o.repo, o.number),
+    { ...details, head: o.head, status: o.status, ...(o.conclusion ? { conclusion: o.conclusion } : {}), text: o.summary, ...(update ? { checkRun: o.checkRunId } : {}) },
+    async () => {
+      let env: Record<string, string>;
+      try { env = await appEnv(w, g); } catch (e) { return failedResult(e); }
+      return await exec("gh", ["api", "-X", update ? "PATCH" : "POST", path, "--input", "-"], { input: JSON.stringify(body), env, replaceEnv: true });
+    },
+    (r) => ({ checkRun: checkRunIdOf(r) }),
+    (r) => (r.code === 0 ? null : oneLine(r.stderr || r.stdout) || `exit code ${r.code}`));
+  return { ...r, checkRunId: r.code === 0 ? checkRunIdOf(r) ?? (update ? o.checkRunId! : null) : null };
 }
 
 // ---- git pushes ---------------------------------------------------------------

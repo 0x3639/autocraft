@@ -43,7 +43,9 @@ import { BatchGit } from "./batch-git.ts";
 import { readUpToDate } from "./up-to-date.ts";
 import { ACTIVE_BATCH, BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, MAX_PUBLISH_FAILURES, PUBLISH_FAILED, RUNS_WAIT_NOTE, BUILD_MAX_MS, MAX_BUILD_TRIES, admits, cancelBuild, retryDelayMs, getBatch, publishBackoffs, publishDelayMs, updateBatch, type BatchMember, type BatchView } from "./batch-store.ts";
 import { baseRefusal, recordLiveBase } from "./base.ts";
-import { allowFailedArgs, ciNow, commandNote, prInfo, mergeRun, DEFAULT_MERGE_COMMAND, MERGED_SHA, type CommandResult } from "./index.ts";
+import { allowFailedArgs, ciNow, CHECK_NOT_POSTED, commandNote, prInfo, mergeRun, DEFAULT_MERGE_COMMAND, MERGED_SHA, type CommandResult } from "./index.ts";
+import { mergeCheckOn, postMergeSuccess } from "./check.ts";
+import { t } from "../i18n/index.ts";
 import { liveGateChecked } from "./changes-requested.ts";
 import { headFailures } from "../mainci/no-new.ts";
 import type { FailingTest } from "../item/contract.ts";
@@ -1135,6 +1137,17 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
       const g = await source.batchGrant({ number: b.pr_number!, head: b.commit_sha }, members.map((m) => ({ number: m.number, head: m.head_oid })), liveRead);
       if ("refused" in g) { log(`  ${b.branch}: not merged: ${g.refused}`); s.waiting.push(b.branch); return; }
       const extra = await allowFailedArgs(db, repo, d.mergeCommand, { number: b.pr_number!, head: b.commit_sha, base: rootOf(b), targets });
+      // The check a ruleset may require, as success on exactly the batch tip merged now (src/merge/check.ts). Without it the car waits.
+      if (await mergeCheckOn(db, repo)) {
+        const posted = await postMergeSuccess(db, w, g, d.exec, { repo, number: b.pr_number!, head: b.commit_sha, text: t("AutoCraft is merging this batch"), details: { run: runId, batch: b.branch } });
+        if (!posted.ok) {
+          const why = `${CHECK_NOT_POSTED}: ${posted.reason}`;
+          if (b.summary !== why) await updateBatch(db, b.id, at(), { summary: why.slice(0, 400) });
+          log(`  ${b.branch}: not merged: ${why}`);
+          s.waiting.push(b.branch);
+          return;
+        }
+      }
       s.landing.push(b.id);
       await params.onLanding?.(b, members);
       const r = await mergeViaCommand(w, d.run, d.mergeCommand, g, { method: "merge", extra }, { run: runId, head: b.commit_sha, batch: b.branch }, async () => {

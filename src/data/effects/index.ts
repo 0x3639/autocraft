@@ -21,10 +21,10 @@ export async function insertEffects(db: Db, effects: Effect[], at: string): Prom
     }).onConflict((oc) => oc.doNothing()).returning("id"));
     if (res) {
       ids.push(res.id);
-      // One status comment per item: an older one still waiting would overwrite this state line with a stale one.
-      if (e.kind === "status-comment") {
+      // One status comment and one merge check per item: an older one still waiting would overwrite this state with a stale one.
+      if (e.kind === "status-comment" || e.kind === "merge-check") {
         await q.run(q.k.updateTable("main.effects").set({ state: "done", done_at: at, result: JSON.stringify({ superseded: res.id }) })
-          .where("repo", "=", e.item.repo).where("number", "=", e.item.number).where("kind", "=", "status-comment")
+          .where("repo", "=", e.item.repo).where("number", "=", e.item.number).where("kind", "=", e.kind)
           .where("state", "=", "pending").where("id", "<", res.id));
       }
     }

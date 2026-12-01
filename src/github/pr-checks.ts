@@ -1,4 +1,5 @@
 // CI and merge state of PR heads: one GraphQL query per chunk of PRs, stored in pr_checks.
+import { MERGE_CHECK_NAME } from "../item/contract.ts";
 import { emitChecks } from "../mirror-events.ts";
 import { ownerOf } from "../owners.ts";
 import type { Querier } from "../mirror.ts";
@@ -55,6 +56,9 @@ export function checksQuery(numbers: number[]): string {
 }
 
 type Ctx = { __typename?: string; name?: string; status?: string; conclusion?: string | null; context?: string; state?: string; checkSuite?: { workflowRun?: { databaseId?: number | null } | null } | null };
+
+/** AutoCraft's own "AutoCraft merge" check run (src/merge/check.ts): it says where the item is in the merge queue, never what CI found. */
+const ownMergeCheck = (c: Ctx): boolean => c.__typename === "CheckRun" && c.name === MERGE_CHECK_NAME && !c.checkSuite?.workflowRun;
 
 /** A context as stored: a failed check run keeps its conclusion and workflow run id. */
 export function storedCheck(c: Ctx): StoredCheck {
@@ -114,7 +118,7 @@ export function parseChecks(repo: string, repository: Record<string, PrNode | nu
     if (!node || typeof node.number !== "number") continue;
     const head = headCommit(node);
     const ctx = head?.statusCheckRollup?.contexts?.nodes ?? [];
-    const checks = ctx.filter(Boolean).map(storedCheck);
+    const checks = ctx.filter((c) => c && !ownMergeCheck(c)).map(storedCheck);
     const suites = suitesOf(node);
     // Checks read for another commit, or workflow runs not yet finished at the head, are not "no CI": wait for them.
     const unsettled = !head || suites.some((x) => x.status !== "" && x.status !== "COMPLETED");

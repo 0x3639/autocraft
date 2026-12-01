@@ -21,7 +21,7 @@ export async function enqueue(db: Db, effects: Effect[], at: string): Promise<nu
 export const EFFECT_LEASE_MS = 10 * 60_000;
 
 /** Kinds that must not be sent while an older one of the item is backing off (a stale state line must not overwrite a newer one). */
-const ORDERED_KINDS: readonly EffectKind[] = ["status-comment", "comment-edit"];
+const ORDERED_KINDS: readonly EffectKind[] = ["status-comment", "comment-edit", "merge-check"];
 /** Kinds that no longer make sense once the item is waiting on a person or parked. */
 const RUN_KINDS: readonly EffectKind[] = ["approve-runs", "rerun-failed", "restart-ci", "build-check"];
 
@@ -120,7 +120,7 @@ async function settleDone(db: Db, row: EffectRow, now: string, result: unknown):
 }
 
 /** Kinds no next() wait sends (bookkeeping, often in bulk): their holding back changes no item's step. */
-const NOT_WAITED_ON: readonly EffectKind[] = ["status-comment", "comment-edit", "notify", "assignment"];
+const NOT_WAITED_ON: readonly EffectKind[] = ["status-comment", "comment-edit", "merge-check", "notify", "assignment"];
 
 /**
  * The item of an effect that GitHub's limit began or stopped holding back: a waiting item's step reads the change at once
