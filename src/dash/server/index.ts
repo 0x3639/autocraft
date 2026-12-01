@@ -725,8 +725,11 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       if ((method === "GET" || method === "HEAD") && CI_LOG_PATH.test(url.pathname)) {
         const plain = { "content-type": "text/plain; charset=utf-8", "content-security-policy": "sandbox; default-src 'none'" };
         if (!ciLogLimit.allow(clientIp(req))) return send(res, nonce, { status: 429, body: Buffer.from("Too many requests; wait a minute.\n"), headers: { ...plain, "retry-after": "60" } });
-        const page = await ciLogPage(db, url.pathname);
-        return send(res, nonce, { status: page.status, body: method === "HEAD" ? Buffer.alloc(0) : Buffer.from(page.text), headers: plain });
+        const match = req.headers["if-none-match"];
+        const page = await ciLogPage(db, url.pathname, typeof match === "string" ? { ifNoneMatch: match } : {});
+        // An ended run's log stays as it is until the run starts again: clients cache it a while and revalidate by its ETag.
+        const caching: Record<string, string> = page.etag ? { etag: page.etag, "cache-control": "public, max-age=300" } : {};
+        return send(res, nonce, { status: page.status, body: method === "HEAD" || page.status === 304 ? Buffer.alloc(0) : Buffer.from(page.text), headers: { ...plain, ...caching } });
       }
       // Public: the favicon and the preview image, which sign-in pages and link-preview crawlers load without a session.
       if (method === "GET" && PUBLIC_FILES.has(url.pathname)) return await sendWeb(res, nonce, url.pathname);
