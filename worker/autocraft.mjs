@@ -5739,11 +5739,19 @@ function installStaged(tmp) {
   return spawnSync(process.execPath, [target, "migrate"], { stdio: "inherit" }).status ?? 1;
 }
 
-/** Whether the file lives in a git checkout (a `.git` in any parent directory): such an install updates by git. @param {string} file */
+/**
+ * Whether git tracks the file in a checkout above it: such an install updates by git. A runner copied into a directory that only
+ * happens to sit inside a repository (a home directory kept in git) is not tracked there, so it updates itself.
+ * @param {string} file
+ */
 export function inGitCheckout(file) {
-  let d = dirname(realpathSync(file));
+  const real = realpathSync(file);
+  let d = dirname(real);
   for (;;) {
-    if (existsSync(join(d, ".git"))) return true;
+    if (existsSync(join(d, ".git"))) {
+      const r = spawnSync("git", ["-C", d, "ls-files", "--error-unmatch", "--", real], { stdio: "ignore", timeout: 10_000, env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: homedir() } });
+      return r.status === 0;
+    }
     const up = dirname(d);
     if (up === d) return false;
     d = up;
