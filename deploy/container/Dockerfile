@@ -5,6 +5,7 @@
 # backup | any `autocraft` subcommand).
 #
 # Build from the repository root:  docker build -f deploy/container/Dockerfile -t autocraft .
+# (add --build-arg PREVIOUS_IMAGE=no-previous-image without access to the published image, see PREVIOUS_IMAGE)
 #
 # Bases are Docker Hardened Images for Node 26 on Debian 13. The dev variant is
 # the toolchain (bash, apt, npm) and only ever appears in the build stages; the
@@ -13,10 +14,12 @@
 # assembled in a rootfs by the `tools` stage and copied in as files.
 ARG NODE_DEV_IMAGE=dhi.io/node:26-debian-dev@sha256:5101bfdf585a219118dbd5c3ed6554d778e95ff1b9d83aad6da1ebb87f26e3fc
 ARG NODE_RUNTIME_IMAGE=dhi.io/node:26@sha256:de8059011a5c409edeb514882b1f7093b8f0610bb3ca582c5470cec9106f6056
-# The last published image of this one (CI passes its `main` tag when that exists),
-# whose dashboard assets the new image keeps serving; the default is an empty
-# stand-in, so a first or local build carries nothing.
-ARG PREVIOUS_IMAGE=no-previous-image
+# The last published image of this one, whose dashboard assets the new image
+# keeps serving: the published `main` tag (CI logs in to ghcr before building).
+# A build without access to it, or the first build of a new registry, passes
+# --build-arg PREVIOUS_IMAGE=no-previous-image, an empty stand-in that carries
+# nothing.
+ARG PREVIOUS_IMAGE=ghcr.io/storytold/autocraft:main
 
 # Layer order: every dependency install is keyed on lockfiles only, and the
 # source trees (src, web, worker, docs, scripts) are copied after them, so a
