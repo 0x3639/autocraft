@@ -292,7 +292,7 @@ function After() {
         <p className="rounded border border-line bg-sunken px-3 py-2 text-sm">{t("Fixing 1 and 2, then merging when CI is green (approved by mira, 09:31 UTC). Reply hold to halt.")}</p>
       </Part>
       <Part title={t("On GitHub")}>
-        <p>{t("One status comment per started item, edited in place when its state changes: the state in a few words, who started and approved it, its place in the merge queue, the numbered findings and the open question.")}</p>
+        <p>{t("One status comment per started item, and per open item in repos that are On, edited in place when its state changes: the state in a few words, who started and approved it, its place in the merge queue, the numbered findings, the open question and, last, the commands that fit its state.")}</p>
       </Part>
       <Part title={t("Following progress")}>
         <p>{t("Each item page starts with its state line: what AutoCraft does now, or what it waits for and what ends the wait. Below it is the chat with AutoCraft: what people said on every surface and AutoCraft's replies, one row per task it ran, and the open question last, with its numbered findings and what a yes runs. The message box under the chat takes commands, answers, questions and notes. The GitHub tab shows the item's text and conversation; Events lists everything that happened, with each task's tries and cost.")}</p>

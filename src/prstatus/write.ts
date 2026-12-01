@@ -5,7 +5,7 @@
 import type { Db } from "../db/index.ts";
 import { guardRepo } from "../github/guard.ts";
 import { countPendingFirstPosts, loadStatusRow, saveStatusComments, type StatusRow } from "../data/github/index.ts";
-import { countAudit, loadStageLimits } from "../data/control/index.ts";
+import { countAudit, loadRepoGuards, loadStageLimits } from "../data/control/index.ts";
 import { PR_STATUS_PER_DAY, PR_STATUS_STEP } from "./limit.ts";
 import { statusCandidates } from "../data/item/index.ts";
 import { enqueue } from "../effects/outbox.ts";
@@ -66,10 +66,16 @@ export async function queueStatusEffects(db: Db, at: string, o: { changedSince?:
   for (let i = 0; i < candidates.length; i += STATUS_CHUNK) {
     const part = candidates.slice(i, i + STATUS_CHUNK);
     const shown = await views(db, part.map((c) => c.item), { now: at });
+    const guards = await loadRepoGuards(db, [...new Set(part.map((c) => c.item.repo))]);
     for (const { item, line } of part) {
       const v = shown.get(itemId(item));
-      // Started: a person (or the automatic rule) gave it a goal, or it has a comment already.
-      if (!v || (v.state === "idle" && v.goal === null && line === null)) continue;
+      // Started: a person (or the automatic rule) gave it a goal, or it has a comment already. An item nobody started is
+      // posted only in a repo that is On, with the pipeline on (the candidates hold no other).
+      if (!v) continue;
+      if (v.state === "idle" && v.goal === null && line === null) {
+        const g = guards.get(v.item.repo);
+        if (!g?.on || !g.pipelineOn) continue;
+      }
       const s = statusWith(v, slug);
       if (line === s.line) continue;
       const effect: Effect = { item, as: null, key: `status:${itemId(item)}:${hash(s.line)}`, kind: "status-comment", line: s.line, body: s.body };

@@ -289,9 +289,12 @@ export async function statusCandidates(db: Db, o: { changedSince?: string; items
   const q = queryDb(db);
   let sel = q.k.selectFrom("main.item_state as s")
     .leftJoin("main.pr_status_comments as c", (j) => j.onRef("c.repo", "=", "s.repo").onRef("c.number", "=", "s.number"))
+    .leftJoin("main.tracked_repos as t", "t.name", "s.repo")
     .select(["s.repo", "s.number", "c.line"])
     .where((eb) => eb.or([
       eb.and([eb("c.line", "is not", null), eb("c.final", "=", 0)]),
+      // Open, not started, no comment yet, in a repo that is On (pull requests and issues alike).
+      eb.and([eb("c.line", "is", null), eb("c.comment_id", "is", null), eb("t.pipeline", "=", 1), kx.inList(db, "s.state", ["merged", "closed"], "text", true), eb("s.goal", "is", null), eb("s.started_by", "is", null)]),
       // Open and started with no comment yet, or with a final one from when it was closed (reopened since).
       eb.and([
         eb.or([eb("c.line", "is", null), eb.and([eb("c.final", "=", 1), eb("c.comment_id", "is not", null)])]),
@@ -301,6 +304,7 @@ export async function statusCandidates(db: Db, o: { changedSince?: string; items
     ]));
   if (o.sweep) {
     sel = sel.where((eb) => eb.or([
+      eb("c.line", "is", null),
       eb("s.updated_at", ">", eb.ref("c.updated_at")),
       eb.and([kx.inList(db, "s.state", ["merged", "closed"], "text", true), eb.or([eb("s.goal", "is not", null), eb("s.started_by", "is not", null)])]),
     ]));

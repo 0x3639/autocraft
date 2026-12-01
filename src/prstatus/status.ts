@@ -33,6 +33,20 @@ function peopleLine(p: View["people"]): string | null {
 }
 
 /**
+ * The commands that fit the item's state, spelled as the command parser reads them; empty where no state clearly fits (a
+ * question's reply already says how to answer; merged, closed, backlog and waiting items offer none). A review's result is
+ * read from the parts: a started-nothing item with open parts is reviewed with fixes, with only dropped or fixed parts it is reviewed clean.
+ */
+export function commandsFor(v: View): string[] {
+  if (v.state === "working") return ["hold"];
+  if (v.state === "parked") return v.label === "On hold" ? ["resume"] : [];
+  if (v.state !== "idle" || v.goal !== null || v.people.approvedBy) return [];
+  if (v.kind === "issue") return ["review and implement"];
+  if (!v.parts.length) return ["review", "review and merge", "merge"];
+  return v.parts.some((p) => p.state === "planned" || p.state === "listed") ? ["fix-up", "fix-up and merge", "merge"] : ["merge"];
+}
+
+/**
  * The comment for a view. `slug`: the name the app is mentioned by (no `@`), null when unknown; `base`: the dashboard's
  * address. No logins are mentioned: an edit notifies nobody. `line` is everything the comment says except the dashboard link,
  * so the comment is edited exactly when its text changes.
@@ -52,7 +66,10 @@ export function statusText(v: View, o: { slug: string | null; base: string | nul
     for (const x of v.question.options) q.push(`- ${x.label}`);
     out.push(q.join("\n"));
   }
-  const line = out.join("\n\n");
+  const main = out.join("\n\n");
+  const commands = o.slug ? commandsFor(v) : [];
+  const last = commands.length ? t("Take actions (reply `@{slug} <command>`): {commands}", { slug: o.slug!, commands: commands.map((c) => `\`${c}\``).join(", ") }) : null;
+  const line = last ? `${main}\n\n${last}` : main;
   const link = o.base ? `\n\n${t("Details for maintainers: {link}", { link: `[${t("this item")}](${o.base}${itemPath(v.item.repo, v.item.number)})` })}` : "";
-  return { line, body: `${line}${link}\n\n${MARKER}` };
+  return { line, body: `${main}${link}${last ? `\n\n${last}` : ""}\n\n${MARKER}` };
 }

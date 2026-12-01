@@ -40,3 +40,16 @@ test("the comment names each person once, with every role they hold", () => {
   assert.equal(two.match(/ann/g)?.length, 1);
   assert.equal(two.match(/bob/g)?.length, 1);
 });
+
+test("the comment ends with the commands that fit the item's state, and none once merged", () => {
+  const idle: View = { ...base, state: "idle", label: "Not started", goal: null, people: { startedBy: null, approvedBy: null, heldBy: null, answeredBy: null } };
+  const part = (state: "planned" | "fixed") => ({ n: 1, title: "x", source: "review" as const, blocking: false, state });
+  const body = (v: View): string => statusText(v, { slug: "bot", base: "https://x.example" }).body;
+  const tail = (b: string): string => b.replace(MARKER, "").trim().split("\n").at(-1)!;
+  assert.match(tail(body(idle)), /@bot <command>.*`review`, `review and merge`, `merge`$/);
+  assert.match(tail(body({ ...idle, parts: [part("planned")] })), /`fix-up`, `fix-up and merge`, `merge`$/);
+  assert.match(tail(body({ ...idle, parts: [part("fixed")] })), /: `merge`$/);
+  assert.match(tail(body({ ...idle, kind: "issue" })), /`review and implement`$/);
+  assert.ok(!body({ ...idle, state: "merged", label: "Merged", line: "Merged.", headline: "Merged." }).includes("Take actions"));
+  assert.ok(statusText(idle, { slug: null, base: null }).body.indexOf("Take actions") < 0);
+});
