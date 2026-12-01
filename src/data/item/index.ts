@@ -274,6 +274,36 @@ export async function rowsOffMirror(db: Db, limit = 500): Promise<{ item: ItemKe
   return rows.map((r) => ({ item: { repo: r.repo, number: Number(r.number) }, state: r.state as State, github: r.github as "OPEN" | "CLOSED" | "MERGED", mergedBy: r.merged_by ?? null, updatedAt: r.updated_at ?? null }));
 }
 
+/** A full review that read the code ended at the pull request's current head (the mirror's): the head it was started at. */
+export async function fullReviewedAtHead(db: Db, item: ItemKey): Promise<boolean> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("main.tasks as t").innerJoin("main.items as i", (j) => j.onRef("i.repo", "=", "t.repo").onRef("i.number", "=", "t.number"))
+    .select("t.id").where("t.repo", "=", item.repo).where("t.number", "=", item.number).where("t.kind", "=", "review").where("t.scope", "=", "full").where("t.state", "=", "done")
+    .where(() => kx.inList(db, "t.outcome", ["replied", "needs-decision", "nothing-to-do"]))
+    .whereRef("t.head_at_start", "=", "i.head_oid").limit(1));
+  return !!r;
+}
+
+/** Which unstarted items may get a first status comment: those opened after `since` (the release) and the `backfill` set. */
+export type UnstartedScope = { since: string; backfill: readonly ItemKey[] };
+
+/** The `n` most recently updated open items per repo that nobody started, for the one-time backfill of status comments. */
+export async function recentUnstarted(db: Db, n: number): Promise<ItemKey[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.item_state as s").innerJoin("main.items as i", (j) => j.onRef("i.repo", "=", "s.repo").onRef("i.number", "=", "s.number"))
+    .select(["s.repo", "s.number"]).where("i.state", "=", "OPEN").where("s.goal", "is", null).where("s.started_by", "is", null)
+    .where(kx.inList(db, "s.state", ["merged", "closed"], "text", true)).orderBy("s.repo").orderBy("i.updated_at", (o) => o.desc().nullsLast()).orderBy("s.number"));
+  const count = new Map<string, number>();
+  const out: ItemKey[] = [];
+  for (const r of rows) {
+    const c = count.get(r.repo) ?? 0;
+    if (c >= n) continue;
+    count.set(r.repo, c + 1);
+    out.push({ repo: r.repo, number: Number(r.number) });
+  }
+  return out;
+}
+
 /** What the status-comment pass (src/prstatus/write.ts) may render for: an item and the line its comment shows (null before the first post). */
 export type StatusCandidate = { item: ItemKey; line: string | null };
 
@@ -283,15 +313,22 @@ export type StatusCandidate = { item: ItemKey; line: string | null };
  * changed at or after it, or that are named. With `sweep`, only open started items and those whose row changed after their
  * comment's last write: a line that changes without a row change (CI counts, a runner's state) is a started item's.
  */
-export async function statusCandidates(db: Db, o: { changedSince?: string; items?: readonly ItemKey[]; sweep?: boolean } = {}): Promise<StatusCandidate[]> {
+export async function statusCandidates(db: Db, o: { changedSince?: string; items?: readonly ItemKey[]; sweep?: boolean; unstarted?: UnstartedScope } = {}): Promise<StatusCandidate[]> {
   const since = o.changedSince, named = o.items?.length ? o.items : undefined;
   if (since === undefined && o.items !== undefined && named === undefined) return [];
   const q = queryDb(db);
   let sel = q.k.selectFrom("main.item_state as s")
     .leftJoin("main.pr_status_comments as c", (j) => j.onRef("c.repo", "=", "s.repo").onRef("c.number", "=", "s.number"))
+    .leftJoin("main.tracked_repos as t", "t.name", "s.repo")
+    .leftJoin("main.items as oi", (j) => j.onRef("oi.repo", "=", "s.repo").onRef("oi.number", "=", "s.number"))
     .select(["s.repo", "s.number", "c.line"])
     .where((eb) => eb.or([
       eb.and([eb("c.line", "is not", null), eb("c.final", "=", 0)]),
+      // Open, not started, no comment yet, in a repo that is On (pull requests and issues alike).
+      ...(o.unstarted ? [eb.and([
+        eb("c.line", "is", null), eb("c.comment_id", "is", null), eb("t.pipeline", "=", 1), kx.inList(db, "s.state", ["merged", "closed"], "text", true), eb("s.goal", "is", null), eb("s.started_by", "is", null),
+        eb.or([eb("oi.created_at", ">", o.unstarted.since), ...(o.unstarted.backfill.length ? [kx.refIn(db, "s", o.unstarted.backfill.map((i): [string, number] => [i.repo, i.number]))] : [])]),
+      ])] : []),
       // Open and started with no comment yet, or with a final one from when it was closed (reopened since).
       eb.and([
         eb.or([eb("c.line", "is", null), eb.and([eb("c.final", "=", 1), eb("c.comment_id", "is not", null)])]),
@@ -301,6 +338,7 @@ export async function statusCandidates(db: Db, o: { changedSince?: string; items
     ]));
   if (o.sweep) {
     sel = sel.where((eb) => eb.or([
+      eb("c.line", "is", null),
       eb("s.updated_at", ">", eb.ref("c.updated_at")),
       eb.and([kx.inList(db, "s.state", ["merged", "closed"], "text", true), eb.or([eb("s.goal", "is not", null), eb("s.started_by", "is not", null)])]),
     ]));
