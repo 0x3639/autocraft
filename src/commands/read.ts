@@ -2,8 +2,9 @@
 // (read-choice.ts, over a ReadContext it loads) and Jev picks one with a single choice question, server side, with no Task Runner;
 // choices that would run the same command count as one. A reading runs as if the sender had typed it only with Jev's probability at
 // READ_RUN_SCORE or more, a lead of READ_MARGIN or more over the next choice, the message's own items (a text that names another item
-// is only proposed), and no condition or hedge in the text (a hold runs anyway) (readingRuns). "None of these" is no reading. A
-// reading of `ask` (the text is only a question) runs at the same bar; on a surface without questions `ask` is no choice.
+// is only proposed), and no condition or hedge in the text (a hold runs anyway) (readingRuns). "None of these" is no choice: Haiku
+// reads the text as when Jev is unsure. A reading of `ask` (the text is only a question) runs at the same bar; on a surface without
+// questions `ask` is no choice.
 // When Jev's choice does not run (Jev unsure, or no answer), Haiku translates the text into one command in the parser's words: on the
 // sender's own Task Runner first (a bound call, outside its slots), else on any Task Runner's Interactive slots (never for a quiet
 // item), never on pipeline slots. The command must parse in full, name no item the text does not, and hold no word in a fix's
@@ -219,15 +220,15 @@ export const askProposal = (text: string): string => {
 };
 
 /**
- * Jev's choice among the commands the items can take now: undefined when Jev gave no answer, null when it chose none of them. A text
- * that names an item that is not one of the message's own only proposes it.
+ * Jev's choice among the commands the items can take now: null when Jev gave no answer or chose none of them. A text that names an
+ * item that is not one of the message's own only proposes it.
  */
-async function chosen(db: Db, read: ReadText, ctx: ReadContext): Promise<Reading | null | undefined> {
+async function chosen(db: Db, read: ReadText, ctx: ReadContext): Promise<Reading | null> {
   const { ask } = ctx;
   const candidates = candidatesFor(ctx.choice, read.text, { asks: ctx.asks });
   const dist = await (read.deps?.choose ?? choose)(db, { ask, candidates });
   const c = dist ? groupChoice(dist, candidates, ctx.effects?.(candidates)) : null;
-  if (!c) return undefined;
+  if (!c) return null;
   const pick = candidates.find((x) => x.label === c.label)!;
   if (pick.label === NONE_CHOICE) return null;
   const next = c.second ? candidates.find((x) => x.label === c.second!.label) : undefined;
@@ -251,8 +252,9 @@ export type ReadContext = { ask: ReadAsk; quiet: boolean; choice: ChoiceItem[]; 
  * the reading is Jev's unsure one, or none.
  */
 export async function readCommandWith(db: Db, login: string, read: ReadText, ctx: ReadContext): Promise<{ reading: Reading | null; noRunner: boolean }> {
+  // Jev choosing none of the commands is Jev unsure too: Haiku reads the text in its own words, and only when neither reads it does nothing run.
   const picked = await chosen(db, read, ctx);
-  if (picked === null || (picked && readingRuns(picked, read))) return { reading: picked, noRunner: false };
+  if (picked && readingRuns(picked, read)) return { reading: picked, noRunner: false };
   const haiku = await translated(db, login, read, ctx.ask, ctx.quiet);
   if (haiku === "no-runner") return { reading: picked ?? null, noRunner: true };
   return { reading: picked && !(haiku && readingRuns(haiku, read)) ? picked : haiku, noRunner: false };
@@ -290,9 +292,17 @@ export const within = <T>(ms: number, p: Promise<T>): Promise<T | null> => {
 const isHold = (p: Parsed): boolean => p.kind === "commands" && p.parts.length > 0 && p.parts.every((x) => x.word === "hold");
 
 /**
+ * A reading that only carries out the message as instructions (a fix or an implementation in its words, no merge): the message's own
+ * "not", "if" or "when" say what the code should do, so they doubt nothing.
+ */
+const asInstructions = (p: Parsed): boolean =>
+  p.kind === "commands" && p.parts.some((x) => x.word === "fix" && typeof x.part === "string") && p.parts.every((x) => x.word === "implement" || (x.word === "fix" && typeof x.part === "string"));
+
+/**
  * Whether a reading runs without asking: Jev's score at READ_RUN_SCORE or more with Jev's choice READ_MARGIN or more ahead of the next
- * (Haiku's own confidence only proposes), items that are
- * the message's own, and no condition the parser found and no hedge in the text, unless it is a hold.
+ * (Haiku's own confidence only proposes), items that are the message's own, and no condition the parser found and no hedge in the
+ * text, unless it is a hold or the message read as instructions.
  */
 export const readingRuns = (r: Reading, read: Pick<ReadText, "text" | "condition">): boolean =>
-  r.source === "jev" && r.score >= READ_RUN_SCORE && (r.lead === undefined || r.lead >= READ_MARGIN) && r.fit === "own" && (isHold(r.parsed) || !!r.asks || (!read.condition && !hedged(read.text)));
+  r.source === "jev" && r.score >= READ_RUN_SCORE && (r.lead === undefined || r.lead >= READ_MARGIN) && r.fit === "own" &&
+  (isHold(r.parsed) || !!r.asks || asInstructions(r.parsed) || (!read.condition && !hedged(read.text)));

@@ -186,6 +186,31 @@ test("on a surface that takes a late reply, text the parser cannot read is recor
   assert.equal(w.events[2]!.kind === "reply" && w.events[2]!.text, "Approved for merge by mira.");
 });
 
+test("prose goes to the readers whatever command words it holds: instructions become the fix's words as written, and a natural command reads as that command", async () => {
+  const paragraph = "The loader drops rows when two ids match.\nKeep both, merge them into one entry with a counter, and do not touch the export path.";
+  const instructions = world(rowOf(), null);
+  const asFix = { choose: async () => ({ "fix as written": 0.95, merge: 0.02 }), translate: async () => null, score: async () => null };
+  const r = await send(paragraph, instructions, {}, { readers: asFix });
+  assert.equal(r.kind, "applied");
+  assert.deepEqual(r.kind === "applied" && r.reading.commands, [{ word: "do", instructions: paragraph, form: "push" }], "the paragraph, line break included, is the instructions; its merge approves nothing");
+
+  // Jev choosing none of the commands is not the end: Haiku reads the text, and Jev's score of that reading decides.
+  const natural = world(rowOf(), null);
+  const viaHaiku = { choose: async () => ({ "none of these": 0.8 }), translate: async () => ({ command: "merge", confidence: 0.9 }), score: async () => 0.97 };
+  await send("could you get this one in for me", natural, {}, { readers: viaHaiku });
+  assert.equal(natural.now().row.goal, "merge");
+  const polite = world(rowOf(), null);
+  await send("please merge it", polite, {}, { readers: asFix });
+  assert.equal(polite.now().row.goal, "merge", "a plain command in polite words needs no reader");
+
+  // Neither reader reads it: nothing runs, and the reply quotes no command word picked out of the prose.
+  const unread = world(rowOf(), null);
+  const none = await send(paragraph, unread, {}, { readers: { choose: async () => ({ "none of these": 0.8 }), translate: async () => null, score: async () => null } });
+  assert.equal(none.kind, "ambiguous");
+  assert.doesNotMatch(none.kind === "ambiguous" ? none.line : "", /I read “/);
+  assert.equal(unread.now().row.goal, null);
+});
+
 test("a replayed surface message is recorded and read once, and its reply goes to the surface once, from the first item", async () => {
   const w = world(rowOf(), null);
   w.store.facts = async (_db, item) => factsOf({ ...w.now().row, item }, null);

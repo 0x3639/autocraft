@@ -37,7 +37,7 @@ import type { CommandPart, Parsed } from "./parsed.ts";
 import { answersQuestion, applicable, applyCommands, reviewedOf } from "./apply.ts";
 import type { Command, ItemResult, Reader, Reading, RefusedCode, Request, RequestResult } from "./contract.ts";
 import { classifyText, type Classified } from "./classify.ts";
-import { parse, withoutMention } from "./parse.ts";
+import { parse, startsAsCommand, withoutMention } from "./parse.ts";
 import { readCommandWith, readingRuns, READ_BACKGROUND_WAIT_MS, READ_TAKE_WAIT_MS, READ_WAIT_MS, within, type ReadContext, type ReadDeps, type ReadText } from "./read.ts";
 import type { ChoiceItem } from "./read-choice.ts";
 import type { ReadItem } from "./read-ask.ts";
@@ -267,7 +267,8 @@ const classifyOf = (text: string, o: RequestOptions, repo: string | undefined): 
 async function modelReading(db: Db, req: Request, s: RequestStore, o: RequestOptions, targets: Target[], waits?: Pick<ReadText, "waitMs" | "takeWaitMs">): Promise<Reading> {
   const plainReply = (p: Extract<Parsed, { kind: "ambiguous" }>): Reading => ({ kind: "ambiguous", understood: p.understood, rest: p.rest, reply: ambiguousReply(p, req.text) });
   const parsed = parse((o.slug ? withoutMention(req.text, o.slug) : req.text).trim(), targets[0] ? { repo: targets[0].key.repo } : {});
-  const fallback = plainReply(parsed.kind === "ambiguous" ? parsed : { kind: "ambiguous", understood: "", rest: req.text });
+  // What the parser read of a sentence of the person's own is only command words picked out of it: the reply quotes none of it.
+  const fallback = plainReply(parsed.kind === "ambiguous" && startsAsCommand(req.text, o.slug) ? parsed : { kind: "ambiguous", understood: "", rest: req.text });
   if (o.readers === false || !targets.length) return fallback;
   const quiet = await s.quiet(db, targets.map((x) => x.key));
   const seen = targets.map((x) => readItemOf(x.facts, quiet.has(itemId(x.key))));
