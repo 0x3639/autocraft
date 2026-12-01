@@ -2,7 +2,7 @@
 // the five Next variants (I6); nothing here reads a clock other than `facts.now` or writes anything.
 import {
   AUTO_RULE, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, INFRA_RECHECK_MS, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, runsAs, startedByPerson, triesKey,
-  type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type LinkRule, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type Part, type Pause, type RepinFacts,
+  type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type LinkRule, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type OffDefaultPin, type WaitLink, type Part, type Pause, type RepinFacts,
   type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type Wait, type WaitKind,
 } from "./contract.ts";
 import {
@@ -789,6 +789,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "upstream-closed": return (f.links?.waitsOn ?? []).some((l) => l.state === "closed" && itemId(l.item) === c.detail);
         // Until a link of the chain is gone (a push, an ignore, an item of it merged, closed or parked), or another PR of it asks.
         case "dependency-cycle": return !!f.links?.cycle?.asks;
+        // Until a push repins it, an ignore drops it, or the commit reaches the default branch.
+        case "pin-off-default": return (f.links?.offDefault ?? []).some((p) => `${p.upstream}@${p.commit}` === c.detail);
         // Until a later review, which reads the files again (next() asks once more when it too left some unread).
         case "uncovered": return f.kind === "pr" && f.review.lastReviewTaskId === c.taskId;
         // Until a person's merge, new work or answer ends the record (src/commands/apply.ts), or the merge approval goes.
@@ -844,7 +846,10 @@ function otherName(f: Facts, k: ItemKey): string {
  * their links; an open item is waited on until it merges or closes; a merged PR the current head pins a commit or branch of
  * is repinned to its merge commit by an autorepin (design 7.1), once per upstream: after it, the head no longer pins that PR
  * (the link goes at the next read), or the pin stays as it is and the normal flow goes on. An item the mirror does not have
- * holds nothing. Null when nothing applies.
+ * holds nothing. Then every pin on a tracked repo must be on that repo's default branch (LinkFacts.offDefault) before the PR
+ * goes to the merge queue: a pin still off it after the autorepin of its merged PR asks the maintainers (only a person can say
+ * which commit to pin); any other waits for the commit to reach the default branch, which the sync checks again when that
+ * branch moves. Null when nothing applies.
  */
 function linkNext(f: PrFacts): Next | null {
   const links = f.links?.waitsOn ?? [];
@@ -886,8 +891,27 @@ function linkNext(f: PrFacts): Next | null {
     };
     return startSpec(f, spec, `${itemId(repin.item)} merged: repin to its merge commit`);
   }
+  const off = f.links?.offDefault ?? [];
+  const repinned = (p: OffDefaultPin): WaitLink | undefined =>
+    links.find((l) => l.source === "manifest" && l.atHead && l.state === "merged" && l.repinRan && l.item.repo === p.upstream && (l.pin === p.commit || !/^[0-9a-f]{40}$/.test(l.pin ?? "")));
+  const stuck = off.find(repinned);
+  if (stuck) {
+    const name = pinRepoName(f, stuck.upstream);
+    const text = `This PR pins ${name} at ${short(stuck.commit)}, which is not on its default branch, and the repin after ${otherName(f, repinned(stuck)!.item)} merged left it as it was. Repin it to a commit on the default branch, or say how to go on.`;
+    const ask = linkAsk(f, "pin-off-default", text, [{ word: "ask-author" }], `${stuck.upstream}@${stuck.commit}`);
+    return { type: "ask", ask: { ...ask, options: [{ label: "Ask the author", commands: [{ word: "ask-author" }] }, { label: "Go on with the pin as it is", commands: [{ word: "ignore", target: `${stuck.upstream}@${stuck.commit}` }] }, { label: "Hold", commands: [{ word: "hold" }] }] }, why: `${short(stuck.commit)} of ${name} is still not on its default branch after the repin` };
+  }
+  const waits = off[0];
+  if (waits) {
+    const name = pinRepoName(f, waits.upstream);
+    const hidden = f.links?.hidden?.includes(waits.upstream) ? { hidden: true as const } : {};
+    return githubWait(f, { what: "dep-default", pin: { repo: waits.upstream, commit: waits.commit }, ...hidden, reason: `${short(waits.commit)} is not on ${name}'s default branch yet` }, `The head pins ${short(waits.commit)} of ${name}, which is not on its default branch`);
+  }
   return null;
 }
+
+/** A tracked repo as a question or wait names it: "a private repository" outside it when it is not public (LinkFacts.hidden). */
+const pinRepoName = (f: PrFacts, repo: string): string => (f.links?.hidden?.includes(repo) ? "a private repository" : repo);
 
 /** A decision about the PR's dependency links (design 5.2), re-checked by its rule. */
 function linkAsk(f: PrFacts, rule: LinkRule, text: string, recommendation: Command[], detail: string): Ask {

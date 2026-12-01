@@ -208,9 +208,13 @@ export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId
  * and `reason` the last reading; the registered poll re-reads it. `what: "deps"`: the head's dependency manifests (src/deps)
  * are not read yet; the same poll reads them. `what: "carry"`: AutoCraft opens the pull request that carries this one
  * (ItemRow.carry) and closes this one; `reason` says why it cannot push here. `what: "changes-requested"`: `reviewer` names the
- * writers whose review holds the PR (MergeFacts.changesRequested); a mirror event on the item re-checks it.
+ * writers whose review holds the PR (MergeFacts.changesRequested); a mirror event on the item re-checks it. `what: "dep-default"`:
+ * the head pins `pin`, which is not on its repo's default branch; the sync checks again when that branch moves (src/deps/links.ts
+ * recheckOffDefault) and tells the item.
  */
-export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "upstream" | "deps" | "carry"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; item?: ItemKey; branch?: string; head?: string }>;
+export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "upstream" | "deps" | "dep-default" | "carry"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; item?: ItemKey; branch?: string; head?: string; pin?: PinRef; hidden?: true }>;
+/** A commit of tracked repo `repo` (its name) that a PR head pins. */
+export type PinRef = { repo: string; commit: string };
 export type AuthorWait = WaitBase<"author", { what: "push" | "reply" | "ready"; asked?: string; askedBy?: string }>;
 /** `hidden`: the item is in a repo the waiting item's viewers may not see; it is shown without its name. */
 export type ItemWait = WaitBase<"item", { item?: ItemKey; batch?: number; why: "implementation-pr" | "blocker" | "upstream-pr" | "update-line"; hidden?: true }>;
@@ -268,7 +272,7 @@ export const WAIT_TABLE: Record<WaitKind, { waitsFor: string; endsOn: string; re
  */
 export function delayedAfter(wait: Wait): WaitBound {
   if (wait.kind === "ci" && wait.detail.main?.redMainPr) return null;
-  if (wait.kind === "github" && (wait.detail.what === "changes-requested" || wait.detail.what === "upstream")) return null;
+  if (wait.kind === "github" && (wait.detail.what === "changes-requested" || wait.detail.what === "upstream" || wait.detail.what === "dep-default")) return null;
   if (wait.kind === "paused" && wait.detail.by !== "limit") return null;
   return WAIT_TABLE[wait.kind].delayedAfter;
 }
@@ -342,7 +346,7 @@ export type CannotRule = "human-review" | "protected-file" | "approver-access" |
  * without a merge; `detail` names it. `dependency-cycle`: it and the PRs it waits on wait on each other (LinkFacts.cycle);
  * `detail` names the chain.
  */
-export type LinkRule = "upstream-closed" | "dependency-cycle";
+export type LinkRule = "upstream-closed" | "dependency-cycle" | "pin-off-default";
 
 /** What asked, re-checked by `causeHolds` (src/item/next.ts); `head` is the item head it was asked at. */
 export type Cause =
@@ -414,9 +418,10 @@ export type AuthorAsk = { by: By; at: string; text?: string };
 
 /**
  * A person's `ignore <pull request>`: the PR goes on without its link to `item`, the text link for good and a pin while the
- * head the pin was read at is `head` (the PR's head when the person said it).
+ * head the pin was read at is `head` (the PR's head when the person said it). `ignore <repo>@<commit>` (`pin`): the PR goes on
+ * with a pin that is not on that repo's default branch, while the head the pin was read at is `head`.
  */
-export type Ignored = { item: ItemKey; head: string | null };
+export type Ignored = { item: ItemKey; head: string | null; pin?: never } | { pin: PinRef; head: string; item?: never };
 
 /** The item is in its repo's merge queue: next() last returned `merge` at `head` (design 4.2). */
 export type MergeQueued = { head: string; at: string };
@@ -848,7 +853,17 @@ type FactsBase = {
 export type LinkFacts = {
   waitsOn: WaitLink[]; neededBy: ItemKey[]; neededByPeople: string[]; depsUnread: boolean; depsGaveUp?: { head: string; fails: number };
   cycle?: { chain: ItemKey[]; asks: boolean }; hidden?: string[];
+  /**
+   * The head's pins on tracked repos whose commit is not on that repo's default branch (src/deps/on-default.ts), as last read,
+   * without those a person ignored (a pin `ignore`, or the `ignore` of the link that names the pin).
+   */
+  offDefault?: OffDefaultPin[];
 };
+/**
+ * A pin on tracked repo `upstream` (its name) at `commit`, which is not on its default branch, read at PR head `head`; `crates`:
+ * the crates that use it.
+ */
+export type OffDefaultPin = { upstream: string; commit: string; crates: string[]; head: string };
 /** `head`: the PR head a manifest link was read at (null for a text link); a person's `ignore` of the link names it. */
 export type WaitLink = { item: ItemKey; source: "manifest" | "body"; state: "open" | "merged" | "closed" | "unknown"; pin: string | null; head: string | null; atHead: boolean; repinRan: boolean };
 

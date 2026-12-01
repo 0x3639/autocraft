@@ -12,9 +12,9 @@ export type DepPin = { repo: string; how: "rev" | "branch" | "tag" | "default"; 
 
 /**
  * Whether a tracked repo's pinned commit (src/deps/on-default.ts pinCommit) is on that repo's default branch, as read when its
- * default branch head was `main`. Only on a PR head's pins of tracked repos; absent where nothing was checked.
+ * default branch head was `main`; `upstream` is the tracked repo's name. Only on a PR head's pins of tracked repos; absent where nothing was checked.
  */
-export type OnDefault = { main: string; on: boolean };
+export type OnDefault = { upstream: string; main: string; on: boolean };
 
 export type DepReader = {
   ecosystem: string;

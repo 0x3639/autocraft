@@ -278,7 +278,7 @@ test("a pin not on its upstream's default branch is read again only once that br
   const r = (await loadItemRow(db, app5))!;
   await writeItemRow(db, { ...r, state: "working", goal: "merge", started: { login: "mira", at: "t", via: "github" } }, r.version);
   const pins = readDeps(new Map([["Cargo.toml", `[dependencies]\nlib-core = { git = "https://github.com/acme/lib", rev = "${PIN}" }\n`]])).pins
-    .map((p) => ({ ...p, onDefault: { main: M1, on: false } }));
+    .map((p) => ({ ...p, onDefault: { upstream: "lib", main: M1, on: false } }));
   await savePrDeps(db, app5, { head: H, ecosystems: ["cargo"], pins, readAt: "t" });
   let asked = 0;
   const client = { spent: 0, remaining: null, query: async () => { asked++; return { a0: { defaultBranchRef: { target: { oid: M2 }, compare: { status: "BEHIND" } } } }; } };
@@ -286,5 +286,5 @@ test("a pin not on its upstream's default branch is read again only once that br
   assert.equal(asked, 0, "the upstream's default branch has not moved: nothing to read");
   await db.script(`INSERT INTO main_ci (repo, head_sha, branch, state, failing, checks, first_seen_at, state_changed_at, updated_at) VALUES ('lib', '${M2}', 'main', 'success', '[]', '[]', 't2', 't2', 't2');`);
   assert.equal(await recheckOffDefault(db, client, "t2"), 1, "the moved branch holds the pin");
-  assert.deepEqual((await loadPrDeps(db, [app5])).get("app#5")?.pins[0]?.onDefault, { main: M2, on: true });
+  assert.deepEqual((await loadPrDeps(db, [app5])).get("app#5")?.pins[0]?.onDefault, { upstream: "lib", main: M2, on: true });
 });

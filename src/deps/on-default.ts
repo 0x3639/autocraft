@@ -4,7 +4,10 @@
 import type { Field } from "../github/aliased.ts";
 import { perAlias } from "../github/aliased.ts";
 import type { Querier } from "../mirror.ts";
-import type { DepPin, OnDefault } from "./reader.ts";
+import type { DepPin } from "./reader.ts";
+
+/** GitHub's answer for one commit: the default branch head it compared with, and whether that branch holds the commit. */
+export type Reading = { main: string; on: boolean };
 
 const SHA = /^[0-9a-f]{40}$/;
 
@@ -33,8 +36,8 @@ type CompareNode = { defaultBranchRef?: { target?: { oid?: string } | null; comp
  * the commit (BEHIND or IDENTICAL: the branch holds it). A commit that is the mirror's default branch head needs no read. A
  * commit GitHub could not compare is left out: the caller counts the read as failed. Rate limits and transient failures throw.
  */
-export async function readOnDefault(client: Querier, asks: readonly DefaultAsk[]): Promise<Map<string, OnDefault>> {
-  const out = new Map<string, OnDefault>();
+export async function readOnDefault(client: Querier, asks: readonly DefaultAsk[]): Promise<Map<string, Reading>> {
+  const out = new Map<string, Reading>();
   const todo: DefaultAsk[] = [];
   for (const a of new Map(asks.map((a) => [defaultKey(a.slug, a.commit), a])).values()) {
     if (a.main && a.main.toLowerCase() === a.commit) out.set(defaultKey(a.slug, a.commit), { main: a.main.toLowerCase(), on: true });

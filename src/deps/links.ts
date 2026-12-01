@@ -226,7 +226,7 @@ function withOnDefault(pins: readonly DepPin[], self: string, u: Upstreams, got:
     if (!name || name === self || !commit) { out.push(p); continue; }
     const r = got.get(defaultKey(p.repo, commit));
     if (!r) return null;
-    out.push({ ...p, onDefault: { main: u.mains.get(name) ?? r.main, on: r.on } });
+    out.push({ ...p, onDefault: { upstream: name, main: u.mains.get(name) ?? r.main, on: r.on } });
   }
   return out;
 }
@@ -331,7 +331,8 @@ export async function recheckOffDefault(db: Db, client: Querier, at: string): Pr
       const r = got.get(defaultKey(p.repo, pinCommit(p) ?? ""));
       if (!r) return p;
       if (r.on) now = true;
-      return { ...p, onDefault: { main: u.mains.get(u.names.get(p.repo)!)!, on: r.on } };
+      const name = u.names.get(p.repo)!;
+      return { ...p, onDefault: { upstream: name, main: u.mains.get(name)!, on: r.on } };
     });
     await db.write(async () => {
       await savePrDeps(db, x.item, { head: x.head, ecosystems: x.ecosystems, pins, readAt: x.readAt });

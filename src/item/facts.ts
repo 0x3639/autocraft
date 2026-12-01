@@ -7,7 +7,7 @@ import { MERGE_LIMIT_DEFAULTS } from "../merge/day-limit.ts";
 import type { Db } from "../db/index.ts";
 import {
   AUTO_RULE, BUILD_CHECK_NAME, itemId, refs, runsAs, type AfterUpdate, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
-  type Landing, type LinkFacts, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Wait,
+  type Ignored, type Landing, type LinkFacts, type OffDefaultPin, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Wait,
 } from "./contract.ts";
 import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
 import type { EffectRow } from "../effects/contract.ts";
@@ -49,6 +49,8 @@ import type { RepinTarget } from "../task/kinds/repin-manifest.ts";
 import { repinPin, type RepinPin } from "../task/kinds/autorepin.ts";
 import { findCycle, linkIgnored, loadLinks, loadPrDeps, loadRepoDeps, loadWaitGraph, type ItemLink, type WaitEdge } from "../data/deps/index.ts";
 import { depsReadState, readsDeps, slugsOf, touchesManifests } from "../deps/policy.ts";
+import { pinCommit } from "../deps/on-default.ts";
+import type { DepPin } from "../deps/reader.ts";
 import { layerHealthy } from "../effects/infra.ts";
 import { loadCoreHealth } from "../runner/core-health.ts";
 import { loadRouteView, ownRunner, runnerRoute } from "../runner/core-route.ts";
@@ -1060,6 +1062,29 @@ const headOf = (repo: string, number: number, head: string): string => `${repo}#
 const maxIso = (...xs: (string | null | undefined)[]): string | null => xs.reduce<string | null>((a, x) => (x && (a === null || x > a) ? x : a), null);
 const dayStartOf = (now: string): string => `${now.slice(0, 10)}T00:00:00.000Z`;
 const nextDayOf = (now: string): string => new Date(Date.parse(dayStartOf(now)) + 86_400_000).toISOString();
+/**
+ * The pins read at `head` whose commit is not on its tracked repo's default branch (OnDefault), one per repo and commit, without
+ * those a person ignored: a pin `ignore` at this head, or the ignored manifest link (of this head) that names the same commit
+ * or branch.
+ */
+export function offDefaultPins(pins: readonly DepPin[], head: string, ignored: readonly Ignored[], found: readonly ItemLink[]): OffDefaultPin[] {
+  const out = new Map<string, OffDefaultPin>();
+  for (const p of pins) {
+    const d = p.onDefault;
+    const commit = pinCommit(p);
+    if (!d || d.on || !commit) continue;
+    if (ignored.some((x) => x.pin?.repo === d.upstream && x.pin?.commit === commit && x.head === head)) continue;
+    const linkIgnoredHere = found.some((l) => l.source === "manifest" && l.head === head && l.on.repo === d.upstream
+      && (l.pin === commit || (p.how === "branch" && l.pin === p.ref)) && linkIgnored(ignored, l));
+    if (linkIgnoredHere) continue;
+    const k = `${d.upstream}@${commit}`;
+    const had = out.get(k);
+    if (had) had.crates = [...new Set([...had.crates, ...p.crates])].sort();
+    else out.set(k, { upstream: d.upstream, commit, crates: [...p.crates], head });
+  }
+  return [...out.values()];
+}
+
 /** A live or requested autorepin's upstream pull request and the branch its merge must reach, as its task names them. */
 type RepinOf = { upstream: ItemKey; via: string | null };
 /** The upstreams of the autorepins among these tasks and specs (TaskTrigger.upstream). */
@@ -1326,15 +1351,16 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const reads = itemHead !== null && row.kind === "pr" && readsDeps(k.repo, depRepos.has(k.repo), depSlugs, changes);
     const stored = prDeps.get(key);
     const readState = reads ? depsReadState(stored, itemHead!, nowMs) : "read";
+    const offDefault = itemHead !== null && stored?.head === itemHead ? offDefaultPins(stored.pins, itemHead, row.ignored, links.from.get(key) ?? []) : [];
     const chain = row.kind === "pr" && row.goal === "merge" && waitsOn.length ? findCycle(waitGraph, k) : null;
     const cycle = chain ? { chain, asks: chain.every((x) => x.repo > k.repo || (x.repo === k.repo && x.number >= k.number)) } : null;
-    const named = [...waitsOn.map((l) => l.item), ...neededBy.values(), ...(chain ?? [])];
+    const named = [...waitsOn.map((l) => l.item), ...neededBy.values(), ...(chain ?? []), ...offDefault.map((p) => ({ repo: p.upstream, number: 0 }))];
     const hidden = [...new Set(named.map((x) => x.repo).filter((r) => r !== k.repo && linkRepoRows.get(r)?.visibility?.toLowerCase() !== "public"))];
     return {
       waitsOn, neededBy: [...neededBy.values()], neededByPeople: [...people.values()],
       depsUnread: readState === "due" || readState === "backoff",
       ...(readState === "gave-up" && stored?.fail ? { depsGaveUp: { head: itemHead!, fails: stored.fail.count } } : {}),
-      ...(cycle ? { cycle } : {}), ...(hidden.length ? { hidden } : {}),
+      ...(cycle ? { cycle } : {}), ...(hidden.length ? { hidden } : {}), ...(offDefault.length ? { offDefault } : {}),
     };
   };
 
