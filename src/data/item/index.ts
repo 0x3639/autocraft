@@ -575,6 +575,27 @@ export async function saidByOf(db: Db, item: ItemKey, eventKey: string): Promise
   return r && by && typeof by.login === "string" ? { kind: r.kind as "command" | "answer" | "message", by } : null;
 }
 
+/**
+ * Each person's latest command or answer on the items (item_events), by item id and then lower-case login: their own instruction,
+ * which a changes-requested review they gave before it no longer holds against (src/merge/changes-requested.ts).
+ */
+export async function latestInstructions(db: Db, items: readonly ItemKey[]): Promise<Map<string, Map<string, string>>> {
+  const out = new Map<string, Map<string, string>>();
+  if (!items.length) return out;
+  const q = queryDb(db);
+  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) {
+    const rows = await q.all(q.k.selectFrom("item_events").select((eb) => ["repo", "number", "actor", eb.fn.max<string>("at").as("at")])
+      .where(kx.refIn(db, "item_events", part)).where("kind", "in", ["command", "answer"]).where("actor", "is not", null).groupBy(["repo", "number", "actor"]));
+    for (const r of rows) {
+      const id = keyOf({ repo: r.repo, number: Number(r.number) }), login = String(r.actor).toLowerCase();
+      const by = out.get(id) ?? out.set(id, new Map()).get(id)!;
+      const was = by.get(login);
+      if (was === undefined || r.at > was) by.set(login, r.at);
+    }
+  }
+  return out;
+}
+
 /** The item's history, oldest first. With `limit`, the latest that many (before the line id `before`, when given). */
 export async function eventLines(db: Db, item: ItemKey, o?: { limit?: number; before?: number }): Promise<EventLine[]> {
   const q = queryDb(db);

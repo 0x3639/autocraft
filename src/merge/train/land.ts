@@ -1,6 +1,7 @@
 // Landing: the default branch moves only by fast-forward to a car tip whose own run is green (or has no new failures against its
 // base), with a compare-and-swap on the expected head; every car below lands with it. A lone PR whose green head already descends
-// from main's tip, with the train empty, lands with no new run.
+// from main's tip, with the train empty, lands with no new run. A PR a writer's changes-requested review holds, read live right
+// before the push, does not land.
 import { ACTIVE_BATCH } from "../../data/merge/types.ts";
 import { openBurst, recordCarLanded, saveMainMark, updateCars } from "../../data/merge/index.ts";
 import { branchOf } from "../../github/fork.ts";
@@ -8,6 +9,7 @@ import { guardLand, liveOf } from "../../github/guard.ts";
 import { ghFastForward, type Writer } from "../../github/write.ts";
 import { ownerOf } from "../../owners.ts";
 import { leaseItem } from "../../runner/leases.ts";
+import { liveGateChecked } from "../changes-requested.ts";
 import { freeMergeRoom, holdMergeRoom } from "../day-limit.ts";
 import { rebuildFrom, stackOf } from "./outside.ts";
 import type { Car, CarMember, LandPlan, MainMark, PassCtx, Train } from "./types.ts";
@@ -113,6 +115,23 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
     return await rebuildFrom(ctx, train, from, cars[from]!.base, `${repo}#${g.number} left the train: ${g.refused}`, { drop: new Set([g.number!]) });
   }
 
+  // A writer's changes-requested review keeps a PR out of the landing, read live right before it. A read that fails leaves the
+  // landing for the next pass. A blocked PR leaves as an ejected one does, and the cars from its own are rebuilt without it; a car
+  // of one does not land, and the PR goes back to the core, which holds it on the review.
+  const reviews = await reviewBlocks(ctx, members);
+  if (reviews === null) return train;
+  if (reviews.size) {
+    const blocked = [...reviews];
+    ctx.log(`  ${repo}: not landed: ${blocked.map(([n, why]) => `#${n} ${why}`).join("; ")}`);
+    if (plan.kind === "single") {
+      for (const [n, why] of blocked) await ctx.emit({ kind: "left-car", item: { repo, number: n }, car: 0, reason: why });
+      return train;
+    }
+    const from = Math.min(...blocked.map(([n]) => cars.findIndex((c) => c.members.some((m) => m.number === n))));
+    const reason = blocked.map(([n, why]) => `${repo}#${n} left the train: ${why}`).join("; ");
+    return await rebuildFrom(ctx, train, from, cars[from]!.base, reason, { drop: new Set(reviews.keys()) });
+  }
+
   // A fix-up or CI fix pushing to a member would move its head under the landing: the members' leases are held until it ended.
   const leases: (() => Promise<void>)[] = [];
   const release = async () => { for (const f of leases.splice(0)) await f(); };
@@ -152,6 +171,21 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
   } finally {
     await release();
   }
+}
+
+/**
+ * Why a writer's changes-requested review blocks each member, read live (src/merge/changes-requested.ts liveGateChecked), with
+ * the reviewer's own later instruction on the item from the queue; members it does not block are left out. Null when a read failed.
+ */
+async function reviewBlocks(ctx: PassCtx, members: readonly CarMember[]): Promise<Map<number, string> | null> {
+  const instructed = new Map(ctx.queue.map((w) => [w.item.number, w.instructed]));
+  const out = new Map<number, string>();
+  for (const m of members) {
+    const r = await liveGateChecked(ctx.db, ctx.deps.querier, ctx.repo, m.number, ctx.log, { instructed: instructed.get(m.number), at: ctx.now.toISOString() });
+    if (r === null) { ctx.log(`  ${ctx.repo}: the reviews of #${m.number} could not be read; not landed this pass`); return null; }
+    if (r.blocked) out.set(m.number, r.blocked);
+  }
+  return out;
 }
 
 /**

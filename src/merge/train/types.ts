@@ -32,6 +32,7 @@ import type { Writer } from "../../github/write.ts";
 import type { FailingTest, ItemKey } from "../../item/contract.ts";
 import type { Querier } from "../../mirror.ts";
 import type { BatchGit } from "../batch-git.ts";
+import type { Instructions } from "../changes-requested.ts";
 import type { QueueRank } from "../rank.ts";
 import type { MergeEvent } from "./events.ts";
 
@@ -55,6 +56,11 @@ export type Waiting = {
   redMain: FailingTest[] | null;
   /** AutoCraft's conflict resolution for the head (resolutions), or null; a resolved PR goes into the last layer. */
   resolution: Resolution | null;
+  /**
+   * Each person's latest instruction on the item, by lower-case login (src/merge/changes-requested.ts instructionsOf): the landing's
+   * live review read lets a reviewer's own later instruction overrule their changes-requested review. Absent: none.
+   */
+  instructed?: Instructions;
 };
 
 // ---- cars -----------------------------------------------------------------------

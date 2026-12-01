@@ -513,6 +513,63 @@ describe("next() on a pull request", () => {
     assert.ok(!gaveUp?.depsUnread && gaveUp?.depsGaveUp?.fails === DEPS_GIVE_UP_FAILS, "past the retry series it goes on");
   });
 
+  test("a maintainer's changes-requested review holds fix-ups, CI fixes and the merge until it is approved, and the reviewer's own later merge overrules it", async () => {
+    const { connectDb } = await import("./helpers/raw-db.ts");
+    const { loadFacts } = await import("../src/item/facts.ts");
+    const { ensureItemRow, insertEventLine, loadItemRow, writeItemRow } = await import("../src/data/item/index.ts");
+    const db = await connectDb(":memory:");
+    const H = "a".repeat(40), H6 = "b".repeat(40);
+    const t = (h: number) => `2026-11-29T0${h}:00:00.000Z`;
+    await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1);
+      INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main');
+      INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES ('app', 5, 'pr', 'OPEN', '${H}', 'five', 'acme/app', ''), ('app', 6, 'pr', 'OPEN', '${H6}', 'six', 'acme/app', '');`);
+    const review = (id: string, number: number, author: string, association: string, state: string, at: string) =>
+      db.prepare("INSERT INTO comments (repo, number, id, kind, author, created_at, body, review_state, author_association) VALUES ('app', ?, ?, 'review', ?, ?, '', ?, ?)").run(number, id, author, at, state, association);
+    const start = async (number: number, by: typeof MIRA) => {
+      const item = { repo: "app", number };
+      await ensureItemRow(db, item, "pr", NOW);
+      const r = (await loadItemRow(db, item))!;
+      await writeItemRow(db, { ...r, state: "working", goal: "merge", approved: by, started: by }, r.version);
+      return item;
+    };
+    const covered = { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: null, recommendation: null };
+    const decideAt = async (item: { repo: string; number: number }, over: Partial<PrFacts> = {}) => {
+      const facts = await loadFacts(db, item, NOW);
+      assert.ok(facts?.kind === "pr");
+      return decide(pr({ item, row: approved({ item }), review: covered, ...over, merge: { ...pr().merge, ...over.merge, changesRequested: facts.merge.changesRequested } }));
+    };
+    const heldBy = (n: Next): string | null => (n.type === "wait" && n.wait.kind === "github" && n.wait.detail.what === "changes-requested" ? n.wait.detail.reviewer ?? "" : null);
+
+    // dana (a maintainer) approved the merge, then requested changes; lee, with no write access, requested changes too.
+    const dana = { login: "dana", at: t(1), via: "github" as const };
+    const app5 = await start(5, dana);
+    await review("r1", 5, "dana", "MEMBER", "CHANGES_REQUESTED", t(2));
+    await review("r2", 5, "lee", "NONE", "CHANGES_REQUESTED", t(2));
+    const held = await decideAt(app5);
+    assert.ok(heldBy(held)?.includes("dana") && !heldBy(held)?.includes("lee"), "held on the maintainer's review, named");
+    const parts = [{ n: 1, title: "Null check", source: "review" as const, blocking: true, state: "planned" as const }];
+    assert.ok(heldBy(await decideAt(app5, { row: approved({ item: app5, parts }) })) !== null, "no fix-up");
+    const red = { ...pr().ci, state: "red" as const, failing: [{ id: "t1", check: "test" }], failingChecks: ["test"], failingRunIds: ["9"], noNewFailures: false as const };
+    assert.ok(heldBy(await decideAt(app5, { ci: red })) !== null, "no CI fix");
+    const conflict = await decideAt(app5, { merge: { ...pr().merge, mergeable: "conflicting" } });
+    assert.ok(conflict.type === "start-task" && conflict.task.kind === "update", "the branch is still kept mergeable");
+
+    // dana approves: the PR goes on to the merge by itself.
+    await review("r3", 5, "dana", "MEMBER", "APPROVED", t(3));
+    assert.equal((await decideAt(app5)).type, "merge");
+
+    // sam and dana requested changes after mira's approval; dana then sent `merge`: only sam's review still holds.
+    const app6 = await start(6, MIRA);
+    await review("r4", 6, "dana", "MEMBER", "CHANGES_REQUESTED", t(2));
+    await review("r5", 6, "sam", "COLLABORATOR", "CHANGES_REQUESTED", t(2));
+    await insertEventLine(db, { item: app6, at: t(4), kind: "command", actor: "dana", via: "github", data: null, before: "working", after: "working", line: "dana: merge" }, "c-dana");
+    const sam = heldBy(await decideAt(app6));
+    assert.ok(sam?.includes("sam") && !sam.includes("dana"), "the other maintainer's review still holds");
+    await db.prepare("UPDATE comments SET review_state = 'DISMISSED' WHERE id = 'r5'").run();
+    assert.equal((await decideAt(app6)).type, "merge", "a dismissed review no longer holds");
+    await db.close();
+  });
+
   test("a dependency in the text counts only right after its words, outside comments, code and quotes", async () => {
     const { bodyRefs } = await import("../src/deps/links.ts");
     const refs = (body: string) => bodyRefs(body, "app", ["app", "lib"]).map((k) => k.number);

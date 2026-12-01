@@ -237,7 +237,7 @@ function waitSaid(wait: Wait): Said {
         case "log": return said(t("Waiting for GitHub to provide the CI log; ends when it is readable."), t("Waiting for GitHub to provide the CI log"));
         case "changes-requested": {
           const reviewer = d.reviewer ?? t("A reviewer");
-          return said(t("{reviewer} requested changes; ends when they approve or dismiss the review.", { reviewer }), t("{reviewer} requested changes", { reviewer }));
+          return said(t("{reviewer} requested changes; ends when they approve, the review is dismissed, or they send a command on the item.", { reviewer }), t("{reviewer} requested changes", { reviewer }));
         }
         case "carry": {
           const reason = d.reason ? ` (${oneLine(d.reason, 120)})` : "";

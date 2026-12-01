@@ -6,11 +6,12 @@ import { setting, SETTINGS } from "../data/control/index.ts";
 import { runsAs, type ItemRow, type MergeStarted } from "../item/contract.ts";
 import { loadJobs } from "../data/jobs/index.ts";
 import { loadLanding, type Resolution } from "../data/landing/index.ts";
-import { mergeQueueRows } from "../data/item/index.ts";
+import { latestInstructions, mergeQueueRows } from "../data/item/index.ts";
 import { getBatch } from "../data/merge/index.ts";
 import { ACTIVE_BATCH } from "../data/merge/types.ts";
 import { release, take } from "../runner/leases.ts";
 import { compareQueueRank } from "./rank.ts";
+import { instructionsOf, type Instructions } from "./changes-requested.ts";
 import { mergeDryRun } from "./dry-run.ts";
 import { trainPass, type PassOptions } from "./train/pass.ts";
 import type { CarChange, MergeCall, MergeEvent, MergeJob, TrainPassResult } from "./train/events.ts";
@@ -136,18 +137,23 @@ export async function queueOf(db: Db, repo: string): Promise<MergeQueue> {
   return await rankedQueue(db, repo, await mergeQueueRows(db, repo));
 }
 
-/** The queue of `rows` with each queued head's conflict resolution, which the core keeps for the merge (src/data/landing). */
+/**
+ * The queue of `rows` with each queued head's conflict resolution, which the core keeps for the merge (src/data/landing), and each
+ * person's latest instruction on the item, which the landing's live review read needs (src/merge/changes-requested.ts).
+ */
 async function rankedQueue(db: Db, repo: string, rows: readonly ItemRow[]): Promise<MergeQueue> {
-  return rankQueue(repo, rows, await loadLanding(db, rows.map((r) => ({ ...r.item, head: r.mergeQueued!.head }))));
+  const landing = await loadLanding(db, rows.map((r) => ({ ...r.item, head: r.mergeQueued!.head })));
+  return rankQueue(repo, rows, landing, await latestInstructions(db, rows.map((r) => r.item)));
 }
 
 /** The queue of the repo's rows in the merge queue (`mergeQueueRows`), ranked as `queueOf` says, with each head's resolution. */
-function rankQueue(repo: string, rows: readonly ItemRow[], landing: ReadonlyMap<string, { resolution: Resolution | null }>): MergeQueue {
+function rankQueue(repo: string, rows: readonly ItemRow[], landing: ReadonlyMap<string, { resolution: Resolution | null }>, instructions: ReadonlyMap<string, Instructions>): MergeQueue {
   if (!rows.length) return { repo, entries: [] };
   const entries = rows.map((r): MergeQueueEntry => ({
     item: r.item, head: r.mergeQueued!.head, approver: runsAs(r), queuedAt: r.mergeQueued!.at,
     rank: { redMain: r.redMain !== null, weight: r.weight, startedAt: r.started?.at ?? r.mergeQueued!.at },
     redMain: r.redMain, resolution: landing.get(refOf(repo, r.item.number))?.resolution ?? null,
+    instructed: instructionsOf(instructions.get(refOf(repo, r.item.number)), r),
   }));
   entries.sort((a, b) => compareQueueRank({ rank: a.rank, number: a.item.number }, { rank: b.rank, number: b.item.number }));
   return { repo, entries };

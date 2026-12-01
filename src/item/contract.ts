@@ -210,7 +210,8 @@ export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId
  * GitHub can answer for (merged, and its commit must reach `branch`; or the mirror does not have it), with `item` the upstream
  * and `reason` the last reading; the registered poll re-reads it. `what: "deps"`: the head's dependency manifests (src/deps)
  * are not read yet; the same poll reads them. `what: "carry"`: AutoCraft opens the pull request that carries this one
- * (ItemRow.carry) and closes this one; `reason` says why it cannot push here.
+ * (ItemRow.carry) and closes this one; `reason` says why it cannot push here. `what: "changes-requested"`: `reviewer` names the
+ * writers whose review holds the PR (MergeFacts.changesRequested); a mirror event on the item re-checks it.
  */
 export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "upstream" | "deps" | "carry"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; item?: ItemKey; branch?: string; head?: string }>;
 export type AuthorWait = WaitBase<"author", { what: "push" | "reply" | "ready"; asked?: string; askedBy?: string }>;
@@ -755,6 +756,12 @@ export type MergeFacts = {
   ejected: { car: number; commit: string | null; reason: string | null; failing: FailingTest[] } | null;
   /** From the repo's settings: its merge queue runs dry (merge_dry_run), so a queued merge holds on it. Absent: false. */
   dryRun?: boolean;
+  /**
+   * The writers whose standing changes-requested review holds the PR's fix-ups, CI fixes and merge (src/merge/changes-requested.ts
+   * standingReviewers), from the mirror's reviews and the last live read; empty `by`: GitHub's review decision with no review that
+   * names who. A reviewer's own later command or answer on the item ends theirs. Absent or null: none.
+   */
+  changesRequested?: { by: string[] } | null;
 };
 
 /**

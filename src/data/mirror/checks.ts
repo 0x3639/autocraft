@@ -1,11 +1,11 @@
-// Checks and diff facts (M01 mirror-a).
+// Checks, review gates and diff facts (M01 mirror-a).
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { KeySource } from "../keys.ts";
 import { keepKnownMergeableExpr } from "./fragments.ts";
 import { joinKeys, keyChunks, refKey, splitKey, type AnyQ } from "./shared.ts";
-import type { DiffFactsKey, DiffFactsRow, PrChecksRow, PrChecksView, RefKey, RepoCiSignals } from "./types.ts";
+import type { DiffFactsKey, DiffFactsRow, Gate, GateRead, PrChecksRow, PrChecksView, RefKey, RepoCiSignals } from "./types.ts";
 
 const CHECK_COLUMNS = kx.cols("pr_checks", "pc");
 
@@ -179,4 +179,27 @@ export async function removeDiffFacts(db: Db, heads: DiffFactsKey[]): Promise<vo
   if (!heads.length) return;
   const q = queryDb(db);
   await db.write(async () => { for (const c of kx.chunks(heads)) await q.run(q.k.deleteFrom("diff_facts").where(headIn(db, "diff_facts", c))); });
+}
+
+/** The stored live reads of each PR's formal reviews (src/merge/changes-requested.ts). */
+export async function loadGates(db: Db, keys: KeySource): Promise<Map<RefKey, Gate>> {
+  const q = queryDb(db);
+  const cols = ["repo", "number", "blocked", "by_login", "read_at", "failures"] as const;
+  const out = new Map<RefKey, Gate>();
+  const parts = await Promise.all(keyChunks(keys).map((k) => q.all((joinKeys(db, q.k.selectFrom("review_gates as g"), k, "g") as AnyQ).select(cols.map((c) => `g.${c}`) as never), { label: "mirror.loadGates" })));
+  for (const rows of parts) for (const r of rows as Gate[]) out.set(refKey(r.repo, r.number), r);
+  return out;
+}
+
+/** Stores successful live reads; a read resets the failure counter. */
+export async function saveGates(db: Db, rows: GateRead[]): Promise<void> {
+  const last = [...new Map(rows.map((r) => [refKey(r.repo, r.number), r])).values()];
+  if (!last.length) return;
+  const q = queryDb(db);
+  await db.write(async () => {
+    for (const part of kx.batches(last)) {
+      await q.run(q.k.insertInto("review_gates").values(part.map((r) => ({ repo: r.repo, number: r.number, blocked: r.blocked, by_login: r.by_login, read_at: r.read_at, failures: 0 })))
+        .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["blocked", "by_login", "read_at", "failures"]))));
+    }
+  });
 }

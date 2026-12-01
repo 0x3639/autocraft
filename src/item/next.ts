@@ -301,7 +301,7 @@ export function nextPr(f: PrFacts): Next {
     return start(f, "review", "final", {}, "Approved without a full review; no check covers the head's code");
   }
   // 12
-  if (planned.length) return start(f, "fix", null, { parts: planned }, `Parts ${planned.join(", ")} are planned and not fixed`);
+  if (planned.length) return reviewHold(f) ?? start(f, "fix", null, { parts: planned }, `Parts ${planned.join(", ")} are planned and not fixed`);
   // Goal review never reaches the merge checks: once its work is made it comes back with one recommendation.
   if (goal !== "merge") return { type: "ask", ask: recommendationAsk(f), why: "The planned work is made" };
   // The automatic rule merges only a change its review read in full; a person's approval merges whatever the review left
@@ -344,6 +344,8 @@ export function nextPr(f: PrFacts): Next {
   // car's base (facts).
   const ejected = f.merge.ejected;
   if (ejected && !f.merge.batch) {
+    const held = reviewHold(f);
+    if (held) return held;
     const checks = [...new Set(ejected.failing.flatMap((t) => (t.check ? [t.check] : [])))];
     const trigger: TaskTrigger = {
       failingChecks: checks, failingTests: ejected.failing.map((t) => t.id), failedBatch: { id: ejected.car, summary: ejected.reason },
@@ -358,8 +360,10 @@ export function nextPr(f: PrFacts): Next {
     if (!change || change.change === "unread") return githubWait(f, { what: "mirror", head, reason: `Whether ${short(head)} changes anything is not read yet` }, "The red-main PR's change is not read yet");
     if (change.change === "none") return noChangeFix(f, change);
   }
-  // CI is green, or red with no new failures. A rule only a person can satisfy refuses a car's landing, so check 22 and the
-  // approver's access come before the queue.
+  // CI is green, or red with no new failures. A writer's changes-requested review holds the PR out of the queue.
+  const held = reviewHold(f);
+  if (held) return held;
+  // A rule only a person can satisfy refuses a car's landing, so check 22 and the approver's access come before the queue.
   const as = runsAs(f.row);
   if (as && !f.merge.approverCanWrite) {
     return { type: "ask", ask: cannotAsk(f, "approver-access", `${as} no longer has write access to ${f.item.repo}. A yes approves the merge in your name.`, [{ word: "merge", fullReview: f.row.fullReview }]), why: "The approver lost write access" };
@@ -445,6 +449,8 @@ function ownCi(f: PrFacts, ownSide: boolean): Next | null {
       // The failures are the default branch's, which is still red: no CI fix of this PR clears them (its red-main PR does).
       if (ci.onDefault) return wait(mainWait(f, ci.onDefault), [], `CI is red with failures of the default branch, red at ${short(ci.onDefault.sha)}`);
       // 18
+      const held = reviewHold(f);
+      if (held) return held;
       return start(f, "ci-fix", null, {
         failingChecks: ci.failingChecks.filter((c) => c !== unrunCheck), failingTests: ci.failing.filter((t) => t.check === undefined || t.check !== unrunCheck).map((t) => t.id),
         ...(ci.fromDefault ? { fromDefault: ci.fromDefault } : {}), ...(f.redMain ? { redMain: true as const } : {}),
@@ -1103,6 +1109,18 @@ function githubHold(f: Facts, detail: Extract<Wait, { kind: "github" }>["detail"
 
 function githubWait(f: Facts, detail: Extract<Wait, { kind: "github" }>["detail"], why: string): Next {
   return wait(githubHold(f, detail), [], why);
+}
+
+/**
+ * A writer's standing changes-requested review (MergeFacts.changesRequested) holds fix-ups, CI fixes and the merge; the merge
+ * approval is kept, and conflict merges and reviews go on. The wait ends when the review is approved or dismissed, or its
+ * reviewer gives a command or an answer on the item; a mirror event on the item re-checks it.
+ */
+function reviewHold(f: PrFacts): Next | null {
+  const cr = f.merge.changesRequested;
+  if (!cr) return null;
+  const reviewer = cr.by.length ? cr.by.join(", ") : undefined;
+  return githubWait(f, { what: "changes-requested", ...(reviewer ? { reviewer } : {}) }, `${reviewer ?? "A maintainer"} requested changes`);
 }
 
 function ciWait(f: PrFacts, reruns?: number, extra: Pick<CiWait["detail"], "reportBy" | "restart" | "build"> = {}): Wait {

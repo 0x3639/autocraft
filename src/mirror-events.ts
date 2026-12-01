@@ -16,7 +16,8 @@ import { namesDependency } from "./deps/text.ts";
 
 type ItemSeen = { kind: string; state: string; author: string | null; head: string | null; base: string | null; draft: boolean; mergeable: string | null; ci: string | null; closedAt: string | null; mergedBy: string | null; updatedAt: string | null; reviewDecision: string | null; body: string | null };
 
-type CommentSeen = { id: string; author: string | null; at: string | null };
+/** `state`: a review's state (APPROVED, CHANGES_REQUESTED, DISMISSED, ...); null for a comment. */
+type CommentSeen = { id: string; author: string | null; at: string | null; state: string | null };
 /** What the mirror held before a write: each item's row and, for items written with their comments, the comments. */
 export type MirrorBefore = { items: Map<string, ItemSeen>; comments: Map<string, CommentSeen[]>; withComments: ReadonlySet<string> };
 
@@ -34,7 +35,7 @@ async function read(db: Db, keys: ItemKey[], withComments: ReadonlySet<string>):
   }
   const full = keys.filter((k) => withComments.has(itemId(k)));
   const comments = new Map<string, CommentSeen[]>(full.map((k) => [itemId(k), []]));
-  if (full.length) for (const [ref, list] of await loadComments(db, full)) comments.set(ref, list.map((c) => ({ id: c.id, author: c.author ?? null, at: c.created_at ?? null })));
+  if (full.length) for (const [ref, list] of await loadComments(db, full)) comments.set(ref, list.map((c) => ({ id: c.id, author: c.author ?? null, at: c.created_at ?? null, state: c.kind === "review" ? c.review_state ?? null : null })));
   return { items, comments };
 }
 
@@ -89,8 +90,15 @@ export async function emitMirrorChanges(db: Db, keys: ItemKey[], before: MirrorB
         add({ item, at, key: `review:${now.reviewDecision}:${now.head}`, kind: "review-submitted", reviewer: "a reviewer", state: now.reviewDecision });
       }
     }
-    const seen = new Set((before.comments.get(id) ?? []).map((c) => c.id));
-    if (was && before.comments.has(id)) for (const c of after.comments.get(id) ?? []) if (!seen.has(c.id)) add({ item, at: c.at ?? at, kind: "comment", author: c.author ?? "", commentId: c.id });
+    const seen = new Map((before.comments.get(id) ?? []).map((c) => [c.id, c]));
+    if (was && before.comments.has(id)) {
+      for (const c of after.comments.get(id) ?? []) {
+        const old = seen.get(c.id);
+        if (!old) add({ item, at: c.at ?? at, kind: "comment", author: c.author ?? "", commentId: c.id });
+        // A review whose state changed (dismissed): a writer's changes-requested review may no longer hold the PR.
+        else if (old.state !== c.state && c.state) add({ item, at, key: `review:${c.id}:${c.state}`, kind: "review-submitted", reviewer: c.author ?? "a reviewer", state: c.state });
+      }
+    }
     if (known && now.state === "MERGED" && was?.state !== "MERGED") add({ item, at, kind: "merged", by: now.mergedBy, sha: null });
     if (known && now.state === "CLOSED" && was?.state !== "CLOSED") add({ item, at: now.closedAt ?? at, kind: "closed", by: null });
   }
