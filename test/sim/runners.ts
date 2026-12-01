@@ -41,6 +41,7 @@ export type SimRunners = FakeRunners & {
 /** What a turn returns when the scenario scripted nothing for the kind: the work succeeds. */
 export function defaultReport(kind: TaskKind, readOnly: boolean): SessionReport {
   if (kind === "review") return { outcome: "replied", summary: "The change does what it says.", findings: [], accepted: true, recommendation: { text: "Merge it.", commands: [{ word: "merge", fullReview: false }] } };
+  if (kind === "plan") return { outcome: "replied", summary: "Planned.", plan: { approach: "Change the parser as the issue asks.", files: [{ path: "src/lib.rs", change: "the parser" }], tests: [{ change: "a parser test" }], risks: [], size: "S" } } as SessionReport;
   if (readOnly) return { outcome: "replied", summary: "Answered.", reply: "Answered." };
   return { outcome: "pushed", summary: "Made the change." };
 }

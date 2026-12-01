@@ -37,7 +37,7 @@ function standIns(world: Sim, opened: ReadonlyMap<ItemId, number>, forkWorkflows
     seed: kind === "ci-fix" ? KINDS["ci-fix"].seed : (task) => ({ at: task.headAtStart ? "head" : "default-head", ref: null }),
     prompt: () => kind,
     scopeSentence: () => null,
-    end: (task, r): RunEnd => {
+    end: kind === "plan" ? KINDS.plan.end : (task, r): RunEnd => {
       if (r.outcome === "failed") return { end: "outcome", outcome: "failed", why: r.summary, ...(r.cannot ? { cannot: r.cannot } : {}) };
       const pr = kind === "implement" && r.outcome === "pushed" ? opened.get(itemId(task.item)) : undefined;
       const fixed = kind === "fix" && r.outcome === "pushed" ? task.trigger.parts : undefined;
