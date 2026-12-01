@@ -31,7 +31,8 @@ export type EvalCase = {
 export type Recorded = { choose: Distribution | null; translate: string | "no-runner" | null; scores: Record<string, number | null> };
 export type Recording = Record<string, Recorded>;
 export type Outcome = "correct" | "wrong" | "unclear";
-export type CaseResult = { id: string; risk: EvalCase["risk"]; outcome: Outcome; got: EvalPlan; reader: string; wrongMergeClose: boolean; unavailable: boolean };
+/** `proposed`: what a reading that did not run proposes, as an eval plan, and whether that is the expected plan. */
+export type CaseResult = { id: string; risk: EvalCase["risk"]; outcome: Outcome; got: EvalPlan; reader: string; wrongMergeClose: boolean; unavailable: boolean; proposedRight: boolean };
 
 const REPO = "photocraft";
 const NUMBER = 812;
@@ -111,7 +112,7 @@ export function samePlan(got: EvalPlan, want: EvalPlan): boolean {
 }
 
 /** Runs one case through the exact match and the router with these readers. */
-export async function runCase(c: EvalCase, deps: ReadDeps): Promise<{ got: EvalPlan; reader: string }> {
+export async function runCase(c: EvalCase, deps: ReadDeps): Promise<{ got: EvalPlan; reader: string; proposed?: EvalPlan }> {
   const it = itemOf(c);
   const plain = classifyText(c.message, { slug: "autocraftbot", repo: REPO });
   if (plain.kind === "do") return { got: evalPlanOf([{ word: "do", instructions: plain.instructions, form: plain.form }], c), reader: "exact" };
@@ -122,16 +123,18 @@ export async function runCase(c: EvalCase, deps: ReadDeps): Promise<{ got: EvalP
   const ctx: ReadContext = { ask: { ref: `${REPO}#${NUMBER}`, message: c.message, items: [it.read] }, quiet: false, choice: [it.choice], asks: true };
   const out = await routeMessage(null as never, "maintainer", read, ctx);
   const r = out.reading;
-  if (!r || !readingRuns(r, read)) return { got: { kind: "unclear" }, reader: r ? `proposed ${r.source}: ${r.command}` : out.noRunner ? "no runner" : "none" };
+  if (!r || !readingRuns(r, read)) {
+    return { got: { kind: "unclear" }, reader: r ? `proposed ${r.translated ? "haiku" : "jev"} ${r.source === "jev" ? r.score.toFixed(2) : "unscored"}: ${r.command}` : out.noRunner ? "no runner" : "none", ...(r ? { proposed: evalPlanOf(planCommands(r.plan, { repo: REPO }), c) } : {}) };
+  }
   return { got: evalPlanOf(planCommands(r.plan, { repo: REPO }), c), reader: `${r.translated ? "haiku" : "jev"} ${r.score.toFixed(2)}: ${r.command}` };
 }
 
 /** The scores of one case. */
-export function score(c: EvalCase, got: EvalPlan, reader: string): CaseResult {
+export function score(c: EvalCase, got: EvalPlan, reader: string, proposed?: EvalPlan): CaseResult {
   const unavailable = !!c.expect.skills?.some((s) => s.skill === "plan");
   const outcome: Outcome = samePlan(got, c.expect) ? "correct" : got.kind === "unclear" ? "unclear" : "wrong";
   const wrongMergeClose = outcome === "wrong" && ((merges(got) && !merges(c.expect)) || (closes(got) && !closes(c.expect)) || (got.kind === "answer-yes" && c.expect.kind !== "answer-yes"));
-  return { id: c.id, risk: c.risk, outcome, got, reader, wrongMergeClose, unavailable };
+  return { id: c.id, risk: c.risk, outcome, got, reader, wrongMergeClose, unavailable, proposedRight: outcome === "unclear" && c.expect.kind !== "unclear" && !!proposed && samePlan(proposed, c.expect) };
 }
 
 /** Readers that replay a recording; a choice, plan or score it does not hold is no answer. */
@@ -159,7 +162,12 @@ export function live(rec: Recorded): ReadDeps {
       const model = CLAUDE_PROMPTS["command.read"].models[0]!;
       const r = spawnSync("claude", claudeArgs("command.read", model), { input: renderClaude("command.read", [a]), encoding: "utf8", timeout: 120_000 });
       let text: string | null = null;
-      try { text = r.status === 0 ? String((JSON.parse(r.stdout) as { result?: unknown }).result ?? "") : null; } catch { text = null; }
+      try {
+        // One result object, or the list of events whose `result` event holds the reply.
+        const out = JSON.parse(r.stdout) as { type?: string; result?: unknown } | { type?: string; result?: unknown }[];
+        const res = Array.isArray(out) ? out.find((e) => e.type === "result") : out;
+        text = r.status === 0 && typeof res?.result === "string" ? res.result : null;
+      } catch { text = null; }
       rec.translate = text;
       return text ? planFromReply(text) : null;
     },
@@ -191,9 +199,9 @@ async function main(args: string[]): Promise<void> {
   const results: CaseResult[] = [];
   for (const c of cases) {
     const rec: Recorded = isLive ? { choose: null, translate: null, scores: {} } : recording[c.id]!;
-    const { got, reader } = await runCase(c, isLive ? live(rec) : replay(rec));
+    const { got, reader, proposed } = await runCase(c, isLive ? live(rec) : replay(rec));
     if (isLive) recording[c.id] = rec;
-    const r = score(c, got, reader);
+    const r = score(c, got, reader, proposed);
     results.push(r);
     if (args.includes("--verbose") || r.outcome !== "correct") console.log(`${r.outcome.padEnd(7)} ${c.id.padEnd(16)} ${JSON.stringify(c.message.slice(0, 70))} -> ${got.kind === "skills" ? got.skills!.map((s) => s.skill + (s.parts ? `[${s.parts}]` : "") + (s.instructions ? "(I)" : "")).join("+") : got.kind}  want ${c.expect.kind === "skills" ? c.expect.skills!.map((s) => s.skill + (s.parts ? `[${s.parts}]` : "") + (s.instructions ? "(I)" : "")).join("+") : c.expect.kind}  [${reader}]`);
   }
@@ -201,7 +209,7 @@ async function main(args: string[]): Promise<void> {
   const rep = report(results);
   console.log(JSON.stringify(rep.byRisk));
   const total = results.length, correct = results.filter((r) => r.outcome === "correct").length;
-  console.log(`${correct}/${total} correct, ${results.filter((r) => r.outcome === "wrong").length} wrong, ${results.filter((r) => r.outcome === "unclear").length} unclear; wrong merge/close: ${rep.wrongMergeClose.length ? rep.wrongMergeClose.join(", ") : "none"}`);
+  console.log(`${correct}/${total} correct, ${results.filter((r) => r.outcome === "wrong").length} wrong, ${results.filter((r) => r.outcome === "unclear").length} unclear; wrong merge/close: ${rep.wrongMergeClose.length ? rep.wrongMergeClose.join(", ") : "none"}; unclear that proposed the expected plan: ${results.filter((r) => r.proposedRight).length}`);
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) void main(process.argv.slice(2));

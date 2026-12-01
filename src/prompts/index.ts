@@ -809,8 +809,8 @@ ${READ_VOCABULARY}
 
 Rules:
 - Use only the skills above, by the names written there.
-- instructions are the message's own words, copied exactly as one piece of the message: never paraphrase or add words. A skill that takes no instructions gets null.
-- Name plan parts by the numbers the items show.
+- instructions are only the message's words that describe the change to make, copied exactly as one piece of the message: never paraphrase or add words. When the message only asks for the skill ("please go ahead and merge it"), instructions are null, as they are for a skill that takes none.
+- Name plan parts by the numbers the items show. An answer that takes the recommendation with a change ("yes but drop 3", "fix 1 and 2, leave the rest") is a skills plan with answersQuestion true: fix-up with the parts to fix, then merge only when the recommendation or the message merges.
 - A message that only asks a question about the item, and asks for nothing to be done, is a question.
 - A message that hedges, sets a condition AutoCraft cannot check, says not to do something, or mixes a question with a request, is unclear, unless it asks AutoCraft to stop: that is hold. Green CI and a clean review are checked anyway before any merge.
 - confidence is how sure you are, from 0 to 1, that the message asks for exactly this plan.

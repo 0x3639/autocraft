@@ -3,10 +3,10 @@
 // It has no rule of its own for any surface: each caller declares what its surface does (RequestOptions), and `via` is only
 // recorded.
 //
-// Reading (design 6.3): what the text is without a model comes from classifyText (classify.ts): a note, `ask <question>` and
-// `do <instructions>`, the parser's plain commands, or text only a model can read. That text goes to Jev's choice, and Haiku
-// reads what Jev is unsure of (read.ts readCommandWith). A reading runs only when Jev scores it as exactly what the text asks;
-// anything else runs nothing and the reply says what was understood. A command for several items is applied to each
+// Reading: what the text is without a model comes from classifyText (classify.ts): a note, `ask <question>` and `do
+// <instructions>`, the exact match's plain commands, or text for the chat router (read.ts routeMessage), which reads it into a
+// run plan over the skills registry: Jev first, Haiku when Jev is unsure. A plan runs only when Jev's score clears the bar of
+// its risk; anything else runs nothing and the reply says what was understood. A command for several items is applied to each
 // separately. On an item with an open question the commands are its answer, unless they only set the weight, park the item,
 // take it over or ask about it.
 //

@@ -169,7 +169,7 @@ Goals: `review` sets goal review. `merge` sets goal merge with the merge approva
 ### Who and how
 
 - **Who.** Someone with an AutoCraft login as operator or maintainer and GitHub write access on the repo. Any of them may answer for any item of the repo; their name is kept with the answer. A GitHub comment must mention the app.
-- **Free text.** The command parser reads plain commands. Jev reads the rest, Haiku reads what Jev is unsure of, and a clear instruction runs. Text no reader can read clearly runs nothing: AutoCraft replies with what it understood and waits for an unambiguous instruction.
+- **Free text.** A message that is only commands in the registry's words (`merge`, `review and merge`, `fix 1 and 3`, `fix-up: <instructions>`) runs at once. The chat router reads every other message into a run plan over the skills: Jev first, Haiku when Jev is unsure, and Jev scores Haiku's plan. A plan runs when the score clears the bar of its risk (review and questions 0.8, fix-up, implement and hold 0.9, merge and close 0.95, each with a clear lead) and the message holds no hedge or condition AutoCraft cannot check. Anything else runs nothing: AutoCraft replies with what it understood and waits for an unambiguous instruction.
 - **Every command is a request.** `merge` means "carry this through to merge", not "merge now". The confirmation line says what was set and, when no Task Runner can take the work, why and when it starts.
 - **Hold and resume.** `hold` ends all work on an item, its place in a queue included, and AutoCraft stays off it, the automatic rule included, until a maintainer resumes it.
 - **Weight.** Orders tasks and the merge queue. Started items of weight 3 and up go before items nobody started.

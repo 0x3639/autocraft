@@ -1,0 +1,21 @@
+{
+ "natural-01": {
+  "choose": null,
+  "translate": "{\"kind\": \"skills\", \"skills\": [{\"skill\": \"merge\", \"instructions\": \"please go ahead and merge it\", \"parts\": null}], \"weight\": null, \"answersQuestion\": false, \"confidence\": 0.95}",
+  "scores": {
+   "exact:merge: please go ahead and merge it": null
+  }
+ },
+ "answers-02": {
+  "choose": null,
+  "translate": "{\"kind\": \"unclear\", \"text\": \"yes but drop 3\", \"confidence\": 0.9}",
+  "scores": {}
+ },
+ "questions-01": {
+  "choose": null,
+  "translate": "{\"kind\": \"question\", \"text\": \"why does this touch the exporter?\", \"confidence\": 0.95}",
+  "scores": {
+   "question:ask why does this touch the exporter?": null
+  }
+ }
+}
