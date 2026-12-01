@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { passRouter, routeRunnable, routeTasks, runnerRoute, talkOf, type RouteCand, type RouteView } from "../src/runner/core-route.ts";
 import { waitLine } from "../src/item/line.ts";
+import { takesEverything } from "../src/remote/interactive-slots.ts";
 import { rng, type Rng } from "./sim/generate.ts";
 import { AUTO_RULE, type ItemRow } from "../src/item/contract.ts";
 import type { Task, TaskKind } from "../src/task/contract.ts";
@@ -153,13 +154,18 @@ test("a person's do goes to shared runners first: a question to another user's f
   assert.deepEqual([ready?.login, ready?.interactive], ["lee", true]);
   assert.deepEqual(routeTasks(view([runner("mira"), runner("lee")], { lee: { manualOnly: true } }), [ask("push")]).get(1), { login: "mira", ownLane: true });
   assert.equal(routeTasks(v(), [ask("read-only", true)]).get(1), undefined);
-  assert.equal(routeTasks(view([offline, runner("ola")]), [ask("read-only")]).get(1), undefined);
-  assert.equal(routeTasks(view([offline, runner("ola", { role: "operator" })]), [ask("read-only")]).get(1), undefined, "an operator's default slot serves Discord calls only");
+  // Unset Interactive slots take questions on a shared runner (its settings take everything), not on one that takes only some repos.
+  const shared = routeTasks(view([offline, runner("ola")]), [ask("read-only")]).get(1);
+  assert.deepEqual([shared?.login, shared?.interactive], ["ola", true]);
+  assert.equal(routeTasks(view([offline, runner("ola")], { ola: { repos: ["app"] } }), [ask("read-only")]).get(1), undefined);
+  assert.equal(routeTasks(view([offline, runner("ola", { role: "operator" })], { ola: { repos: ["app"] } }), [ask("read-only")]).get(1), undefined, "an operator's default slot serves Discord calls only");
   // The composer's state says the same, and a full Interactive lane reads busy.
   assert.equal(talkOf(v(), "mira", "app", { quiet: false, ahead: 0 }).state, "opted-in");
-  assert.equal(talkOf(view([offline, runner("ola")]), "mira", "app", { quiet: false, ahead: 0 }).state, "none");
+  assert.equal(talkOf(view([offline, runner("ola")]), "mira", "app", { quiet: false, ahead: 0 }).state, "opted-in");
+  assert.equal(talkOf(view([offline, runner("ola")], { ola: { repos: ["app"] } }), "mira", "app", { quiet: false, ahead: 0 }).state, "none");
   const full = v();
   full.interactivePending.set("lee", 1);
+  full.interactivePending.set("ola", 1);
   assert.deepEqual(talkOf(full, "mira", "app", { quiet: false, ahead: 2 }), { state: "busy", ahead: 2, changes: true });
   assert.equal(routeTasks(full, [ask("read-only")]).get(1), undefined);
 });
@@ -195,8 +201,33 @@ function routingBreaks(v0: RouteView, cands: RouteCand[], runnable: ReadonlySet<
   }
   for (const c of cands) {
     if (!runnable.has(c.task.id) || routes.has(c.task.id)) continue;
-    const alone = routeTasks(copyView(after), [c]);
-    if (alone.size) out.push(`task ${c.task.id} (${c.task.kind}/${c.task.scope ?? "-"}, ${c.row.approved?.login ?? "nobody"}'s) stays unbound while ${alone.get(c.task.id)!.login}'s runner has room`);
+    const alone = routeTasks(explicitSlots(copyView(after)), [c]);
+    if (alone.size) out.push(`task ${c.task.id} (${c.task.kind}/${c.task.scope ?? "-"}, ${c.task.requestedBy?.login ?? c.row.approved?.login ?? "nobody"}'s) stays unbound while ${alone.get(c.task.id)!.login}'s runner has room`);
+  }
+  return out;
+}
+
+/**
+ * The view with every user's Interactive slots for questions written out as the spec reads them (docs/dashboard-spec.md: set above
+ * 0, or unset on a runner whose settings take everything), so an unset number the routing reads otherwise shows as a break.
+ */
+function explicitSlots(v: RouteView): RouteView {
+  const set = new Map(v.snapshot.settings);
+  for (const login of new Set(v.snapshot.runners.map((r) => r.login.toLowerCase()))) {
+    const st = set.get(login) ?? settings();
+    set.set(login, { ...st, interactiveSlots: st.interactiveSlots ?? (takesEverything(st) ? 1 : 0) });
+  }
+  return { ...v, snapshot: { ...v.snapshot, settings: set } };
+}
+
+/** The composer's state for each asker of a question: never "none" while a shared runner's Interactive slot or their own runner could take it. */
+function talkBreaks(v: RouteView, cands: RouteCand[]): string[] {
+  const out: string[] = [];
+  for (const { task, row, quiet } of cands) {
+    if (task.kind !== "do" || !task.requestedBy) continue;
+    const o = { quiet: quiet ?? false, ahead: 0, row };
+    const shown = talkOf(v, task.requestedBy.login, task.item.repo, o).state, spec = talkOf(explicitSlots(v), task.requestedBy.login, task.item.repo, o).state;
+    if (shown !== spec) out.push(`${task.requestedBy.login} on ${task.item.repo}#${task.item.number} reads "${shown}" while a runner reads "${spec}"`);
   }
   return out;
 }
@@ -209,11 +240,14 @@ const KINDS: { kind: TaskKind; scope: Task["scope"] }[] = [
   { kind: "implement", scope: null }, { kind: "plan", scope: null },
 ];
 const some = <T,>(r: Rng, xs: readonly T[], p: number): T[] => xs.filter(() => r.chance(p));
+/** Askers of a `do`: the runners' users, and one with no Task Runner. */
+const ASKERS = [...LOGINS, "jem"] as const;
 
 /**
- * A random world: runners with their users' settings (Manual only, My repos, My tasks, the item choice, Max calls at once), roles,
- * readiness, models, leases, cached write permissions and bound runs; queued tasks of every kind but `do` (a person's own lane),
- * approved, started, asked for or automatic, with weights, of which some wait for something other than a runner.
+ * A random world: runners with their users' settings (Manual only, My repos, My tasks, the item choice, Max calls at once,
+ * Interactive slots set or not), roles, readiness, models, leases, cached write permissions and bound runs; queued tasks of every
+ * kind, approved, started, asked for or automatic, and people's `do` tasks (changes and questions, some on quiet pull requests,
+ * some by a person with no Task Runner), with weights, of which some wait for something other than a runner.
  */
 function randomWorld(seed: number): { v: RouteView; cands: RouteCand[]; runnable: Set<number> } {
   const r = rng(seed);
@@ -233,10 +267,12 @@ function randomWorld(seed: number): { v: RouteView; cands: RouteCand[]; runnable
     set[login] = {
       maxCalls: r.pick([1, 4, 16, 20, 64]), manualOnly: r.chance(0.25), repos: r.chance(0.3) ? some(r, REPOS, 0.5) : [],
       skipTasks: r.chance(0.3) ? some(r, ["review", "fixup", "fix", "postmerge"], 0.4) : [], taskItems: r.pick(["all", "all", "started", "mine"] as const),
+      interactiveSlots: r.chance(0.6) ? null : r.int(0, 2),
     };
     pending[login] = r.int(0, 3);
   }
   const v = view(runners, set, pending);
+  for (const login of Object.keys(set)) if (r.chance(0.2)) v.interactivePending.set(login, 1);
   for (const login of new Set(runners.map((x) => x.login))) {
     v.snapshot.leasedByLogin.set(login, { leased: runners.filter((x) => x.login === login).reduce((n, x) => n + x.leased, 0), interactive: 0, bound: 0, asks: 0 });
     if (r.chance(0.1)) (v.snapshot.denied as Set<string>).add(`${login}\n${r.pick(REPOS)}`);
@@ -244,6 +280,13 @@ function randomWorld(seed: number): { v: RouteView; cands: RouteCand[]; runnable
   const cands: RouteCand[] = [], runnable = new Set<number>();
   const count = r.int(1, 40);
   for (let id = 1; id <= count; id++) {
+    if (r.chance(0.25)) {
+      const asker = r.pick(ASKERS), repo = r.pick(REPOS), pushes = r.chance(0.5), who = r.pick([asker, ...LOGINS, AUTO_RULE, null]);
+      const t = task(id, "do", { scope: pushes ? "push" : "read-only", pushes, item: { repo, number: id }, requestedBy: by(asker) });
+      cands.push({ task: t, row: row(id, { item: { repo, number: id }, weight: r.int(1, 10), started: who ? by(who) : null, approved: who && r.chance(0.5) ? by(who) : null }), quiet: !pushes && r.chance(0.2) });
+      if (r.chance(0.8)) runnable.add(id);
+      continue;
+    }
     const { kind, scope } = r.pick(KINDS);
     const who = r.pick([...LOGINS, AUTO_RULE, null]);
     const asker = r.chance(0.2) ? r.pick(LOGINS) : null;
@@ -266,9 +309,22 @@ test("after one routing pass no task waits for a runner while one that may take 
     const { v, cands, runnable } = randomWorld(seed);
     const v0 = copyView(v);
     const routes = await passOf(v, cands, runnable);
-    for (const b of routingBreaks(v0, cands, runnable, routes)) breaks.push(`seed ${seed}: ${b}`);
+    for (const b of [...routingBreaks(v0, cands, runnable, routes), ...talkBreaks(v0, cands)]) breaks.push(`seed ${seed}: ${b}`);
   }
   assert.deepEqual(breaks.slice(0, 5), []);
+});
+
+test("a question in an item's chat goes to a shared runner's default Interactive slot, and the composer says a runner reads it", () => {
+  // A maintainer whose runner is offline asks on an item; one user's runners take everything (Interactive slots never set), the
+  // operator's is Manual only on other repos, and the private one takes only its user's repos.
+  const runners = [runner("dylan", { tokenId: 8, slots: 21, leased: 1 }), runner("dylan", { tokenId: 9, slots: 21 }), runner("aiden", { role: "operator", slots: 17 }),
+    runner("ben", { slots: 17 }), runner("dave", { slots: 2, reportedAt: NOW - 10 * 60_000 })];
+  const set = { dylan: { maxCalls: 20 }, aiden: { manualOnly: true, repos: ["deck"] }, ben: { repos: ["words"] }, dave: { manualOnly: true, repos: ["photo"] } };
+  const item = { repo: "photo", number: 7 };
+  const question = { task: task(1, "do", { scope: "read-only", pushes: false, item, requestedBy: by("dave") }), row: row(7, { item, started: by("dave"), approved: null }) };
+  const r = routeTasks(view(runners, set, { dylan: 12 }), [question]).get(1);
+  assert.deepEqual([r?.login, r?.interactive], ["dylan", true]);
+  assert.deepEqual(talkOf(view(runners, set, { dylan: 12 }), "dave", "photo", { quiet: false, ahead: 0, row: question.row }), { state: "opted-in", changes: true });
 });
 
 test("issue reviews a maintainer approved go to a shared runner with room past held work ahead; the wait names the real limit", async () => {

@@ -27,6 +27,7 @@ import type { Tier } from "../remote/protocol.ts";
 import { callsLeftOf, canWriteOf, freeSlotsOf, freshReady, isActive, settingsOf, takesCalls, tiersOf } from "../remote/view.ts";
 import { fixRedMainCovers } from "../remote/fix-red-main.ts";
 import { skipsIn, taskChoiceOf } from "../remote/my-tasks.ts";
+import { questionSlotsOf } from "../remote/interactive-slots.ts";
 
 const lower = (s: string) => s.toLowerCase();
 const person = (login: string | undefined | null): login is string => !!login && login !== AUTO_RULE;
@@ -88,9 +89,9 @@ type Lane = "slots" | "interactive";
  * login about to refresh, or reporting but not claiming), no claude runner with a model of each needed tier (a turn is a
  * workspace session, which only the claude harness leases: src/remote/calls.ts leaseOne), or every slot taken. On the
  * `interactive` lane only runners that run an interactive lane (HelperStatus.interactiveLane) count, and the room is the user's
- * Interactive slots, less their interactive leases and the questions bound to them without one. `person`: the task is a person's
- * work (asked for, started or approved), which goes past the background calls a slot runs (freeSlotsOf `past`): its bound call
- * takes that slot next. Automatic work waits for a free slot. Pure.
+ * Interactive slots for questions (questionSlotsOf: the number they set, else 1 on a shared runner), less their interactive leases
+ * and the questions bound to them without one. `person`: the task is a person's work (asked for, started or approved), which goes
+ * past the background calls a slot runs (freeSlotsOf `past`): its bound call takes that slot next. Automatic work waits for a free slot. Pure.
  */
 function loginState(v: RouteView, login: string, repo: string, tiers: readonly Tier[], lane: Lane = "slots", person = false): LoginState {
   const s = v.snapshot, key = lower(login), now = v.now;
@@ -117,8 +118,7 @@ function loginState(v: RouteView, login: string, repo: string, tiers: readonly T
   const takers = turn ? able.filter((r) => offers(r, turn)) : able;
   if (!takers.length || tiers.some((t) => !able.some((r) => offers(r, t)))) return { ok: false, why: "no-model" };
   if (lane === "interactive") {
-    // Other people's questions only on slots the user set: an operator's default slot serves Discord calls alone.
-    const slots = settingsOf(s, login).interactiveSlots ?? 0;
+    const slots = questionSlotsOf(settingsOf(s, login));
     if (slots <= 0 || !takers.some((r) => r.interactiveLane === true)) return { ok: false, why: "not-opted-in" };
     const used = (s.leasedByLogin.get(key)?.interactive ?? 0) + (v.interactivePending.get(key) ?? 0);
     return slots - used > 0 ? { ok: true, room: slots - used, idle: slots - used } : { ok: false, why: "busy" };
