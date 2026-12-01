@@ -4,6 +4,8 @@ import type { CheckAnnotation } from "../github/write.ts";
 import type { TaskRecord } from "../data/build/index.ts";
 
 export const CI_CHECK_NAME = "AutoCraft CI";
+/** What a failing AutoCraft CI check stands for among a head's failing workflow run ids (src/item/facts.ts ciSummary): the run a `rerun-failed` effect reruns there (src/autoci rerunCi). */
+export const CI_RERUN_ID = "autocraft-ci";
 
 /** GitHub keeps at most 65,535 characters of a check run's summary and of its text; a margin for the fences. */
 export const OUTPUT_MAX = 65_000;

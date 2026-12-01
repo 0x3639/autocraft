@@ -1197,7 +1197,10 @@ AutoCraft can be a repo's CI: it runs the repo's build and test in its build pod
 ```
 autocraft-server ci [--repo R]        # which repos AutoCraft runs CI for
 autocraft-server ci R autocraft       # switch it on (setting ci:<repo>, audited as ci-setting); `off` switches it off
+autocraft-server ci rerun R#N         # run it again at PR N's head; `R@default` at the default branch's head (audited as ci-rerun)
 ```
+
+A rerun of an ended run starts it afresh with a new check run; a rerun of a running one cancels its build task, queues a new one and keeps the check run. The pipeline reruns it the same way: a failed `AutoCraft CI` check counts as a failed run that `rerun-failed` reruns, and `restart-ci` (no check reported in time) also restarts the head's AutoCraft CI run.
 
 What runs:
 

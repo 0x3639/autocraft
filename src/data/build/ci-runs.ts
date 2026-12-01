@@ -83,8 +83,11 @@ export async function insertCiRun(db: Db, r: { repo: string; number: number; hea
 
 export type CiRunPatch = Partial<Pick<CiRunRow, "taskId" | "attempts" | "state" | "conclusion" | "summary" | "superseded" | "checkId" | "posted" | "postedBytes" | "postedAt" | "endedAt">>;
 
-/** Changes one run. 1 statement. */
-export async function updateCiRun(db: Db, id: number, p: CiRunPatch): Promise<void> {
+/**
+ * Changes one run; with `when`, only while its task and start are still those (a rerun that came in meanwhile is not undone).
+ * Returns whether the run changed. 1 statement.
+ */
+export async function updateCiRun(db: Db, id: number, p: CiRunPatch, when?: Pick<CiRunRow, "taskId" | "createdAt">): Promise<boolean> {
   const set: Record<string, unknown> = {};
   if (p.taskId !== undefined) set.task_id = p.taskId;
   if (p.attempts !== undefined) set.attempts = p.attempts;
@@ -97,9 +100,11 @@ export async function updateCiRun(db: Db, id: number, p: CiRunPatch): Promise<vo
   if (p.postedBytes !== undefined) set.posted_bytes = p.postedBytes;
   if (p.postedAt !== undefined) set.posted_at = p.postedAt;
   if (p.endedAt !== undefined) set.ended_at = p.endedAt;
-  if (!Object.keys(set).length) return;
+  if (!Object.keys(set).length) return true;
   const q = queryDb(db);
-  await q.run(q.k.updateTable("ci_runs").set(set).where("id", "=", id));
+  let u = q.k.updateTable("ci_runs").set(set).where("id", "=", id);
+  if (when) u = u.where("task_id", when.taskId === null ? "is" : "=", when.taskId).where("created_at", "=", when.createdAt);
+  return (await q.run(u)).changes > 0;
 }
 
 /** A run that ended at a head and is run again there (the head came back): a fresh start with no task and nothing posted. 1 statement. */

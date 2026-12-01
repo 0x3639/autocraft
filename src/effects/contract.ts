@@ -71,8 +71,8 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
 
 export type EffectState = "pending" | "done" | "failed";
 
-/** What a `restart-ci` send did: the workflow runs it found at the head, those it cancelled and those it reran. */
-export type RestartResult = { runs: number; cancelled: number[]; rerun: number[] };
+/** What a `restart-ci` send did: the workflow runs it found at the head, those it cancelled and those it reran; `ciRun`: the AutoCraft CI run it ran again (counted in `runs`). */
+export type RestartResult = { runs: number; cancelled: number[]; rerun: number[]; ciRun?: number };
 
 /** One outbox row. */
 export type EffectRow = {

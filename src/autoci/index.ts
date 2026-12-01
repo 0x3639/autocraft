@@ -12,19 +12,19 @@ import type { Db } from "../db/index.ts";
 import { guardRepo } from "../github/guard.ts";
 import { ghCheckRun, WritePacedError, type CheckAnnotation, type Writer } from "../github/write.ts";
 import { exec as realExec, type Exec } from "../github/exec.ts";
-import { REPO_SETTINGS, listSettings, loadTrackedRepos, saveSettings } from "../data/control/index.ts";
+import { REPO_SETTINGS, addAudit, listSettings, loadTrackedRepos, saveSettings } from "../data/control/index.ts";
 import {
   AUTOCRAFT_CI_STEP, cancelTasks, ciRunKey, insertCiRun, lastCompletedMainRun, loadCiRunsAt, loadLogTails, loadOpenCiRuns, loadTasks, restartCiRun, TERMINAL, updateCiRun,
   type CiRunPatch, type CiRunRow, type TaskRecord,
 } from "../data/build/index.ts";
-import { listItems, loadLatestMainHeads, loadRepos } from "../data/mirror/index.ts";
+import { listItems, loadItems, loadLatestMainHeads, loadRepos } from "../data/mirror/index.ts";
 import { createTask, warmKeyOf } from "../build/tasks.ts";
 import { buildTestPlanOf, repoToolchain } from "../build/toolchain-choice.ts";
 import { envVar } from "../env.ts";
 import { itemPath } from "../../web/src/lib/links.ts";
-import { CI_CHECK_NAME, finalOutput, liveOutput, type FinalOutput } from "./report.ts";
+import { CI_CHECK_NAME, CI_RERUN_ID, finalOutput, liveOutput, type FinalOutput } from "./report.ts";
 
-export { CI_CHECK_NAME };
+export { CI_CHECK_NAME, CI_RERUN_ID };
 /** Least time between two live updates of a run's check. */
 export const LIVE_EVERY_MS = 15_000;
 /** A repo's runs with a task queued or going at once; the others wait for room, oldest first, the default branch's before any PR's. */
@@ -129,22 +129,28 @@ export async function ciPass(db: Db, deps: CiDeps = {}): Promise<CiPassReport> {
   if (!on.size && !open.length) return report;
   const { targets, mains, isPublic } = await targetsOf(db, [...on].sort());
   const runs = new Map(open.map((r) => [r.id, r]));
-  const patch = async (r: CiRunRow, p: CiRunPatch): Promise<void> => { await updateCiRun(db, r.id, p); runs.set(r.id, { ...r, ...p }); };
+  // A run changed since it was read (a rerun) is left for the next pass.
+  const patch = async (r: CiRunRow, p: CiRunPatch): Promise<boolean> => {
+    if (await updateCiRun(db, r.id, p, r)) { runs.set(r.id, { ...r, ...p }); return true; }
+    runs.delete(r.id);
+    return false;
+  };
 
   // 1. New heads get a run; a head that came back after it was superseded runs again.
   const known = await loadCiRunsAt(db, targets);
   for (const t of targets) {
     const row = known.get(ciRunKey(t));
     if (row && !(row.state === "ended" && row.superseded)) continue;
+    const at = iso();
     if (row) {
-      await restartCiRun(db, row.id, iso());
-      runs.set(row.id, { ...row, taskId: null, attempts: 0, state: "active", conclusion: null, summary: null, superseded: false, checkId: null, posted: null, postedBytes: 0, postedAt: null, createdAt: iso(), endedAt: null });
+      await restartCiRun(db, row.id, at);
+      runs.set(row.id, { ...row, taskId: null, attempts: 0, state: "active", conclusion: null, summary: null, superseded: false, checkId: null, posted: null, postedBytes: 0, postedAt: null, createdAt: at, endedAt: null });
       report.created++;
       continue;
     }
-    const id = await insertCiRun(db, { ...t, taskId: null, at: iso() });
+    const id = await insertCiRun(db, { ...t, taskId: null, at });
     if (id !== null) {
-      runs.set(id, { id, ...t, taskId: null, attempts: 0, state: "active", conclusion: null, summary: null, superseded: false, checkId: null, posted: null, postedBytes: 0, postedAt: null, createdAt: iso(), endedAt: null });
+      runs.set(id, { id, ...t, taskId: null, attempts: 0, state: "active", conclusion: null, summary: null, superseded: false, checkId: null, posted: null, postedBytes: 0, postedAt: null, createdAt: at, endedAt: null });
       report.created++;
     }
   }
@@ -157,8 +163,7 @@ export async function ciPass(db: Db, deps: CiDeps = {}): Promise<CiPassReport> {
   for (const r of active()) {
     const why = gone.get(r.id);
     if (why === undefined) continue;
-    await patch(r, { state: "ended", conclusion: "cancelled", summary: why, superseded: true, endedAt: iso(), ...(r.posted === null ? { posted: "skipped" } : {}) });
-    report.superseded++;
+    if (await patch(r, { state: "ended", conclusion: "cancelled", summary: why, superseded: true, endedAt: iso(), ...(r.posted === null ? { posted: "skipped" } : {}) })) report.superseded++;
   }
 
   // 3. Runs follow their tasks: an ended task ends its run (a lost pod is run once more); runs without a task get one while there is room.
@@ -170,14 +175,12 @@ export async function ciPass(db: Db, deps: CiDeps = {}): Promise<CiPassReport> {
     if (!t || !TERMINAL.includes(t.state)) continue;
     if (t.state === "lost" && r.attempts < MAX_ATTEMPTS) { await patch(r, { taskId: null }); continue; }
     if (t.state === "cancelled") {
-      await patch(r, { state: "ended", conclusion: "cancelled", summary: `Cancelled${t.summary ? `: ${clip(t.summary)}` : "."}`, endedAt: iso() });
-      report.ended++;
+      if (await patch(r, { state: "ended", conclusion: "cancelled", summary: `Cancelled${t.summary ? `: ${clip(t.summary)}` : "."}`, endedAt: iso() })) report.ended++;
       continue;
     }
     const out = await finalOf(db, t);
     finals.set(r.id, out);
-    await patch(r, { state: "ended", conclusion: out.conclusion, summary: out.summary, endedAt: iso() });
-    report.ended++;
+    if (await patch(r, { state: "ended", conclusion: out.conclusion, summary: out.summary, endedAt: iso() })) report.ended++;
   }
   const going = new Map<string, number>();
   for (const r of active()) if (r.taskId !== null) going.set(r.repo, (going.get(r.repo) ?? 0) + 1);
@@ -186,7 +189,7 @@ export async function ciPass(db: Db, deps: CiDeps = {}): Promise<CiPassReport> {
     if ((going.get(r.repo) ?? 0) >= ACTIVE_MAX) continue;
     try {
       const id = await queueTask(db, r, mains.get(r.repo) ?? r.head);
-      await patch(r, { taskId: id, attempts: r.attempts + 1 });
+      if (!(await patch(r, { taskId: id, attempts: r.attempts + 1 }))) { await cancelTasks(db, { ids: [id] }, ACTOR, () => "The AutoCraft CI run changed while its build was queued."); continue; }
       going.set(r.repo, (going.get(r.repo) ?? 0) + 1);
       report.queued++;
     } catch (e) {
@@ -270,7 +273,8 @@ async function postChecks(db: Db, runs: CiRunRow[], c: PostCtx): Promise<number>
         continue;
       }
       backoff.delete(r.repo);
-      await updateCiRun(db, r.id, { checkId: res.checkRunId ?? r.checkId, posted: status, postedBytes: bytes, postedAt: c.iso() });
+      // A run restarted meanwhile (a rerun) keeps its fresh state: the next pass writes its check.
+      await updateCiRun(db, r.id, { checkId: res.checkRunId ?? r.checkId, posted: status, postedBytes: bytes, postedAt: c.iso() }, r);
       posted++;
     } catch (e) {
       // A paced write waits for the next pass; so does any other failure of this one.
@@ -282,17 +286,60 @@ async function postChecks(db: Db, runs: CiRunRow[], c: PostCtx): Promise<number>
   return posted;
 }
 
+// ---- rerun ---------------------------------------------------------------------------------------------------------------------
+
+/**
+ * Runs AutoCraft CI again at a head: an ended run starts afresh and gets a new check run; a running one gets a new build task
+ * (its old task is cancelled) and keeps its check run. Audited as `ci-rerun`. Refused when no run is at that head.
+ */
+export async function rerunCi(db: Db, t: Target, by: string, now = new Date().toISOString()): Promise<{ id: number } | { refused: string }> {
+  const run = (await loadCiRunsAt(db, [t])).get(ciRunKey(t));
+  const where = t.number > 0 ? `${t.repo}#${t.number}` : `${t.repo}'s default branch`;
+  if (!run) return { refused: `${where} has no ${CI_CHECK_NAME} run at ${short(t.head)}` };
+  if (run.state === "active" && run.taskId === null) return { id: run.id };
+  if (run.state === "active") {
+    // Only while the run is as read: the pass may have ended it with that task meanwhile, and then the restart below applies next time.
+    if (!(await updateCiRun(db, run.id, { taskId: null, attempts: 0 }, run))) return { refused: `the ${CI_CHECK_NAME} run at ${short(t.head)} changed meanwhile; try again` };
+    await cancelTasks(db, { ids: [run.taskId!] }, by, () => `Rerun: ${CI_CHECK_NAME} runs this head again.`);
+  } else await restartCiRun(db, run.id, now);
+  await addAudit(db, [{ login: by, action: "ci-rerun", target: t.number > 0 ? `${t.repo}#${t.number}` : t.repo, details: { run: run.id, head: t.head, was: run.state === "active" ? "running" : run.conclusion }, at: now }]);
+  return { id: run.id };
+}
+
+/** The head a `ci rerun` target names now: `repo#n` (an open PR's head) or `repo@default` (the default branch's latest head). */
+async function headOf(db: Db, spec: string): Promise<Target> {
+  const pr = /^([^#@\s]+)#(\d+)$/.exec(spec);
+  if (pr) {
+    const item = (await loadItems(db, [{ repo: pr[1]!, number: Number(pr[2]) }], "pr")).get(spec);
+    if (!item?.head_oid) throw new Error(`${spec} is not a pull request AutoCraft knows`);
+    return { repo: pr[1]!, number: Number(pr[2]), head: item.head_oid };
+  }
+  const main = /^([^#@\s]+)@default$/.exec(spec);
+  if (!main) throw new Error(`a rerun target is repo#number or repo@default, not ${spec}`);
+  const head = (await loadLatestMainHeads(db, [main[1]!])).get(main[1]!)?.head_sha;
+  if (!head) throw new Error(`${main[1]}'s default-branch head is not read yet`);
+  return { repo: main[1]!, number: 0, head };
+}
+
 // ---- command line ------------------------------------------------------------------------------------------------------------
 
-const USAGE = "usage: ci [--repo R] | ci R autocraft|off";
+const USAGE = "usage: ci [--repo R] | ci R autocraft|off | ci rerun <repo#n | repo@default>";
 
 export const commands = {
   ci: {
-    summary: `ci [--repo R] | R autocraft|off: show which repos AutoCraft runs CI for (the "${CI_CHECK_NAME}" check), or switch it for R (off by default)`,
+    summary: `ci [--repo R] | R autocraft|off | rerun <repo#n | repo@default>: show which repos AutoCraft runs CI for (the "${CI_CHECK_NAME}" check), switch it for R (off by default), or run it again at a PR's or the default branch's head`,
     async run(args: string[]): Promise<void> {
       const { openDb } = await import("../db/open.ts");
       const db = await openDb();
       const [a, b] = args;
+      if (a === "rerun") {
+        if (!b || args.length !== 2) throw new Error(USAGE);
+        const t = await headOf(db, b);
+        const r = await rerunCi(db, t, "cli");
+        if ("refused" in r) throw new Error(r.refused);
+        console.log(`${b} at ${short(t.head)}: ${CI_CHECK_NAME} run ${r.id} runs again`);
+        return;
+      }
       if (a && a !== "--repo" && (b === "autocraft" || b === "off") && args.length === 2) {
         const changed = await setCi(db, "cli", a, b);
         console.log(`${a}: ci ${b}${changed ? "" : " (unchanged)"}`);

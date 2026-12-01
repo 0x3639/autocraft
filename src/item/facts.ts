@@ -28,6 +28,7 @@ import type { MadePush } from "../data/control/types.ts";
 import { envSettings, sessionEnvProblem } from "../build/envs.ts";
 import { isOutsideAuthor, loadInsiders } from "../data/intake/index.ts";
 import { optionalChecksOf } from "../optional-checks.ts";
+import { CI_CHECK_NAME, CI_RERUN_ID } from "../autoci/report.ts";
 import { repoHasNoCi, reposWithNoCi } from "../merge/no-ci.ts";
 import { gitFreshness, type FreshnessRead } from "../merge/fresh.ts";
 import { mainMark } from "../merge/ci-state.ts";
@@ -484,7 +485,8 @@ export function ciSummary(o: { head: string; stored: StoredChecksRow | null; opt
     head: o.head, state, total: checks.length, running, failingChecks: failed.map((c) => c.name),
     // The mirror names the failing checks; test ids and locations come from the logs (src/mainci/no-new.ts).
     failing: failed.map((c) => ({ id: `check:${c.name}`, check: c.name })),
-    failingRunIds: [...new Set(failed.flatMap((c) => (c.run === undefined ? [] : [String(c.run)])))],
+    // A failed AutoCraft CI check has no workflow run: its marker makes a `rerun-failed` effect rerun it (src/autoci rerunCi).
+    failingRunIds: [...new Set(failed.flatMap((c) => (c.run !== undefined ? [String(c.run)] : c.name === CI_CHECK_NAME ? [CI_RERUN_ID] : [])))],
     transient: failed.length > 0 && failed.every((c) => c.conclusion !== undefined && TRANSIENT_CONCLUSIONS.has(c.conclusion)),
   };
 }
@@ -532,8 +534,10 @@ function restartAt(effects: readonly EffectRow[], head: string): NonNullable<CiF
   const skipped = (e: EffectRow): boolean => e.state === "done" && typeof (e.result as { skipped?: unknown } | null)?.skipped === "string";
   const last = [...sent].reverse().find((e) => !skipped(e));
   if (!last) return { sent: sent.length, last: null };
-  const r = last.result as { runs?: unknown; rerun?: unknown } | null;
-  return { sent: sent.length, last: { state: last.state, at: last.doneAt ?? last.createdAt, runs: typeof r?.runs === "number" ? r.runs : null, rerun: Array.isArray(r?.rerun) ? r.rerun.length : null, error: last.error } };
+  const r = last.result as { runs?: unknown; rerun?: unknown; ciRun?: unknown } | null;
+  // `ciRun`: the AutoCraft CI run the restart ran again, beside the workflow runs it reran.
+  const ci = typeof r?.ciRun === "number" ? 1 : 0;
+  return { sent: sent.length, last: { state: last.state, at: last.doneAt ?? last.createdAt, runs: typeof r?.runs === "number" ? r.runs : null, rerun: Array.isArray(r?.rerun) ? r.rerun.length + ci : null, error: last.error } };
 }
 
 /**
