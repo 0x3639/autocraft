@@ -275,7 +275,7 @@ test("the gate's wait for its build task ends when any write ends the task, with
 
 test("an added @ts-ignore, eslint-disable or as any is a silenced check unless the instruction names it", async () => {
   const ts = [{ path: "src/a.ts", status: "modified" as const, patch: "@@ -1,1 +1,3 @@\n-const v = 1;\n+// @ts-ignore\n+const v = w as any; // eslint-disable-line no-console" }];
-  const found = (instruction: string) => mechanical(input(taskOf("do", instruction, MIRA), ts), { scripts: { base: new Set(), parents: [], commit: new Set() }, manifests: new Map(), lockfiles: new Map() });
+  const found = (instruction: string) => mechanical(input(taskOf("do", instruction, MIRA), ts), { scripts: { base: new Set(), parents: [], commit: new Set() }, manifests: new Map(), lockfiles: new Map(), packageJsons: new Map() });
   const named = found("fix the type error").filter((p) => p.code === "allow-attribute").map((p) => p.detail);
   for (const want of ["@ts-ignore", "as any", "no-console"]) assert.ok(named.some((d) => d.includes(want)), `${want} named in ${named.join(" | ")}`);
   assert.deepEqual(codes(found("allow @ts-ignore, as any and no-console here")), []);

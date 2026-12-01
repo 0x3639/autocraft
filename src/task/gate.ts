@@ -15,6 +15,7 @@ import { dependencyChanges, lintsAllowed, riskChanges } from "./manifest.ts";
 import { NODE_SOURCE, nodeSilencing, rustAttrChange, TEST_PATH } from "./test-guard.ts";
 import { buildTestOnPod, licencesOnPod, lintOnPod, npmLicencesOnPod, type NpmPackage } from "./build-check.ts";
 import { npmDependencyChanges } from "./pnpm-lock.ts";
+import { packageJsonChanges } from "../core/package-json.ts";
 import { isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { repoHasNoCi } from "../merge/no-ci.ts";
 import { pushCheck } from "./push-check.ts";
@@ -306,6 +307,8 @@ export type ChangeContext = {
   manifests: Map<string, Manifest | "unreadable">;
   /** Each changed pnpm-lock.yaml, read as `manifests` are. */
   lockfiles: Map<string, Manifest | "unreadable">;
+  /** Each changed package.json, read as `manifests` are. */
+  packageJsons: Map<string, Manifest | "unreadable">;
 };
 
 type Manifest = { before: string | null; after: string | null; parents: (string | null | "unreadable")[] };
@@ -324,6 +327,7 @@ function onEverySide<T>(m: Manifest, find: (before: string | null) => T[] | null
 
 const MANIFEST = /(^|\/)Cargo\.toml$/;
 const PNPM_LOCK = /(^|\/)pnpm-lock\.yaml$/;
+const PACKAGE_JSON = /(^|\/)package\.json$/;
 
 /** The build scripts at `sha` that exist there: Cargo's default `build.rs` beside a manifest counts only when the file is there. */
 async function scriptsAt(tree: TreeReader, sha: string): Promise<BuildScripts> {
@@ -359,7 +363,7 @@ export async function changeContext(tree: TreeReader, input: GateInput): Promise
     }
     return out;
   };
-  return { scripts, manifests: await sidesOf(MANIFEST), lockfiles: await sidesOf(PNPM_LOCK) };
+  return { scripts, manifests: await sidesOf(MANIFEST), lockfiles: await sidesOf(PNPM_LOCK), packageJsons: await sidesOf(PACKAGE_JSON) };
 }
 
 /** An instruction's sentences: `.`, `;`, `!` or `?` ends one only before a space or the end, so paths and lint names stay whole. */
@@ -369,6 +373,7 @@ const NEGATED = /\b(not|never|don'?t|no|without)\s+(?:\w+\s+){0,2}$/i;
 const ALLOW_VERB = /\b(allow|expect|silence|suppress)\b/gi;
 const IGNORE_VERB = /\bignored?\b/gi;
 const DELETE_VERB = /\b(delete|remove|drop|rename)\b/gi;
+const CHANGE_VERB = /\b(change|edit|update|add|set|remove|rename|replace|modify)\b/gi;
 const CFG_WORD = /\bcfg\b/gi;
 const escape = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -389,7 +394,8 @@ const lintNames = (lint: string): string[] => {
  * What a task's instruction asks for in so many words: the one way past the attribute and test checks, per named target. A
  * silenced lint needs its name beside allow, expect, silence or suppress; an ignored test its name beside ignore; a deleted
  * test its name, a test file its path or file name, a test module `mod <name>`, beside delete, remove, drop or rename; a
- * changed test configuration the test or `mod <name>` it guards beside `cfg`. Each in one sentence, the verb not negated.
+ * changed test configuration the test or `mod <name>` it guards beside `cfg`; a guarded package.json setting its key (a script
+ * its name) beside change, edit, update, add, set, remove, rename, replace or modify. Each in one sentence, the verb not negated.
  */
 function asked(instruction: string | null) {
   const t = instruction ?? "";
@@ -398,6 +404,7 @@ function asked(instruction: string | null) {
     ignore: (test: string | null): boolean => test !== null && said(t, IGNORE_VERB, test),
     deletes: (...names: string[]): boolean => names.some((n) => said(t, DELETE_VERB, n)),
     cfg: (target: string | null): boolean => target !== null && said(t, CFG_WORD, target),
+    changes: (names: string[]): boolean => names.some((n) => said(t, CHANGE_VERB, n)),
   };
 }
 
@@ -452,6 +459,13 @@ export function mechanical(input: GateInput, ctx: ChangeContext): GateProblem[] 
     }
     if (NODE_SOURCE.test(f.path))
       for (const s of nodeSilencing(f.patch)) if (!asks.allow(s.lints)) add("allow-attribute", `${f.path}:${s.line} adds \`${s.text}\`, which switches ${s.what} off`, { path: f.path, line: s.line });
+    const pkg = ctx.packageJsons.get(f.path);
+    if (pkg === "unreadable") add("protected-path", `${f.path} could not be read to check it`, { path: f.path });
+    else if (pkg) {
+      const changed = onEverySide(pkg, (b) => packageJsonChanges(b, pkg.after), (c) => c.key);
+      if (changed === null) add("protected-path", `${f.path} does not parse as a JSON object`, { path: f.path });
+      else for (const c of changed) if (!asks.changes(c.names)) add("protected-path", `${f.path} changes \`${c.key}\`, which decides how the repository is checked or installed`, { path: f.path, ...pkgLineAt(f.patch, c.key) });
+    }
     const lock = ctx.lockfiles.get(f.path);
     if (lock === "unreadable") add("protected-path", `${f.path} could not be read to check it`, { path: f.path });
     else if (lock && onEverySide(lock, (b) => npmDependencyChanges(b, lock.after)) === null) add("protected-path", `${f.path} does not parse as a pnpm lockfile`, { path: f.path });
@@ -550,6 +564,14 @@ export async function dependencies(input: GateInput, deps: Pick<GateDeps, "licen
     for (const name of new Set(added.map((p) => p.name))) judge(name, licences.get(name) ?? null);
   }
   return out;
+}
+
+/** The file line of the first changed line of a package.json patch that holds `key` (a script by its name) as a JSON key, added lines first. */
+function pkgLineAt(patch: string, key: string): { line?: number } {
+  const k = new RegExp(`^\\s*"${escape(key.startsWith("scripts.") ? key.slice("scripts.".length) : key)}"\\s*:`);
+  const lines = changedLines(patch);
+  const hit = lines.find((l) => l.added && k.test(l.text)) ?? lines.find((l) => k.test(l.text));
+  return hit ? { line: hit.line } : {};
 }
 
 /** The file line of the first added line of a pnpm-lock.yaml patch that names package `name` as a key. */
