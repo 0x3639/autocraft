@@ -632,11 +632,12 @@ export type CiFacts = {
   /** Every failing test also fails on the default branch at the CI's base or its current head (4.3); unknown while a log is unread. */
   noNewFailures: boolean | "unknown";
   /**
-   * The failures came in with the default branch (design 4.3): none is in the default branch's set at its current head, which is
-   * green, and every one is in the set of an earlier red default-branch head, this sha (a check whose log names no test or location
-   * failed there by its name). The tree CI tested at the head holds that red head and not the current one (unknown counts as
-   * holding the red head only), so the next merge car, built on the current head, tests the PR without them (next.ts check 17).
-   * Absent otherwise, and when the tested tree holds the current head: the failures are the PR's.
+   * The failures came in with the default branch and it has fixed them since (design 4.3): the newest default-branch run that
+   * ended (at the current head, or the newest settled one while the current one runs) does not fail them all, whether it is
+   * green or red for other reasons, and every one is in the set of an older red default-branch head, this sha (a check whose log
+   * names no test or location failed there by its name). The tree CI tested at the head holds that red head and neither the
+   * newest ended head nor the current one (unknown counts as holding the red head only), so the next merge car, built on the
+   * current head, tests the PR without them (next.ts check 17). Absent otherwise: the failures are the PR's.
    */
   fromDefault?: string;
   /**

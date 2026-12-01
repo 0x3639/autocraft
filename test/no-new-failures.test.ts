@@ -288,3 +288,37 @@ test("a failure that names nothing waits while the default branch is red at its 
   const carGreen = await plan(5, "2026-11-29T05:00:00.000Z");
   assert.ok(carGreen.type === "merge", `the default branch is green again: no update and no second CI run of the PR: ${carGreen.why}`);
 });
+
+test("failures the default branch fixed since go to a car while its newest head is red for other reasons; still failing there they wait", async () => {
+  const { world, CHECK } = await import("./world-db.ts");
+  const { loadFacts } = await import("../src/item/facts.ts");
+  const { next } = await import("../src/item/next.ts");
+  const w = await (await world()).repo();
+  const t1 = "2026-11-29T01:00:00.000Z", t2 = "2026-11-29T02:00:00.000Z", t3 = "2026-11-29T03:00:00.000Z";
+  const broke = "c".repeat(40), fixedRedElse = "e".repeat(40);
+  const head = async (sha: string, seen: string, tests: string[]) => {
+    await w.db.run(w.db.k.insertInto("main_ci").values({ ...mainRow(sha, "red", seen), failing: JSON.stringify([{ name: CHECK, url: null }]) }));
+    const c: CheckFailures = { steps: [{ step: "test", keys: tests.map((t) => `test ${t}`), targets: [], crash: false }], tests, summary: null, bad: null, runId: 1 };
+    await saveMainFailures(w.db, { repo: "app", headSha: sha, state: "read", keys: { [CHECK]: c }, reason: null, readAt: seen });
+  };
+  await w.db.run(w.db.k.insertInto("main_ci").values(mainRow(main, "green", "2026-11-29T00:00:00.000Z")));
+  await head(broke, t1, ["a::t1"]);
+  await w.pr(8, { ci: "failure" });
+  await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app' AND number = 8").run();
+  await w.db.prepare("UPDATE pr_checks SET checks = ? WHERE repo = 'app' AND number = 8").run(JSON.stringify([{ name: CHECK, state: "failure", conclusion: "failure", run: 28 }]));
+  await w.db.prepare(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, accepted_head, wait_kind, wait_ref, wait_since, updated_at)
+    VALUES ('app', 8, 'pr', 'waiting', 'merge', 'mira', ?, 'sha8', 'ci', 'head:sha8', ?, ?)`).run(t1, t1, t1);
+  await w.db.prepare(`INSERT INTO tasks (repo, number, kind, scope, pushes, trigger, head_at_start, state, outcome, created_at, ended_at)
+    VALUES ('app', 8, 'review', 'final', 0, '{}', 'sha8', 'done', 'replied', ?, ?)`).run(t1, t1);
+  // The PR's push run fails the test the default branch broke at `broke`; its CI tested nothing newer.
+  const readHead = async (_db: unknown, _repo: string, h: string) => ({ kind: "failure" as const, failure: { head: h, checks: [{ name: CHECK, conclusion: "failure", runId: 28, run: null, steps: [{ job: "j", step: "test", tail: panics("a::t1") }] }] } });
+  const deps = { readHead, tested: async (_r: string, _n: number, _h: string, shas: readonly string[]) => new Set(shas.filter((s) => s === broke)), freshness: async () => ({ fresh: true as const }), sensitive: async () => [] };
+  const plan = async (now: string) => next((await loadFacts(w.db, { repo: "app", number: 8 }, now, deps))!);
+
+  const waits = await plan(t2);
+  assert.ok(waits.type === "wait" && waits.wait.ref === "main:app", `the default branch still fails it at its head: ${waits.why}`);
+  // The fix lands, and the next head is red for another test: a::t1 is fixed there, so the PR goes to a car, not to ci-fix.
+  await head(fixedRedElse, t3, ["a::t9"]);
+  const car = await plan("2026-11-29T03:30:00.000Z");
+  assert.ok(car.type === "merge", `the default branch fixed the PR's failure: ${car.why}`);
+});
