@@ -16,7 +16,7 @@ import { repoDocsFor } from "../sandbox/repo-docs.ts";
 import { DISCUSSION_QUERY, fitDiscussion, liveEntries, mirrorEntries, type LivePr, type Writers } from "./review/discussion.ts";
 import {
   addGateRecord, bindTaskSession, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, liveTasksMany, loadPassRecord, loadTask, loginCutsOf, markStop, noteRun,
-  savePassRecord, sessionsOf, taskStops, updateSession,
+  runsOf, savePassRecord, sessionsOf, taskStops, updateSession,
 } from "../data/task/index.ts";
 import { adoptCall, ASK_PROMPT, loadCalls, withdrawCalls } from "../data/runners/index.ts";
 import { liveBoundCalls, loadWorkspaces } from "../data/build/index.ts";
@@ -57,6 +57,11 @@ import { REFERENCE_SERVER } from "../remote/bundle.ts";
 import { ciLogPath, PR_DIFF_PATH, REPO_DOC_NAMES, REPO_DOCS_DIR, workspaceDeps, type DependencyFetch, type InputFile, type Seed, type WorkspaceDeps, type WorkspaceRef } from "./workspace.ts";
 import type { UpstreamClones } from "./upstreams.ts";
 import { withoutBotBlocks } from "../itemtools/server/bot-text.ts";
+
+/** How a run that ended because its workspace stopped answering begins its error. */
+const WORKSPACE_STOPPED = "the workspace stopped answering";
+/** The ends of a task its workspace stopping may cause; the next one is the work's outcome. */
+const WORKSPACE_STOPS_MAX = 2;
 
 /** Turns one try sends at most, whatever they are (the task, report requests, gate follow-ups); past it the try fails. */
 export const TRY_TURNS_MAX = 8;
@@ -976,12 +981,15 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     }
     if (report.outcome === "failed") {
       // A session that failed because its workspace stopped answering is the workspace layer's failure, tried again once the
-      // layer works, never the work's outcome or a question to a person.
+      // layer works, up to WORKSPACE_STOPS_MAX times for the task (one head); past that, or when the record cannot be read, it
+      // is the work's outcome as reported, so the model's cost stays bounded.
       const callId = Number(r.callId), wsId = Number(ws.id);
-      const down = Number.isSafeInteger(callId) && Number.isSafeInteger(wsId) ? await workspaceStoppedFor(db, wsId, callId) : null;
-      if (down !== null) {
+      const down = Number.isSafeInteger(callId) && Number.isSafeInteger(wsId) ? await workspaceStoppedFor(db, wsId, callId).catch(() => null) : null;
+      const earlier = down === null ? Infinity
+        : await runsOf(db, task.id).then((rs) => rs.filter((x) => x.end?.end === "infra" && x.end.error.startsWith(WORKSPACE_STOPPED)).length, () => Infinity);
+      if (down !== null && earlier < WORKSPACE_STOPS_MAX) {
         await c.stopIfEnded();
-        return { end: "infra", layer: "workspace", error: `the workspace stopped answering: its last ${STOPPED_STREAK} tool calls failed (${down.slice(0, 300)})` };
+        return { end: "infra", layer: "workspace", error: `${WORKSPACE_STOPPED}: its last ${STOPPED_STREAK} tool calls failed (${down.slice(0, 300)})` };
       }
     }
     if (report.outcome !== "pushed") return withModel(kind.end(task, report, c.input), r.model);
