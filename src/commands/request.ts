@@ -40,7 +40,7 @@ import { answersQuestion, applicable, applyCommands, expandAnswer, reviewedOf, t
 import type { Command, ItemResult, ReadRecord, Reading, RefusedCode, Request, RequestResult } from "./contract.ts";
 import { classifyText, type Classified } from "./classify.ts";
 import { parse, withoutMention } from "./parse.ts";
-import { planCommands, validatePlan } from "./plan.ts";
+import { dropsWords, planCommands, validatePlan } from "./plan.ts";
 import { refsIn, readRecordOf, routeMessage, readingRuns, READ_BACKGROUND_WAIT_MS, READ_OWN_MAX, READ_TAKE_WAIT_MS, READ_WAIT_MS, within, type ReadContext, type ReadDeps, type ReadText } from "./read.ts";
 import type { ChoiceItem } from "./read-choice.ts";
 import { AGAIN, type ReadItem } from "./read-ask.ts";
@@ -312,6 +312,10 @@ async function modelReading(db: Db, req: Request, s: RequestStore, o: RequestOpt
   const record = readRecordOf(reading);
   if (readingRuns(reading, read)) return { kind: "commands", commands: planCommands(reading.plan, { repo }), items: [], reader: record.reader, score: reading.score, read: record };
   const proposed = reading.command;
+  // A plan that leaves a long message's words out would run the bare command: it says so and proposes nothing.
+  if (dropsWords(reading.plan, req.text)) {
+    return { kind: "ambiguous", understood: proposed, rest: req.text, reply: t("I read this as `{command}` but could not tell which of your words are its instructions. Nothing runs: send `{command}: <instructions>` to run it with them.", { command: proposed }), read: record };
+  }
   const two = !!reading.also && reading.also !== proposed;
   const reply = noRunner
     ? t("I read this as `{command}`, but no Task Runner was free to read it more closely. Nothing runs: send `{command}` to run it.", { command: proposed })

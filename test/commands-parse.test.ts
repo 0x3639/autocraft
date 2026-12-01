@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { dropsWords } from "../src/commands/plan.ts";
 import { parse } from "../src/commands/parse.ts";
 import type { Parsed } from "../src/commands/parsed.ts";
 
@@ -76,6 +77,19 @@ test("politeness around a whole command keeps it an exact match; a leading no or
   for (const not of ["no, merge", "merge for now", "no, yes", "merge this one please", "thanks"]) assert.equal(parse(not).kind, "ambiguous", not);
 });
 
+test("work and merge before a colon keep the instructions whole, doubt words and all; a lone merge's colon still hands doubt to the router", () => {
+  const text = "Keep read_item as written, but don't change the tests. Make search_items run on the server query if the page allows.";
+  for (const [head, work] of [["fix-up and merge", "fix-up"], ["review and merge", "review"], ["implement and merge", "implement"], ["review and implement", "review"]] as const) {
+    const p = parse(`${head}: ${text}`);
+    assert.equal(p.kind, "commands", head);
+    assert.ok(words(p).includes(work) && words(p).includes("fix"), head);
+    assert.equal(fixText(p), text, head);
+  }
+  assert.ok(words(parse(`fix-up and merge: ${text}`)).includes("merge"));
+  assert.equal(parse("merge: but don't change the tests").kind, "ambiguous");
+  assert.equal(parse("fix-up and merge: actually, cancel that").kind, "ambiguous");
+});
+
 test("after a merge's colon, words that doubt or take it back leave the message to the router, and a bare yes or thanks adds nothing", () => {
   for (const back of ["actually, don't — CI is flaky", "hmm, no", "cancel that", "wrong PR sorry", "not this one", "rename `cancel` first, but wait"]) {
     assert.equal(parse(`merge: ${back}`).kind, "ambiguous", back);
@@ -104,4 +118,13 @@ test("a first sentence that is only an entry command opens its instructions; yes
   assert.equal(parse("yes but leave the merge to me").kind, "ambiguous");
   assert.deepEqual(words(parse("plan it, then implement it and merge")), ["plan", "implement", "merge"]);
   assert.equal(parse("merge it, then review it").kind, "ambiguous", "work after the merge is no order the workflow runs");
+});
+
+test("a plan of work that carries none of a long message's words is never run as the bare command", () => {
+  const long = "Keep read_item as written. ".repeat(10);
+  const bare = { kind: "skills", skills: [{ skill: "fix-up" }, { skill: "merge" }], weight: null } as never;
+  const kept = { kind: "skills", skills: [{ skill: "fix-up", instructions: "Keep read_item as written." }, { skill: "merge" }], weight: null } as never;
+  assert.equal(dropsWords(bare, long), true);
+  assert.equal(dropsWords(kept, long), false);
+  assert.equal(dropsWords(bare, "fix-up and merge please"), false);
 });
