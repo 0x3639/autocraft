@@ -125,6 +125,7 @@ export function createHttpApi(): Api {
       events: (repo, number, before) => get(`/api/v2/items/${encodeURIComponent(repo)}/${number}/events${qs({ before })}`),
       notesRead: (repo, number) => post(`/api/v2/items/${encodeURIComponent(repo)}/${number}/notes/read`, {}),
       stats: () => get("/api/v2/stats"),
+      statsHeadline: (days) => get(`/api/v2/stats/headline${qs({ days })}`),
       statsCost: (days) => get(`/api/v2/stats/cost${qs({ days })}`),
       statsRates: (window) => get(`/api/v2/stats/rates${qs({ window })}`),
       request: (body) => post("/api/v2/request", body),

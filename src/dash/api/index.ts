@@ -184,6 +184,7 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     scoped(get("/api/v2/queue", v2Queue.get)),
     scoped(get("/api/v2/agents", v2Agents.get)),
     scoped(get("/api/v2/stats", v2Stats.get)),
+    scoped(get("/api/v2/stats/headline", v2Stats.headline)),
     scoped(get("/api/v2/stats/cost", v2Stats.cost)),
     scoped(get("/api/v2/stats/rates", v2Stats.rates)),
     post("/api/v2/request", v2Request.send),

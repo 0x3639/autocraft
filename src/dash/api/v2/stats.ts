@@ -1,8 +1,8 @@
 // The Stats page's work, spend and model-call rates, from tasks, task_runs and agent_runs.
-// GET /api/v2/stats, GET /api/v2/stats/cost (operators and maintainers), GET /api/v2/stats/rates
+// GET /api/v2/stats, GET /api/v2/stats/headline, GET /api/v2/stats/cost (operators and maintainers), GET /api/v2/stats/rates
 import { rates as loadRates } from "../../../agents/runs.ts";
 import { loadCallSpend, type SpendRow } from "../../../data/inference/index.ts";
-import { taskStats } from "../../../data/views/funnel.ts";
+import { headlineFacts, taskStats } from "../../../data/views/funnel.ts";
 import type { TaskKind } from "../../../task/contract.ts";
 import type { Req } from "../../types.ts";
 import { HttpError } from "../../server/util.ts";
@@ -11,11 +11,36 @@ import { stepTitle } from "../step-title.ts";
 import { hiddenRepos, visibleRepos } from "../visible.ts";
 import type { Db } from "../../../db/index.ts";
 import { reader } from "./common.ts";
-import type { CostResponse, RatesResponse, SpendTotals, StatsResponse } from "./shapes.ts";
+import type { CostResponse, HeadlineResponse, RatesResponse, SpendTotals, StatsResponse } from "./shapes.ts";
 
 const DAYS = 7;
 const DAY_MS = 86_400_000;
 const COST_PERIODS = [7, 30, 90] as const;
+const HEADLINE_PERIODS = [7, 30] as const;
+
+/** The start of the UTC day `days - 1` days before now: a period of `days` UTC days with today last. */
+const periodStart = (now: number, days: number) => Math.floor(now / DAY_MS) * DAY_MS - (days - 1) * DAY_MS;
+
+/** Merges per UTC day and the period's reviews, implementations and backlog change, over the repos the reader sees. */
+export async function headline(db: Db, req: Req): Promise<HeadlineResponse> {
+  const days = Number(req.query.get("days") ?? DAYS);
+  if (!(HEADLINE_PERIODS as readonly number[]).includes(days)) throw new HttpError(400, `days must be one of ${HEADLINE_PERIODS.join(", ")}`);
+  const now = Date.now();
+  const start = periodStart(now, days);
+  const from = new Date(start).toISOString();
+  const f = await headlineFacts(db, await visibleRepos(db, req), from);
+  const perDay = Array.from({ length: days }, (_, i) => ({ day: new Date(start + i * DAY_MS).toISOString().slice(0, 10), ours: 0, others: 0 }));
+  const at = new Map(perDay.map((d) => [d.day, d]));
+  for (const m of f.merged) {
+    const d = at.get(m.day);
+    if (d) d[m.ours ? "ours" : "others"] += m.n;
+  }
+  return {
+    now: new Date(now).toISOString(), days, from, perDay,
+    merged: perDay.reduce((a, d) => a + d.ours + d.others, 0), mergedOurs: perDay.reduce((a, d) => a + d.ours, 0),
+    reviewed: f.reviewed, implemented: f.implemented, backlog: f.open, backlogChange: f.created - f.closed,
+  };
+}
 
 export async function get(db: Db, req: Req): Promise<StatsResponse> {
   const repos = await visibleRepos(db, req);
@@ -36,7 +61,7 @@ export async function cost(db: Db, req: Req): Promise<CostResponse> {
   const days = Number(req.query.get("days") ?? DAYS);
   if (!(COST_PERIODS as readonly number[]).includes(days)) throw new HttpError(400, `days must be one of ${COST_PERIODS.join(", ")}`);
   const now = Date.now();
-  const start = Math.floor(now / DAY_MS) * DAY_MS - (days - 1) * DAY_MS;
+  const start = periodStart(now, days);
   const from = new Date(start).toISOString();
   const s = await loadCallSpend(db, { from, vis: { hidden: await hiddenRepos(db, req), staff: true } });
 

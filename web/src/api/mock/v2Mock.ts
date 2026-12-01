@@ -2,7 +2,7 @@
 import type { Api } from "../client";
 import { mockRole } from "./mockApi";
 import { parseItemQuery, PRESETS } from "../../../../src/core/item-query.ts";
-import type { CostResponse, HomeResponse, RatesResponse, SpendTotals, ItemEntry, ItemEventsResponse, ItemResponse, ItemsResponse, ItemsRow, QuestionShape, RequestResult, RowFacts, ViewLabel } from "../v2";
+import type { CostResponse, HeadlineResponse, HomeResponse, RatesResponse, SpendTotals, ItemEntry, ItemEventsResponse, ItemResponse, ItemsResponse, ItemsRow, QuestionShape, RequestResult, RowFacts, ViewLabel } from "../v2";
 
 const wait = <T,>(v: T, ms = 60) => new Promise<T>((r) => setTimeout(() => r(structuredClone(v)), ms));
 const LABELS: ViewLabel[] = ["Not started", "Working", "Waiting for author", "Waiting", "Needs answer", "On hold", "Backlog", "Merged", "Closed"];
@@ -82,6 +82,10 @@ const detail = (r: ItemsRow): ItemResponse => ({
   plan: r.kind === "issue" ? PLAN : null, planned: r.kind === "issue",
   // One item of each composer state: a runner of the sender's own, other users' Interactive slots all in use, and none. Viewers get none.
   talk: mockRole() === "viewer" ? null : r.item.number === 12025 ? { state: "none", changes: false } : r.item.number === 12040 ? { state: "busy", ahead: 3, changes: false } : { state: "own", changes: true },
+  duplicates: r.item.number === 12031 ? [
+    { item: { repo: "photocraft", number: 11987 }, kind: "pr", title: "PNG reader drops the last byte of a chunk", state: "open", draft: false, main: true },
+    { item: { repo: "photocraft", number: 12044 }, kind: "pr", title: "Fix off-by-one in chunk length", state: "closed", draft: false, main: false },
+  ] : [],
 });
 
 const at = (hhmm: string, day = 29) => `2026-11-${day}T${hhmm}:00Z`;
@@ -147,6 +151,7 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
       },
       notesRead: () => wait({ read: 0 }),
       stats: () => wait({ now: new Date().toISOString(), days: 7, kinds: [{ kind: "review", done: 12, pushed: 0, replied: 11, nothing: 1, needsDecision: 0, failed: 0, cancelled: 0, infraFailures: 1 }], queued: 1, running: 1, cost: 4.2 }),
+      statsHeadline: (days) => wait(mockHeadline(days)),
       statsCost: (days) => (mockRole() === "viewer" ? Promise.reject(new Error("operators and maintainers only")) : wait(mockCost(days))),
       statsRates: (window) => wait(mockRates(window)),
       request: (b) => {
@@ -170,6 +175,14 @@ const MOCK_MODELS = [{ model: "claude-opus-4-5", usd: 0.92, tok: 61_000 }, { mod
 const wobble = (i: number, k: number) => 0.4 + ((Math.sin(i * 1.7 + k * 2.3) + 1) / 2) * 1.2;
 const spend = (calls: number, usdPer: number, tok: number, unpriced = 0): SpendTotals =>
   ({ calls, input: Math.round(calls * tok * 0.12), output: Math.round(calls * tok * 0.05), cacheRead: Math.round(calls * tok * 0.78), cacheWrite: Math.round(calls * tok * 0.05), usd: Math.round(calls * usdPer * 100) / 100, unpriced });
+
+function mockHeadline(days: number): HeadlineResponse {
+  const DAY = 86_400_000;
+  const start = Math.floor(Date.now() / DAY) * DAY - (days - 1) * DAY;
+  const perDay = Array.from({ length: days }, (_, i) => ({ day: new Date(start + i * DAY).toISOString().slice(0, 10), ours: Math.round(18 * wobble(i, 0) + i), others: Math.round(9 * wobble(i, 3)) }));
+  const ours = perDay.reduce((a, d) => a + d.ours, 0);
+  return { now: new Date().toISOString(), days, from: new Date(start).toISOString(), perDay, merged: ours + perDay.reduce((a, d) => a + d.others, 0), mergedOurs: ours, reviewed: 14 * days, implemented: 3 * days, backlog: 25_308, backlogChange: days === 7 ? -38 : 21 };
+}
 
 function mockCost(days: number): CostResponse {
   const DAY = 86_400_000;

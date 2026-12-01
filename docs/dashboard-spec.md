@@ -72,6 +72,7 @@ One item pane. It reads the item (`GET /api/v2/items/<repo>/<n>`: `view()`'s lab
 - **Composer**, for readers who may act: one box that sends `POST /api/v2/request` (a command, an answer, a question to the model, or a note to a person). It says what a plain command runs before it is sent, and whether a model can read free text now.
 - **Events.** Every entry oldest first, filtered by People, AutoCraft or GitHub, bookkeeping folded, with the item's cost; a task unfolds its tries. Operators and maintainers see a task's summary and reply, a run's error and the link to its transcript; viewers see the lines without them. A line that names a repo hidden from the reader is left out.
 - **GitHub.** The item's text and conversation as the mirror has them, with the CI summary of a pull request's head.
+- **Duplicates.** The items the duplicate check paired with this one as duplicates (`duplicates` in the item read; `main` marks the one kept as the main item of its pair), behind an "n duplicates" marker after the state line. A quiet pull request among them is left out for a reader without internals.
 - A request's result names the event key of what the person said (`said`), and the log's entry for it carries the same key, so the page replaces its own copy of the message with the stored one.
 - A note to the reader leaves their inbox (Home, the rail's count, the agent's `my_items`) when the page shows it: the page sends `POST /api/v2/items/<repo>/<n>/notes/read` once the note is in view. Reading the item has no side effects.
 - A pull request's page sends its head back with a request, so a start accepts the head the reader saw.
@@ -96,8 +97,9 @@ A run's transcript (`/agents/<run>/transcript`, operators and maintainers of a r
 
 ### Stats (`/stats`)
 
-One page from `GET /api/progress`, `GET /api/v2/stats`, `GET /api/v2/stats/cost` and `GET /api/v2/stats/rates`, with a link to Downloads:
+One page from `GET /api/progress`, `GET /api/v2/stats`, `GET /api/v2/stats/headline`, `GET /api/v2/stats/cost` and `GET /api/v2/stats/rates`, with a link to Downloads:
 
+- **Last 7 or 30 days** (UTC days, today last): PRs merged and how many of them AutoCraft carried (a person started or approved it); PRs with a review task that ended; issues whose implement task pushed; the backlog change (items created minus items closed) with the open count now; merged per day, by AutoCraft and by others.
 - Tiles: open now (and when tracking began), done by AutoCraft (merged and closed), closed by others.
 - **Open items**: the open items by label, with the share started.
 - **Closed or merged since tracking began**: merged by AutoCraft, closed by AutoCraft, closed by others, with counts and shares.
