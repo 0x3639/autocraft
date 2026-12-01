@@ -6,7 +6,9 @@
 // Reading: what the text is without a model comes from classifyText (classify.ts): a note, `ask <question>` and `do
 // <instructions>`, the exact match's plain commands, or text for the chat router (read.ts routeMessage), which reads it into a
 // run plan over the skills registry: Jev first, Haiku when Jev is unsure. A plan runs only when Jev's score clears the bar of
-// its risk; anything else runs nothing and the reply says what was understood. A command for several items is applied to each
+// its risk; anything else runs nothing and the reply says what was understood. On one item with no other open question, a
+// reading the router proposes is recorded as a `proposal` event and becomes the item's open question, so a yes runs exactly its
+// commands, checked as if they were typed. A command for several items is applied to each
 // separately. On an item with an open question the commands are its answer, unless they only set the weight, park the item,
 // take it over or ask about it.
 //
@@ -32,14 +34,14 @@ import { taskRoute } from "../item/next.ts";
 import { reduceItem } from "../item/reduce.ts";
 import { loadRouteView, ownRunner, talkFor } from "../runner/core-route.ts";
 import { view } from "../item/view.ts";
-import { itemId, type By, type Facts, type ItemEvent, type ItemKey, type ItemRow, type Part, type Question, type Reduced, type ReplyLine, type RunnerFacts, type RunnerWhy, type Surface, type Talk, type View } from "../item/contract.ts";
+import { itemId, proposalOf, type By, type Facts, type ItemEvent, type ItemKey, type ItemRow, type Part, type Question, type Reduced, type ReplyLine, type RunnerFacts, type RunnerWhy, type Surface, type Talk, type View } from "../item/contract.ts";
 import type { CommandPart, Parsed } from "./parsed.ts";
-import { answersQuestion, applicable, applyCommands, reviewedOf } from "./apply.ts";
+import { answersQuestion, applicable, applyCommands, expandAnswer, reviewedOf } from "./apply.ts";
 import type { Command, ItemResult, Reader, Reading, RefusedCode, Request, RequestResult } from "./contract.ts";
 import { classifyText, type Classified } from "./classify.ts";
 import { parse, withoutMention } from "./parse.ts";
-import { planCommands } from "./plan.ts";
-import { routeMessage, readingRuns, READ_BACKGROUND_WAIT_MS, READ_TAKE_WAIT_MS, READ_WAIT_MS, within, type ReadContext, type ReadDeps, type ReadText } from "./read.ts";
+import { planCommands, validatePlan } from "./plan.ts";
+import { refsIn, routeMessage, readingRuns, READ_BACKGROUND_WAIT_MS, READ_TAKE_WAIT_MS, READ_WAIT_MS, within, type ReadContext, type ReadDeps, type ReadText } from "./read.ts";
 import type { ChoiceItem } from "./read-choice.ts";
 import type { ReadItem } from "./read-ask.ts";
 import { partsMatching } from "./parts.ts";
@@ -297,12 +299,22 @@ async function modelReading(db: Db, req: Request, s: RequestStore, o: RequestOpt
   const reader: Reader = reading.source;
   if (readingRuns(reading, read)) return { kind: "commands", commands: planCommands(reading.plan, { repo }), items: [], reader, score: reading.score };
   const proposed = reading.command;
+  const two = !!reading.also && reading.also !== proposed;
   const reply = noRunner
     ? t("I read this as `{command}`, but no Task Runner was free to read it more closely. Nothing runs: send `{command}` to run it.", { command: proposed })
-    : reading.also && reading.also !== proposed
-    ? t("I read this as `{command}`, or perhaps `{also}`. Nothing runs: send the one you mean.", { command: proposed, also: reading.also })
+    : two
+    ? t("I read this as `{command}`, or perhaps `{also}`. Nothing runs: send the one you mean.", { command: proposed, also: reading.also! })
     : t("I read this as `{command}`. Nothing runs: send `{command}` to run it.", { command: proposed });
-  return { kind: "ambiguous", understood: proposed, rest: req.text, reply };
+  // The reading becomes the item's open question (applyReading) only when it is valid on the message's one item as it is now.
+  const commands = planCommands(reading.plan, { repo });
+  const valid = validatePlan(reading.plan, { message: req.text, items: ctx.choice, named: [...read.own, ...refsIn(req.text, repo)], repo }) === null;
+  if (targets.length !== 1 || reading.fit !== "own" || reading.plan.kind === "answer-yes" || !commands.length || !valid) return { kind: "ambiguous", understood: proposed, rest: req.text, reply };
+  const yesReply = noRunner
+    ? t("I read this as `{command}`, but no Task Runner was free to read it more closely. Nothing runs: reply yes or send `{command}` to run it.", { command: proposed })
+    : two
+    ? t("I read this as `{command}`, or perhaps `{also}`. Nothing runs: reply yes to run the first, or send the one you mean.", { command: proposed, also: reading.also! })
+    : t("I read this as `{command}`. Nothing runs: reply yes or send `{command}` to run it.", { command: proposed });
+  return { kind: "ambiguous", understood: proposed, rest: req.text, reply, proposal: { commands, command: proposed, reply: yesReply } };
 }
 
 /** Reads the text: the exact match for plain commands, the router (Jev, then Haiku when Jev is unsure) for the rest. */
@@ -481,6 +493,22 @@ export async function readMessage(db: Db, m: { item: ItemKey; key: string }, o: 
   return `${m.key}: read on ${targets.length} item${targets.length === 1 ? "" : "s"}`;
 }
 
+/**
+ * The open question a proposal becomes on its one item, as its text: the reply with a yes in it, then the confirmation a yes
+ * gives (what runs and where it comes back). Null when the item has an open question the item core asked, which a yes answers,
+ * or when the commands do not apply to it now.
+ */
+async function proposalLine(db: Db, s: RequestStore, x: Target, p: NonNullable<Extract<Reading, { kind: "ambiguous" }>["proposal"]>, by: By): Promise<string | null> {
+  const f = x.facts;
+  const open = f.question?.state === "open" ? f.question : null;
+  if (open && !proposalOf(open)) return null;
+  const linked = (f.links?.waitsOn ?? []).map((l) => ({ item: l.item, head: l.head }));
+  if (!applicable(f.row, p.commands, linked).ok) return null;
+  const head = f.kind === "pr" ? f.github.head : null;
+  const dry = applyCommands(f.row, p.commands, by, { question: null, head, seenHead: head, live: f.live, author: f.github.author, linked, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(f) });
+  return dry.line ? `${p.reply} ${t("On yes: {line}", { line: dry.line })}` : p.reply;
+}
+
 /** A note on one item: stored for the people it names who may read the item (their inbox and a notice), shown in the item's history, never run. */
 async function noteOn(db: Db, req: Request, s: RequestStore, o: RequestOptions, named: string[], by: By): Promise<RequestResult> {
   const items = req.on ? [req.on] : req.items;
@@ -511,6 +539,14 @@ async function noteOn(db: Db, req: Request, s: RequestStore, o: RequestOptions, 
 async function applyReading(db: Db, req: Request, by: By, s: RequestStore, o: RequestOptions, targets: Target[], results: ItemResult[], reading: Reading, now: string, said: string): Promise<RequestResult> {
   const login = by.login;
   if (reading.kind === "ambiguous") {
+    // The router's reading of a message on one item, beside no question the item core asked, becomes the item's open question:
+    // a yes runs exactly its commands.
+    const one = targets.length === 1 ? targets[0]! : null;
+    const line = one && reading.proposal ? await proposalLine(db, s, one, reading.proposal, by) : null;
+    if (one && line !== null) {
+      await s.reduce(db, { item: one.key, at: now, key: said, kind: "proposal", by, text: req.text, recommendation: reading.proposal!.commands, line });
+      return { kind: "ambiguous", reading, line };
+    }
     // An ambiguous answer runs nothing; it is kept in the history of the question it was meant for.
     for (const x of targets) {
       const q = x.facts.question?.state === "open" ? x.facts.question : null;
@@ -520,14 +556,17 @@ async function applyReading(db: Db, req: Request, by: By, s: RequestStore, o: Re
   }
 
   const note = reading.reader === "parser" || reading.reader === "skill" ? "" : ` ${t("Read from your words as {commands}.", { commands: reading.commands.map((c) => c.word).join(", ") })}`;
-  const asks = reading.commands.filter((c): c is Extract<Command, { word: "do" }> => c.word === "do");
-  const checkRunner = asks.length > 0 && o.refuseWithoutRunner === true;
-  const quiet = checkRunner ? await s.quiet(db, targets.map((x) => x.key)) : new Set<string>();
+  let quiet: ReadonlySet<string> | null = null;
   for (const { key, facts } of targets) {
     const row = facts.row;
     const no = await questionRefusal(db, s, req, facts, reading.commands);
     if (no) { results.push({ item: key, ok: false, ...no }); continue; }
-    if (checkRunner) {
+    // An answer to a proposal is checked as the commands it runs, so a yes needs what typing them needs.
+    const open = facts.question?.state === "open" ? facts.question : null;
+    const runs = proposalOf(open) && answersQuestion(reading.commands) ? expandAnswer(reading.commands, open) : reading.commands;
+    const asks = runs.filter((c): c is Extract<Command, { word: "do" }> => c.word === "do");
+    if (asks.length > 0 && o.refuseWithoutRunner === true) {
+      quiet ??= await s.quiet(db, targets.map((x) => x.key));
       // The route the task would wait on (queuedHold's): a shared runner whose slots are all in use, or the sender's own runner, takes it when one frees.
       const form = asks.some((c) => c.form === "push") ? "push" : "read-only";
       const own = await s.ownRunner(db, login, { repo: key.repo, row }, form, quiet.has(itemId(key)));
@@ -535,7 +574,7 @@ async function applyReading(db: Db, req: Request, by: By, s: RequestStore, o: Re
       if (!route?.ready && route?.why !== "busy") { results.push({ item: key, ok: false, code: "no-runner", line: noRunnerLine(form, route?.why) }); continue; }
     }
     const linked = (facts.links?.waitsOn ?? []).map((l) => ({ item: l.item, head: l.head }));
-    const ok = applicable(row, reading.commands, linked);
+    const ok = applicable(row, runs, linked);
     if (!ok.ok) { results.push({ item: key, ok: false, code: "not-applicable", line: ok.line }); continue; }
     const question = facts.question?.state === "open" ? facts.question : null;
     const head = facts.kind === "pr" ? facts.github.head : null;

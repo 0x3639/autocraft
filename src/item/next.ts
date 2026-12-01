@@ -588,6 +588,9 @@ export function causeHolds(question: Question, facts: Facts): boolean {
   if (f.kind === "pr" && c.head && f.github.head !== c.head && !f.review.headAccepted) return false;
   switch (c.kind) {
     case "recommendation": {
+      // The router's reading of an unclear message holds at the head it was read at, until the item ends or is held; a newer
+      // message from its sender withdraws it in the reducer.
+      if (c.proposal) return f.github.state === "open" && !f.row.parked && (f.kind !== "pr" || f.github.head === c.head);
       // Until someone starts the PR, or the PRs that wait on it change: none left ends it, another set asks again with its
       // names and people.
       if (c.neededBy) return !f.row.goal && f.kind === "pr" && !f.github.draft && sameSet(c.neededBy, (f.links?.neededBy ?? []).map(itemId));

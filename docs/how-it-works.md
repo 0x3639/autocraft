@@ -32,7 +32,7 @@ A maintainer says what they want for an item, in a GitHub comment that mentions 
 - `implement`: write the change for an issue and open a pull request.
 - `fix`, `drop`, `ask`, `ask author`, `hold`, `backlog`, `resume`, `close`, `ignore`, `autorepin`, `take`, `release` and a weight word (`urgent`, `high`, `low`).
 
-A message on the dashboard that starts with a person's `@login` is a note to that person: it reaches their inbox and runs nothing. Anything else a maintainer writes is read as a request. A clear request runs. An unclear one runs nothing, and AutoCraft says what it understood. Small bug fixes from whitelisted authors start by themselves where the repo allows it.
+A message on the dashboard that starts with a person's `@login` is a note to that person: it reaches their inbox and runs nothing. Anything else a maintainer writes is read as a request. A clear request runs. An unclear one runs nothing, and AutoCraft says what it understood; that reading becomes the item's open question, so a reply of yes runs it. Small bug fixes from whitelisted authors start by themselves where the repo allows it.
 
 ## The item
 

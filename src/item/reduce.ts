@@ -1,7 +1,7 @@
 // The reducer (design 2.6): for one item, in one transaction, lock the row, load its facts, apply the event, call next(),
 // write the state, the event line and the effects. Idempotent. T1.3.
 import type { Db } from "../db/index.ts";
-import { AUTO_RULE, itemId, triesKey } from "./contract.ts";
+import { AUTO_RULE, itemId, proposalOf, triesKey } from "./contract.ts";
 import { t } from "../i18n/index.ts";
 import type { Ask, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, Reduced, State, Tries, Via, Wait } from "./contract.ts";
 import { DIFF_UNREAD_MAX, HARNESS_KINDS, INFRA_LAYERS, WORK_TRIES_MAX, type CannotBlock, type FailedEnd, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState, type UnreadEnd } from "../task/contract.ts";
@@ -15,7 +15,7 @@ import { resolutionBranches } from "../data/landing/index.ts";
 import { droppedPushes, fetchFreshness, headAccepted, loadFacts, prefetchFreshness, prefetchReads, prefetchSensitive, readPins, type FreshWant } from "./facts.ts";
 import { failedTwiceAsk, next } from "./next.ts";
 import { answersQuestion, applyCommands, recommendedImplement, reviewedOf, withInstructions } from "../commands/apply.ts";
-import { answer, ask, withdraw } from "./questions.ts";
+import { answer, ask, goneWhy, withdraw } from "./questions.ts";
 import { resetTries, retryRule } from "../task/retry.ts";
 import { enqueue } from "../effects/outbox.ts";
 import { assignmentEffect } from "../effects/assignment.ts";
@@ -194,8 +194,10 @@ export type Intent = {
   /** `all`: every live task except a post-merge review; else these task ids. */
   cancel: "all" | number[];
   moves: TaskMove[];
-  /** Questions a task's end opens (needs-decision, cannot); the first is asked. */
+  /** Questions a task's end or a proposal opens (needs-decision, cannot, the router's reading); the first is asked. */
   asks: Ask[];
+  /** The open question is withdrawn with this reason first: the proposal of a person who sent a newer message. */
+  withdraws?: string;
   /**
    * A task's second failed try, as its failed-twice question (design 3.5); `own`: every try failed for AutoCraft's own fault. The
    * retry rule only records it; the reducer asks it after next() (step 3), except where next() routes the failure itself.
@@ -354,12 +356,20 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
     case "command": {
       const applied = commandsAt(fns, row, event.commands, event.by, f, { question: f?.question ?? null, seenHead: f?.kind === "pr" ? event.head ?? null : null, tracked: ctx.tracked });
       const answered = !!f?.question && answersQuestion(event.commands);
-      return commandIntent(it, applied, event.at, `${event.by.login}: ${applied.line}`, answered);
+      return { ...commandIntent(it, applied, event.at, `${event.by.login}: ${applied.line}`, answered), ...newerMessage(f?.question, event.by.login) };
+    }
+    case "proposal": {
+      const q = f?.question?.state === "open" ? f.question : null;
+      // A proposal never replaces a question the item core asked: request() sends one only beside no open question or a proposal.
+      if (q && !proposalOf(q)) return { ...it, row: row0, refused: `${event.by.login}: ${event.text} (not clear; question ${q.id} stays open)` };
+      const head = f?.kind === "pr" ? f.github.head : null;
+      const ask: Ask = { kind: "recommendation", text: event.line, recommendation: event.recommendation, cause: { kind: "recommendation", head, taskId: null, proposal: { from: event.by.login } }, inbox: [event.by.login] };
+      return { ...it, asks: [ask], ...newerMessage(q, event.by.login) };
     }
     case "answer": {
       const q = f?.question ?? null;
       if (!q || q.id !== event.questionId) return { ...it, row: row0, refused: `${event.by.login} answered a question that is not open: ${event.text}` };
-      if (event.commands === null) return { ...it, row: row0, refused: `${event.by.login} answered: ${event.text} (not clear; nothing runs)` };
+      if (event.commands === null) return { ...it, row: row0, refused: `${event.by.login} answered: ${event.text} (not clear; nothing runs)`, ...newerMessage(q, event.by.login) };
       const applied = commandsAt(fns, row, event.commands, event.by, f, { question: q, seenHead: f?.kind === "pr" ? event.head ?? null : null, tracked: ctx.tracked });
       const out = commandIntent(it, applied, event.at, `${event.by.login} answered: ${applied.line}`, true);
       // A yes (or merge) on a failed-twice question of a ci-fix for a batch the PR failed alone in: batch it again, since the
@@ -431,6 +441,12 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
     }
   }
   return it;
+}
+
+/** A message from the person whose unclear message the open question proposes a reading of: that proposal is stale. */
+function newerMessage(q: Question | null | undefined, login: string): Pick<Intent, "withdraws"> {
+  const p = proposalOf(q);
+  return p && p.from.toLowerCase() === login.toLowerCase() ? { withdraws: t("a newer message from {login}", { login }) } : {};
 }
 
 /**
@@ -778,7 +794,7 @@ const sameSpec = (a: TaskSpec, b: TaskSpec) =>
 
 function viaOf(event: ItemEvent | null): Via | null {
   if (!event) return null;
-  if (event.kind === "command" || event.kind === "answer" || event.kind === "message" || event.kind === "note") return event.by.via;
+  if (event.kind === "command" || event.kind === "answer" || event.kind === "message" || event.kind === "note" || event.kind === "proposal") return event.by.via;
   if (event.kind === "auto-eligible") return "auto";
   if (event.kind === "migrated") return "migration";
   return null;
@@ -898,8 +914,14 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
       notes.push(`merge batch ${it.release.batch} set aside (${it.release.why}); back in the merge queue`);
     }
     let asked: Question | null = null;
+    let withdrawn = false;
+    if (it.withdraws && facts0.question && facts0.question.state === "open") {
+      await d.withdraw(db, facts0.question, it.withdraws, at);
+      notes.push(`question withdrawn: ${it.withdraws}`);
+      withdrawn = wrote = true;
+    }
     if (it.asks.length) {
-      if (facts0.question && facts0.question.state === "open") await d.withdraw(db, facts0.question, "a newer question replaces it", at);
+      if (facts0.question && facts0.question.state === "open" && !withdrawn) await d.withdraw(db, facts0.question, "a newer question replaces it", at);
       asked = await d.ask(db, item, it.asks[0]!, at);
       wrote = true;
     }
@@ -992,7 +1014,8 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     if (facts.question && facts.question.state === "open" && n.type !== "ask" && state !== "asking") {
       // New code released its own faults after the question was asked (Facts.released): the tries it named no longer count.
       const q = facts.question;
-      const why = q.kind === "failed-twice" && facts.released !== undefined && facts.released > q.askedAt ? `new AutoCraft code tries again what failed for its own fault (${n.why})` : n.why;
+      const why = q.kind === "failed-twice" && facts.released !== undefined && facts.released > q.askedAt ? `new AutoCraft code tries again what failed for its own fault (${n.why})`
+        : proposalOf(q) ? goneWhy(q, facts) : n.why;
       await d.withdraw(db, facts.question, why, at);
       notes.push(`question withdrawn: ${why}`);
     }

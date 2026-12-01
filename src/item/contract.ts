@@ -294,9 +294,10 @@ export type Cause =
   /**
    * `taskId` null: carried over at the cut-over, `pr` names the closed implementation PR (2.8 check 6), or `neededBy` names the
    * items with goal merge that wait on this PR, which nobody started (2.7 check 6). `plan`: the plan task whose plan an issue's
-   * question shows (`review and plan`); a newer plan or a review after it ends it.
+   * question shows (`review and plan`); a newer plan or a review after it ends it. `proposal`: the chat router's reading of an
+   * unclear message from `from` (a ProposalEvent); a newer message from them, the head moving, a hold or the item ending ends it.
    */
-  | { kind: "recommendation"; head: string | null; taskId: number | null; pr?: number; neededBy?: string[]; plan?: number }
+  | { kind: "recommendation"; head: string | null; taskId: number | null; pr?: number; neededBy?: string[]; plan?: number; proposal?: { from: string } }
   /**
    * `taskId` null: carried over at the cut-over, a later head of a rule-approved PR has sensitive content (2.7), or `rule`
    * names a decision about the PR's dependency links. `rule` `uncovered`: the newest review (`taskId`) of a rule-approved head
@@ -337,6 +338,10 @@ export type Question = {
  * and conversation whose inbox shows it (a needed-by question: the dependants' starters and approvers).
  */
 export type Ask = { kind: QuestionKind; text: string; recommendation: Command[]; options?: QuestionOption[]; cause: Cause; inbox?: string[] };
+
+/** The sender of an open question that proposes the router's reading of their unclear message, or null for any other question. */
+export const proposalOf = (q: Question | null | undefined): { from: string } | null =>
+  q && q.state === "open" && q.cause.kind === "recommendation" ? q.cause.proposal ?? null : null;
 
 // ---- the item row (2.1, 8.1) ----------------------------------------------------------------------------------------------
 
@@ -852,6 +857,12 @@ export type ReplyFollow = { login: string; command: string; author?: string };
 export type ReplyEvent = { kind: "reply"; to: string; text: string; replyTo?: { via: Via; ref: string; items?: ReplyLine[]; follow?: ReplyFollow } };
 /** A message from one person to others (`@login …`): shown and sent to them, never run. */
 export type NoteEvent = { kind: "note"; by: By; text: string; to: string[] };
+/**
+ * A message the chat router read as unclear, with a reading it proposes (src/commands/request.ts): nothing runs, and the reading
+ * becomes the item's open question, whose yes runs `recommendation` (the validated plan's commands). `line`: the question's text,
+ * the same reply on every surface.
+ */
+export type ProposalEvent = { kind: "proposal"; by: By; text: string; recommendation: Command[]; line: string };
 
 /**
  * Everything that can change an item (closed set). Item events carry the item; resource events carry re-check keys and
@@ -877,6 +888,7 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
   | MessageEvent
   | ReplyEvent
   | NoteEvent
+  | ProposalEvent
   | { kind: "auto-eligible" }
   /**
    * The dependency links of `from` (this item, or one linked to it) changed, or `from` started, stopped or parked work that

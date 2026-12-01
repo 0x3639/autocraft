@@ -2,7 +2,7 @@
 // commands, applied against the open question: a yes runs its recommendation (design 6.3). Pure; the reducer writes the result.
 import { t } from "../i18n/index.ts";
 import { parsePrRef, repinTarget, trackedDep } from "../task/kinds/repin-manifest.ts";
-import { AUTO_RULE, itemId, WEIGHT_MAX, WEIGHT_MIN, type By, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type Part, type Question, type Recommendation } from "../item/contract.ts";
+import { AUTO_RULE, itemId, proposalOf, WEIGHT_MAX, WEIGHT_MIN, type By, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type Part, type Question, type Recommendation } from "../item/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import { pushesOf, type TaskSpec } from "../task/contract.ts";
 import type { Command } from "./contract.ts";
@@ -95,13 +95,14 @@ const WORK: ReadonlySet<Command["word"]> = new Set(["fix", "drop", "do", "implem
 
 /**
  * The commands an answer runs: a yes is the recommendation's commands; a bare `merge` on a recommendation runs its work, then
- * merges. Without a question a yes runs nothing (a yes on a parked item resumes it, in applyCommands).
+ * merges. A proposal is one person's unclear words, not a review's recommendation: a bare `merge` on it is only the merge.
+ * Without a question a yes runs nothing (a yes on a parked item resumes it, in applyCommands).
  */
 export function expandAnswer(commands: readonly Command[], q: Question | null): Command[] {
   if (!q) return commands.filter((c) => c.word !== "yes");
   const out = commands.flatMap((c) => (c.word === "yes" ? q.recommendation : [c]));
   const deciding = commands.filter((c) => c.word !== "weight");
-  if (q.kind === "recommendation" && deciding.length === 1 && deciding[0]!.word === "merge") return [...q.recommendation.filter((c) => WORK.has(c.word)), ...out];
+  if (q.kind === "recommendation" && !proposalOf(q) && deciding.length === 1 && deciding[0]!.word === "merge") return [...q.recommendation.filter((c) => WORK.has(c.word)), ...out];
   return out;
 }
 

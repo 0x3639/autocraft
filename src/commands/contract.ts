@@ -55,10 +55,13 @@ export type CommandWord = Command["word"];
  */
 export type Reader = "parser" | "jev" | "haiku" | "skill";
 
-/** Free text read into commands. Ambiguous text runs nothing; AutoCraft replies with what it understood. */
+/**
+ * Free text read into commands. Ambiguous text runs nothing; AutoCraft replies with what it understood. `proposal`: the router's
+ * validated reading (its commands, as typed), which becomes the item's open question; `reply` then says a yes runs it.
+ */
 export type Reading =
   | { kind: "commands"; commands: Command[]; items: ItemKey[]; reader: Reader; score?: number }
-  | { kind: "ambiguous"; understood: string; rest: string; reply: string };
+  | { kind: "ambiguous"; understood: string; rest: string; reply: string; proposal?: { commands: Command[]; command: string; reply: string } };
 
 /** The person who sent a request, as the surface identified them. */
 export type Actor = { login: string; githubId: number | null };

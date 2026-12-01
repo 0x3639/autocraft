@@ -28,7 +28,7 @@ const AUTOCRAFT_KINDS: ReadonlySet<EventKind> = new Set(["auto-eligible", "permi
  * bookkeeping: the comment, the push write and the task have entries of their own.
  */
 function groupOf(e: LogEvent): EventGroup {
-  if (e.kind === "command" || e.kind === "answer" || e.kind === "message" || e.kind === "note") return "people";
+  if (e.kind === "command" || e.kind === "answer" || e.kind === "message" || e.kind === "note" || e.kind === "proposal") return "people";
   if (e.kind === "reply") return "autocraft";
   if (e.kind === "head-moved") return (e.data as { own?: unknown }).own === true ? "bookkeeping" : "github";
   if (GITHUB_KINDS.has(e.kind)) return "github";
@@ -119,7 +119,7 @@ export function entriesOf(log: ItemLog, staff: boolean, own: (login: string | nu
     const base = { id: `e${e.id}`, at: e.at, group: groupOf(e), actor: e.actor, line: e.line, cost: null };
     const d = (e.data ?? {}) as { text?: unknown; questionId?: unknown; to?: unknown };
     const text = typeof d.text === "string" ? d.text : "";
-    if (e.kind === "command" || e.kind === "answer") {
+    if (e.kind === "command" || e.kind === "answer" || e.kind === "proposal") {
       const gh = /^request:github:comment:(\d+)$/.exec(e.key ?? "");
       if (gh) asked.add(gh[1]!);
       out.push({ ...base, kind: "said", via: e.via, text, reply: e.line, answers: typeof d.questionId === "number" ? d.questionId : null, key: e.key ?? null, waiting: false, to: null });

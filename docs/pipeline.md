@@ -405,7 +405,7 @@ One function opens every question. An item has at most one open question, with o
 
 | Kind | Opened when |
 |---|---|
-| `recommendation` | A goal `review` is done, or an issue review is done: "Fix 1 and 2, then merge?". After `review and plan`, the plan is written: "Implement it as planned?". Also the one question of a PR nobody started: PRs on their way to a merge wait on it, "Review and merge it?". |
+| `recommendation` | A goal `review` is done, or an issue review is done: "Fix 1 and 2, then merge?". After `review and plan`, the plan is written: "Implement it as planned?". Also the one question of a PR nobody started: PRs on their way to a merge wait on it, "Review and merge it?". Also a maintainer's message on one item that the chat router could only read as a proposal, beside no other open question: "I read this as `review`. Nothing runs: reply yes or send `review` to run it.", with what a yes runs and where it comes back; it goes to the sender's inbox, a yes runs exactly the proposed commands, and a newer message from the sender, a new head, a hold or the item ending withdraws it. |
 | `decision` | A task names a decision about scope, policy or architecture; a PR the item waits on closed without a merge; PRs with goal merge wait on each other in a cycle (see Items that need other items). |
 | `author-work` | A delta review judges new commits unrelated or malicious. |
 | `failed-twice` | A task failed twice at one head. A fix of only non-blocking parts that the review recommended asks nothing: the parts are listed again as follow-ups. |
