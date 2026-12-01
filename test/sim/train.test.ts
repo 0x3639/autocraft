@@ -17,7 +17,10 @@ import { land, planLanding } from "../../src/merge/train/land.ts";
 import { handleOutside, isOutsidePush } from "../../src/merge/train/outside.ts";
 import { loadParams } from "../../src/merge/train/params.ts";
 import type { PassCtx, Waiting } from "../../src/merge/train/types.ts";
-import { loadTrain, openBurst, recordEjections } from "../../src/data/merge/train.ts";
+import { loadTrain, openBurst, recordEjections, updateCars } from "../../src/data/merge/train.ts";
+import { saveSettings, SETTINGS } from "../../src/data/control/index.ts";
+import { computeChecks } from "../../src/health-checks.ts";
+import { UNREPORTED_NOTE } from "../../src/merge/train/pass.ts";
 
 const START = "2026-12-01T08:00:00.000Z";
 const MIN = 60_000;
@@ -109,4 +112,20 @@ test("the fake push catches a landing on a red run and an ejected head reaching 
   const { w } = await run(true, async (s, prs) => { s.github.pair(prs[0]!, prs[1]!, "semantic"); });
   const checks = w.state.trainFindings.map((f) => f.check).sort();
   assert.deepEqual(checks, ["a", "b"]);
+});
+
+test("a car held by a required check that never reports shows as a health warning that names the repo and the check", async () => {
+  const t = await testDatabase("", "sqlite");
+  const db = await t.open({ app: true });
+  await saveSettings(db, [{ key: SETTINGS.coreV2.name, value: "1" }], "test");
+  const at = START;
+  const [car] = await openBurst(db, [{ repo: REPO, base: "a".repeat(40), tip: "b".repeat(40), below: null, root: "a".repeat(40), members: [{ number: 1, head: "c".repeat(40), resolved: false }] }], at, "test");
+  const warned = async () => (await computeChecks(db, Date.parse(at))).filter((c) => c.id.startsWith("train-check:"));
+  assert.deepEqual(await warned(), []);
+  await updateCars(db, [{ id: car!.id, at, set: { summary: `${UNREPORTED_NOTE}: ci / build` } }]);
+  const [w] = await warned();
+  assert.equal(w?.repo, REPO);
+  assert.equal(w?.state, "warn");
+  assert.match(w!.text, new RegExp(`${REPO}.*"ci / build"`));
+  await t.close();
 });

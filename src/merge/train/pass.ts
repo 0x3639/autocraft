@@ -65,10 +65,11 @@ export async function trainPass(db: Db, repo: string, queue: readonly Waiting[],
   const dryRun = !!o.dryRun;
   const now = d.now();
   const events: MergeEvent[] = [];
-  // PRs ejected in this pass are still in its queue snapshot; the core dequeues them as it applies `ejected`, so no new car takes them.
-  const ejected = new Set<string>();
+  // PRs ejected or landed in this pass are still in its queue snapshot; the core dequeues them as it applies `ejected` and `merged`,
+  // so no new car takes them.
+  const gone = new Set<string>();
   const emit = async (e: MergeEvent): Promise<void> => {
-    if (e.kind === "ejected") ejected.add(`${e.item.number}@${e.head}`);
+    if (e.kind === "ejected" || e.kind === "merged") gone.add(`${e.item.number}@${e.head}`);
     if (e.kind === "dry-run" && !dryLineNew(repo, e)) return;
     if (e.kind === "car-place" && !placeNew(repo, e.item.number, e.head, e.place)) return;
     if (e.kind === "joined-car") placeNew(repo, e.item.number, e.head, e.place);
@@ -100,9 +101,11 @@ export async function trainPass(db: Db, repo: string, queue: readonly Waiting[],
     const read = await readCars(ctx, train, rebuild);
     train = read.train;
     // 3. Failures, with every car's reading, before the landing reads which cars count green.
+    const readTrain = train;
     train = await handleFailures(ctx, train, read.readings, o.failure);
-    // 4. The landing: the highest car that counts green, or a lone PR whose own head is green on the default branch.
-    const green = await greenCars(ctx, train, read.readings, mainHead);
+    // 4. The landing: the highest car that counts green, or a lone PR whose own head is green on the default branch. A car the
+    // failure step reran, rebuilt or ended has no reading that describes its runs any more, so it does not land in this pass.
+    const green = await greenCars(ctx, train, stillRead(readTrain, train, read.readings), mainHead);
     let plan = planLanding(train, green, mainHead);
     if (plan.kind === "none" && !train.cars.length && singleDue(repo, ctx.queue[0], mainHead)) plan = await singleLanding(ctx, train, mainHead);
     if (plan.kind !== "none") train = await land(ctx, train, plan);
@@ -110,7 +113,7 @@ export async function trainPass(db: Db, repo: string, queue: readonly Waiting[],
   // 5. The close rule over the PRs in no car (anything the layers leave out stays waiting), then build and start what it closed.
   const waitingOf = (t: Train): Waiting[] => {
     const inCar = new Set(t.cars.flatMap((c) => c.members.map((m) => m.number)));
-    return queue.filter((w) => !inCar.has(w.item.number) && !ejected.has(`${w.item.number}@${w.head}`));
+    return queue.filter((w) => !inCar.has(w.item.number) && !gone.has(`${w.item.number}@${w.head}`));
   };
   const decision = closeOf(train, waitingOf(train), params, now);
   let wait: CloseWait | null = decision.close ? null : decision.wait;
@@ -126,7 +129,7 @@ export async function trainPass(db: Db, repo: string, queue: readonly Waiting[],
   // 6. Each PR's place: car n of m with its minutes of CI left, or the close rule's wait.
   const places = placesOf(train, ctx.queue, wait, params.ciMs, now);
   for (const w of queue) {
-    if (ejected.has(`${w.item.number}@${w.head}`)) continue;
+    if (gone.has(`${w.item.number}@${w.head}`)) continue;
     const place = places.get(w.item.number);
     if (place) await emit({ kind: "car-place", item: w.item, head: w.head, place });
   }
@@ -263,6 +266,17 @@ async function greenCars(ctx: PassCtx, train: Train, readings: ReadonlyMap<numbe
     if (failing === "unread") continue;
     const redMain = car.members.flatMap((m) => targets.get(m.number) ?? []);
     if (!newAgainst(failing, mainFailing, redMain).length) out.add(car.id);
+  }
+  return out;
+}
+
+/** The readings that still describe their car after the failure step: same car, same tip, no rerun asked since the read. */
+function stillRead(before: Train, after: Train, readings: ReadonlyMap<number, CarCiReading>): Map<number, CarCiReading> {
+  const was = new Map(before.cars.map((c) => [c.id, c]));
+  const out = new Map<number, CarCiReading>();
+  for (const c of after.cars) {
+    const r = readings.get(c.id), b = was.get(c.id);
+    if (r && b && b.tip === c.tip && b.ciReruns === c.ciReruns && b.ciRerunAt === c.ciRerunAt && c.state === "open") out.set(c.id, r);
   }
   return out;
 }

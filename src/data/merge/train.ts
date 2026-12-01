@@ -278,6 +278,13 @@ export async function loadEjections(db: Db, repo: string, o: { since?: string | 
   }));
 }
 
+/** Active cars in any repo whose summary starts with `prefix`, oldest change first. 1 statement. */
+export async function loadCarsNoted(db: Db, prefix: string): Promise<Car[]> {
+  const rows = await queryDb(db).all(carViews(db).where("b.state", "in", ACTIVE_BATCH).where("b.summary", "like", `${prefix.replace(/[%_\\]/g, "")}%`).orderBy("b.updated_at"),
+    { label: "merge.carsNoted" });
+  return rows.map(toCar);
+}
+
 /** An ended car whose integration branch was pushed and is not deleted yet. */
 export type EndedCarBranch = { id: number; branch: string; fork: string; prNumber: number | null; state: BatchState };
 

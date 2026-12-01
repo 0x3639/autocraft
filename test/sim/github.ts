@@ -10,6 +10,7 @@ import { writeRedMainOpen, type RedMainGithub } from "../../src/item/red-main-pr
 import type { Surface } from "../../src/item/contract.ts";
 import { setRepoSwitches } from "../../src/data/control/repos.ts";
 import { setMainFixApproval } from "../../src/data/control/mainfix-approval.ts";
+import { saveMainFailures } from "../../src/data/merge/index.ts";
 import { reloadRepoOwners } from "../../src/repos.ts";
 import type { FakeGithub } from "./contract.ts";
 import { atSimTime } from "./clock.ts";
@@ -139,11 +140,16 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
     advanceMain(state, r, head);
   };
 
-  /** Invariant (b): no head the train ejected (and has not found wrongly ejected) is reachable from the default branch. */
+  /**
+   * Invariant (b): no head the train ejected (and has not found wrongly ejected) is reachable from the default branch, unless it is
+   * there as the parent of a later head of the same PR that landed (a fix pushed on top after the ejection; (a) checked its run).
+   */
   const checkEjected = async (r: RepoSim): Promise<void> => {
     const rows = await q.all(q.k.selectFrom("main.merge_ejections").select(["number", "head", "outcome"]).where("repo", "=", r.name));
     for (const e of rows) {
       if (e.outcome === "wrong" || !r.onMain.has(e.head)) continue;
+      const later = state.items.get(itemId({ repo: r.name, number: e.number }))?.head;
+      if (later && later !== e.head && r.onMain.has(later) && reaches(state, later, e.head, r)) continue;
       if (state.trainFindings.some((f) => f.check === "b" && f.repo === r.name && f.detail.includes(e.head))) continue;
       state.trainFindings.push({ check: "b", at: now(), repo: r.name, sha: r.mainHead, detail: `${r.name}#${e.number} was ejected at ${e.head}, which the default branch now reaches` });
     }
@@ -295,11 +301,16 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
     const row = { repo: r.name, head_sha: r.mainHead, branch: r.defaultBranch, state: red ? "red" : "green", failing: JSON.stringify(red ? [{ name: SIM_CHECK, url: null }] : []), checks: JSON.stringify([{ name: SIM_CHECK, state: st, url: null, ...(failing.length ? { tests: failing } : {}) }]), committed_at: now(), headline: "sim", first_seen_at: now(), state_changed_at: now(), updated_at: now() };
     const { repo: _r, head_sha: _h, ...set } = row;
     await q.run(q.k.insertInto("main.main_ci").values(row).onConflict((oc) => oc.columns(["repo", "head_sha"]).doUpdateSet(set)));
+    // The emitter reads a red head's failures before it sends `main-ci` (src/mainci/emit.ts recordMainFailures).
+    if (red) {
+      const keys = failing.map((f) => f.id);
+      await saveMainFailures(state.db, { repo: r.name, headSha: r.mainHead, state: "read", keys: { [SIM_CHECK]: { steps: [{ step: "test", keys, targets: [], crash: false }], tests: [], summary: null, bad: null, runId: null } }, reason: null, readAt: now() });
+    }
   };
   /** The default branch's CI settles at its head, and the CI poll sends `main-ci`, as src/mainci/emit.ts does for every settled head. */
   const mainSettles = async (r: RepoSim, red: boolean, failing: FailingTest[]): Promise<void> => {
     r.mainFailing = red ? (failing.length ? failing : r.mainFailing) : [];
-    await writeMainCi(r, red, failing);
+    await writeMainCi(r, red, r.mainFailing);
     await send(state, { kind: "main-ci", at: now(), repo: r.name, head: r.mainHead, red, failing, keys: [] });
   };
 

@@ -585,8 +585,30 @@ async function ciCheckCheck({ db }: CheckCtx): Promise<Check[]> {
   }];
 }
 
+/**
+ * A required check that never reports on merge cars holds each such car (src/merge/train/pass.ts readCars): a setup problem of the
+ * repository, not of a PR, so a person sees the repo and the check here. Ok once no car waits for one.
+ */
+async function trainChecksCheck({ db, f }: CheckCtx): Promise<Check[]> {
+  if (!f.core.on) return [];
+  const [{ loadCarsNoted }, { UNREPORTED_NOTE }] = await Promise.all([import("./data/merge/train.ts"), import("./merge/train/pass.ts")]);
+  const cars = await loadCarsNoted(db, UNREPORTED_NOTE);
+  const byRepo = new Map<string, { checks: Set<string>; since: string }>();
+  for (const c of cars) {
+    const names = (c.summary ?? "").slice(UNREPORTED_NOTE.length).replace(/^:\s*/, "").split(", ").filter(Boolean);
+    const e = byRepo.get(c.repo) ?? byRepo.set(c.repo, { checks: new Set(), since: c.updatedAt }).get(c.repo)!;
+    for (const n of names) e.checks.add(n);
+  }
+  const out: Check[] = [...byRepo].map(([repo, e]) => ({
+    id: `train-check:${repo}`, state: "warn", group: "steps", repo, since: e.since, to: "/queue",
+    text: `The merge train in ${repo} waits: the required check${e.checks.size === 1 ? "" : "s"} ${[...e.checks].map((n) => `"${n}"`).join(", ")} never report${e.checks.size === 1 ? "s" : ""} on merge cars; the repository's workflows or rules need to run ${e.checks.size === 1 ? "it" : "them"} on the integration branches`,
+    brief: "A merge train waits for a required check",
+  }) satisfies Check);
+  return out.length ? out : [ok("train-checks", "/queue", { group: "steps" })];
+}
+
 /** Every check, in the order the lists show them. */
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck];
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({
