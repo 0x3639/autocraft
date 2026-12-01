@@ -127,8 +127,12 @@ export type ExecOptions = {
   /** Default 10 s. */
   connectTimeoutMs?: number;
 };
-/** `exitCode` is null when the command's end was not seen (timeout, truncation, lost stream) or exec failed; `error` says why. */
-export type ExecResult = { exitCode: number | null; stdout: Buffer; stderr: Buffer; truncated: boolean; error?: string };
+/**
+ * `exitCode` is null when the command's end was not seen (timeout, truncation, lost stream) or exec failed; `error` says why.
+ * `transport`: the exec connection failed, not the command: the stream closed before the exit status, the input could not be sent,
+ * the exec passed its time limit, or the kubelet could not run the command.
+ */
+export type ExecResult = { exitCode: number | null; stdout: Buffer; stderr: Buffer; truncated: boolean; error?: string; transport?: true };
 
 /** Where an API server is and how to authenticate to it. `tls: false` is for tests only. */
 export type KubeConn = { host: string; port: number; tls?: boolean; ca?: string | Buffer; token?: string; cert?: string | Buffer; key?: string | Buffer };
@@ -140,6 +144,9 @@ export class KubeError extends Error {
     this.status = status;
   }
 }
+
+/** A KubeError status of a failure that passes: no connection or answer (0), a timeout, a conflict, a rate limit, a 5xx. */
+export const passingStatus = (status: number): boolean => status === 0 || status === 408 || status === 409 || status === 429 || status >= 500;
 
 const enc = encodeURIComponent;
 
@@ -277,17 +284,18 @@ function execStream(ws: WsConn, o: ExecOptions): Promise<ExecResult> {
   return new Promise((resolve) => {
     const out: Buffer[] = [], err: Buffer[] = [];
     let used = 0, truncated = false, ended = false, sawStatus = false;
-    let exitCode: number | null = null, error: string | undefined;
+    let exitCode: number | null = null, error: string | undefined, transport = false;
     const end = () => {
       if (ended) return;
       ended = true;
       clearTimeout(timer);
       ws.close();
-      resolve({ exitCode, stdout: Buffer.concat(out), stderr: Buffer.concat(err), truncated, ...(error !== undefined ? { error } : {}) });
+      resolve({ exitCode, stdout: Buffer.concat(out), stderr: Buffer.concat(err), truncated, ...(error !== undefined ? { error } : {}), ...(transport ? { transport: true as const } : {}) });
     };
     const timer = setTimeout(() => {
       exitCode = null;
       error = "timed out";
+      transport = true;
       end();
     }, o.timeoutMs);
     ws.start({
@@ -307,10 +315,14 @@ function execStream(ws: WsConn, o: ExecOptions): Promise<ExecResult> {
         } else if (ch === 3) {
           sawStatus = true;
           ({ exitCode, error } = execStatus(data));
+          transport = exitCode === null;
         }
       },
       onClose: (code, reason) => {
-        if (!sawStatus) error = clean(`the stream closed without an exit status (${code}${reason ? ` ${reason}` : ""})`);
+        if (!sawStatus) {
+          error = clean(`the stream closed without an exit status (${code}${reason ? ` ${reason}` : ""})`);
+          transport = true;
+        }
         end();
       },
     });
@@ -331,6 +343,7 @@ function execStream(ws: WsConn, o: ExecOptions): Promise<ExecResult> {
       } catch (e) {
         exitCode = null;
         error = clean(`the input failed: ${(e as Error).message}`);
+        transport = true;
         return end();
       }
       if (!ended) ws.send(Buffer.from([255, 0]));

@@ -7,17 +7,14 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
-import { storeArtifact, tempPath } from "../src/build/artifacts.ts";
+import { artifactDir, storeArtifact, tempPath } from "../src/build/artifacts.ts";
 import { createEnv, hello } from "../src/build/envs.ts";
 import { appendLog, claim, createTask, finishTask, getTask, MAX_LOG_BYTES, startTask } from "../src/build/tasks.ts";
 import { handleMcp, type McpEnv } from "../src/dash/mcp/index.ts";
-import { RateLimiter } from "../src/dash/server/util.ts";
 import type { Role } from "../src/dash/types.ts";
 import { useRunnerClient } from "../src/remote/runner-client.ts";
 import { SCRATCH } from "./scratch.ts";
 import { OPERATOR, world, type World } from "./world-db.ts";
-
-process.env.AUTOCRAFT_ARTIFACT_DIR = join(SCRATCH, "artifacts");
 
 const MAIN = "a".repeat(40);
 const OLD = "b".repeat(40);
@@ -32,8 +29,8 @@ async function fresh(): Promise<World> {
   return w;
 }
 
-const envOf = (w: World, role: Role, canWrite = true): McpEnv => ({
-  db: w.db, baseUrl: null, limiter: new RateLimiter(60, 3600_000), canAnswer: false, expensive: () => 0,
+const envOf = (w: World, role: Role, canWrite = true, canAnswer = true, mayUseWorkspaces = true): McpEnv => ({
+  db: w.db, baseUrl: null, credential: "connector", canAnswer, mayUseWorkspaces, expensive: () => 0,
   user: async () => ({ login: role === "operator" ? OPERATOR : "someone", role, canWrite: async () => canWrite, canRead: async () => true }),
 });
 
@@ -55,6 +52,16 @@ test("operators, and maintainers with write access to the repo, may build; viewe
   assert.deepEqual(await listed(envOf(w, "maintainer")), tools);
   assert.deepEqual(await listed(envOf(w, "viewer")), []);
   const id = buildId((await call(envOf(w, "maintainer"), "start_build", start)).text);
+  // A credential made without commands, and a login without the workspaces permission (an operator's too), are offered none of
+  // them, reads included, and a call refuses.
+  for (const [env, why] of [[envOf(w, "operator", true, false), /cannot send commands/], [envOf(w, "operator", true, true, false), /does not have the workspaces permission/]] as const) {
+    assert.deepEqual(await listed(env), []);
+    for (const [name, args] of [["build_base", { repo: "app" }], ["start_build", start], ["list_builds", {}], ["build_status", { id }], ["build_artifact", { id, name: "x" }], ["cancel_build", { id }]] as const) {
+      const r = await call(env, name, args);
+      assert.equal(r.isError, true, name);
+      assert.match(r.text, why, name);
+    }
+  }
   for (const env of [envOf(w, "viewer"), envOf(w, "maintainer", false)]) {
     for (const [name, args] of [["start_build", start], ["build_status", { id }], ["cancel_build", { id }]] as const) {
       const r = await call(env, name, args);
@@ -182,7 +189,7 @@ test("a dashboard without the runner's disk reads exit codes from the runner, an
   await startTask(w.db, "plain", id);
   await exitArtifact(w, id, 1, 7);
   // The artifact's file is not on this disk.
-  rmSync(join(SCRATCH, "artifacts", String(id)), { recursive: true, force: true });
+  rmSync(join(artifactDir(), String(id)), { recursive: true, force: true });
   const gone = await json(op, "build_status", { id });
   assert.deepEqual(gone.lines.map((l: { exitCode: number | null }) => l.exitCode), [null, null]);
   const runner = createServer((req, res) => {

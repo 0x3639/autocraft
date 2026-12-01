@@ -7,17 +7,19 @@
 // WorkspaceSession, the same code a model session's calls run through. The launcher creates, parks, resumes and ends the
 // pod as for any workspace: an idle one parks after IDLE_PARK_MS and the next call resumes it.
 import type { Db } from "../db/index.ts";
-import { literal } from "../db/kx.ts";
 import { audit } from "../dash/audit.ts";
+import {
+  addWorkspaceCalls, loadAgentCalls, loadCallResult, loadCallsOfTool, loadEnvs, loadOwnedWorkspaceIds, loadQueuedAgentCalls, loadRunningAgentCalls, loadToolCalls, loadWorkspaces,
+  markCalls, refuseAgentCalls,
+} from "../data/build/index.ts";
 import { patchProblem } from "../worker/patch.ts";
-import { workspaceDiff } from "../implement/diff.ts";
-import { BuildError } from "./envs.ts";
+import { workspaceDiff } from "../task/diff.ts";
+import { BuildError, envSettings } from "./envs.ts";
 import { guardedApi, inClusterApi, type KubeApi } from "./kube-api.ts";
 import { currentBase, knownBase } from "./mcp-builds.ts";
-import { settingsOf } from "./pods.ts";
 import { MAX_PATCH_BYTES } from "./tasks.ts";
 import { IDLE_PARK_MS } from "./workspace-launch.ts";
-import { CALL_CHANNEL, parseResult, REPLY_CHANNEL, stubImages } from "./workspace-relay.ts";
+import { CALL_CHANNEL, parseResult, REPLY_CHANNEL, settleImages } from "./workspace-relay.ts";
 import { isToolName, SESSION_IMAGES, TOOL_DEFINITIONS, TOOL_NAMES } from "./workspace-tool-specs.ts";
 import { SESSION_LIMITS, WorkspaceSession, type WorkspaceToolResult } from "./workspace-tools.ts";
 import { capJson, createWorkspace, endWorkspace, getWorkspace, LIVE_STATES, type WorkspaceRow } from "./workspaces.ts";
@@ -45,8 +47,8 @@ const iso = (): string => new Date().toISOString();
 
 /** Kubernetes environments that take workspaces (enabled, not a warm writer, with workspace slots), with their slot counts. */
 async function workspaceSlots(db: Db): Promise<Map<string, number>> {
-  const rows = await db.all(db.k.selectFrom("build_envs").select(["id", "settings"]).where("kind", "=", "kubernetes").where("enabled", "=", 1).orderBy("id"));
-  return new Map(rows.map((r) => ({ id: r.id, s: settingsOf(r.settings) })).filter((r) => !r.s.warmWriter && r.s.workspaceSlots > 0).map((r) => [r.id, r.s.workspaceSlots]));
+  const rows = (await loadEnvs(db, { kind: "kubernetes", enabled: true })).sort((a, b) => a.id.localeCompare(b.id));
+  return new Map(rows.map((r) => ({ id: r.id, s: envSettings(r) })).filter((r) => !r.s.warmWriter && r.s.workspaceSlots > 0).map((r) => [r.id, r.s.workspaceSlots]));
 }
 
 export const workspaceEnvs = async (db: Db): Promise<string[]> => [...(await workspaceSlots(db)).keys()];
@@ -87,9 +89,9 @@ export async function openWorkspace(db: Db, i: OpenInput): Promise<number> {
   const share = agentShare(slots.get(envId)!);
   // Both counts and the insert are one write, so the caps hold under parallel calls.
   return await db.write(async () => {
-    const mine = await db.all(db.k.selectFrom("workspaces").select("id").where("owner", "=", ownerOf(i.by)).where("state", "in", LIVE_STATES));
-    if (mine.length >= MAX_PER_LOGIN) throw new BuildError(429, `${i.by} already has ${mine.length} live workspaces (${mine.map((m) => m.id).join(", ")}); close one with workspace_close`);
-    const all = await db.all(db.k.selectFrom("workspaces").select("id").where("env_id", "=", envId).where("owner", "like", `${OWNER_PREFIX}%`).where("state", "in", LIVE_STATES));
+    const mine = await loadOwnedWorkspaceIds(db, { ownerPrefix: OWNER_PREFIX, owner: ownerOf(i.by), live: true });
+    if (mine.length >= MAX_PER_LOGIN) throw new BuildError(429, `${i.by} already has ${mine.length} live workspaces (${mine.toReversed().join(", ")}); close one with workspace_close`);
+    const all = await loadOwnedWorkspaceIds(db, { ownerPrefix: OWNER_PREFIX, envId, live: true });
     if (all.length >= share) throw new BuildError(429, `agents' workspaces on ${envId} are at their limit (${all.length} live, at most ${share} of its ${slots.get(envId)} workspace slots over all users); wait for one to close`);
     const id = await createWorkspace(db, { repo: i.repo, baseSha: base, envId, limits: { deadlineSec: i.hours * 3600 }, owner: ownerOf(i.by) });
     if (i.patch) await queueCall(db, id, SETUP_TOOL, { patch: i.patch }, i.by);
@@ -109,29 +111,34 @@ export async function agentWorkspace(db: Db, id: unknown): Promise<WorkspaceRow 
 
 /** Queues one call on the workspace for the runner's server; returns the row id. */
 export async function queueCall(db: Db, workspaceId: number, tool: string, args: unknown, login: string): Promise<number> {
-  const row = await db.get(db.k.insertInto("workspace_calls").values({
-    workspace_id: workspaceId, run_id: null, tool, args: JSON.stringify(args ?? {}), state: "queued", created_at: iso(), agent_login: login,
-  }).returning("id"));
+  const [id] = await addWorkspaceCalls(db, [{
+    workspace_id: workspaceId, n: null, run_id: null, tool, args: JSON.stringify(args ?? {}), state: "queued", result: null, created_at: iso(), started_at: null, deadline_at: null, finished_at: null, agent_login: login,
+  }]);
   await db.notify(CALL_CHANNEL, String(workspaceId));
-  return Number(row!.id);
+  return id!;
+}
+
+/** Whether `call` is an agent's call on the workspace. */
+export async function isAgentCall(db: Db, workspaceId: number, call: number): Promise<boolean> {
+  return (await loadToolCalls(db, workspaceId, { id: call })).some((c) => c.agent_login !== null);
 }
 
 /**
  * Waits up to `waitMs` for the call's result; null while it still runs (a call still queued then stays queued, so it runs
  * later and workspace_result reads it). `tick` is called about every 15 s, so the HTTP reply stays open behind proxies.
  */
-export async function awaitCall(db: Db, id: number, o: { waitMs: number; signal?: AbortSignal; tick?: () => void }): Promise<WorkspaceToolResult | null> {
+export async function awaitCall(db: Db, workspaceId: number, id: number, o: { waitMs: number; signal?: AbortSignal; tick?: () => void }): Promise<WorkspaceToolResult | null> {
   const until = Date.now() + o.waitMs;
   let woken: (() => void) | null = null;
   const sub = db.listen(REPLY_CHANNEL, (p) => { if (p === null || p === String(id)) woken?.(); });
   let lastTick = Date.now();
   try {
     for (;;) {
-      const r = await db.fresh(() => db.get(db.k.selectFrom("workspace_calls").select(["state", "result"]).where("id", "=", id)));
+      const r = await db.fresh(() => loadCallResult(db, id, workspaceId));
       if (!r) return { text: `call ${id} is gone`, isError: true };
       if ((r.state === "done" || r.state === "failed") && r.result) {
         const out = parseResult(r.result);
-        if (out.images) await stubImages(db, id, r.result);
+        if (out.images) await settleImages(db, workspaceId, null, id, r.result);
         return out;
       }
       if (Date.now() >= until || o.signal?.aborted) return null;
@@ -179,9 +186,8 @@ export function patchState(setup: { state: string; result: string | null } | und
 }
 
 export async function viewOf(db: Db, w: WorkspaceRow & { login: string }): Promise<WorkspaceView> {
-  const calls = await db.all(db.k.selectFrom("workspace_calls").select(["id", "tool", "state", "created_at", "finished_at", "result"])
-    .where("workspace_id", "=", w.id).where("agent_login", "is not", null).orderBy("id", "desc").limit(10));
-  const setup = await db.get(db.k.selectFrom("workspace_calls").select(["state", "result"]).where("workspace_id", "=", w.id).where("tool", "=", SETUP_TOOL).orderBy("id", "desc").limit(1));
+  const calls = await loadAgentCalls(db, w.id, 10);
+  const setup = (await loadToolCalls(db, w.id, { tool: SETUP_TOOL })).at(-1);
   const patch = patchState(setup);
   let deadlineSec = 4 * 3600;
   try { deadlineSec = (JSON.parse(w.limits) as { deadlineSec?: number }).deadlineSec ?? deadlineSec; } catch { /* the default */ }
@@ -195,26 +201,22 @@ export async function viewOf(db: Db, w: WorkspaceRow & { login: string }): Promi
 
 /** Agent workspaces in `repos`, newest first: the live ones, or all; one login's with `login`. */
 export async function listWorkspaces(db: Db, f: { repos: string[]; all: boolean; login?: string; limit: number }): Promise<WorkspaceView[]> {
-  if (!f.repos.length) return [];
-  let q = db.k.selectFrom("workspaces").select("id").where("repo", "in", f.repos).where("owner", "like", `${OWNER_PREFIX}%`).orderBy("id", "desc").limit(Math.min(Math.max(1, f.limit), 50));
-  if (!f.all) q = q.where("state", "in", LIVE_STATES);
-  if (f.login) q = q.where("owner", "=", ownerOf(f.login));
+  const ids = await loadOwnedWorkspaceIds(db, { ownerPrefix: OWNER_PREFIX, repos: f.repos, live: !f.all, ...(f.login && { owner: ownerOf(f.login) }), limit: Math.min(Math.max(1, f.limit), 50) });
   const out: WorkspaceView[] = [];
-  for (const { id } of await db.all(q)) out.push(await viewOf(db, await agentWorkspace(db, id)));
+  for (const id of ids) out.push(await viewOf(db, await agentWorkspace(db, id)));
   return out;
 }
 
 export async function closeWorkspace(db: Db, id: number): Promise<boolean> {
   const ended = await endWorkspace(db, id);
   // Calls nobody will run now: answered, so a waiting request returns.
-  const refused = await db.all(db.k.updateTable("workspace_calls").set({ state: "failed", result: JSON.stringify({ text: "refused: the workspace was closed", isError: true }), finished_at: iso() })
-    .where("workspace_id", "=", id).where("state", "=", "queued").where("agent_login", "is not", null).returning("id"));
-  for (const r of refused) await db.notify(REPLY_CHANNEL, String(r.id));
+  const refused = await refuseAgentCalls(db, id, JSON.stringify({ text: "refused: the workspace was closed", isError: true }));
+  for (const call of refused) await db.notify(REPLY_CHANNEL, String(call));
   return ended;
 }
 
 /** The MCP tools that run one workspace tool: `workspace_<tool>`, the tool's own arguments plus `workspace` and `wait_sec`. */
-export const WORKSPACE_TOOL_DEFINITIONS = (TOOL_DEFINITIONS as { name: string; description: string; inputSchema: { required: string[]; properties: Record<string, unknown> }; annotations: object }[]).map((t) => ({
+export const WORKSPACE_TOOL_DEFINITIONS = (TOOL_DEFINITIONS as { name: string; description: string; inputSchema: { required: string[]; properties: Record<string, unknown> }; annotations: { readOnlyHint: boolean } }[]).map((t) => ({
   name: `workspace_${t.name}`,
   description: `${t.description} Runs in the workspace workspace_open gave.`,
   inputSchema: {
@@ -270,7 +272,7 @@ export class AgentWorkspaceServer {
 
   /** At start: rows an earlier runner left running. A shell command the session started is handed back to it (it re-attaches); any other is failed, since its outcome is unknown. */
   async recover(): Promise<void> {
-    const left = await this.db.all(this.db.k.selectFrom("workspace_calls").select(["id", "workspace_id", "tool", "args", "n"]).where("state", "=", "running").where("agent_login", "is not", null).orderBy("id"));
+    const left = await loadRunningAgentCalls(this.db);
     for (const r of left) {
       if (r.n !== null && isToolName(r.tool)) this.#run(r);
       else if (await this.#settle(r.id, "failed", { text: "failed: the runner restarted while this call ran, so its outcome is unknown; check the workspace and call it again", isError: true })) await this.db.notify(REPLY_CHANNEL, String(r.id));
@@ -281,24 +283,23 @@ export class AgentWorkspaceServer {
   async #prune(): Promise<void> {
     const held = [...this.#sessions.keys()];
     if (!held.length) return;
-    const live = new Set((await this.db.all(this.db.k.selectFrom("workspaces").select("id").where("id", "in", held).where("state", "in", LIVE_STATES))).map((w) => w.id));
-    for (const id of held) if (!live.has(id)) this.#sessions.delete(id);
+    const found = await loadWorkspaces(this.db, { ids: held });
+    for (const id of held) {
+      const w = found.get(id);
+      if (!w || !(LIVE_STATES as string[]).includes(w.state)) this.#sessions.delete(id);
+    }
   }
 
   /** Claims and starts the queued calls; returns how many started. */
   async serve(): Promise<number> {
     const { db } = this;
     await this.#prune();
-    const rows = await db.all(db.k.selectFrom("workspace_calls as c").innerJoin("workspaces as w", "w.id", "c.workspace_id")
-      // The state is a literal, not a parameter, so every plan can use the partial index of queued agent calls (src/db.ts).
-      .select(["c.id", "c.workspace_id", "c.tool", "c.args"]).where("c.state", "=", literal("queued")).where("c.agent_login", "is not", null)
-      .where("w.owner", "like", `${OWNER_PREFIX}%`).orderBy("c.id"));
+    const rows = await loadQueuedAgentCalls(db, OWNER_PREFIX);
     if (!rows.length) return 0;
     // Each workspace's newest setup: its other calls wait while it runs, and are refused when the patch did not apply, so
     // nothing builds or tests a tree that is not the caller's.
     const setups = new Map<number, WorkspaceView["patch"]>();
-    for (const r of await db.all(db.k.selectFrom("workspace_calls").select(["workspace_id", "state", "result"]).where("tool", "=", SETUP_TOOL)
-      .where("workspace_id", "in", [...new Set(rows.map((r) => r.workspace_id))]).orderBy("id"))) setups.set(r.workspace_id, patchState(r));
+    for (const r of await loadCallsOfTool(db, [...new Set(rows.map((r) => r.workspace_id))], SETUP_TOOL)) setups.set(r.workspace_id, patchState(r));
     let started = 0;
     for (const r of rows) {
       if (this.#running.has(r.id)) continue;
@@ -308,9 +309,8 @@ export class AgentWorkspaceServer {
         if (await this.#settle(r.id, "failed", refusal(`the workspace's patch did not apply (${patch.slice("failed: ".length, 200)}); close it and open a new one with a patch against its base`))) await db.notify(REPLY_CHANNEL, String(r.id));
         continue;
       }
-      const claimed = await db.run(db.k.updateTable("workspace_calls").set({ state: "running", started_at: iso(), args: JSON.stringify(capJson(parseArgs(r.args) ?? {})) })
-        .where("id", "=", r.id).where("state", "=", "queued"));
-      if (Number(claimed.changes) !== 1) continue;
+      const claimed = await markCalls(db, [{ id: r.id, where: ["queued"], set: { state: "running", started_at: iso(), args: JSON.stringify(capJson(parseArgs(r.args) ?? {})) } }]);
+      if (!claimed.has(r.id)) continue;
       this.#run(r);
       started++;
     }
@@ -343,9 +343,7 @@ export class AgentWorkspaceServer {
   }
 
   async #settle(id: number, state: "done" | "failed", res: WorkspaceToolResult): Promise<boolean> {
-    const r = await this.db.run(this.db.k.updateTable("workspace_calls").set({ state, result: JSON.stringify(res), finished_at: iso() })
-      .where("id", "=", id).where("state", "in", ["queued", "running"]));
-    return Number(r.changes) === 1;
+    return (await markCalls(this.db, [{ id, where: ["queued", "running"], set: { state, result: JSON.stringify(res), finished_at: iso() } }])).has(id);
   }
 
   /** Calls running on the sessions now. */

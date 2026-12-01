@@ -19,7 +19,7 @@ import { workspacePass, WorkspaceState } from "../src/build/workspace-launch.ts"
 import { LAYOUT_CI, WARM_CHANGED_FILES, warmOf, workspaceEnvHash } from "../src/build/workspace-layout.ts";
 import { WS_POD_PATH } from "../src/build/workspace.ts";
 import { createWorkspace, getWorkspace } from "../src/build/workspaces.ts";
-import { connectDb } from "../src/db/open.ts";
+import { connectDb } from "./helpers/raw-db.ts";
 import { STATUS_DATA_KEY, STATUS_LABEL } from "../src/warm/sync-agent.ts";
 import { SCRATCH } from "./scratch.ts";
 
@@ -28,7 +28,7 @@ const dir = mkdtempSync(join(SCRATCH, "workspace-warm-"));
 process.env.AUTOCRAFT_FIXUP_DIR = join(dir, "fixups");
 const db = await connectDb(join(dir, "ws.db"));
 const REPO = "photocraft";
-await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('${REPO}', 1) ON CONFLICT DO NOTHING; INSERT INTO repos (name, visibility) VALUES ('${REPO}', 'public') ON CONFLICT DO NOTHING;
+await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('${REPO}', 1) ON CONFLICT DO NOTHING; INSERT INTO repos (name, owner, visibility) VALUES ('${REPO}', 'storytold', 'public') ON CONFLICT DO NOTHING;
   INSERT INTO build_sizes (repo, memory_request_bytes, memory_limit_bytes, updated_at, reason, warm_target) VALUES ('${REPO}', 1, 2, '2026-01-01T00:00:00Z', 'op', 'pvc')`);
 after(async () => {
   await db.close();
@@ -61,7 +61,7 @@ await recordWarmBytes(db, KEY, WARM_BYTES);
 const IMAGE = "rust-stable:test";
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 // The repo has no CI gate (every gate file is a 404), so its env hash is the stock one.
-const ENV_HASH = workspaceEnvHash({ env: {}, craftFontsRef: null, craftI18nRev: null, cacheVersion: null, cargoLock: null });
+const ENV_HASH = workspaceEnvHash({ env: {}, checkouts: [], cacheVersion: null, cargoLock: null });
 
 type Pod = Omit<KPod, "spec"> & { spec: Record<string, any> };
 const matches = (labels: Record<string, string> | undefined, selector: string) => selector.split(",").every((kv) => labels?.[kv.split("=")[0]!] === kv.split("=")[1]);

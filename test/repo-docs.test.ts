@@ -3,9 +3,9 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { exec, Git } from "../src/fixup/git.ts";
+import { exec, Git } from "../src/github/git.ts";
 import { claudeArgs, claudeParts } from "../src/prompts/index.ts";
-import { SAMPLE_OPUS_PRS } from "../src/prompts/samples.ts";
+import { SAMPLE_EVAL } from "../src/eval/prompt.ts";
 import { docsAt, repoDocsFor } from "../src/sandbox/repo-docs.ts";
 import { SCRATCH } from "./scratch.ts";
 
@@ -47,11 +47,11 @@ test("the repo docs come from the default branch, and the prompt names them only
   assert.equal(readFileSync(join(d, "ROADMAP.md"), "utf8"), "main roadmap");
   assert.equal(await repoDocsFor("nodocs", "main", deps, root), null);
 
-  const pr = { ...SAMPLE_OPUS_PRS[0]!, repo_dir: "/repo" };
-  const text = (extra: object) => claudeParts("review.opus", [{ ...pr, ...extra }] as never, true).stdin;
+  const pr = { ...SAMPLE_EVAL[0]!, repo_dir: "/repo" };
+  const text = (extra: object) => claudeParts("eval.investigate", [{ ...pr, ...extra }] as never, true).stdin;
   assert.match(text({ repo_docs: true }), /\/repo-docs\/AGENTS\.txt.*\/repo-docs\/ROADMAP\.md/s);
   assert.ok(!text({}).includes("/repo-docs"));
   assert.ok(!text({ repo_docs: true }).includes("repo_docs"), "the flag is not item data");
-  assert.ok(claudeArgs("review.opus", "opus", true, undefined, null, false, false, true).join(" ").includes("--add-dir /repo-docs"));
-  assert.ok(!claudeArgs("review.opus", "opus", true).join(" ").includes("repo-docs"));
+  assert.ok(claudeArgs("eval.investigate", "opus", true, undefined, null, false, false, true).join(" ").includes("--add-dir /repo-docs"));
+  assert.ok(!claudeArgs("eval.investigate", "opus", true).join(" ").includes("repo-docs"));
 });

@@ -2,35 +2,65 @@
 // main_ci keeps one row per head seen, and the dashboard shows the state of each repo and when it turned red.
 // Read-only: nothing is written to GitHub.
 import type { Querier } from "../mirror.ts";
-import { contextState, type CheckState } from "../review/checks.ts";
+import { contextState, ownMergeCheck, type CheckState } from "../github/pr-checks.ts";
 import { trackedNames } from "../repos.ts";
-import { optionalChecks } from "../optional-checks.ts";
-import { mainRedAfterMerge } from "../push-outcomes.ts";
-import { autocraftTexts } from "../mainfix/status.ts";
+import { optionalChecks, optionalChecksOf } from "../optional-checks.ts";
+import { autocraftTexts } from "./fix-status.ts";
 import { classify, derive, type Culprit, type HeadRow, type MainCheck, type MainCiState } from "./classify.ts";
-import { ownerOf } from "../owners.ts";
-import { isHiddenRepo, type HiddenRepos } from "../hidden-sql.ts";
-import { setting } from "../settings-read.ts";
+import { knownOwner, ownerOf } from "../owners.ts";
+import type { HiddenRepos } from "../hidden-sql.ts";
+import { loadDecidingHeads, loadRepos, loadSyncState, saveMainHeads, saveSyncState, type MainHeadSummary } from "../data/mirror/index.ts";
 import type { Db } from "../db/index.ts";
-import * as kx from "../db/kx.ts";
 import { openDb } from "../db/open.ts";
 import { warmPass } from "../build/warm-queue.ts";
+import { refreshMirrorSources } from "../build/mirror-sources.ts";
+import type { RedMain } from "./no-new.ts";
+import { CI_CHECK_NAME } from "../autoci/report.ts";
 
-/** Branch prefix of the PRs AutoCraft opens to fix a red main; the merge queue does not hold them while main is red. */
-export const MAIN_FIX_BRANCH_PREFIX = "autocraft/main-ci-";
+/**
+ * Repos whose default branch counts as red (derive()), also while its newest head's checks run after a red result: the settled red
+ * head and the checks that failed there, which a PR's failures are compared with (src/mainci/no-new.ts), when it was seen red, and
+ * the time it stops counting as red when nothing new is read (derive()'s `until`; null: only a new result ends it).
+ */
+export async function redMainHeads(db: Db, nowMs: number = Date.now()): Promise<Map<string, RedMain>> {
+  const out = new Map<string, RedMain>();
+  for (const [repo, heads] of await loadDecidingHeads(db, [])) {
+    const at = currentHead(heads, nowMs);
+    if (at?.d.state !== "red") continue;
+    let failing: string[] = [];
+    try { failing = (JSON.parse(at.settled.failing) as { name?: string }[]).map((f) => f.name ?? "").filter(Boolean); } catch { /* malformed: nothing fails by name */ }
+    // When the head was seen red: the change to red when it is red now, else (its checks rerun) when it was first seen.
+    const redAt = at.settled.state === "red" ? at.settled.state_changed_at : at.settled.first_seen_at;
+    out.set(repo, { sha: at.settled.head_sha, failing, until: at.d.until, redAt });
+  }
+  return out;
+}
 
-/** Repos whose current default-branch head is red. */
-export async function redMainRepos(db: Db): Promise<Set<string>> {
-  return new Set((await mainCiRepos(db)).filter((r) => r.state === "red").map((r) => r.repo));
+/**
+ * The repos whose default branch has settled: the newest head's own checks ended red or green (optional failures count as
+ * green). A head whose checks still run, or that has none yet, is left out until it settles.
+ */
+export async function settledMainHeads(db: Db, nowMs: number = Date.now()): Promise<Map<string, { sha: string; red: boolean }>> {
+  const out = new Map<string, { sha: string; red: boolean }>();
+  for (const [repo, heads] of await loadDecidingHeads(db, [])) {
+    const at = currentHead(heads, nowMs);
+    if (!at || at.d.current.sha !== at.d.settled.sha) continue;
+    const state = at.d.settled.state;
+    if (state === "red" || state === "green" || state === "optional") out.set(repo, { sha: at.d.settled.sha, red: state === "red" });
+  }
+  return out;
+}
+
+/** The repo's current head and the head its state comes from among its stored ones, and what derive() says of them; null when they name none. */
+function currentHead<H extends MainHeadSummary>(heads: readonly H[], nowMs: number): { cur: H; settled: H; d: NonNullable<ReturnType<typeof derive>> } | null {
+  const d = derive(heads.map((h): HeadRow => ({ sha: h.head_sha, state: h.state as MainCiState, settledState: h.settled_state as MainCiState | null, committedAt: h.committed_at, headline: h.headline, firstSeenAt: h.first_seen_at, stateChangedAt: h.state_changed_at })), nowMs);
+  return d ? { cur: heads.find((h) => h.head_sha === d.current.sha)!, settled: heads.find((h) => h.head_sha === d.settled.sha)!, d } : null;
 }
 
 /** Least time between two polls. */
 export const POLL_EVERY_MS = 2 * 60_000;
-/** Heads kept per repo. */
-const KEEP_HEADS = 50;
 /** Repos per query: 100 check contexts each keeps a query well under GitHub's node limit. */
 const REPOS_PER_QUERY = 30;
-const KEY_POLLED_AT = "main_ci_polled_at";
 
 export { optionalChecks };
 
@@ -44,7 +74,7 @@ export function mainCiQuery(repos: string[]): string {
         oid committedDate messageHeadline
         statusCheckRollup { state contexts(first: 100) { nodes {
           __typename
-          ... on CheckRun { name conclusion status detailsUrl }
+          ... on CheckRun { name conclusion status detailsUrl checkSuite { workflowRun { databaseId } } }
           ... on StatusContext { context state targetUrl }
         } } }
       } } }
@@ -54,7 +84,7 @@ export function mainCiQuery(repos: string[]): string {
 }`;
 }
 
-type Ctx = { __typename?: string; name?: string; status?: string; conclusion?: string | null; detailsUrl?: string | null; context?: string; state?: string; targetUrl?: string | null };
+type Ctx = { __typename?: string; name?: string; status?: string; conclusion?: string | null; detailsUrl?: string | null; context?: string; state?: string; targetUrl?: string | null; checkSuite?: { workflowRun?: { databaseId?: number | null } | null } | null };
 type RepoNode = {
   defaultBranchRef?: { name: string; target?: { oid?: string; committedDate?: string; messageHeadline?: string; statusCheckRollup?: { contexts?: { nodes?: (Ctx | null)[] } } | null } | null } | null;
 } | null;
@@ -68,7 +98,8 @@ export function parseHeads(repos: string[], data: Record<string, RepoNode | unde
     const ref = data[`r${i}`]?.defaultBranchRef;
     const t = ref?.target;
     if (!ref || !t?.oid) return;
-    const checks = (t.statusCheckRollup?.contexts?.nodes ?? []).filter((c): c is Ctx => !!c).map((c) => ({
+    // AutoCraft's own merge check says where a PR is in the merge queue, never what CI found; "AutoCraft CI" (src/autoci) is CI like any other.
+    const checks = (t.statusCheckRollup?.contexts?.nodes ?? []).filter((c): c is Ctx => !!c && !ownMergeCheck(c)).map((c) => ({
       name: c.name ?? c.context ?? "?", state: contextState(c) as CheckState, url: c.detailsUrl ?? c.targetUrl ?? null,
     }));
     out.push({ repo, branch: ref.name, sha: t.oid, committedAt: t.committedDate ?? null, headline: t.messageHeadline ?? null, checks });
@@ -76,39 +107,47 @@ export function parseHeads(repos: string[], data: Record<string, RepoNode | unde
   return out;
 }
 
-/** Stores a head: a new row, or the row of a head seen before with its current checks; state_changed_at moves only when the state does. Returns its state. */
-export async function saveHead(db: Db, h: Head, at: string): Promise<MainCiState> {
-  const state = classify(h.checks, await optionalChecks(db, h.repo));
-  const failing = JSON.stringify(h.checks.filter((c) => c.state === "failure").map((c) => ({ name: c.name, url: c.url })));
-  await db.run(db.k.insertInto("main_ci")
-    .values({ repo: h.repo, head_sha: h.sha, branch: h.branch, state, failing, checks: JSON.stringify(h.checks), committed_at: h.committedAt, headline: h.headline, first_seen_at: at, state_changed_at: at, updated_at: at })
-    .onConflict((oc) => oc.columns(["repo", "head_sha"]).doUpdateSet((eb) => ({
-      branch: eb.ref("excluded.branch"), state: eb.ref("excluded.state"), failing: eb.ref("excluded.failing"), checks: eb.ref("excluded.checks"),
-      committed_at: eb.ref("excluded.committed_at"), headline: eb.ref("excluded.headline"), updated_at: eb.ref("excluded.updated_at"),
-      state_changed_at: eb.case().when("main_ci.state", "=", eb.ref("excluded.state")).then(eb.ref("main_ci.state_changed_at")).else(eb.ref("excluded.updated_at")).end(),
-    }))));
-  await db.run(db.k.deleteFrom("main_ci").where("repo", "=", h.repo).where((eb) => eb("head_sha", "not in", eb.selectFrom("main_ci").select("head_sha").where("repo", "=", h.repo)
-    .orderBy(eb.fn.coalesce("committed_at", "first_seen_at"), "desc").orderBy("first_seen_at", "desc").limit(KEEP_HEADS))));
-  return state;
+/** Stores heads: a new row, or the row of a head seen before with its current checks; state_changed_at moves only when the state does. Returns the state of each head, keyed `repo@sha`. */
+export async function saveHeads(db: Db, heads: Head[], at: string): Promise<Map<string, MainCiState>> {
+  // Loaded here: the runner's tick loads AutoCraft CI only when its pass runs.
+  const [optional, ours] = await Promise.all([optionalChecksOf(db), import("../autoci/index.ts").then((m) => m.ciRepos(db))]);
+  const saved = await saveMainHeads(db, heads.map((h) => ({
+    // A head of a repo whose CI AutoCraft runs gets its check from AutoCraft: until it is posted the head's CI runs.
+    repo: h.repo, sha: h.sha, branch: h.branch, state: classify(h.checks, optional(h.repo), ours.has(h.repo) ? [CI_CHECK_NAME] : []),
+    failing: JSON.stringify(h.checks.filter((c) => c.state === "failure").map((c) => ({ name: c.name, url: c.url }))),
+    checks: JSON.stringify(h.checks), committed_at: h.committedAt, headline: h.headline,
+  })), at);
+  return saved as Map<string, MainCiState>;
 }
 
 /** Reads the default-branch heads of the synced repos (or of `only`) and stores them. */
 export async function pollMainCi(db: Db, client: Querier, only?: string, log: (line: string) => void = () => {}): Promise<{ repos: number; heads: number }> {
-  const synced = new Set((await db.all(db.k.selectFrom("repos").select("name").where("synced_at", "is not", null))).map((r) => r.name));
-  const repos = (await trackedNames(db)).filter((r) => synced.has(r) && (!only || r === only));
+  const [known, tracked] = await db.together(() => Promise.all([loadRepos(db), trackedNames(db)]));
+  // A repo without a known owner is left out (the sync records it as failing); one such repo never stops the others' reads.
+  const repos = tracked.filter((r) => known.get(r)?.synced_at != null && (!only || r === only) && knownOwner(r) !== null);
   let heads = 0;
   for (let i = 0; i < repos.length; i += REPOS_PER_QUERY) {
     const chunk = repos.slice(i, i + REPOS_PER_QUERY);
-    const data = await client.query(mainCiQuery(chunk), mainCiVars(chunk));
+    // The time the read started: a head counts as newer than what was read from GitHub before that.
     const at = new Date().toISOString();
-    for (const h of parseHeads(chunk, data as Record<string, RepoNode>)) {
-      await saveHead(db, h, at);
-      heads++;
+    const data = await client.query(mainCiQuery(chunk), mainCiVars(chunk));
+    const parsed = parseHeads(chunk, data as Record<string, RepoNode>);
+    await saveHeads(db, parsed, at);
+    heads += parsed.length;
+    // A moved head may name new git dependencies the crate mirror has to serve; a failed read is retried on the next poll.
+    try {
+      await refreshMirrorSources(db, client, parsed, log);
+    } catch (e) {
+      log(`crate mirror: git sources: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
     }
   }
-  // A red head whose culprit is a PR we merged stops the merge path.
-  for (const r of await mainCiRepos(db)) if (r.state === "red" && r.culprit?.pr) await mainRedAfterMerge(db, r.repo, r.culprit.pr, r.culprit.sha);
-  if (!only) await db.run(db.k.insertInto("settings").values({ key: KEY_POLLED_AT, value: new Date().toISOString() }).onConflict((oc) => oc.column("key").doUpdateSet(kx.excluded(["value"]))));
+  if (!only) await saveSyncState(db, { main_ci_polled_at: new Date().toISOString() });
+  // The item core's re-check of each default branch that settled (opens or closes its red-main PR); nothing while it is off.
+  try {
+    await (await import("./emit.ts")).emitMainCi(db);
+  } catch (e) {
+    log(`main-ci: core event: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+  }
   // A new head, or a new toolchain image of the warm producer, queues the repo's warm build.
   const warm = await warmPass(db);
   log(`main-ci: ${heads} heads of ${repos.length} repos${warm ? `; ${warm} warm build${warm === 1 ? "" : "s"} queued` : ""}`);
@@ -117,43 +156,40 @@ export async function pollMainCi(db: Db, client: Querier, only?: string, log: (l
 
 /** Polls when the last full poll is older than POLL_EVERY_MS; the sync run calls it, so it runs with the pipeline on or off. */
 export async function pollMainCiIfDue(db: Db, client: Querier, now = Date.now()): Promise<boolean> {
-  const at = await setting(db, KEY_POLLED_AT);
+  const at = (await loadSyncState(db)).main_ci_polled_at;
   if (at && now - Date.parse(at) < POLL_EVERY_MS - 5_000) return false;
   await pollMainCi(db, client);
   return true;
 }
 
+/**
+ * `state`: what the branch counts as (derive()); `headState`: the newest head's own state, which differs while that head's checks
+ * run after a red head. `failing` are the checks that failed at the head `state` comes from.
+ */
 export type MainCiRepoRow = {
-  repo: string; state: MainCiState; branch: string; headSha: string; headline: string | null; committedAt: string | null;
+  repo: string; state: MainCiState; headState: MainCiState; branch: string; headSha: string; headline: string | null; committedAt: string | null;
   failing: { name: string; url: string | null }[]; redSince: string | null; lastGreenSha: string | null; culprit: Culprit | null; updatedAt: string;
-  /** What AutoCraft is doing about the red head (src/mainfix); null when nothing. */
+  /** What AutoCraft is doing about the red head (src/mainci/fix-status.ts); null when nothing. */
   autocraft: string | null;
 };
 
-type Stored = { repo: string; head_sha: string; branch: string; state: MainCiState; failing: string; committed_at: string | null; headline: string | null; first_seen_at: string; state_changed_at: string; updated_at: string };
-
 /** One entry per repo with stored heads, red first, then by name. `hidden` repos are left out. */
-export async function mainCiRepos(db: Db, hidden: HiddenRepos = []): Promise<MainCiRepoRow[]> {
-  const by = new Map<string, Stored[]>();
-  for (const r of await db.all(db.k.selectFrom("main_ci").select(["repo", "head_sha", "branch", "state", "failing", "committed_at", "headline", "first_seen_at", "state_changed_at", "updated_at"])
-    .$narrowType<{ state: MainCiState }>())) {
-    if (isHiddenRepo(hidden, r.repo)) continue;
-    (by.get(r.repo) ?? by.set(r.repo, []).get(r.repo)!).push(r);
-  }
-  const tracked = new Set(await trackedNames(db));
+export async function mainCiRepos(db: Db, hidden: HiddenRepos = [], nowMs: number = Date.now()): Promise<MainCiRepoRow[]> {
+  const by = await loadDecidingHeads(db, hidden);
   const out: MainCiRepoRow[] = [];
-  for (const [repo, rows] of by) {
-    if (!tracked.has(repo)) continue;
-    const rank = (h: Stored): HeadRow => ({ sha: h.head_sha, state: h.state, committedAt: h.committed_at, headline: h.headline, firstSeenAt: h.first_seen_at, stateChangedAt: h.state_changed_at });
-    const d = derive(rows.map(rank));
-    if (!d) continue;
-    const cur = rows.find((r) => r.head_sha === d.current.sha)!;
+  /** The head each row's state comes from: what AutoCraft does about a red branch is recorded at its red head. */
+  const from = new Map<string, MainHeadSummary>();
+  for (const [repo, heads] of by) {
+    const at = currentHead(heads, nowMs);
+    if (!at) continue;
+    const { cur, settled, d } = at;
     let failing: { name: string; url: string | null }[] = [];
-    try { failing = JSON.parse(cur.failing) as typeof failing; } catch { /* malformed: none shown */ }
-    out.push({ repo, state: cur.state, branch: cur.branch, headSha: cur.head_sha, headline: cur.headline, committedAt: cur.committed_at, failing, redSince: d.redSince, lastGreenSha: d.lastGreenSha, culprit: d.culprit, updatedAt: cur.updated_at, autocraft: null });
+    try { failing = JSON.parse(settled.failing) as typeof failing; } catch { /* malformed: none shown */ }
+    from.set(repo, settled);
+    out.push({ repo, state: d.state, headState: cur.state as MainCiState, branch: cur.branch, headSha: cur.head_sha, headline: cur.headline, committedAt: cur.committed_at, failing, redSince: d.redSince, lastGreenSha: d.lastGreenSha, culprit: d.culprit, updatedAt: cur.updated_at, autocraft: null });
   }
-  const texts = await autocraftTexts(db, out.map((r) => ({ repo: r.repo, headSha: r.headSha, state: r.state })));
-  for (const r of out) r.autocraft = texts.get(`${r.repo}\0${r.headSha}`) ?? null;
+  const texts = await autocraftTexts(db, out.map((r) => ({ repo: r.repo, headSha: from.get(r.repo)!.head_sha, state: from.get(r.repo)!.state })));
+  for (const r of out) r.autocraft = texts.get(`${r.repo}\0${from.get(r.repo)!.head_sha}`) ?? null;
   const weight: Record<MainCiState, number> = { red: 0, optional: 1, running: 2, none: 3, green: 4 };
   return out.sort((a, b) => weight[a.state] - weight[b.state] || a.repo.localeCompare(b.repo));
 }
@@ -171,9 +207,9 @@ async function show(args: string[]): Promise<void> {
     else throw new Error(`unknown argument ${args[i]}\nusage: main-ci [--repo R]`);
   }
   const rows = (await mainCiRepos(await openDb())).filter((r) => !only || r.repo === only);
-  console.log(`${"repo".padEnd(28)} ${"state".padEnd(9)} ${"head".padEnd(9)} ${"red since".padEnd(21)} failing`);
+  console.log(`${"repo".padEnd(28)} ${"state".padEnd(12)} ${"head".padEnd(9)} ${"red since".padEnd(21)} failing`);
   for (const r of rows) {
-    console.log(`${r.repo.padEnd(28)} ${r.state.padEnd(9)} ${r.headSha.slice(0, 8).padEnd(9)} ${(r.redSince ?? "-").padEnd(21)} ${r.failing.map((f) => f.name).join(", ") || "-"}${r.culprit ? `  culprit ${r.culprit.sha.slice(0, 8)}${r.culprit.pr ? ` #${r.culprit.pr}` : ""}` : ""}`);
+    console.log(`${r.repo.padEnd(28)} ${(r.state === r.headState ? r.state : `${r.state}/${r.headState}`).padEnd(12)} ${r.headSha.slice(0, 8).padEnd(9)} ${(r.redSince ?? "-").padEnd(21)} ${r.failing.map((f) => f.name).join(", ") || "-"}${r.culprit ? `  culprit ${r.culprit.sha.slice(0, 8)}${r.culprit.pr ? ` #${r.culprit.pr}` : ""}` : ""}`);
   }
 }
 

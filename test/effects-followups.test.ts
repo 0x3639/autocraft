@@ -1,0 +1,191 @@
+// Follow-ups after the merge (design 4.5): a listed part never holds a merge, and is filed once, keyed by its part.
+import type { Db } from "../src/db/index.ts";
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { ensureItemRow, loadItemRow, writeItemRow } from "../src/data/item/index.ts";
+import { followUpEffects, postMergeEffects, postMergeReviewDue } from "../src/effects/followups.ts";
+import type { ItemRow } from "../src/item/contract.ts";
+import { insertTask, moveTask } from "../src/data/task/index.ts";
+import { addTrackedRepo, setRepoSwitches, writeSetting } from "../src/data/control/index.ts";
+import { enqueue, runOutbox } from "../src/effects/outbox.ts";
+import { coreWriters } from "../src/effects/writers.ts";
+import { effectsOf } from "../src/data/item/index.ts";
+import type { EffectRow } from "../src/effects/contract.ts";
+import type { Exec } from "../src/github/git.ts";
+import { queryDb } from "../src/db/query-db.ts";
+import { reloadRepoOwners } from "../src/repos.ts";
+import { putRepos, TEST_OWNER } from "./helpers/repos.ts";
+import { findingsOf } from "../src/task/kinds/review.ts";
+import { testDatabase } from "./test-db.ts";
+
+const AT = "2026-11-29T10:00:00.000Z";
+const ITEM = { repo: "acme/widget", number: 7 };
+const MIRA = { login: "mira", at: AT, via: "github" as const };
+
+async function approvedRow(db: Db): Promise<ItemRow> {
+  const r = await ensureItemRow(db, ITEM, "pr", AT);
+  const row: ItemRow = {
+    ...r, state: "merged", goal: "merge", approved: MIRA, started: MIRA,
+    parts: [{ n: 1, title: "Rename the helper", source: "review", blocking: false, state: "listed" }],
+  };
+  assert.ok(await writeItemRow(db, row, r.version));
+  return (await loadItemRow(db, ITEM))!;
+}
+
+test("a listed part is filed once and a post-merge review is due only after AutoCraft pushed", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  const row = await approvedRow(db);
+  const first = await followUpEffects(db, ITEM, AT);
+  const again = await followUpEffects(db, ITEM, AT);
+  assert.equal(first.length, 1);
+  assert.equal(first[0]!.kind, "open-issue");
+  assert.equal(first[0]!.key, again[0]!.key);
+  assert.equal(await postMergeReviewDue(db, row, "abc"), false);
+  const t = await insertTask(db, { item: ITEM, kind: "fix", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: "aaa" }, AT);
+  await moveTask(db, t.id, ["queued"], { state: "done", at: "2026-11-29T11:00:00.000Z", outcome: "pushed", pushedHead: "bbb" });
+  assert.equal(await postMergeReviewDue(db, row, "abc"), true);
+  await tdb.close();
+});
+
+test("a clean update or a hand-merged item starts no post-merge review and files no listed part", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  const row = await approvedRow(db);
+  const t = await insertTask(db, { item: ITEM, kind: "update", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: "aaa" }, AT);
+  await moveTask(db, t.id, ["queued"], { state: "done", at: "2026-11-29T11:00:00.000Z", outcome: "pushed", pushedHead: "bbb" });
+  assert.equal(await postMergeReviewDue(db, row, "abc"), false);
+  const cur = (await loadItemRow(db, ITEM))!;
+  assert.ok(await writeItemRow(db, { ...cur, approved: null }, cur.version));
+  assert.equal((await followUpEffects(db, ITEM, AT)).length, 0);
+  await tdb.close();
+});
+
+test("a post-merge review's regression finding files an issue and hands it to the automatic fix", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  await writeSetting(db, "core_v2", "1");
+  await approvedRow(db);
+  // A blocking finding neither Jev nor Haiku could class pauses the repo's merges instead (src/task/review/classify.ts).
+  const effects = await postMergeEffects(db, ITEM, 5, {
+    summary: "s", findings: [
+      { title: "Drops the last row", detail: "The loop stops one early.", blocking: true, class: "regression" },
+      { title: "Rename it", detail: "Naming.", blocking: false },
+      { title: "Odd lock order", detail: "Unclear.", blocking: true },
+    ],
+  });
+  assert.equal(effects.length, 3);
+  assert.deepEqual(effects.map((e) => e.kind === "open-issue" && e.regression === true), [true, false, false], "only a classed regression goes to the automatic fix");
+  await enqueue(db, effects, AT);
+  await runOutbox(db, AT, { send: async () => ({ ok: true, result: { number: 42, url: "u" } }) });
+  // onRegression got past its gates (setting on, an approver to run as) and took the filed issue: its row exists. The implement
+  // command itself is applied by the reducer once the mirror has the issue.
+  assert.ok(await loadItemRow(db, { repo: ITEM.repo, number: 42 }), "the regression issue is taken up for the automatic fix");
+  await tdb.close();
+});
+
+test("one merged item starts at most the set number of automatic regression fixes", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  await writeSetting(db, "core_v2", "1");
+  await writeSetting(db, "postmerge_followup_implement_max", "1");
+  await approvedRow(db);
+  const effects = await postMergeEffects(db, ITEM, 5, {
+    summary: "s", findings: [{ title: "Drops the last row", detail: "Stops early.", blocking: true, class: "regression" }, { title: "Loses the cache", detail: "Never kept.", blocking: true, class: "regression" }],
+  });
+  await enqueue(db, effects, AT);
+  let n = 40;
+  await runOutbox(db, AT, { send: async () => ({ ok: true, result: { number: ++n, url: "u" } }) });
+  const fixes = (await effectsOf(db, ITEM)).map((r) => (r.result as { fix?: { started: boolean } }).fix?.started);
+  assert.deepEqual(fixes, [true, false]);
+  assert.equal(await loadItemRow(db, { repo: ITEM.repo, number: 42 }), null, "the issue over the cap is left for a person");
+  await tdb.close();
+});
+
+test("a comment effect sent again after its lease ran out finds the comment its first send posted", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  await writeSetting(db, "core_v2", "1");
+  const q = queryDb(db);
+  await q.run(q.k.insertInto("main.tracked_repos").values({ name: "app", added_by: "op", added_at: AT, pipeline: 1 }));
+  await q.run(q.k.insertInto("main.repos").values({ name: "app", owner: TEST_OWNER, default_branch: "main" }).onConflict((oc) => oc.column("name").doUpdateSet({ owner: TEST_OWNER, default_branch: "main" })));
+  await reloadRepoOwners(db);
+  const item = { repo: "app", number: 1 };
+  const r = await ensureItemRow(db, item, "issue", AT);
+  assert.ok(await writeItemRow(db, { ...r, state: "working", goal: "review", started: MIRA }, r.version));
+  const posts: string[][] = [];
+  const exec: Exec = async (_cmd, args) => {
+    if (args[0] === "api") return { code: 0, stdout: `https://github.com/${TEST_OWNER}/app/issues/1#issuecomment-9\n`, stderr: "" };
+    posts.push(args);
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const effect = { item, as: null, key: "reply:1", kind: "comment" as const, body: "The fix is in." };
+  const row: EffectRow = { id: 3, effect, state: "pending", tries: 0, nextAt: "2026-11-29T10:10:00.000Z", createdAt: AT, doneAt: null, error: null, result: null };
+  const got = await coreWriters({ exec }).comment!(db, effect, row);
+  assert.deepEqual(got, { url: `https://github.com/${TEST_OWNER}/app/issues/1#issuecomment-9` });
+  assert.deepEqual(posts, [], "nothing was posted a second time");
+  await tdb.close();
+});
+
+test("the same follow-ups from several tries are filed once, and filing again files nothing", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  await writeSetting(db, "core_v2", "1");
+  const r = await ensureItemRow(db, ITEM, "pr", AT);
+  assert.ok(await writeItemRow(db, { ...r, state: "merged" }, r.version));
+  const tryWith = async (n: number): Promise<void> => {
+    const t = await insertTask(db, { item: ITEM, kind: "ci-fix", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: "aaa" }, AT);
+    await moveTask(db, t.id, ["queued"], { state: "done", at: AT, outcome: "pushed", result: { summary: "s", followUps: [
+      { title: n === 2 ? "Unused test file: fixture.rs is reached by no module." : "Unused test file fixture.rs is reached by no module", body: `Seen in try ${n}.` },
+      { title: "The unreached-file check can compare against a stale base", body: `Try ${n} saw it.` },
+    ] } });
+  };
+  for (const n of [1, 2, 3]) await tryWith(n);
+  const sent: string[] = [];
+  let number = 100;
+  const send = async (_db: Db, row: EffectRow) => { sent.push(row.effect.kind === "open-issue" ? row.effect.body : ""); return { ok: true as const, result: { number: ++number, url: "u" } }; };
+  await enqueue(db, await followUpEffects(db, ITEM, AT), AT);
+  await runOutbox(db, AT, { send });
+  assert.equal(sent.length, 2, "two findings, two issues");
+  assert.ok(sent.every((b) => b.includes("3")), "the latest try's text is filed");
+  await tryWith(4);
+  await enqueue(db, await followUpEffects(db, ITEM, AT), AT);
+  await runOutbox(db, AT, { send });
+  assert.equal(sent.length, 2, "a finding already filed for the item is not filed again");
+  await tdb.close();
+});
+
+test("code that belongs upstream is a non-blocking finding filed in the upstream, or in the PR's repo when that would leave a private repo or the upstream's switch is off", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  const app = { repo: "widget", number: 9 };
+  await putRepos(db, [{ name: "widget", visibility: "public" }, { name: "corelib", visibility: "public" }]);
+  for (const name of ["widget", "corelib"]) await addTrackedRepo(db, { name, by: "mira" });
+  await writeSetting(db, "pipeline_enabled", "1");
+  await setRepoSwitches(db, [{ repo: "corelib", on: true }], "op");
+  const reported = [
+    { title: "Move the colour parser to corelib", detail: "A general parser added here.", class: null, placement: { upstream: "CoreLib", issue_in: "upstream" }, file: "src/colour.rs", line: 3 },
+    { title: "The colour parser drops the alpha channel", detail: "Broken here.", class: "regression", placement: { upstream: "corelib", issue_in: "upstream" } },
+    { title: "Move the grid maths to elsewhere", detail: "Not a listed upstream.", class: null, placement: { upstream: "elsewhere", issue_in: "upstream" } },
+  ];
+  const [moved, broken, other] = findingsOf(reported, undefined, ["corelib"]);
+  assert.deepEqual([moved!.blocking, moved!.placement], [false, { upstream: "corelib", issueIn: "upstream" }], "a placement never blocks");
+  assert.deepEqual([broken!.blocking, broken!.placement], [true, undefined], "a blocking class keeps the finding blocking, without its placement");
+  assert.equal(other!.placement, undefined, "an upstream the task did not list is no placement");
+  const r = await ensureItemRow(db, app, "pr", AT);
+  const parts = [{ n: 1, title: moved!.title, detail: moved!.detail, source: "review" as const, blocking: false, file: moved!.file, line: moved!.line, placement: moved!.placement!, state: "listed" as const }];
+  assert.ok(await writeItemRow(db, { ...r, state: "merged", goal: "merge", approved: MIRA, started: MIRA, parts }, r.version));
+  const [up] = await followUpEffects(db, app, AT);
+  assert.ok(up?.kind === "open-issue" && up.repo === "corelib" && up.body.includes(`${TEST_OWNER}/widget#9`), "filed upstream, naming the PR across repos");
+  await setRepoSwitches(db, [{ repo: "corelib", on: false }], "op");
+  const [off] = await followUpEffects(db, app, AT);
+  assert.ok(off?.kind === "open-issue" && off.repo === undefined, "an upstream whose switch is off gets no issue of AutoCraft's: it is filed in the PR's repo");
+  await setRepoSwitches(db, [{ repo: "corelib", on: true }], "op");
+  await putRepos(db, { name: "widget", visibility: "private" });
+  const [here] = await followUpEffects(db, app, AT);
+  assert.ok(here?.kind === "open-issue" && here.repo === undefined && here.body.startsWith("Follow-up to #9."), "a private repo's code is not described in a public upstream");
+  await putRepos(db, [{ name: "widget", visibility: "public" }, { name: "corelib", visibility: "private" }]);
+  const [hidden] = await followUpEffects(db, app, AT);
+  assert.ok(hidden?.kind === "open-issue" && !hidden.body.includes("in corelib"), "a public repo's follow-up never names a private upstream");
+  await tdb.close();
+});

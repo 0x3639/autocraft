@@ -10,7 +10,6 @@ import { MAX_PATCH_BYTES } from "../src/build/tasks.ts";
 import { getWorkspace, moveWorkspace } from "../src/build/workspaces.ts";
 import type { WorkspaceToolResult } from "../src/build/workspace-tools.ts";
 import { handleMcp, type McpEnv } from "../src/dash/mcp/index.ts";
-import { RateLimiter } from "../src/dash/server/util.ts";
 import type { Role } from "../src/dash/types.ts";
 import { OPERATOR, world, type World } from "./world-db.ts";
 
@@ -26,8 +25,8 @@ async function fresh(k8s = true): Promise<World> {
   return w;
 }
 
-const envOf = (w: World, role: Role, login = role === "operator" ? OPERATOR : "maint", canWrite = true): McpEnv => ({
-  db: w.db, baseUrl: null, limiter: new RateLimiter(60, 3600_000), canAnswer: false, expensive: () => 0,
+const envOf = (w: World, role: Role, login = role === "operator" ? OPERATOR : "maint", canWrite = true, canAnswer = true, mayUseWorkspaces = true): McpEnv => ({
+  db: w.db, baseUrl: null, credential: "connector", canAnswer, mayUseWorkspaces, expensive: () => 0,
   user: async () => ({ login, role, canWrite: async () => canWrite, canRead: async () => true }),
 });
 
@@ -75,6 +74,16 @@ test("the workspace tools are offered to operators and maintainers only where a 
     for (const n of ["workspace_open", "workspace_shell", "workspace_screenshot", "workspace_diff", "workspace_close"]) assert.ok(list.includes(n), `${role}: ${n}`);
   }
   assert.equal((await names(envOf(w, "viewer"))).includes("workspace_open"), false);
+  // A credential made without commands, and a login without the workspaces permission (an operator's too), are offered none of
+  // them, and a call refuses, the workspace tools included.
+  for (const [env, why] of [[envOf(w, "operator", OPERATOR, true, false), /cannot send commands/], [envOf(w, "operator", OPERATOR, true, true, false), /does not have the workspaces permission/]] as const) {
+    assert.deepEqual((await names(env)).filter((n) => n.includes("workspace")), []);
+    for (const [name, args] of [["workspace_open", { repo: "app" }], ["list_workspaces", {}], ["workspace_shell", { workspace: 1, command: "ls" }], ["workspace_read", { workspace: 1, path: "x" }]] as const) {
+      const r = await call(env, name, args);
+      assert.equal(r.isError, true, name);
+      assert.match(r.text, why, name);
+    }
+  }
 });
 
 test("a workspace opens on the current head by default, never on an unrecorded commit, at most three per user, and its patch is queued as its setup", async () => {

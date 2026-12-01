@@ -3,8 +3,9 @@
 //   requested  → starting  volume and pod created when a workspace slot is free
 //   starting   → seeding   the pod runs and its container is ready; the node is recorded
 //   seeding    → ready     `git archive <base_sha>` from AutoCraft's clone streamed into `ws untar`, which commits it
-//   ready      → parked    no call for IDLE_PARK_MS, no bound remote call queued or leased and no background command
-//                          running: checkpoint, pod deleted, volume kept (PARKED_VOLUME_MS, then deleted)
+//   ready      → parked    no call for IDLE_PARK_MS, or at once for a pushing item session whose item has no queued or
+//                          running task; no bound remote call queued or leased and no background command running:
+//                          checkpoint, pod deleted, volume kept (PARKED_VOLUME_MS, then deleted)
 //   parked     → requested its bound remote call is queued or leased, or a session asks for it (resumeWorkspace). The new
 //                          pod uses the kept volume, which seeding only checks (never seeds again); without one, seeding
 //                          fills a new volume from the base and applies the checkpoint. A resume onto a volume whose node
@@ -12,6 +13,9 @@
 //   resuming   → parked    a resume that cannot start or seed goes back to parked with its kept volume and checkpoint, up to
 //                          RESUME_TRIES times; then it stays parked with the reason in its error.
 // A parked volume whose last checkpoint failed holds work no checkpoint has: it is kept past PARKED_VOLUME_MS.
+// A review's own workspace ends once its job is gone and not resuming, or, made outside a job, once parked (reviewWorkspaceDone).
+// An item session's workspace ends once its session has ended (sessionRelease).
+// A workspace that leaves its slot (parked, ended, failed) sends the item core a capacity-freed re-check.
 //   any live   → failed    the pod could not start or seed, or passed its time limit; pod and volume deleted
 //   ended                  set by whoever is done with it; the pass deletes pod and volume
 // While ready, a checkpoint (`git diff --binary` against the base commit) is stored every CHECKPOINT_EVERY_MS. Seeding,
@@ -20,26 +24,36 @@
 // A pod of a resumed workspace has a new name (workspaceName with an incarnation), and so has a volume it rebuilds on.
 // A layout-2 workspace (src/build/workspace-layout.ts) first reads its CI gate at the base commit (`prepared`, in the
 // background while requested), picks the node whose warm version its target starts from when it starts (`warm`), and
-// while seeding also copies in the gate's craft-fonts / craft-i18n checkouts and sets the checkout's mtimes.
+// while seeding also copies in the gate's extra checkouts and sets the checkout's mtimes.
+import { UPSTREAM_CLONE_TOOL } from "./workspace-tools.ts";
 import { spawn } from "node:child_process";
 import type { Db } from "../db/index.ts";
-import * as kx from "../db/kx.ts";
-import { exec, fixupDir, GIT_ENV, gitDirEnv, Git, HARDENING } from "../fixup/git.ts";
-import { ownerOf } from "../owners.ts";
+import { exec, fixupDir, GIT_ENV, gitDirEnv, Git, HARDENING } from "../github/git.ts";
+import { ownerOf, slugOf } from "../owners.ts";
+import { loadJobs } from "../data/jobs/index.ts";
+import { failStuckCalls, loadEnvPass, loadWorkspaces, loadWorkspacePass, patchWorkspaces, reviewWorkspaceJob } from "../data/build/index.ts";
+import type { WorkspacePass } from "../data/build/index.ts";
+import { envSettings } from "./envs.ts";
 import { KubeError, type KPod, type KubeApi } from "./kube-api.ts";
 import type { LauncherDeps } from "./launcher.ts";
-import { CREATE_TRIES, ciCheckout, LIST_GRACE_MS, PENDING_LIMIT_MS, PULL_LIMIT_MS, PULL_REASONS, quantity, settingsOf, STUCK_MS, type KubeSettings } from "./pods.ts";
+import { CREATE_TRIES, ciCheckout, LIST_GRACE_MS, PENDING_LIMIT_MS, PULL_LIMIT_MS, PULL_REASONS, quantity, STUCK_MS, type KubeSettings } from "./pods.ts";
 import { repoWarmTarget } from "./sizing.ts";
 import { warmKeyOf } from "./tasks.ts";
 import { COPY_MARK_FILE, type WarmTarget } from "./warm-mount.ts";
 import { warmBytes } from "./warm-queue.ts";
 import type { WarmStatus } from "./warm-status.ts";
-import { chooseWarm, LAYOUT_CI, sha256, warmOf, WARM_CHANGED_DIRS, WARM_CHANGED_FILES, WARM_MTIMES_SH, workspaceStorageBytes, type WorkspacePrepared, type WorkspaceWarm } from "./workspace-layout.ts";
-import { fetchPodKept, workspaceEnvSelector, workspaceName, workspacePodSpec, workspacePvcSpec, workspaceSelector, WS_CONTAINER, type WorkspaceCiLayout } from "./workspace-pods.ts";
-import { resolveGate, resolveI18nRev } from "../worker/gate.ts";
+import { chooseWarm, LAYOUT_CI, sha256, warmOf, WARM_CHANGED_DIRS, WARM_CHANGED_FILES, WARM_MTIMES_SH, workspacePreparedOf, workspaceStorageBytes, type WorkspacePrepared, type WorkspaceWarm } from "./workspace-layout.ts";
+import { fetchPodKept, MEMBER_OPT_MARK, MEMBER_OPT_SH, memberOptConfig, workspaceEnvSelector, workspaceName, workspacePodSpec, workspacePvcSpec, workspaceSelector, WS_CONTAINER, type WorkspaceCiLayout } from "./workspace-pods.ts";
+import { SRC_ROOT } from "./workspace-tool-specs.ts";
+import { checkoutRefs, resolveGate } from "../worker/gate.ts";
+import { gateConfig } from "./gate-settings.ts";
 import { EXT_ARCHIVE_MAX_BYTES, gateStepEnv } from "../worker/environment.ts";
 import { changedFrom, parseLsTree, type CopyMark } from "../worker/warm-copy.ts";
-import { describeHeader, execInWorkspace, execWs, getCheckpoint, getWorkspace, limitsOf, LIVE_STATES, moveWorkspace, POD_STATES, RESUME_TRIES, resumeWorkspace, WORKSPACE_COLUMNS, type WorkspaceRow, type WorkspaceStateName, type WsCallResult } from "./workspaces.ts";
+import { describeHeader, endWorkspace, execInWorkspace, execWs, getCheckpoint, getWorkspace, itemSessionOf, limitsOf, LIVE_STATES, moveWorkspace, POD_STATES, RESUME_TRIES, resumeWorkspace, type WorkspaceRow, type WorkspaceStateName, type WsCallResult } from "./workspaces.ts";
+import { effect } from "../db/effects.ts";
+import { liveSessions, liveTasks, liveTasksMany } from "../data/task/index.ts";
+import type { ItemKey } from "../item/contract.ts";
+import { workspaceFreed, workspaceReady } from "./core-events.ts";
 
 export const SEED_LIMIT_MS = 10 * 60_000;
 export const IDLE_PARK_MS = 30 * 60_000;
@@ -62,8 +76,6 @@ const LEASE_TOUCH_MS = 60_000;
 const REQUEUE_CHECKPOINT_MS = 60_000;
 export const MAX_SOURCE_BYTES = 512 * 1024 ** 2;
 export const MAX_CHECKPOINT_BYTES = 5 * 1024 ** 2;
-/** The toolchain image workspace pods run. */
-export const WORKSPACE_TOOLCHAIN = "rust-stable";
 const CREATE_BACKOFF_MS = 60_000;
 const CHECKPOINT_FILE = "/work/.ws/checkpoint.diff";
 const RESUME_FILE = "/work/.ws/resume.diff";
@@ -78,12 +90,14 @@ const BACKGROUND_GRACE_MS = 30_000;
  * The script that writes the workspace's diff against the commit in `$1` to `/work/.ws/<name>.diff`, with its own index copy and
  * temporary files per name. `flags` go before the commit. The diff is cut one byte past the cap, so an oversized one shows as such;
  * head stopping early makes git's status 141. It works on a copy of the index, so the session's index and its lock are never touched.
+ * The copy keeps the index's mtime (cp -p): git re-reads a file whose mtime is not older than the index, so an edit of the same size
+ * made in the second the index was written still shows, which a copy with a new mtime would hide.
  */
 export const diffScript = (name: string, flags = ""): string => `set -e
 GIT_INDEX_FILE=/work/.ws/${name}.index
 export GIT_INDEX_FILE
 rm -f "$GIT_INDEX_FILE" "$GIT_INDEX_FILE.lock"
-cp .git/index "$GIT_INDEX_FILE" 2>/dev/null || :
+cp -p .git/index "$GIT_INDEX_FILE" 2>/dev/null || :
 git add -A -N
 { git diff --binary --no-ext-diff --no-textconv${flags ? ` ${flags}` : ""} "$1"; echo $? >/work/.ws/${name}.rc; } | head -c ${MAX_CHECKPOINT_BYTES + 1} >/work/.ws/${name}.tmp
 rc=$(cat /work/.ws/${name}.rc)
@@ -115,15 +129,13 @@ export class WorkspaceState {
  * session relay's own, taken over when its job resumes. Returns the rows failed.
  */
 export async function sweepStuckCalls(db: Db, now: number): Promise<number> {
-  const at = new Date(now).toISOString();
-  const rows = await db.all(db.k.updateTable("workspace_calls")
-    .set({ state: "failed", result: JSON.stringify({ text: "failed: the process running this call ended before it finished, so its outcome is unknown; check the workspace and call it again", isError: true }), finished_at: at })
-    .where("state", "=", "running").where("deadline_at", "is not", null).where("deadline_at", "<", at).returning("id"));
-  return rows.length;
+  return await failStuckCalls(db, new Date(now).toISOString());
 }
 
-type EnvRow = { id: string; enabled: number; settings: string | null };
-type Ctx = { d: LauncherDeps; state: WorkspaceState; api: KubeApi; env: EnvRow; s: KubeSettings; now: () => number };
+type EnvRow = { id: string; enabled: boolean };
+/** `ended`: the item session the workspace belongs to has ended; `idle`: it is a pushing session whose `item` has no live task. */
+type Release = { kind: "ended" } | { kind: "idle"; item: ItemKey };
+type Ctx = { d: LauncherDeps; state: WorkspaceState; api: KubeApi; env: EnvRow; s: KubeSettings; now: () => number; pass: WorkspacePass; release: Map<number, Release> };
 
 const clean = (s: string | undefined): string => (s ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 300);
 const errText = (e: unknown): string => clean(e instanceof Error ? e.message : String(e));
@@ -143,26 +155,33 @@ export async function workspacePass(d: LauncherDeps, state: WorkspaceState): Pro
   }
   const api = d.api;
   if (!api) return;
-  const envs = await d.db.all(d.db.k.selectFrom("build_envs").select(["id", "enabled", "settings"]).where("kind", "=", "kubernetes").orderBy("id"));
+  const envs = (await loadEnvPass(d.db, "workspace")).envs;
   for (const env of envs) {
-    const s = settingsOf(env.settings);
+    const s = envSettings(env);
     if (s.warmWriter) continue;
     try {
-      await envPass({ d, state, api, env, s, now: d.now ?? Date.now });
+      await envPass({ d, state, api, env, s, now: d.now ?? Date.now, pass: { rows: [], calls: new Map(), bound: new Map() }, release: new Map() });
     } catch (e) {
       d.log(`workspace launcher: ${env.id}: ${(e as Error).stack ?? e}`);
     }
   }
 }
 
-const liveRows = async (c: Ctx) =>
-  await c.d.db.all(c.d.db.k.selectFrom("workspaces").select(WORKSPACE_COLUMNS).where("env_id", "=", c.env.id).where("state", "in", LIVE_STATES).orderBy("id"));
+const liveRows = async (c: Ctx): Promise<WorkspaceRow[]> =>
+  [...(await loadWorkspaces(c.d.db, { env: c.env.id, states: LIVE_STATES })).values()].sort((a, b) => a.id - b.id);
+
+/** Patches a row only while columns of it still hold what the pass read. */
+async function patchIf(c: Ctx, w: WorkspaceRow, whereState: WorkspaceStateName[], where: Partial<Pick<WorkspaceRow, "pvc" | "pod" | "checkpoint_error">>, set: Partial<Omit<WorkspaceRow, "id">>): Promise<boolean> {
+  return await patchWorkspaces(c.d.db, [{ id: w.id, whereState, where, set }]) > 0;
+}
 
 async function envPass(c: Ctx): Promise<void> {
   const { api, s } = c;
   const ns = s.namespace;
   const [pods, pvcs] = await Promise.all([api.listPods(ns, workspaceEnvSelector(c.env.id)), api.listPvcs(ns, workspaceEnvSelector(c.env.id))]);
-  for (const w of await liveRows(c)) if (!c.state.busy.has(w.id)) await advance(c, w, pods);
+  c.pass = await loadWorkspacePass(c.d.db, c.env.id, c.now());
+  c.release = await sessionRelease(c);
+  for (const w of c.pass.rows) if (!c.state.busy.has(w.id)) await advance(c, w, pods);
 
   const back = c.state.backoff.get(c.env.id);
   if (c.env.enabled && !(back && back > c.now())) {
@@ -198,6 +217,37 @@ async function envPass(c: Ctx): Promise<void> {
   }
 }
 
+/**
+ * The item-session workspaces this pass lets go of before their idle time. A pushing session keeps its tree for its item's next
+ * pushing task, but its pod holds a slot only while the item has a queued or running task: done, failed, held, closed or merged,
+ * it parks (the next task resumes it). A workspace whose session ended (or is gone) ends.
+ */
+async function sessionRelease(c: Ctx): Promise<Map<number, Release>> {
+  const out = new Map<number, Release>();
+  const owned = c.pass.rows.flatMap((w) => {
+    const session = itemSessionOf(w);
+    return session === null ? [] : [{ w, session }];
+  });
+  if (!owned.length) return out;
+  const live = new Map((await liveSessions(c.d.db)).map((s) => [s.id, s]));
+  const pushing = new Map<number, ItemKey>();
+  for (const { w, session } of owned) {
+    const s = live.get(session);
+    if (!s) out.set(w.id, { kind: "ended" });
+    else if (s.form === "push" && w.state === "ready") pushing.set(w.id, s.item);
+  }
+  if (pushing.size) {
+    const tasks = await liveTasksMany(c.d.db, [...pushing.values()]);
+    for (const [id, item] of pushing) if (!tasks.get(`${item.repo}#${item.number}`)?.length) out.set(id, { kind: "idle", item });
+  }
+  return out;
+}
+
+/** The re-check for a workspace that left its slot; nothing for one that held none (requested, parked). */
+async function freed(c: Ctx, from: string): Promise<void> {
+  if (POD_STATES.includes(from as WorkspaceStateName)) await workspaceFreed(c.d.db);
+}
+
 /** Runs `f` in the background as the workspace's one step in flight. */
 function background(c: Ctx, id: number, f: () => Promise<void>): void {
   const p = (async () => {
@@ -212,11 +262,13 @@ function background(c: Ctx, id: number, f: () => Promise<void>): void {
   c.state.busy.set(id, p);
 }
 
-async function fail(c: Ctx, w: WorkspaceRow, reason: string): Promise<void> {
-  if (!await moveWorkspace(c.d.db, w.id, [w.state as WorkspaceStateName], "failed", { error: reason.slice(0, 300) }, c.now())) return;
+/** `kind` capacity: the pod found no room (never scheduled, or its create refused by the namespace's quota), which a fix session does not count as a failed start. */
+async function fail(c: Ctx, w: WorkspaceRow, reason: string, kind: "capacity" | null = null): Promise<void> {
+  if (!await moveWorkspace(c.d.db, w.id, [w.state as WorkspaceStateName], "failed", { error: reason.slice(0, 300), fail_kind: kind }, c.now())) return;
   c.d.log(`workspace launcher: workspace ${w.id} failed: ${reason}`);
   if (w.pod) await c.api.deletePod(c.s.namespace, w.pod).catch(() => {});
   if (w.pvc) await c.api.deletePvc(c.s.namespace, w.pvc).catch(() => {});
+  await freed(c, w.state);
 }
 
 /**
@@ -224,8 +276,8 @@ async function fail(c: Ctx, w: WorkspaceRow, reason: string): Promise<void> {
  * volume and its checkpoint, counting the try: the launcher resumes it again while its call is live, up to RESUME_TRIES.
  * Any other fails. A volume made for this start holds nothing the checkpoint lacks and is deleted.
  */
-async function giveUp(c: Ctx, w: WorkspaceRow, reason: string): Promise<void> {
-  if (!w.base_commit) return fail(c, w, reason);
+async function giveUp(c: Ctx, w: WorkspaceRow, reason: string, kind: "capacity" | null = null): Promise<void> {
+  if (!w.base_commit) return fail(c, w, reason, kind);
   const tries = w.resume_tries + 1;
   const keep = w.pvc !== null && w.volume_fresh === 0;
   const what = `${keep ? "its volume" : ""}${keep && w.checkpoint_at ? " and " : ""}${w.checkpoint_at ? "its checkpoint" : ""}` || "nothing to rebuild from";
@@ -234,23 +286,28 @@ async function giveUp(c: Ctx, w: WorkspaceRow, reason: string): Promise<void> {
   c.d.log(`workspace launcher: workspace ${w.id} back to parked: ${error}`);
   if (w.pod) await c.api.deletePod(c.s.namespace, w.pod).catch(() => {});
   if (!keep && w.pvc) await c.api.deletePvc(c.s.namespace, w.pvc).catch(() => {});
+  await freed(c, w.state);
 }
 
 type Images = { appImage: string; toolchainImage: string };
 
-/** The images a workspace pod needs, or why the environment cannot start one. `defaultImage`: the runner's own (AUTOCRAFT_IMAGE). */
-export function workspaceImages(s: KubeSettings, defaultImage: string | null): Images | string {
+/**
+ * The images a workspace pod of a repo whose toolchain is `toolchain` (src/build/toolchain-choice.ts) needs, or why the
+ * environment cannot start one. `defaultImage`: the runner's own (AUTOCRAFT_IMAGE).
+ */
+export function workspaceImages(s: KubeSettings, defaultImage: string | null, toolchain: string): Images | string {
   const appImage = s.image ?? defaultImage;
-  const toolchainImage = s.toolchainImages[WORKSPACE_TOOLCHAIN];
+  const toolchainImage = s.toolchainImages[toolchain];
   if (!appImage) return "No AutoCraft image is known for workspace pods: set AUTOCRAFT_IMAGE on the runner or the environment's image";
-  if (!toolchainImage) return `The environment has no ${WORKSPACE_TOOLCHAIN} toolchain image for workspace pods`;
+  if (!toolchainImage) return `The environment has no ${toolchain} toolchain image for workspace pods`;
   return { appImage, toolchainImage };
 }
-const imagesOf = (c: Ctx): Images | string => workspaceImages(c.s, c.d.defaultImage);
+/** The images of the toolchain the workspace was made with: a resume runs the toolchain its volume was seeded in. */
+const imagesOf = (c: Ctx, w: Pick<WorkspaceRow, "toolchain">): Images | string => workspaceImages(c.s, c.d.defaultImage, w.toolchain);
 
 /** Starts a requested workspace. False when the environment should wait before the next create. */
 async function start(c: Ctx, w: WorkspaceRow): Promise<boolean> {
-  const images = imagesOf(c);
+  const images = imagesOf(c, w);
   if (typeof images === "string") {
     await giveUp(c, w, images);
     return true;
@@ -278,7 +335,7 @@ const parse = <T>(s: string | null): T | null => {
     return null;
   }
 };
-const preparedOf = (w: Pick<WorkspaceRow, "prepared">): WorkspacePrepared | null => parse<WorkspacePrepared>(w.prepared);
+const preparedOf = (w: Pick<WorkspaceRow, "prepared">): WorkspacePrepared | null => workspacePreparedOf(w.prepared);
 
 /** The pod-spec part of a layout-2 row; null for layout 1, or before its gate was read. */
 export function ciLayoutOf(w: WorkspaceRow): WorkspaceCiLayout | null {
@@ -298,16 +355,15 @@ async function prepare(c: Ctx, id: number): Promise<void> {
   if (!w || w.state !== "requested" || w.prepared !== null) return;
   try {
     const f = c.d.fetchImpl ?? fetch;
-    const gate = await resolveGate(w.repo, w.base_sha, f);
-    const rev = gate ? await resolveI18nRev(w.repo, w.base_sha, f) : null;
+    const config = await gateConfig(db);
+    const gate = await resolveGate(w.repo, w.base_sha, slugOf, config, f);
     const g = await cloneWith(w.repo, w.base_sha);
     const lock = await g.git(["cat-file", "blob", `${w.base_sha}:Cargo.lock`]);
     const p: WorkspacePrepared = {
-      env: gate ? gateStepEnv(gate, rev) : {}, craftFontsRef: gate?.craftFontsRef ?? null, craftI18nRev: rev, cacheVersion: gate?.cacheVersion ?? null,
+      env: gate ? gateStepEnv(gate) : {}, checkouts: checkoutRefs(gate, config.checkouts), cacheVersion: gate?.cacheVersion ?? null,
       cargoLock: lock.code === 0 ? sha256(lock.stdout) : null,
     };
-    await db.run(db.k.updateTable("workspaces").set({ prepared: JSON.stringify(p), error: null, updated_at: new Date(c.now()).toISOString() })
-      .where("id", "=", id).where("state", "=", "requested").where("prepared", "is", null));
+    await patchWorkspaces(db, [{ id, whereState: ["requested"], set: { prepared: JSON.stringify(p), error: null, updated_at: new Date(c.now()).toISOString() } }]);
     c.state.prepareTries.delete(id);
   } catch (e) {
     const tries = (c.state.prepareTries.get(id)?.tries ?? 0) + 1;
@@ -353,9 +409,7 @@ async function coldInstead(c: Ctx, w: WorkspaceRow, warm: WorkspaceWarm, why: st
   const name = workspaceName(w.id, c.now().toString(36));
   const next: WorkspaceWarm = { ...warm, use: null, why: `node ${warm.use?.node} had no room for it (${why})` };
   const at = new Date(c.now()).toISOString();
-  const r = await c.d.db.run(c.d.db.k.updateTable("workspaces").set({ pod: name, warm: JSON.stringify(next), warm_commit: null, create_tries: 0, pod_created_at: null, state_at: at, updated_at: at })
-    .where("id", "=", w.id).where("state", "=", "starting").where("pod", "=", w.pod));
-  if (!r.changes) return;
+  if (!await patchIf(c, w, ["starting"], { pod: w.pod }, { pod: name, warm: JSON.stringify(next), warm_commit: null, create_tries: 0, pod_created_at: null, state_at: at, updated_at: at })) return;
   c.d.log(`workspace launcher: workspace ${w.id}: ${next.why}; starting cold on another node`);
   if (w.pod) await c.api.deletePod(c.s.namespace, w.pod).catch(() => {});
 }
@@ -379,7 +433,7 @@ async function create(c: Ctx, row: WorkspaceRow, images: Images): Promise<boolea
   const ns = c.s.namespace;
   const tries = w.create_tries + 1;
   const at = new Date(c.now()).toISOString();
-  await db.run(db.k.updateTable("workspaces").set({ create_tries: tries, pod_created_at: at, updated_at: at }).where("id", "=", w.id).where("state", "=", "starting"));
+  await patchWorkspaces(db, [{ id: w.id, whereState: ["starting"], set: { create_tries: tries, pod_created_at: at, updated_at: at } }]);
   // A create that answered with an error may still have made the object; the name is the workspace's own.
   const conflict = (e: unknown) => e instanceof KubeError && e.status === 409;
   try {
@@ -392,7 +446,8 @@ async function create(c: Ctx, row: WorkspaceRow, images: Images): Promise<boolea
     await c.api.createPvc(ns, workspacePvcSpec(c.s, c.env.id, w.id, w.pvc ?? undefined, warmOf(w)?.storageBytes)).catch((e: unknown) => {
       if (!conflict(e)) throw e;
     });
-    await c.api.createPod(ns, workspacePodSpec({ s: c.s, envId: c.env.id, id: w.id, ...images, limits: limitsOf(w), pod: w.pod ?? undefined, pvc: w.pvc ?? undefined, ci: ciLayoutOf(w) ?? undefined })).catch(async (e: unknown) => {
+    effect("build-launch");
+    await c.api.createPod(ns, workspacePodSpec({ s: c.s, envId: c.env.id, id: w.id, ...images, toolchain: w.toolchain, limits: limitsOf(w), pod: w.pod ?? undefined, pvc: w.pvc ?? undefined, ci: ciLayoutOf(w) ?? undefined })).catch(async (e: unknown) => {
       if (!conflict(e)) throw e;
       const old = (await c.api.listPods(ns, workspaceSelector(w.id))).find((p) => p.metadata.name === w.pod);
       if (old?.metadata.deletionTimestamp) throw new PodDeleting();
@@ -408,8 +463,9 @@ async function create(c: Ctx, row: WorkspaceRow, images: Images): Promise<boolea
     const why = `The workspace pod could not be created: ${errText(e)}`;
     c.state.backoff.set(c.env.id, c.now() + CREATE_BACKOFF_MS);
     c.d.log(`workspace launcher: workspace ${w.id}: ${why} (try ${tries} of ${CREATE_TRIES})`);
-    if (tries >= CREATE_TRIES) await giveUp(c, w, why);
-    else await db.run(db.k.updateTable("workspaces").set({ error: why.slice(0, 300) }).where("id", "=", w.id).where("state", "=", "starting"));
+    // A ResourceQuota refuses the create with 403 Forbidden: no room in the namespace, as for a pod never scheduled.
+    if (tries >= CREATE_TRIES) await giveUp(c, w, why, e instanceof KubeError && e.status === 403 ? "capacity" : null);
+    else await patchWorkspaces(db, [{ id: w.id, whereState: ["starting"], set: { error: why.slice(0, 300) } }]);
     return false;
   }
 }
@@ -419,11 +475,35 @@ function podFailure(pod: KPod): string {
   return `The workspace pod stopped${st?.reason ? ` (${st.reason}${st.message ? `: ${st.message}` : ""})` : ""}`.slice(0, 300);
 }
 
+/**
+ * Why a review's own workspace is one no review will use again, or null: its job ended without ending
+ * it (stopped, failed) and is not waiting to resume, or, made outside a job, it is parked with no call it resumes for (it went
+ * idle, or its resumes ran out). A running or resuming job's workspace stays for that job, also parked: a pod lost before the
+ * review bound its call (preempted while the tree was made ready) is resumed by the review, one lost under its call by that call.
+ */
+async function reviewWorkspaceDone(c: Ctx, w: WorkspaceRow): Promise<string | null> {
+  const job = reviewWorkspaceJob(w);
+  if (job === undefined) return null;
+  if (job === null) return w.state === "parked" && !resumesFor(c, w) ? "idle" : null;
+  const j = (await loadJobs(c.d.db, [job])).get(job);
+  return !j || !(j.state === "running" || (j.state === "queued" && j.resumes > 0)) ? "its job is gone" : null;
+}
+
 async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[]): Promise<void> {
   const now = c.now();
   const age = now - Date.parse(w.state_at);
+  const done = await reviewWorkspaceDone(c, w);
+  if (done) {
+    if (await endWorkspace(c.d.db, w.id, now)) c.d.log(`workspace launcher: review workspace ${w.id} ended (${done})`);
+    return;
+  }
+  const release = c.release.get(w.id);
+  if (release?.kind === "ended") {
+    if (await endWorkspace(c.d.db, w.id, now)) c.d.log(`workspace launcher: workspace ${w.id} ended: its item session ended`);
+    return;
+  }
   if (w.state === "parked") {
-    const bound = w.resume_tries < RESUME_TRIES ? await boundCall(c, w) : null;
+    const bound = resumesFor(c, w);
     if (bound) {
       if (await resumeWorkspace(c.d.db, w.id, now)) c.d.log(`workspace launcher: workspace ${w.id} resuming for call ${w.remote_call_id} (${bound})${w.pvc ? " on its volume" : "; rebuilding from base and checkpoint"}`);
       return;
@@ -432,9 +512,7 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[]): Promise<void> {
     // A volume whose last checkpoint failed holds the only copy of the latest work, so it stays (the row's error says why).
     if (w.pvc && age > PARKED_VOLUME_MS && w.checkpoint_error === null) {
       // The row lets go of the volume first, so a resume meanwhile starts on a new one instead of taking this one.
-      const r = await c.d.db.run(c.d.db.k.updateTable("workspaces").set({ pvc: null, node: null, updated_at: new Date(now).toISOString() })
-        .where("id", "=", w.id).where("state", "=", "parked").where("pvc", "=", w.pvc).where("checkpoint_error", "is", null));
-      if (!r.changes) return;
+      if (!await patchIf(c, w, ["parked"], { pvc: w.pvc, checkpoint_error: null }, { pvc: null, node: null, updated_at: new Date(now).toISOString() })) return;
       await c.api.deletePvc(c.s.namespace, w.pvc);
       c.d.log(`workspace launcher: workspace ${w.id}: parked volume deleted after ${PARKED_VOLUME_MS / 60_000} min; the checkpoint stays`);
     } else if (!w.pvc && age > PARKED_END_MS) {
@@ -450,7 +528,7 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[]): Promise<void> {
     // Not made, or gone before it started (a failed create, an old pod of the same name deleted meanwhile): create again.
     if (now - Date.parse(w.pod_created_at ?? w.state_at) < LIST_GRACE_MS) return;
     if (w.create_tries >= CREATE_TRIES) return giveUp(c, w, `The workspace pod could not be created in ${CREATE_TRIES} tries${w.error ? `: ${w.error}` : ""}`);
-    const images = imagesOf(c);
+    const images = imagesOf(c, w);
     if (typeof images === "string") return giveUp(c, w, images);
     await create(c, w, images);
     return;
@@ -496,8 +574,9 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[]): Promise<void> {
       if (gone) return dropVolume(c, w, gone);
     }
     if (age > PENDING_LIMIT_MS) {
-      const why = sched?.status === "False" ? clean(sched.message ?? sched.reason ?? "not scheduled") : pull ? pull.state!.waiting!.reason! : "its container did not become ready";
-      return giveUp(c, w, `The workspace pod did not start within ${PENDING_LIMIT_MS / 60_000} min: ${why}`);
+      const unscheduled = sched?.status === "False";
+      const why = unscheduled ? clean(sched.message ?? sched.reason ?? "not scheduled") : pull ? pull.state!.waiting!.reason! : "its container did not become ready";
+      return giveUp(c, w, `The workspace pod did not start within ${PENDING_LIMIT_MS / 60_000} min: ${why}`, unscheduled ? "capacity" : null);
     }
     return;
   }
@@ -509,56 +588,51 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[]): Promise<void> {
   }
   // ready
   const lastCall = Math.max(Date.parse(w.state_at), w.last_call_at ? Date.parse(w.last_call_at) : 0);
-  const bound = await boundCall(c, w);
+  const bound = boundCall(c, w);
   if (bound === "leased" && now - lastCall > LEASE_TOUCH_MS) {
     const at = new Date(now).toISOString();
-    await c.d.db.run(c.d.db.k.updateTable("workspaces").set({ last_call_at: at, updated_at: at }).where("id", "=", w.id).where("state", "=", "ready"));
-  } else if (!bound && now - lastCall > IDLE_PARK_MS && !await callRunning(c, w.id, now) && !await backgroundRunning(c, w, now)) return background(c, w.id, () => park(c, w.id));
+    await patchWorkspaces(c.d.db, [{ id: w.id, whereState: ["ready"], set: { last_call_at: at, updated_at: at } }]);
+  } else if (!bound && (release?.kind === "idle" || now - lastCall > IDLE_PARK_MS) && !callRunning(c, w.id, now) && !backgroundRunning(c, w, now)) {
+    if (release?.kind !== "idle") return background(c, w.id, () => park(c, w.id, `${IDLE_PARK_MS / 60_000} min without a call`));
+    // A task queued while the checkpoint ran takes the workspace as it is.
+    const { item } = release;
+    return background(c, w.id, () => park(c, w.id, "its item has no queued or running task", async () => !(await liveTasks(c.d.db, item)).length));
+  }
   const tried = c.state.checkpointTried.get(w.id) ?? 0;
   const lastCheckpoint = Math.max(Date.parse(w.state_at), w.checkpoint_at ? Date.parse(w.checkpoint_at) : 0, tried);
   // A call back in the queue after its session did work: the next session's prompt states the checkpoint's changes.
   const requeued = bound === "queued" && w.last_call_at !== null && (w.checkpoint_at === null || w.last_call_at > w.checkpoint_at) && now - tried > REQUEUE_CHECKPOINT_MS;
-  // A checkpoint waits for a dependency fetch, which rewrites Cargo.lock: the next pass takes it.
-  if ((now - lastCheckpoint > CHECKPOINT_EVERY_MS || requeued) && !await callRunning(c, w.id, now, "fetch_dependencies")) {
+  // A checkpoint waits for a dependency fetch, which rewrites Cargo.lock, and for a seed call (a fix session's reseed, restore
+  // or dependency fetch), which replaces the tree: the next pass takes it. (a fix session's reseed, restore or dependency fetch) replaces the tree: the next pass takes it.
+  if ((now - lastCheckpoint > CHECKPOINT_EVERY_MS || requeued) && !callRunning(c, w.id, now, "fetch_dependencies") && !callRunning(c, w.id, now, "seed") && !callRunning(c, w.id, now, UPSTREAM_CLONE_TOOL)) {
     c.state.checkpointTried.set(w.id, now);
     background(c, w.id, async () => void await checkpoint(c, w.id));
   }
 }
 
 /** Whether a call (of `tool`, when given) is running in the workspace within its time limit (plus CALL_GRACE_MS); a row past it no longer holds the pod. */
-async function callRunning(c: Ctx, id: number, now: number, tool?: string): Promise<boolean> {
-  const { db } = c.d;
-  let q = db.k.selectFrom("workspace_calls").select(["id"]).where("workspace_id", "=", id).where("state", "=", "running")
-    .where("deadline_at", ">", new Date(now).toISOString());
-  if (tool) q = q.where("tool", "=", tool);
-  return !!await db.get(q.limit(1));
+function callRunning(c: Ctx, id: number, now: number, tool?: string): boolean {
+  const at = new Date(now).toISOString();
+  return !!c.pass.calls.get(id)?.running.some((r) => r.deadlineAt > at && (!tool || r.tool === tool));
 }
 
 /** The state of the remote call bound to the workspace while it is queued or leased (its session may still make tool calls), else null. */
-async function boundCall(c: Ctx, w: WorkspaceRow): Promise<"queued" | "leased" | null> {
-  if (w.remote_call_id === null) return null;
-  const { db } = c.d;
-  const r = await db.get(db.k.selectFrom("remote_calls").select("state").where("id", "=", w.remote_call_id).where("state", "in", ["queued", "leased"]));
-  return r ? (r.state as "queued" | "leased") : null;
+function boundCall(c: Ctx, w: WorkspaceRow): "queued" | "leased" | null {
+  return c.pass.bound.get(w.id) ?? null;
 }
+
+/** The state of the call a parked workspace resumes for, while it has resumes left, or null. */
+const resumesFor = (c: Ctx, w: WorkspaceRow): "queued" | "leased" | null => w.resume_tries < RESUME_TRIES ? boundCall(c, w) : null;
 
 /**
  * Whether a background shell command the session started in the current pod may still run, by the session's bookkeeping
  * on its rows (WorkspaceSession): started, not seen ending by a shell_status or shell_kill, and within its own limit.
  */
-async function backgroundRunning(c: Ctx, w: WorkspaceRow, now: number): Promise<boolean> {
-  const { db } = c.d;
-  const rows = await db.all(db.k.selectFrom("workspace_calls")
-    .select((eb) => {
-      const res = eb.case().when(kx.jsonValid(db, "result")).then(eb.ref("result")).end();
-      return ["id", "tool", "started_at", kx.jsonNum(db, res, "$.acct.bg").as("bg"), kx.jsonNum(db, res, "$.acct.limit").as("lim"),
-        kx.jsonNum(db, res, "$.acct.ref").as("ref"), kx.jsonNum(db, res, "$.acct.ended").as("ended")] as const;
-    })
-    .where("workspace_id", "=", w.id).where("tool", "in", ["shell", "shell_status", "shell_kill"]).where("state", "=", "done")
-    .where("started_at", ">=", w.pod_created_at ?? w.state_at));
-  const ended = new Set(rows.filter((r) => r.tool !== "shell" && Number(r.ended) === 1).map((r) => Number(r.ref)));
-  return rows.some((r) => r.tool === "shell" && Number(r.bg) === 1 && !ended.has(Number(r.id)) && r.started_at !== null
-    && Date.parse(r.started_at) + Number(r.lim ?? 0) * 1000 + BACKGROUND_GRACE_MS > now);
+function backgroundRunning(c: Ctx, w: WorkspaceRow, now: number): boolean {
+  const rows = c.pass.calls.get(w.id)?.background ?? [];
+  const ended = new Set(rows.filter((r) => r.tool !== "shell" && r.ended === 1).map((r) => r.ref));
+  return rows.some((r) => r.tool === "shell" && r.bg === 1 && !ended.has(r.id) && r.startedAt !== null
+    && Date.parse(r.startedAt) + (r.limit ?? 0) * 1000 + BACKGROUND_GRACE_MS > now);
 }
 
 /**
@@ -589,9 +663,7 @@ async function freshVolume(c: Ctx, w: WorkspaceRow, why: string): Promise<Worksp
   const name = workspaceName(w.id, c.now().toString(36));
   const at = new Date(c.now()).toISOString();
   const lost = lostWarm(w, why);
-  const r = await c.d.db.run(c.d.db.k.updateTable("workspaces").set({ pvc: name, node: null, volume_fresh: 1, updated_at: at, ...lost })
-    .where("id", "=", w.id).where("state", "=", "starting").where("pvc", "=", w.pvc));
-  if (!r.changes) throw new Error("the workspace changed while its volume was replaced");
+  if (!await patchIf(c, w, ["starting"], { pvc: w.pvc }, { pvc: name, node: null, volume_fresh: 1, updated_at: at, ...lost })) throw new Error("the workspace changed while its volume was replaced");
   c.d.log(`workspace launcher: workspace ${w.id}: ${why}; starting on a new volume rebuilt from base and ${w.checkpoint_at ? `the checkpoint of ${w.checkpoint_at}` : "no checkpoint"}${w.checkpoint_error ? ` (the last checkpoint failed: ${w.checkpoint_error})` : ""}`);
   return { ...w, pvc: name, node: null, volume_fresh: 1, ...lost };
 }
@@ -600,9 +672,7 @@ async function freshVolume(c: Ctx, w: WorkspaceRow, why: string): Promise<Worksp
 async function dropVolume(c: Ctx, w: WorkspaceRow, why: string): Promise<void> {
   const name = workspaceName(w.id, c.now().toString(36));
   const at = new Date(c.now()).toISOString();
-  const r = await c.d.db.run(c.d.db.k.updateTable("workspaces").set({ pod: name, pvc: name, node: null, volume_fresh: 1, create_tries: 0, pod_created_at: null, updated_at: at, ...lostWarm(w, why) })
-    .where("id", "=", w.id).where("state", "=", "starting").where("pod", "=", w.pod).where("checkpoint_error", "is", null));
-  if (!r.changes) return;
+  if (!await patchIf(c, w, ["starting"], { pod: w.pod, checkpoint_error: null }, { pod: name, pvc: name, node: null, volume_fresh: 1, create_tries: 0, pod_created_at: null, updated_at: at, ...lostWarm(w, why) })) return;
   c.d.log(`workspace launcher: workspace ${w.id}: ${why}; rebuilding on a new volume from base and ${w.checkpoint_at ? `the checkpoint of ${w.checkpoint_at}` : "no checkpoint"}`);
   if (w.pod) await c.api.deletePod(c.s.namespace, w.pod).catch(() => {});
   if (w.pvc) await c.api.deletePvc(c.s.namespace, w.pvc).catch(() => {});
@@ -614,6 +684,7 @@ async function lost(c: Ctx, w: WorkspaceRow, reason: string): Promise<void> {
   if (!await moveWorkspace(c.d.db, w.id, ["ready"], "parked", { pod: null, error: reason.slice(0, 300) }, c.now())) return;
   c.d.log(`workspace launcher: workspace ${w.id} parked: ${reason}`);
   if (w.pod) await c.api.deletePod(c.s.namespace, w.pod).catch(() => {});
+  await freed(c, w.state);
 }
 
 // ---- seeding ---------------------------------------------------------------------
@@ -671,6 +742,21 @@ export async function warmChanges(repo: string, warmCommit: string, base: string
   return changedFrom(tree, head, (d) => dirs.has(d));
 }
 
+/**
+ * Whether the Cargo.lock files of `to` differ from those of `from`, read in AutoCraft's clone; with `from` null, whether `to` has
+ * any. A clone that cannot tell counts as a difference.
+ */
+export async function cargoLocksDiffer(repo: string, from: string | null, to: string): Promise<boolean> {
+  try {
+    const g = await cloneWith(repo, to);
+    if (from === null) return (await g.must(["ls-tree", "-r", "-z", "--name-only", to])).split("\0").some((p) => p === "Cargo.lock" || p.endsWith("/Cargo.lock"));
+    if ((await g.git(["cat-file", "-e", `${from}^{commit}`])).code !== 0) await cloneWith(repo, from, "warm");
+    return (await g.git(["diff", "--quiet", from, to, "--", "Cargo.lock", ":(glob)**/Cargo.lock"])).code !== 0;
+  } catch {
+    return true;
+  }
+}
+
 /** The base commit `ws untar` made, or null when it failed. */
 const untarCommit = (r: WsCallResult): string | null => (r.header?.kind === "ok" && /^[0-9a-f]{40}$/.test(r.header.fields[0] ?? "") ? r.header.fields[0]! : null);
 
@@ -699,12 +785,32 @@ async function seed(c: Ctx, id: number): Promise<void> {
     const ci = w.layout === LAYOUT_CI ? await seedCi(c, w, deadline) : {};
     const applied = w.base_commit ? await applyCheckpoint(c, id) : false;
     const restored = !w.base_commit ? null : applied && w.checkpoint_at ? `checkpoint ${w.checkpoint_at}` : "empty";
+    await memberOptLevel(c, id);
     const at = new Date(c.now()).toISOString();
     if (await moveWorkspace(db, id, ["seeding"], "ready", { base_commit: commit, volume_fresh: 0, resume_tries: 0, ...(restored && { restored, restored_at: at }), ...ci }, c.now())) {
       c.d.log(`workspace launcher: workspace ${id} ${w.base_commit ? `rebuilt from base and ${applied ? `the checkpoint of ${w.checkpoint_at}` : "no checkpoint"}` : "ready"} (base ${commit.slice(0, 8)})`);
+      await workspaceReady(db, w.repo);
     }
   } catch (e) {
     await giveUp(c, w, `Seeding failed: ${errText(e)}`);
+  }
+}
+
+/**
+ * Has the session's own builds compile the repository's crates at opt-level 0 (memberOptConfig): reads the workspace
+ * members with `cargo metadata` in the pod and writes the config into its CARGO_HOME, which a kept volume keeps. A tree
+ * without a cargo workspace, or a CARGO_HOME config it did not write, is left as it is; nothing here fails the seed.
+ */
+async function memberOptLevel(c: Ctx, id: number): Promise<void> {
+  const { db } = c.d;
+  try {
+    const meta = await execInWorkspace(db, c.api, id, ["cargo", "metadata", "--no-deps", "--offline", "--format-version", "1", "--manifest-path", `${SRC_ROOT}/Cargo.toml`], { maxOut: 16 * 1024 ** 2, timeoutMs: 60_000 });
+    const config = meta.exitCode === 0 && !meta.truncated ? memberOptConfig(meta.stdout.toString("utf8")) : null;
+    if (!config) return;
+    const r = await execInWorkspace(db, c.api, id, ["sh", "-c", MEMBER_OPT_SH, "member-opt", MEMBER_OPT_MARK], { stdin: Buffer.from(config), maxOut: 4096, timeoutMs: 30_000 });
+    if (r.exitCode !== 0) c.d.log(`workspace launcher: workspace ${id}: its own crates keep the dev profile's opt-level (${r.exitCode === 3 ? "CARGO_HOME has a config of its own" : `the config was not written: exit ${r.exitCode}`})`);
+  } catch (e) {
+    c.d.log(`workspace launcher: workspace ${id}: its own crates keep the dev profile's opt-level: ${errText(e)}`);
   }
 }
 
@@ -722,7 +828,10 @@ async function seedKept(c: Ctx, w: WorkspaceRow, base: string, deadline: number)
       if (r.header?.kind === "status" && r.header.state === "exited") {
         if (r.header.exit !== 0) return await giveUp(c, w, `The kept volume does not hold the base commit ${base.slice(0, 8)} (git exit ${r.header.exit}); the volume is left as it is`);
         const at = new Date(c.now()).toISOString();
-        if (await moveWorkspace(db, w.id, ["seeding"], "ready", { resume_tries: 0, restored: "kept", restored_at: at }, c.now())) c.d.log(`workspace launcher: workspace ${w.id} resumed on its volume`);
+        if (await moveWorkspace(db, w.id, ["seeding"], "ready", { resume_tries: 0, restored: "kept", restored_at: at }, c.now())) {
+          c.d.log(`workspace launcher: workspace ${w.id} resumed on its volume`);
+          await workspaceReady(db, w.repo);
+        }
         return;
       }
       why = r.error ?? describeHeader(r.header);
@@ -740,15 +849,15 @@ async function seedKept(c: Ctx, w: WorkspaceRow, base: string, deadline: number)
 async function seedCi(c: Ctx, w: WorkspaceRow, deadline: number): Promise<Partial<Pick<WorkspaceRow, "warm" | "warm_commit">>> {
   const prepared = preparedOf(w);
   if (!prepared) throw new Error("the workspace's CI layout is missing its gate");
-  for (const [name, ref] of [["craft-fonts", prepared.craftFontsRef], ["craft-i18n", prepared.craftI18nRev]] as const) if (ref) await putExt(c, w.id, name, ref, deadline);
+  for (const x of prepared.checkouts) if (x.ref) await putExt(c, w.id, x.repo, x.ref, deadline);
   const warm = warmOf(w);
   return warm ? await warmDone(c, w, warm, true) : {};
 }
 
 const EXT_SH = 'set -e; d=/work/ext/$1; find "$d" -mindepth 1 -delete; tar -x -f "/work/.ws/$1.tar" -C "$d" --no-same-owner --no-same-permissions; rm -f "/work/.ws/$1.tar"';
 
-/** Copies a checkout the CI gate mounts (craft-fonts, craft-i18n) at `ref` from AutoCraft's clone into the volume's `ext/<name>`. */
-async function putExt(c: Ctx, id: number, name: "craft-fonts" | "craft-i18n", ref: string, deadline: number): Promise<void> {
+/** Copies a checkout the CI gate mounts at `ref` from AutoCraft's clone into the volume's `ext/<name>`. */
+async function putExt(c: Ctx, id: number, name: string, ref: string, deadline: number): Promise<void> {
   const { db } = c.d;
   const src = await sourceArchive(name, ref, EXT_ARCHIVE_MAX_BYTES);
   const left = () => Math.max(10_000, deadline - c.now());
@@ -779,7 +888,6 @@ async function warmDone(c: Ctx, w: WorkspaceRow, warm: WorkspaceWarm, mtimes: bo
   if (mtimes) {
     const ch = mark.trimmed ? await warmChanges(w.repo, use.commit, w.base_sha).catch((e: Error) => ({ error: errText(e) })) : null;
     let list = ch && "files" in ch && ch.files ? { files: ch.files, dirs: ch.dirs ?? [] } : null;
-    let putError: string | null = null;
     if (list) {
       const put = async (file: string, paths: string[]) => {
         const r = await execWs(db, c.api, w.id, ["put", file], { tool: "seed", args: { warm: "changed", paths: paths.length }, stdin: Buffer.from(paths.join("\0")), timeoutMs: 120_000 }, c.now);
@@ -789,7 +897,6 @@ async function warmDone(c: Ctx, w: WorkspaceRow, warm: WorkspaceWarm, mtimes: bo
         await put(WARM_CHANGED_FILES, list.files);
         await put(WARM_CHANGED_DIRS, list.dirs.map((d) => d || "."));
       } catch (e) {
-        putError = errText(e);
         list = null;
       }
     }
@@ -818,14 +925,19 @@ async function applyCheckpoint(c: Ctx, id: number): Promise<boolean> {
 
 // ---- checkpoints and parking -------------------------------------------------------
 
-/** Stores the workspace's diff against its base commit. Problems are recorded on the row and never fail the workspace; false then. */
+/**
+ * Stores the workspace's diff against its base commit. Problems are recorded on the row and never fail the workspace; false then,
+ * and when nothing was stored. Both writes hold only while the row is at the tree the diff was read from: a reseed or a restore
+ * meanwhile (a new base commit or restored_at) makes the diff stale.
+ */
 async function checkpoint(c: Ctx, id: number): Promise<boolean> {
   const { db } = c.d;
-  const w = await db.get(db.k.selectFrom("workspaces").select(["state", "base_commit"]).where("id", "=", id));
+  const w = await getWorkspace(db, id);
   if (w?.state !== "ready" || !w.base_commit) return false;
+  const same = { base_commit: w.base_commit, restored_at: w.restored_at };
   // While checkpoint_error is set the volume holds work no checkpoint has, so it is not deleted with time or dropped with a lost node.
   const problem = async (why: string) => {
-    await db.run(db.k.updateTable("workspaces").set({ error: `checkpoint: ${why}`.slice(0, 300), checkpoint_error: why.slice(0, 300), updated_at: new Date(c.now()).toISOString() }).where("id", "=", id));
+    await patchWorkspaces(db, [{ id, whereState: ["ready"], where: same, set: { error: `checkpoint: ${why}`.slice(0, 300), checkpoint_error: why.slice(0, 300), updated_at: new Date(c.now()).toISOString() } }]);
     c.d.log(`workspace launcher: workspace ${id}: checkpoint: ${why}`);
     return false;
   };
@@ -838,18 +950,20 @@ async function checkpoint(c: Ctx, id: number): Promise<boolean> {
     if (raw.exitCode !== 0) return await problem(`the diff could not be read (${raw.error ?? `exit ${raw.exitCode}`})`);
     if (raw.stdout.length > MAX_CHECKPOINT_BYTES) return await problem(`the diff is over ${MAX_CHECKPOINT_BYTES / 1024 ** 2} MiB; the previous checkpoint is kept`);
     const at = new Date(c.now()).toISOString();
-    await db.run(db.k.updateTable("workspaces").set({ checkpoint: raw.stdout, checkpoint_at: at, checkpoint_error: null, error: null, updated_at: at }).where("id", "=", id).where("state", "=", "ready"));
-    return true;
+    return await patchWorkspaces(db, [{ id, whereState: ["ready"], where: same, set: { checkpoint: raw.stdout, checkpoint_at: at, checkpoint_error: null, error: null, updated_at: at } }]) > 0;
   } catch (e) {
     return await problem(errText(e));
   }
 }
 
-async function park(c: Ctx, id: number): Promise<void> {
-  if (!await checkpoint(c, id)) c.d.log(`workspace launcher: workspace ${id}: parking without a new checkpoint; its volume is kept until one succeeds`);
-  const w = await c.d.db.get(c.d.db.k.selectFrom("workspaces").select(["pod"]).where("id", "=", id).where("state", "=", "ready"));
-  if (!w) return;
+async function park(c: Ctx, id: number, why: string, still?: () => Promise<boolean>): Promise<void> {
+  const saved = await checkpoint(c, id);
+  if (still && !await still()) return;
+  if (!saved) c.d.log(`workspace launcher: workspace ${id}: parking without a new checkpoint; its volume is kept until one succeeds`);
+  const w = await getWorkspace(c.d.db, id);
+  if (w?.state !== "ready") return;
   if (!await moveWorkspace(c.d.db, id, ["ready"], "parked", { pod: null }, c.now())) return;
   if (w.pod) await c.api.deletePod(c.s.namespace, w.pod).catch((e: Error) => c.d.log(`workspace launcher: delete pod ${w.pod}: ${e.message}`));
-  c.d.log(`workspace launcher: workspace ${id} parked after ${IDLE_PARK_MS / 60_000} min without a call`);
+  c.d.log(`workspace launcher: workspace ${id} parked: ${why}`);
+  await freed(c, "ready");
 }

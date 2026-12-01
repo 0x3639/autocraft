@@ -1,0 +1,111 @@
+// The failing tests and locations of the default branch's red heads (`main_ci_failures`) and of PR heads (`pr_head_failures`).
+// The rule is src/mainci/no-new.ts.
+import type { Db } from "../../db/index.ts";
+import { queryDb } from "../../db/query-db.ts";
+
+/** One failed check of a head as a comparison reads it (src/mainci/no-new.ts). */
+export type CheckFailures = {
+  steps: { step: string; keys: string[]; targets: string[]; crash: boolean }[]; tests: string[]; summary: string[] | null; bad: string | null; runId: number | null;
+  /**
+   * What the log text says beside its failures (src/task/ci-triage.ts): `infra`, a network or runner error and no error in the code;
+   * `build`, a compile, build or lint error; `places`, the source paths of panics and backtraces. Absent in reads made before they existed.
+   */
+  signals?: { infra: boolean; build: boolean; places: string[] };
+  /** The workflow run of the check (a PR head's read only): null when it is no `pull_request` run or GitHub did not say when it was made. */
+  run?: CheckRun | null;
+  /** The run of its name a comparison reads (the `pull_request` one, else the newest) passed, though another run of the name failed. */
+  passed?: true;
+  /**
+   * The step a check whose build stops at its first failed step (AutoCraft CI) stopped at: the steps after it never ran. Its failures
+   * compare only with a default-branch head where the same check stopped at the same step. Absent for other checks.
+   */
+  stoppedAt?: string;
+};
+/**
+ * A check's workflow run: its attempt and when GitHub made it, which bound the default-branch head its merge commit holds; `base`,
+ * the base commit GitHub names for the PR on the run (its `pull_requests[].base.sha`), which is that head. Reads stored before
+ * it was recorded have none.
+ */
+export type CheckRun = { attempt: number; createdAt: string; base?: string };
+/** The failures of a red default-branch head, per failed check (`keys`); unread while a log could not be read, gone when GitHub no longer serves one. */
+export type MainFailures = { repo: string; headSha: string; state: "read" | "unread" | "gone"; keys: Record<string, CheckFailures>; reason: string | null; readAt: string };
+
+const parse = <T>(text: string | null | undefined, fallback: T): T => {
+  try { return text ? (JSON.parse(text) as T) : fallback; } catch { return fallback; }
+};
+
+/** The stored failures of a default-branch head, or null when none were read. */
+export async function loadMainFailures(db: Db, repo: string, headSha: string): Promise<MainFailures | null> {
+  const q = queryDb(db);
+  const r = (await q.all(q.k.selectFrom("main_ci_failures as f").select(["f.repo", "f.head_sha", "f.state", "f.keys", "f.reason", "f.read_at"])
+    .where("f.repo", "=", repo).where("f.head_sha", "=", headSha)))[0];
+  return r ? { repo: r.repo, headSha: r.head_sha, state: r.state as MainFailures["state"], keys: parse<Record<string, CheckFailures>>(r.keys, {}), reason: r.reason, readAt: r.read_at } : null;
+}
+
+/** Stores the failures of a default-branch head; rows of the repo's heads main_ci no longer keeps go. */
+export async function saveMainFailures(db: Db, f: MainFailures): Promise<void> {
+  const q = queryDb(db);
+  await db.write(async () => {
+    await q.run(q.k.insertInto("main_ci_failures").values({ repo: f.repo, head_sha: f.headSha, state: f.state, keys: JSON.stringify(f.keys), reason: f.reason, read_at: f.readAt })
+      .onConflict((oc) => oc.columns(["repo", "head_sha"]).doUpdateSet((eb) => ({ state: eb.ref("excluded.state"), keys: eb.ref("excluded.keys"), reason: eb.ref("excluded.reason"), read_at: eb.ref("excluded.read_at") }))));
+    await q.run(q.k.deleteFrom("main_ci_failures").where("repo", "=", f.repo)
+      .where((eb) => eb.not(eb.exists(eb.selectFrom("main_ci as m").select(eb.lit(1).as("one")).where("m.repo", "=", f.repo).whereRef("m.head_sha", "=", "main_ci_failures.head_sha")))));
+  });
+}
+
+/** A PR head's failures from its logs (`pr_head_failures`), in the shape of a default-branch head's; an unread row keeps its first read time. */
+export type PrHeadFailures = Omit<MainFailures, "state"> & { state: "read" | "unread" };
+
+/** The stored failures of a PR head, or null when none were stored. */
+export async function loadPrHeadFailures(db: Db, repo: string, headSha: string): Promise<PrHeadFailures | null> {
+  const q = queryDb(db);
+  const r = (await q.all(q.k.selectFrom("pr_head_failures as f").select(["f.repo", "f.head_sha", "f.state", "f.keys", "f.reason", "f.read_at"])
+    .where("f.repo", "=", repo).where("f.head_sha", "=", headSha)))[0];
+  return r ? { repo: r.repo, headSha: r.head_sha, state: r.state as PrHeadFailures["state"], keys: parse<Record<string, CheckFailures>>(r.keys, {}), reason: r.reason, readAt: r.read_at } : null;
+}
+
+/** Stores the failures of a PR head, replacing the row there. */
+export async function savePrHeadFailures(db: Db, f: PrHeadFailures): Promise<void> {
+  const q = queryDb(db);
+  await db.write(async () => {
+    await q.run(q.k.insertInto("pr_head_failures").values({ repo: f.repo, head_sha: f.headSha, state: f.state, keys: JSON.stringify(f.keys), reason: f.reason, read_at: f.readAt })
+      .onConflict((oc) => oc.columns(["repo", "head_sha"]).doUpdateSet((eb) => ({ state: eb.ref("excluded.state"), keys: eb.ref("excluded.keys"), reason: eb.ref("excluded.reason"), read_at: eb.ref("excluded.read_at") }))));
+  });
+}
+
+/** A failing test's id, or a failure's `file:line`: the same text whatever check reported it (design 4.3). */
+export const failureKey = (t: { id: string; location?: string }): string[] => (t.location ? [t.id, t.location] : [t.id]);
+
+/** The tests and locations a stored default-branch head fails at, flat: check and step names are dropped. */
+export function failureIds(keys: Record<string, CheckFailures>): Set<string> {
+  const out = new Set<string>();
+  for (const c of Object.values(keys)) {
+    for (const t of c.tests) out.add(t);
+    for (const s of c.steps) for (const k of s.keys) out.add(k.startsWith("test ") ? k.slice(5) : k);
+  }
+  return out;
+}
+
+/**
+ * Reads made under the rule before a check's several runs at a head were compared from one of them: a check of several runs
+ * was marked bad with this reason, which made every comparison of its head fail. The cut-over (`core migrate`) drops these
+ * reads so the next comparison reads those heads again.
+ */
+const OLD_DUPLICATE_BAD = "more than one check run carries its name";
+
+/** The stored head reads (default branch and PR) with a check marked bad for several runs of its name: deleted unless `dryRun`; returns their count. */
+export async function dropDuplicateRunReads(db: Db, dryRun: boolean): Promise<number> {
+  const q = queryDb(db);
+  const pattern = `%${OLD_DUPLICATE_BAD}%`;
+  let n = 0;
+  for (const table of ["main_ci_failures", "pr_head_failures"] as const) {
+    if (dryRun) {
+      const r = (await q.all(q.k.selectFrom(table).select((eb) => eb.fn.countAll<number>().as("n")).where("keys", "like", pattern)))[0];
+      n += Number(r?.n ?? 0);
+    } else {
+      const rows = await db.write(() => q.all(q.k.deleteFrom(table).where("keys", "like", pattern).returning("repo")));
+      n += rows.length;
+    }
+  }
+  return n;
+}

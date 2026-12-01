@@ -1,15 +1,16 @@
 // GitHub side of the Label stage: ensure the label set exists, add labels to items.
 // Every call goes through the mirror's Querier (gh api graphql, rate-limit aware).
-import { CLI_BY, type By } from "../core/gates.ts";
-import { guardItem, guardRepo, type GuardedItem } from "../core/guard.ts";
+import { CLI_BY, type By } from "../github/guard.ts";
+import { guardLabels, guardRepo, type GuardedItem } from "../github/guard.ts";
 import { setTimeout as sleepMs } from "node:timers/promises";
 import { addLabels, createLabel, WritePacedError, type Writer } from "../github/write.ts";
 import { Transient, type Querier } from "../mirror.ts";
-import { approvalOf } from "./approval.ts";
-import { plannedItems } from "../core/select-items.ts";
+import { runnable, triageDue } from "../triage/select.ts";
 import { ALL_LABELS, type LabelDef } from "./set.ts";
 import { jobItem } from "../runner/job-items.ts";
 import { ownerOf } from "../owners.ts";
+import { applyLocal } from "../data/mirror/index.ts";
+import { addStageEvents } from "../data/stages/index.ts";
 import type { Db } from "../db/index.ts";
 
 export const BATCH = 10;          // mutations per request
@@ -47,12 +48,15 @@ export async function repoLabels(client: Querier, repo: string, wait: Wait = sle
   return { id: d.repository.id, labels };
 }
 
-// Creates the missing labels of the set. Returns the names missing (created when apply).
-export async function ensureLabels(client: Querier, repo: string, apply: boolean, w: Writer, wait: Wait = sleepMs as Wait, by: By = CLI_BY): Promise<LabelDef[]> {
+/**
+ * Creates the missing labels of the set, or of `only` (lower-case names) when given. Returns the names missing (created when apply).
+ * `members`: the verdicts of the items the labels are for (src/github/guard.ts guardRepo).
+ */
+export async function ensureLabels(client: Querier, repo: string, apply: boolean, w: Writer, wait: Wait = sleepMs as Wait, by: By = CLI_BY, o: { only?: ReadonlySet<string>; members?: readonly { ok: boolean }[] } = {}): Promise<LabelDef[]> {
   const have = await repoLabels(client, repo, wait);
-  const missing = ALL_LABELS.filter((l) => !have.labels.has(l.name.toLowerCase()));
+  const missing = ALL_LABELS.filter((l) => !have.labels.has(l.name.toLowerCase()) && (!o.only || o.only.has(l.name.toLowerCase())));
   if (apply && missing.length) {
-    const g = await guardRepo(w.db, repo, "labels", by);
+    const g = await guardRepo(w.db, repo, "labels", by, undefined, o.members ? { members: o.members } : {});
     if ("refused" in g) throw new LabelsError(g.refused);
     for (const l of missing) {
       await createLabel(w, g, client, repo, have.id, { name: l.name, color: l.color, description: l.description }, (f) => retrying(f, wait));
@@ -62,7 +66,7 @@ export async function ensureLabels(client: Querier, repo: string, apply: boolean
   return missing;
 }
 
-export type ApplyResult = { planned: number; labeled: number; failed: number[]; skipped: number; batches: number; dryRun: boolean; /** True when applyLabels stopped before the last batch because `stopAt` passed. */ stopped?: boolean; /** True when applyLabels stopped because the GitHub write budget for bulk writes was used up. */ paced?: boolean };
+export type ApplyResult = { planned: number; labeled: number; failed: number[]; skipped: number; batches: number; dryRun: boolean; /** Why items that miss labels may not get them now, or null. */ held: string | null; /** True when applyLabels stopped before the last batch because `stopAt` passed. */ stopped?: boolean; /** True when applyLabels stopped because the GitHub write budget for bulk writes was used up. */ paced?: boolean };
 export type ApplyOpts = { runId: string; limit?: number; apply: boolean; login?: string; /** Who asked; default: an operator at the command line. */ by?: By; wait?: Wait; log?: (s: string) => void;
   /** Called with the running count of items labelled, after each batch. */
   onLabeled?: (labeled: number) => void;
@@ -70,26 +74,28 @@ export type ApplyOpts = { runId: string; limit?: number; apply: boolean; login?:
   stopAt?: number;
 };
 
-/** An item the Plans give labels to, and the labels to add. */
+/** An item due for labels (src/triage/select.ts), and the labels to add. */
 type Todo = { number: number; add: string[] };
 
 export async function applyLabels(db: Db, client: Querier, repo: string, o: ApplyOpts): Promise<ApplyResult> {
   const wait = o.wait ?? (sleepMs as Wait);
   const log = o.log ?? (() => {});
   const w: Writer = { db, login: o.login ?? "cli" };
-  const approval = await approvalOf(db, repo);
-  if (o.apply && !approval) {
-    throw new LabelsError(`${repo} is not approved for labelling. An operator approves it on the dashboard Repos page.`);
-  }
-  let todo: Todo[] = (await plannedItems(db, "label", { repo, run: o.runId })).map((p) => ({ number: p.facts.number, add: p.action.params!.add as string[] }));
+  const { may, held } = runnable(await triageDue(db, "label", { repo, run: o.runId, refused: true }), o.by ?? CLI_BY);
+  if (held) log(`${repo}: ${held}`);
+  let todo: Todo[] = may.map((p) => ({ number: p.facts.number, add: p.action.params!.add as string[] }));
   if (o.limit !== undefined) todo = todo.slice(0, o.limit);
-  const res: ApplyResult = { planned: todo.length, labeled: 0, failed: [], skipped: 0, batches: 0, dryRun: !o.apply };
-  if (!o.apply) {
-    for (const r of todo) log(`${repo}#${r.number}: would add ${r.add.join(", ")}`);
-    return res;
-  }
-  const have = await repoLabels(client, repo, wait);
+  const res: ApplyResult = { planned: todo.length, labeled: 0, failed: [], skipped: 0, batches: 0, dryRun: !o.apply, held };
+  if (!o.apply) for (const r of todo) log(`${repo}#${r.number}: would add ${r.add.join(", ")}`);
+  if (!o.apply || !todo.length) return res;
+  let have = await repoLabels(client, repo, wait);
   const needed = new Set(todo.flatMap((r) => r.add.map((a) => a.toLowerCase())));
+  const lacking = new Set([...needed].filter((n) => !have.labels.has(n)));
+  if (lacking.size) {
+    // The labels the items need: each item's label action may run, so its verdict passes, also in a repo that is off when a person started it.
+    for (const l of await ensureLabels(client, repo, true, w, wait, o.by ?? CLI_BY, { only: lacking, members: todo.map(() => ({ ok: true })) })) log(`${repo}: created "${l.name}"`);
+    have = await repoLabels(client, repo, wait);
+  }
   const unknown = [...needed].filter((n) => !have.labels.has(n));
   if (unknown.length) throw new LabelsError(`missing labels on ${repo}: ${unknown.join(", ")}; run labels ensure --repo ${repo} --apply`);
 
@@ -100,18 +106,16 @@ export async function applyLabels(db: Db, client: Querier, repo: string, o: Appl
     const ids = await nodeIds(client, repo, chunk.map((r) => r.number), wait);
     const live = (r: Todo) => ids.get(r.number);
     const gone = chunk.filter((r) => live(r)?.id && live(r)!.state && live(r)!.state !== "OPEN");
-    for (const r of gone) {
-      await db.run(db.k.updateTable("main.items").set({ state: live(r)!.state! }).where("repo", "=", repo).where("number", "=", r.number).where("state", "=", "OPEN"));
-      log(`${repo}#${r.number}: skipped, now ${live(r)!.state} on GitHub`);
-    }
+    await applyLocal(db, gone.map((r) => ({ kind: "state" as const, repo, number: r.number, state: live(r)!.state as "CLOSED" | "MERGED" })));
+    for (const r of gone) log(`${repo}#${r.number}: skipped, now ${live(r)!.state} on GitHub`);
     res.skipped += gone.length;
     const writable = chunk.filter((r) => live(r)?.id && !gone.includes(r));
     for (const r of chunk) if (!live(r)?.id) res.failed.push(r.number);
     const idMap = new Map([...ids].map(([n, v]) => [n, v.id] as [number, string | null]));
-    // Each item is guarded right before its labels are written: the Plan must still add them.
+    // Each item is guarded right before its labels are written: its labels must still be due.
     const grants = new Map<number, GuardedItem>();
     for (const r of writable) {
-      const g = await guardItem(db, { repo, number: r.number }, { kind: "label" }, o.by ?? CLI_BY);
+      const g = await guardLabels(db, { repo, number: r.number }, o.by ?? CLI_BY, o.runId);
       if ("refused" in g) { log(`${repo}#${r.number}: not labelled: ${g.refused}`); res.skipped++; } else grants.set(r.number, g);
     }
     const guarded = writable.filter((r) => grants.has(r.number));
@@ -128,11 +132,7 @@ export async function applyLabels(db: Db, client: Querier, repo: string, o: Appl
     const ok = guarded.filter((r) => done.includes(r.number));
     if (ok.length) {
       const at = new Date().toISOString();
-      await db.write(async () => {
-      for (const r of ok) {
-        await db.run(db.k.insertInto("main.stages").values({ repo, number: r.number, stage: "labeled", at, actor: "labels", note: `added: ${r.add.join(", ")}` }));
-      }
-      });
+      await addStageEvents(db, ok.map((r) => ({ repo, number: r.number, stage: "labeled", at, actor: "labels", note: `added: ${r.add.join(", ")}` })));
       for (const r of ok) await jobItem(db, repo, r.number, `labelled ${r.add.join(", ")}`, log);
       res.labeled += ok.length;
       o.onLabeled?.(res.labeled);

@@ -1,0 +1,342 @@
+// The workspace of an item session (design 3.1): a restricted pod (src/build) at the seed, the inputs as files below /work,
+// and the change read back by the harness as a diff and made into a commit in AutoCraft's own clone. The pod holds no token
+// and no network but the crate mirror, and runs the PR's code; nothing read from it is trusted, so the gate judges the diff of
+// the commit as AutoCraft's own clone computes it, never the text the pod sent.
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Db } from "../db/index.ts";
+import { assertFence } from "../db/fence.ts";
+import { addWorkspaceCalls, loadEnvs, markCalls } from "../data/build/index.ts";
+import type { WorkspaceRow } from "../data/build/index.ts";
+import { updateSession } from "../data/task/index.ts";
+import { envSettings, listEnvs, sessionEnvProblem } from "../build/envs.ts";
+import { guardedApi, inClusterApi, type KubeApi } from "../build/kube-api.ts";
+import { DEPENDENCIES_CALL_MS, fetchDependencies } from "../build/workspace-fetch.ts";
+import { availableToolchains, isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
+import { cargoLocksDiffer, READY_LIMIT_MS, SEED_LIMIT_MS, sourceArchive } from "../build/workspace-launch.ts";
+import {
+  CALL_GRACE_MS, createWorkspace, describeHeader, endWorkspace, execWs, getWorkspace, ITEM_SESSION_WORKSPACE_OWNER, LIVE_STATES, MAX_CALL_OUTPUT, reseedWorkspace, RESUME_TRIES, resumeWorkspace,
+  type WorkspaceStateName,
+} from "../build/workspaces.ts";
+import { InfraError } from "../effects/infra.ts";
+import { exec, fixupDir, Git } from "../github/git.ts";
+import { commitIdentity } from "../github/identity.ts";
+import { pipelineAccount } from "../github/pipeline-account.ts";
+import { workspaceDiff } from "./diff.ts";
+import { ownerOf } from "../owners.ts";
+import type { GateInput, ItemSession, KindModule, SessionInput } from "./contract.ts";
+import { cloneUpstreams, type UpstreamClones } from "./upstreams.ts";
+
+export type Seed = ReturnType<KindModule["seed"]>;
+/**
+ * A ready workspace: its id (workspaces.id as text), its repo, the commit its tree was seeded at, and the dependency fetch and
+ * upstream clones at that seed (absent when the workspace was not seeded in this call, or the repo depends on no tracked repo).
+ */
+export type WorkspaceRef = { id: string; repo: string; head: string; dependencies?: DependencyFetch; upstreams?: UpstreamClones };
+/** A file the harness writes into the pod for the session (a CI log, the PR diff). */
+export type InputFile = { path: string; text: string };
+/** The dependency fetch at seed: none needed, needed but no crate mirror, or its outcome. */
+export type DependencyFetch = { state: "unchanged" } | { state: "no-mirror" } | { state: "fetched" | "failed"; text: string; node?: true };
+/**
+ * What the workspace calls need: the cluster, a log, and a clock for the ready wait. `stop` throws once the task the workspace is
+ * for no longer runs (cancelled, superseded): the ready wait and the dependency fetch call it, so a stopped task gives back its
+ * claimed run and its workspace slot at once.
+ */
+export type WorkspaceEnv = { db: Db; api: KubeApi; log: (line: string) => void; now?: () => number; pollMs?: number; stop?: () => Promise<void> };
+
+/** A session's pod lives this long from its start; the session sweep (src/task/session.ts sweepSessions) ends sessions of stopped items sooner. */
+export const SESSION_WORKSPACE_DEADLINE_SEC = 24 * 3600;
+/** Where the harness places the session's inputs: below /work, outside /work/src, so they are never part of the diff. */
+export const INPUT_DIR = "/work/inputs";
+const SRC = "/work/src";
+const SHA = /^[0-9a-f]{40}$/;
+const short = (s: string) => s.slice(0, 8);
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/** The cluster API, guarded by the database fence; a box that is not in the cluster has none (infra, layer cluster). */
+export function clusterApi(db: Db): KubeApi {
+  const api = inClusterApi();
+  if (!api) throw new InfraError("cluster", "this process is not in the cluster, so it cannot reach a workspace");
+  return guardedApi(api, () => assertFence(db));
+}
+
+/**
+ * The environment item sessions run in: the one enabled kubernetes environment that is neither a warm producer nor confidential
+ * (contributor code never runs where private security fixes do). None, or more than one: infra, layer workspace.
+ */
+export async function sessionEnv(db: Db): Promise<string> {
+  const k = (await listEnvs(db)).filter((e) => e.kind === "kubernetes" && e.enabled && !e.confidential && !e.settings?.warmWriter);
+  const problem = sessionEnvProblem(k.length);
+  if (problem) throw new InfraError("workspace", problem);
+  return k[0]!.id;
+}
+
+/**
+ * A workspace ready at `seed.ref` for the session, recorded on the session as its workspace and head. The session's live one is
+ * resumed when parked and reseeded at the seed, so every task starts from a clean tree (follow-up turns of a task keep theirs,
+ * as they call this once); a lost one, or one whose reseed failed, is ended and made again once. A workspace that does not get
+ * ready within the ready limit, or fails, is an infra failure of layer workspace.
+ */
+export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env?: WorkspaceEnv): Promise<WorkspaceRef> {
+  const at = seed.ref;
+  if (!at || !SHA.test(at)) throw new Error(`item session ${session.id}: the seed is not a commit (${seed.at} ${at ?? "none"})`);
+  const e = env ?? { db, api: clusterApi(db), log: () => {} };
+  const stop = e.stop ?? (async () => {});
+  const now = e.now ?? Date.now;
+  const repo = session.item.repo;
+  let made = false;
+  const make = async (why: string | null): Promise<number> => {
+    if (session.workspaceId !== null) await endWorkspace(db, Number(session.workspaceId), now());
+    const envId = await sessionEnv(db);
+    const id = await db.write(async () => {
+      const w = await createWorkspace(db, { repo, baseSha: at, envId, limits: { deadlineSec: SESSION_WORKSPACE_DEADLINE_SEC }, owner: `${ITEM_SESSION_WORKSPACE_OWNER} ${session.id}` }, now());
+      if (await updateSession(db, session.id, { workspaceId: String(w), head: at })) return w;
+      await endWorkspace(db, w, now());
+      throw new Error(`item session ${session.id} ended meanwhile`);
+    });
+    session.workspaceId = String(id);
+    session.head = at;
+    made = true;
+    e.log(`item session ${session.id}: workspace ${id} requested on ${envId} at ${short(at)}${why ? ` (${why})` : ""}`);
+    return id;
+  };
+
+  const cur = session.workspaceId !== null ? await getWorkspace(db, Number(session.workspaceId)) : undefined;
+  // A workspace made in another toolchain than the repo's now (its image, its dependencies) is not taken again.
+  const toolchain = cur ? (await repoToolchain(db, repo, await availableToolchains(db, cur.env_id))).toolchain : null;
+  const usable = !!cur && cur.repo === repo && cur.toolchain === toolchain && LIVE_STATES.includes(cur.state as WorkspaceStateName) && !(cur.state === "parked" && cur.resume_tries >= RESUME_TRIES);
+  let id = usable ? cur!.id : await make(!cur ? null : cur.toolchain !== toolchain && cur.repo === repo ? `workspace ${cur.id} was made in ${cur.toolchain}, the repo builds in ${toolchain}` : `workspace ${cur.id} was ${cur.state}`);
+  let seeded: { dependencies: DependencyFetch; upstreams?: UpstreamClones };
+  for (;;) {
+    const ready = await readyRow(e, id);
+    // A workspace a stop ended reads as lost: the stop, never a new workspace.
+    await stop();
+    if ("lost" in ready) {
+      if (made) throw new InfraError("workspace", ready.lost);
+      id = await make(ready.lost);
+      continue;
+    }
+    if (made) {
+      seeded = await afterSeed(e, ready, at, seed.upstreams === true);
+      break;
+    }
+    let r: Awaited<ReturnType<typeof reseedWorkspace>>;
+    try {
+      r = await reseedWorkspace(db, e.api, id, at, await sourceArchive(repo, at), SEED_LIMIT_MS, now);
+    } catch (err) {
+      r = { ok: false, outdated: false, reason: `ws reseed: ${(err as Error).message}` };
+    }
+    await stop();
+    if (!r.ok) {
+      id = await make(r.outdated ? `workspace ${id}'s helper cannot reseed (an older image)` : r.reason);
+      continue;
+    }
+    if (!await updateSession(db, session.id, { workspaceId: String(id), head: at })) throw new Error(`item session ${session.id} ended meanwhile`);
+    session.head = at;
+    e.log(`item session ${session.id}: workspace ${id} reseeded at ${short(at)}`);
+    seeded = await afterSeed(e, { ...ready, base_sha: at }, at, seed.upstreams === true);
+    break;
+  }
+  return { id: String(id), repo, head: at, dependencies: seeded.dependencies, ...(seeded.upstreams && { upstreams: seeded.upstreams }) };
+}
+
+/** What a seeded tree gets, side by side: its crates when its lockfiles changed, and the upstream clones when the seed asks. */
+async function afterSeed(e: WorkspaceEnv, w: WorkspaceRow, at: string, upstreams: boolean): Promise<{ dependencies: DependencyFetch; upstreams?: UpstreamClones }> {
+  const [dependencies, clones] = await Promise.all([fetchIfNeeded(e, w, at), upstreams ? cloneUpstreams(e, w) : undefined]);
+  return { dependencies, ...(clones && { upstreams: clones }) };
+}
+
+/**
+ * The session's workspace `id` as its tree is, with no reseed: a try a restart cut off goes on in the tree its model call works
+ * in. Resumed when parked. Null when it is not the session's workspace, or it is lost or will not be ready in time.
+ */
+export async function workspaceAsIs(db: Db, session: ItemSession, id: string, env?: WorkspaceEnv): Promise<WorkspaceRef | null> {
+  if (session.workspaceId !== id || !session.head || !SHA.test(session.head)) return null;
+  const ready = await readyRow(env ?? { db, api: clusterApi(db), log: () => {} }, Number(id));
+  return "lost" in ready ? null : { id, repo: session.item.repo, head: session.head };
+}
+
+/**
+ * The ready row of workspace `id`, resuming it when parked; `lost` when it will not be ready in time. Each poll first calls the
+ * env's stop check and logs a change of the workspace's state.
+ */
+async function readyRow(e: WorkspaceEnv, id: number): Promise<WorkspaceRow | { lost: string }> {
+  const now = e.now ?? Date.now;
+  const until = now() + READY_LIMIT_MS;
+  let seen: string | null = null;
+  for (;;) {
+    await e.stop?.();
+    const w = await getWorkspace(e.db, id);
+    if (!w) return { lost: `workspace ${id} is gone` };
+    if (w.state !== seen) {
+      if (seen !== null) e.log(`workspace ${id}: ${w.state}`);
+      seen = w.state;
+    }
+    if (w.state === "ready") return w;
+    if (w.state === "parked" && !await resumeWorkspace(e.db, id, now())) return { lost: `workspace ${id} is parked and could not be resumed${w.error ? `: ${w.error}` : ""}` };
+    if (!LIVE_STATES.includes(w.state as WorkspaceStateName)) return { lost: `workspace ${id} is ${w.state}${w.error ? `: ${w.error}` : ""}` };
+    if (now() > until) return { lost: `workspace ${id} was not ready within ${Math.round(READY_LIMIT_MS / 60_000)} min (still ${w.state})` };
+    await sleep(e.pollMs ?? 3000);
+  }
+}
+
+/**
+ * Fetches the dependencies of a tree that changed when its Cargo.lock files differ from those of the warm version the target came
+ * from (with no warm version, whenever it has any), through the environment's crate mirror. A Node workspace has no warm
+ * version: its packages are fetched into the store and installed offline at every seed (src/build/workspace-fetch.ts). A fetch
+ * that fails does not fail the task: the session is told, and the gate's checks on a build pod, which can fetch, stay the check.
+ */
+export async function fetchIfNeeded(env: WorkspaceEnv, w: WorkspaceRow, at: string): Promise<DependencyFetch> {
+  const db = env.db;
+  const now = env.now ?? Date.now;
+  if (!isNodeToolchain(w.toolchain)) {
+    if (!await cargoLocksDiffer(w.repo, w.warm_commit, at)) return { state: "unchanged" };
+    const s = envSettings((await loadEnvs(db, { ids: [w.env_id] }))[0] ?? { settings: null });
+    if (!s.crateMirror) return { state: "no-mirror" };
+  }
+  await env.stop?.();
+  const iso = () => new Date(now()).toISOString();
+  const row = (await addWorkspaceCalls(db, [{
+    workspace_id: w.id, n: null, tool: "seed", args: JSON.stringify({ fetch: SRC }), state: "running", result: null, created_at: iso(), started_at: iso(),
+    deadline_at: new Date(now() + DEPENDENCIES_CALL_MS + CALL_GRACE_MS).toISOString(), finished_at: null, run_id: null,
+  }]))[0]!;
+  const r = await fetchDependencies(db, env.api, w.id, row, SRC, { now });
+  await markCalls(db, [{ id: row, set: { state: r.isError ? "failed" : "done", result: JSON.stringify({ output: r.text.slice(0, MAX_CALL_OUTPUT) }), finished_at: iso() } }]);
+  env.log(`workspace ${w.id}: dependencies ${r.isError ? "not fetched" : "fetched"} at ${short(at)}`);
+  return { state: r.isError ? "failed" : "fetched", text: r.text, ...(isNodeToolchain(w.toolchain) && { node: true }) };
+}
+
+/** The pod path of the n-th CI log of a task: one file per failing check, so the session reads the whole log with its tools. */
+export const ciLogPath = (n: number, check: string): string => `${INPUT_DIR}/ci/${n}-${check.replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 80)}.log`;
+export const PR_DIFF_PATH = `${INPUT_DIR}/pr.diff`;
+/** Where the default branch's maintainer documents are placed: the rules (AGENTS.md, stored as AGENTS.txt so no CLI loads it as memory) and the roadmap. */
+export const REPO_DOCS_DIR = `${INPUT_DIR}/repo-docs`;
+export const REPO_DOC_NAMES = ["AGENTS.txt", "ROADMAP.md"] as const;
+
+/**
+ * Writes the inputs into the pod: the files `files` names (CI logs, the PR diff), below INPUT_DIR. A transport failure is infra
+ * (layer pod); a refused write is infra too (layer workspace): the session cannot work without its inputs.
+ */
+export async function placeInputs(db: Db, ws: WorkspaceRef, input: SessionInput, files: InputFile[] = [], api?: KubeApi): Promise<void> {
+  if (!files.length) return;
+  const a = api ?? clusterApi(db);
+  for (const f of files) {
+    if (!f.path.startsWith(`${INPUT_DIR}/`)) throw new Error(`input ${f.path} is outside ${INPUT_DIR}`);
+    const body = Buffer.from(f.text);
+    const r = await execWs(db, a, Number(ws.id), ["put", f.path], { tool: "seed", args: { input: f.path, task: input.task.id, bytes: body.length }, stdin: body, timeoutMs: 120_000, touch: true });
+    if (r.header?.kind !== "ok") throw new InfraError(r.transport ? "pod" : "workspace", `input ${f.path} could not be written: ${r.error ?? describeHeader(r.header)}`);
+  }
+}
+
+type DiffEntry = GateInput["diff"][number];
+/**
+ * The change read from the pod: the commit and its diff, or why the change cannot be taken: `unusable`, which the session is
+ * told and can mend; `fails`, which no edit of the session mends, so the try fails with it.
+ */
+export type ReadChange = { commit: string; diff: GateInput["diff"] } | { unusable: string } | { fails: string };
+
+/**
+ * The session's change, read from the pod by the harness (the session's claims about it count for nothing): the tree's diff
+ * against the commit it was seeded at, untracked files included, made into a commit on `base` in AutoCraft's own clone with
+ * `message` and AutoCraft's commit identity, and the gate's diff computed from that commit in the clone. Null when the tree holds
+ * no change. A workspace that is not ready, or a transport failure, is infra; a diff that is too large, is not text or does not
+ * apply on `base` is `unusable`, a problem of the change.
+ */
+export async function readChange(db: Db, ws: WorkspaceRef, base: string, message = "AutoCraft change", api?: KubeApi): Promise<ReadChange | null> {
+  const r = await workspaceDiff(db, api ?? clusterApi(db), Number(ws.id), Date.now, "item-session");
+  if (!r.ok) {
+    if (r.change) return { unusable: r.reason };
+    throw new InfraError(r.infra ? "pod" : "workspace", r.reason);
+  }
+  if (!r.diff.trim()) return null;
+  const g = new Git(exec, fixupDir(), ws.repo);
+  await g.init();
+  const made = await commitOf(g, ws.repo, base, r.diff, message, await commitIdentity(db, ws.repo, () => pipelineAccount()));
+  if ("unusable" in made) return made;
+  return { commit: made.commit, diff: await commitDiff(g, base, made.commit) };
+}
+
+/** Applies `diff` on `base` in a scratch index of AutoCraft's clone and commits the tree; the clone fetches `base` when it lacks it. */
+async function commitOf(g: Git, repo: string, base: string, diff: string, message: string, who: { name: string; email: string }): Promise<{ commit: string } | { unusable: string }> {
+  if ((await g.git(["cat-file", "-e", `${base}^{commit}`])).code !== 0) {
+    try {
+      await g.must(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${ownerOf(repo)}/${repo}.git`, `+${base}:refs/item-session/base`]);
+    } catch (e) {
+      throw new InfraError("github", (e as Error).message);
+    }
+  }
+  const dir = mkdtempSync(join(tmpdir(), "item-session-"));
+  try {
+    const env = { GIT_INDEX_FILE: join(dir, "index") };
+    await g.must(["read-tree", base], { env });
+    const applied = await g.git(["apply", "--cached", "--binary", "--whitespace=nowarn", "-"], { input: diff, env });
+    if (applied.code !== 0) return { unusable: `the change does not apply on ${short(base)}: ${applied.stderr.trim().split("\n").pop() ?? `exit ${applied.code}`}` };
+    const tree = (await g.must(["write-tree"], { env })).trim();
+    return { commit: await g.commit(tree, base, message, who) };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** Raw diff statuses (renames off) as the gate's statuses: a type change (file to symlink, say) is a modification. */
+const RAW_STATUS: Record<string, DiffEntry["status"]> = { A: "added", D: "deleted", M: "modified", T: "modified" };
+/** A path git writes in a patch header as it is: printable ASCII without quote or backslash. */
+const PLAIN_PATH = /^[\x20-\x21\x23-\x5b\x5d-\x7e]+$/;
+
+/**
+ * The diff of `commit` against `base` per file, computed in AutoCraft's clone (never read from the pod): path, status and modes
+ * from `--raw -z`, so no path is parsed from patch text, and each file's section of the `--binary --full-index` patch. `mode` is
+ * set only when the change gives the file a mode other than it had; a symlink is a file the change leaves with mode 120000.
+ */
+export async function commitDiff(g: Pick<Git, "must">, base: string, commit: string): Promise<DiffEntry[]> {
+  const raw = (await g.must(["diff", "--raw", "-z", "--no-renames", "--no-abbrev", "--no-ext-diff", base, commit])).split("\0");
+  const patch = await g.must(["diff", "--no-renames", "--binary", "--full-index", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", base, commit]);
+  const sections = patch.split(/^(?=diff --git )/m).filter((x) => x.startsWith("diff --git "));
+  const out: DiffEntry[] = [];
+  let at = 0;
+  for (let i = 0; i + 1 < raw.length; i += 2) {
+    const m = /^:(\d{6}) (\d{6}) [0-9a-f]+ [0-9a-f]+ ([ADMT])$/.exec(raw[i]!);
+    const path = raw[i + 1]!;
+    if (!m) throw new Error(`git diff --raw gave an entry it cannot read: ${JSON.stringify(raw[i]!.slice(0, 80))}`);
+    const [, before, after, code] = m as unknown as [string, string, string, keyof typeof RAW_STATUS];
+    const status = RAW_STATUS[code]!;
+    // git writes a type change as two sections: the old file's deletion, then the new one's addition.
+    const own = sections.slice(at, at += code === "T" ? 2 : 1);
+    if (own.length !== (code === "T" ? 2 : 1) || (PLAIN_PATH.test(path) && !own.every((x) => x.startsWith(`diff --git a/${path} b/${path}\n`))))
+      throw new Error(`the patch of ${base.slice(0, 8)}..${commit.slice(0, 8)} does not match its file list at ${JSON.stringify(path)}`);
+    const text = own.join("");
+    const mode = status === "added" || (status === "modified" && after !== before) ? after : undefined;
+    out.push({
+      path, status, patch: text,
+      ...(mode !== undefined && { mode }),
+      ...(status !== "deleted" && after === "120000" && { symlink: true }),
+      ...((/^GIT binary patch$/m.test(text) || /^Binary files .* differ$/m.test(text)) && { binary: true }),
+    });
+  }
+  if (at !== sections.length) throw new Error(`the patch of ${base.slice(0, 8)}..${commit.slice(0, 8)} has ${sections.length} sections for ${at} listed`);
+  return out;
+}
+
+/** Ends the workspace; the launcher deletes its pod and volume. */
+export async function releaseWorkspace(db: Db, ws: WorkspaceRef): Promise<void> {
+  await endWorkspace(db, Number(ws.id));
+}
+
+/** The workspace pod seam: the real pods by default; a fake in the simulator and the session test. */
+export type WorkspaceDeps = {
+  /** `stop` throws once the task no longer runs; the ready wait calls it on every poll. */
+  workspaceFor(db: Db, session: ItemSession, seed: Seed, stop?: () => Promise<void>): Promise<WorkspaceRef>;
+  /** The session's workspace as its tree is (`workspaceAsIs`); a fake without it has none to go on in. */
+  workspaceAsIs?(db: Db, session: ItemSession, id: string): Promise<WorkspaceRef | null>;
+  placeInputs(db: Db, ws: WorkspaceRef, input: SessionInput, files: InputFile[]): Promise<void>;
+  readChange(db: Db, ws: WorkspaceRef, base: string, message: string): Promise<ReadChange | null>;
+  releaseWorkspace(db: Db, ws: WorkspaceRef): Promise<void>;
+};
+export const workspaceDeps: WorkspaceDeps = {
+  workspaceFor: (db, s, seed, stop) => workspaceFor(db, s, seed, { db, api: clusterApi(db), log: () => {}, ...(stop && { stop }) }),
+  workspaceAsIs: (db, s, id) => workspaceAsIs(db, s, id),
+  placeInputs: (db, ws, input, files) => placeInputs(db, ws, input, files),
+  readChange: (db, ws, base, message) => readChange(db, ws, base, message),
+  releaseWorkspace,
+};

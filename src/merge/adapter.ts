@@ -1,0 +1,154 @@
+// Core v2 contract: the one adapter between the core and the merge train (design 4.2). The core hands src/merge each repo's queue of
+// ready items; the train reports what it did as events, which the reducer applies. Nothing in src/merge reads the core's state any
+// other way.
+import type { Db } from "../db/index.ts";
+import { setting, SETTINGS } from "../data/control/index.ts";
+import { runsAs, type ItemRow, type MergeStarted } from "../item/contract.ts";
+import { loadJobs } from "../data/jobs/index.ts";
+import { loadLanding, type Resolution } from "../data/landing/index.ts";
+import { mergeQueueRows } from "../data/item/index.ts";
+import { getBatch } from "../data/merge/index.ts";
+import { ACTIVE_BATCH } from "../data/merge/types.ts";
+import { release, take } from "../runner/leases.ts";
+import { compareQueueRank } from "./rank.ts";
+import { mergeDryRun } from "./dry-run.ts";
+import { trainPass, type PassOptions } from "./train/pass.ts";
+import type { CarChange, MergeCall, MergeEvent, MergeJob, TrainPassResult } from "./train/events.ts";
+import type { TrainDeps, Waiting } from "./train/types.ts";
+
+export type { MergeCall, MergeEvent, MergeJob };
+
+/** A queued item, as next() put it in the queue (`ItemRow.mergeQueued`) with the row's approver and rank. */
+export type MergeQueueEntry = Waiting;
+
+/** One repo's queue, in rank order. Items left out since the last queue leave any car at the next pass. */
+export type MergeQueue = { repo: string; entries: MergeQueueEntry[] };
+
+/** A car's step in the train. Each is sent as a `batch-changed` re-check event, keyed `ci`/`item` on `batch:<id>`. */
+export type BatchChange = CarChange;
+
+/** One pass: what happened to each item, and each car that moved. */
+export type MergePass = { events: MergeEvent[]; batches: { repo: string; batch: number; change: BatchChange }[] };
+
+/** Applies one merge event through the reducer (`merge-event`) and resolves once it is written. */
+export type ApplyMergeEvent = (e: MergeEvent) => Promise<void>;
+
+export interface MergeAdapter {
+  /**
+   * Hands the repo's queue to the train, in the runner job `job`; returns what it did in this pass. The queue is read under the repo's
+   * lease, so every entry (head, approver, rank, red main) is the one next() last wrote. With `apply` each event is applied through it
+   * as it happens, and awaited before the train goes on (a landing's `merge-started` before its push), and `events` comes back empty;
+   * without it the events come back in `events`.
+   */
+  run(db: Db, repo: string, job: MergeJob, apply?: ApplyMergeEvent): Promise<MergePass>;
+}
+
+/** The seams of one pass: the train's outside world (GitHub, git, the clock), its failure seams, the log, and `apply`. */
+export type PassDeps = { train?: TrainDeps; failure?: PassOptions["failure"]; log?: (line: string) => void; apply?: ApplyMergeEvent };
+
+/** The adapter over the train. */
+export const mergeAdapter: MergeAdapter = {
+  run: (db, repo, job, apply) => runQueue(db, repo, job, apply ? { apply } : {}),
+};
+
+const refOf = (repo: string, n: number) => `${repo}#${n}`;
+
+/** Repos with a pass running in this process: a second pass of the same job would hold the lease too. */
+const passing = new Set<string>();
+/** The lease of a repo's queue: one pass at a time moves its default branch (owner, 11-26). */
+const queueLease = (repo: string) => `merge-queue:${repo}`;
+/** A queue row as one entry of it: its head and when next() queued it, so a row queued again at the same head reads as new. */
+const markOf = (r: ItemRow): string => `${r.item.number}@${r.mergeQueued!.head}@${r.mergeQueued!.at}`;
+/** Rounds of one pass before it leaves the rest to the next request; only a loop bug reaches it (each round needs new rows). */
+const MAX_ROUNDS = 20;
+
+/**
+ * One merge pass over the repo's queue, in the runner job `job`: one train pass (src/merge/train/pass.ts) per round. What happened
+ * comes back as merge events (through `deps.apply` when given) and each car that moved.
+ *
+ * Only one pass runs per repo (a lease, and a lock in this process). A pass that finds the repo's pass running returns at once: the
+ * running pass reads the queue again once it is done and runs another round for any row queued meanwhile, so no request is lost.
+ */
+export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDeps = {}): Promise<MergePass> {
+  const log = deps.log ?? console.log;
+  // Until the cut-over the planner merges; the item core's queue acts only once it is switched on.
+  if (!SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name))) { log(`merge ${repo}: the item core is off; its queue is not merged`); return { events: [], batches: [] }; }
+  const events: MergeEvent[] = [];
+  const apply: ApplyMergeEvent = deps.apply ?? (async (e) => { events.push(e); });
+  const batches: MergePass["batches"] = [];
+  const busy = () => log(`merge ${repo}: another pass is merging this repo's queue; it takes up what was queued meanwhile`);
+  if (passing.has(repo)) { busy(); return { events, batches }; }
+  passing.add(repo);
+  try {
+    for (let round = 1; ; round++) {
+      if (!await take(db, queueLease(repo), job.id, "merge")) { busy(); break; }
+      let seen: Set<string>;
+      try {
+        // The rows read under the lease are the whole queue of this round: a row queued after this read is a new round's.
+        const rows = await mergeQueueRows(db, repo);
+        seen = new Set(rows.map(markOf));
+        const queue = await rankedQueue(db, repo, rows);
+        const o: PassOptions = { emit: apply, log, dryRun: await mergeDryRun(db, repo), ...(deps.failure ? { failure: deps.failure } : {}) };
+        const pass = await trainPass(db, repo, queue.entries, o, deps.train);
+        batches.push(...pass.cars.map((c) => ({ repo: c.repo, batch: c.car, change: c.change })));
+      } finally {
+        await release(db, queueLease(repo), job.id);
+      }
+      if (!(await mergeQueueRows(db, repo)).some((r) => !seen.has(markOf(r)))) break;
+      if (round >= MAX_ROUNDS) { log(`merge ${repo}: the queue still changed after ${round} rounds; the rest waits for the next pass`); break; }
+    }
+  } finally {
+    passing.delete(repo);
+  }
+  return { events, batches };
+}
+
+/**
+ * The pass as the simulator drives it: one `runQueue` round set over the repo's queue, read under the repo's lease, with the train's
+ * outside world (`deps`) and failure seams given.
+ */
+export async function runTrainPass(p: { db: Db; repo: string; job: MergeJob; apply: ApplyMergeEvent; deps: TrainDeps; failure?: PassOptions["failure"]; log?: (line: string) => void }): Promise<TrainPassResult> {
+  const r = await runQueue(p.db, p.repo, p.job, { train: p.deps, apply: p.apply, ...(p.failure ? { failure: p.failure } : {}), ...(p.log ? { log: p.log } : {}) });
+  return { events: r.events, cars: r.batches.map((b) => ({ repo: b.repo, car: b.batch, change: b.change })) };
+}
+
+/**
+ * Whether a started merge call is still live, from the train's own records, never from item_state: a `job` call while that job is
+ * running with the same resume count (src/data/jobs), a `batch` call while that car is active (a car of one has no PR and counts the
+ * same). The facts (`MergeFacts.inFlight`) and the sweep's I2 check (`invariants`, src/item/sweep.ts) read it.
+ */
+export async function mergeCallLive(db: Db, started: MergeStarted): Promise<boolean> {
+  const call = started.call;
+  if (call.by === "job") {
+    const j = (await loadJobs(db, [call.job.id])).get(call.job.id);
+    return !!j && j.state === "running" && Number(j.resumes) === call.job.resumes;
+  }
+  // A car lands from an active state; once it ended, the call's result is in the car row (merged) or it is lost.
+  const b = await getBatch(db, call.batch);
+  return !!b && ACTIVE_BATCH.includes(b.state);
+}
+
+/**
+ * The repo's queue: the rows whose last next() was `merge` (`item_state.merge_head` set), ranked: a red-main PR first, then weight
+ * (higher first), then start order. A projection of next()'s results; it judges no readiness of its own (design 4.1 lives in next() only).
+ */
+export async function queueOf(db: Db, repo: string): Promise<MergeQueue> {
+  return await rankedQueue(db, repo, await mergeQueueRows(db, repo));
+}
+
+/** The queue of `rows` with each queued head's conflict resolution, which the core keeps for the merge (src/data/landing). */
+async function rankedQueue(db: Db, repo: string, rows: readonly ItemRow[]): Promise<MergeQueue> {
+  return rankQueue(repo, rows, await loadLanding(db, rows.map((r) => ({ ...r.item, head: r.mergeQueued!.head }))));
+}
+
+/** The queue of the repo's rows in the merge queue (`mergeQueueRows`), ranked as `queueOf` says, with each head's resolution. */
+function rankQueue(repo: string, rows: readonly ItemRow[], landing: ReadonlyMap<string, { resolution: Resolution | null }>): MergeQueue {
+  if (!rows.length) return { repo, entries: [] };
+  const entries = rows.map((r): MergeQueueEntry => ({
+    item: r.item, head: r.mergeQueued!.head, approver: runsAs(r), queuedAt: r.mergeQueued!.at,
+    rank: { redMain: r.redMain !== null, weight: r.weight, startedAt: r.started?.at ?? r.mergeQueued!.at },
+    redMain: r.redMain, resolution: landing.get(refOf(repo, r.item.number))?.resolution ?? null,
+  }));
+  entries.sort((a, b) => compareQueueRank({ rank: a.rank, number: a.item.number }, { rank: b.rank, number: b.item.number }));
+  return { repo, entries };
+}

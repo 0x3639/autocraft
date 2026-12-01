@@ -1,14 +1,20 @@
 // GitHub App webhooks. A delivery is verified, reduced to the repo and item number it names, and queued; the
-// runner re-reads those items from GitHub. A new comment addressed to the app with a command (src/github/commands.ts) also
+// runner re-reads those items from GitHub. Every verified delivery also marks the webhooks as working (sync_state.webhook_at), which
+// lets the sync poll only as a backstop (src/mirror.ts pollReason). A push or completed check suite on a default branch makes the
+// default-branch CI poll due, and a push there wakes the repo's merge pass. A new comment addressed to the app with a command (src/github/commands.ts) also
 // queues that command, with the commenter and the comment's id. An installation delivery is checked against the allowed
 // owners (src/github/allowed-owners.ts). Nothing else in the payload is stored, and none of it reaches a prompt.
 import { createHmac } from "node:crypto";
 import { installationEvent } from "./allowed-owners.ts";
 import { queueCommand } from "./commands.ts";
 import { ONE_QUERY, Transient, writeItemNode, type Querier } from "../mirror.ts";
-import { ownerOf } from "../owners.ts";
+import { ensureOwner, ownedBy, ownerOf } from "../owners.ts";
 import type { Db } from "../db/index.ts";
-import * as kx from "../db/kx.ts";
+import { listItems, loadSyncRequests, queueSyncRequests, removeSyncRequests, saveSyncState } from "../data/mirror/index.ts";
+import { loadTrackedRepos } from "../data/control/index.ts";
+import { activeBatchRepos, clearRunDenials } from "../data/merge/index.ts";
+import { mergeQueueRepos } from "../data/item/index.ts";
+import { enqueueJobs } from "../data/jobs/index.ts";
 
 export const WEBHOOK_PATH = "/webhooks/github";
 export const WEBHOOK_BODY_LIMIT = 1024 * 1024;
@@ -31,8 +37,9 @@ async function trackedName(db: Db, payload: Obj): Promise<string | null> {
   if (i < 1) return null;
   const owner = full.slice(0, i);
   const name = full.slice(i + 1);
-  if (!await db.get(db.k.selectFrom("main.tracked_repos").select("name").where("name", "=", name))) return null;
-  return ownerOf(name).toLowerCase() === owner.toLowerCase() ? name : null;
+  if (!(await loadTrackedRepos(db, [name])).has(name)) return null;
+  // A repo another process tracked a moment ago is read again rather than dropped.
+  return (await ensureOwner(name))?.toLowerCase() === owner.toLowerCase() ? name : null;
 }
 
 /**
@@ -47,6 +54,12 @@ export async function itemNumbers(db: Db, repo: string, event: string, payload: 
     case "pull_request":
     case "pull_request_review":
     case "pull_request_review_comment": return one(obj(payload.pull_request).number);
+    case "status": {
+      // A commit status (CI outside GitHub Actions) names a commit: the open pull requests at it. Pending states change nothing settled.
+      const sha = payload.sha;
+      if (payload.state === "pending" || typeof sha !== "string" || !sha) return [];
+      return (await listItems(db, { repos: [repo], kind: "pr", states: ["OPEN"], headOid: sha }, "ref")).map((r) => r.number);
+    }
     case "check_suite": {
       const body = obj(payload.check_suite);
       if (payload.action !== "completed") return [];
@@ -56,10 +69,65 @@ export async function itemNumbers(db: Db, repo: string, event: string, payload: 
       if (own.length || listed.length) return own;
       const sha = body.head_sha;
       if (typeof sha !== "string" || !sha) return [];
-      return (await db.all(db.k.selectFrom("main.items").select("number").where("repo", "=", repo).where("kind", "=", "pr")
-        .where("state", "=", "OPEN").where("head_oid", "=", sha))).map((r) => r.number);
+      return (await listItems(db, { repos: [repo], kind: "pr", states: ["OPEN"], headOid: sha }, "ref")).map((r) => r.number);
     }
     default: return [];
+  }
+}
+
+/** A push to the default branch, or a completed check suite on it: the default branch's CI state may have changed. */
+export function touchesDefaultBranch(event: string, payload: Obj): boolean {
+  const branch = obj(payload.repository).default_branch;
+  if (typeof branch !== "string" || !branch) return false;
+  if (event === "push") return payload.ref === `refs/heads/${branch}`;
+  if (event === "check_suite") return payload.action === "completed" && obj(payload.check_suite).head_branch === branch;
+  return false;
+}
+
+/** Start of this process: a receiver that started after the last poll may have missed deliveries while it was down. */
+const RECEIVER_STARTED = new Date();
+/** How often one process records that deliveries arrive. */
+const NOTE_EVERY_MS = 30_000;
+let notedAt: number | null = null;
+
+/**
+ * Records that a verified delivery arrived, at most every 30 seconds per process; the first record of a process also names its
+ * start. A failed write is logged and never fails the delivery.
+ */
+export async function noteDelivery(db: Db, now: Date = new Date(), started: Date = RECEIVER_STARTED): Promise<void> {
+  if (notedAt !== null && now.getTime() - notedAt < NOTE_EVERY_MS) return;
+  const first = notedAt === null;
+  notedAt = now.getTime();
+  try {
+    await saveSyncState(db, { webhook_at: isoS(now), ...(first && { webhook_started_at: isoS(started) }) });
+  } catch (e) {
+    notedAt = null;
+    console.log(`webhook note: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+  }
+}
+
+/** Forgets this process's last record, as a new process would (tests). */
+export function resetDeliveryNote(): void {
+  notedAt = null;
+}
+
+const isoS = (d: Date): string => d.toISOString().replace(/\.\d+Z$/, "Z");
+
+/** Who the item core's jobs are requested by (src/runner/core-schedule.ts CORE_USER). */
+const CORE_USER = "core";
+
+/**
+ * A push to the default branch of a repo with a merge queue or cars in flight: an `effects` job now, so its merge pass sees the new
+ * head (an outside push rebuilds the train on it, the train's own landing is confirmed) without waiting for the queue poll. A job
+ * already queued takes it. A failure is logged; the queue poll is the backstop.
+ */
+async function wakeMergePass(db: Db, repo: string): Promise<void> {
+  try {
+    const [queued, cars] = await Promise.all([mergeQueueRepos(db), activeBatchRepos(db)]);
+    if (!queued.includes(repo) && !cars.includes(repo)) return;
+    await enqueueJobs(db, [{ step: "effects", params: {}, repo: null, by: CORE_USER }]);
+  } catch (e) {
+    console.log(`webhook push in ${repo}: merge pass not woken: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
   }
 }
 
@@ -74,13 +142,12 @@ export async function queueDelivery(db: Db, event: string, payload: unknown, now
   } catch (e) {
     console.log(`webhook command in ${repo}: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
   }
+  if (touchesDefaultBranch(event, p)) await saveSyncState(db, { main_ci_polled_at: null });
+  if (event === "push" && touchesDefaultBranch(event, p)) await wakeMergePass(db, repo);
   const numbers = await itemNumbers(db, repo, event, p);
   if (!numbers.length) return 0;
-  const at = now.toISOString().replace(/\.\d+Z$/, "Z");
-  for (const n of numbers) {
-    await db.run(db.k.insertInto("main.sync_requests").values({ repo, number: n, event, requested_at: at })
-      .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["event", "requested_at"]))));
-  }
+  const at = isoS(now);
+  await queueSyncRequests(db, numbers.map((n) => ({ repo, number: n, event, requestedAt: at })), { replace: true });
   return numbers.length;
 }
 
@@ -91,6 +158,7 @@ export async function handleDelivery(db: Db, secret: string | null, headers: { s
   if (!secret) return { status: 401 };
   if (!headers.signature || !safeEqual(headers.signature, signatureOf(secret, raw))) return { status: 401 };
   const event = headers.event ?? "";
+  await noteDelivery(db);
   if (event === "ping") return { status: 200 };
   let payload: unknown;
   try {
@@ -101,9 +169,29 @@ export async function handleDelivery(db: Db, secret: string | null, headers: { s
   // An installation on an account that is not an allowed owner is removed right after the answer; the sweep is the backup.
   if (event === "installation" || event === "installation_repositories") {
     void installationEvent(db, event, payload).catch((e: unknown) => console.log(`webhook ${event}: ${String((e as Error)?.message ?? e).slice(0, 200)}`));
+    void permissionsChanged(db, event, payload).catch((e: unknown) => console.log(`webhook ${event}: CI run approvals: ${String((e as Error)?.message ?? e).slice(0, 200)}`));
     return { status: 202, queued: 0 };
   }
   return { status: 202, queued: await queueDelivery(db, event, payload, new Date(), appSlug) };
+}
+
+/**
+ * An `installation` delivery (created, new permissions accepted, unsuspend) or `installation_repositories` (added): the permissions the app has on
+ * the account's repos may have changed, so the CI run approvals GitHub refused there (RUNS_DENIED), the items waiting on GitHub and
+ * the pushes it refused for the identity's permissions are tried again. Returns how many PRs had CI runs refused.
+ */
+export async function permissionsChanged(db: Db, event: string, payload: unknown): Promise<number> {
+  const p = (payload ?? {}) as { action?: unknown; installation?: { account?: { login?: unknown } } };
+  const acts = event === "installation" ? ["created", "new_permissions_accepted", "unsuspend"] : event === "installation_repositories" ? ["added"] : [];
+  const owner = p.installation?.account?.login;
+  if (!acts.includes(String(p.action)) || typeof owner !== "string" || !owner) return 0;
+  const mine = (repo: string) => ownedBy(repo, owner);
+  const cleared = await clearRunDenials(db, mine);
+  // The item core: what GitHub refused there for the identity's permissions is tried again (src/item/permissions.ts).
+  const repos = [...(await loadTrackedRepos(db)).keys()].filter(mine);
+  const { onPermissionsChanged } = await import("../item/permissions.ts");
+  await onPermissionsChanged(db, owner, repos, new Date().toISOString());
+  return cleared;
 }
 
 /** Requests older than this are dropped: the poll has read the item since. */
@@ -116,12 +204,11 @@ const ABANDON_MS = 6 * 3600_000;
  */
 export async function drainSyncRequests(db: Db, client: Querier, opts: { limit?: number; reserve?: number; now?: Date; log?: (l: string) => void } = {}): Promise<number> {
   const now = opts.now ?? new Date();
-  const rows = await db.all(db.k.selectFrom("main.sync_requests").select(["repo", "number", "requested_at"])
-    .orderBy("requested_at").limit(opts.limit ?? 20));
+  const rows = await loadSyncRequests(db, opts.limit ?? 20);
   let done = 0;
   for (const r of rows) {
     // Arrived after this row was read: left for the next drain.
-    const gone = async (): Promise<void> => void await db.run(db.k.deleteFrom("main.sync_requests").where("repo", "=", r.repo).where("number", "=", r.number).where("requested_at", "=", r.requested_at));
+    const gone = async (): Promise<void> => await removeSyncRequests(db, [{ repo: r.repo, number: r.number, requestedAt: r.requested_at }]);
     if (now.getTime() - Date.parse(r.requested_at) > ABANDON_MS) { await gone(); continue; }
     // Never wait out a rate limit here; the poll has its own handling.
     if (client.remaining !== null && client.remaining < (opts.reserve ?? 1000)) break;

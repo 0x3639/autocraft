@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { pollReleases, type GhRelease, type RepoReleases } from "../src/downloads/poll.ts";
-import { readSeqs } from "../src/live.ts";
 import { downloadsReport } from "../src/downloads/report.ts";
-import type { Db } from "../src/db/index.ts";
-import { connectDb } from "../src/db/open.ts";
+import { connectDb, type Db } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 const T0 = Date.parse("2026-11-01T10:20:00Z");
 const H = 3600_000;
@@ -15,7 +14,7 @@ const release = (id: number, tag: string, published: string, assets: ReturnType<
   ({ id, tag_name: tag, name: `PhotoCraft ${tag}`, draft: false, prerelease: false, published_at: published, assets });
 const setup = async () => {
   const db = await connectDb(":memory:");
-  await db.run(db.k.insertInto("repos").values({ name: "photocraft", visibility: "public" }));
+  await putRepos(db, { name: "photocraft", visibility: "public" });
   await db.run(db.k.insertInto("tracked_repos").values({ name: "photocraft" }).onConflict((oc) => oc.doNothing()));
   let data: RepoReleases = { stars: 10, releases: [] };
   const poll = (now: number) => pollReleases(db, async (_o, repo) => (repo === "photocraft" ? data : { stars: 0, releases: [] }), now, (l) => { if (!l.includes("repos read")) throw new Error(l); });
@@ -112,9 +111,30 @@ test("a poll with no new counts does not move the settings topic the planner lis
   const { db, poll, set } = await setup();
   set({ stars: 1, releases: [release(1, "v1.0.0", "2026-10-01T00:00:00Z", [asset(11, "photocraft-1.0.0-windows-x64.msi", 5)])] });
   await poll(T0);
-  const before = await readSeqs(db);
+  const before = await db.seqs();
   await poll(T0 + 20 * 60_000);
-  const after = await readSeqs(db);
+  const after = await db.seqs();
   assert.equal(after.settings, before.settings);
   assert.equal(after.steps, before.steps);
+});
+
+test("nightly pre-releases are counted apart from releases and do not rename the app", async () => {
+  const { db, poll, set } = await setup();
+  const stable = release(1, "v1.0.0", "2026-10-01T00:00:00Z", [asset(11, "photocraft-1.0.0-linux-x86_64.deb", 500)]);
+  const nightly: GhRelease = { id: 2, tag_name: "v1.0.1-nightly.20261101.1", name: "photocraft Nightly v1.0.1-nightly.20261101.1", draft: false, prerelease: true,
+    published_at: "2026-11-01T09:00:00Z", assets: [asset(21, "photocraft-1.0.1-nightly.20261101.1-linux-x86_64.deb", 90), asset(22, "NIGHTLY.json", 3000)] };
+  set({ stars: 1, releases: [nightly, stable] });
+  await poll(T0);
+  nightly.assets[0]!.download_count = 130;
+  stable.assets[0]!.download_count = 504;
+  await poll(T0 + H);
+  for (const range of ["all", "today"] as const) {
+    const r = await dl(db, range, T0 + H);
+    const [rel, pre] = range === "all" ? [504, 130] : [4, 40];
+    assert.deepEqual([r.totals.downloads, r.totals.nightlyDownloads], [rel, pre], range);
+    assert.deepEqual(r.byApp.map((a) => [a.name, a.downloads, a.nightly]), [["PhotoCraft", rel, pre]], range);
+    assert.equal(r.platforms.reduce((s, b) => s + b.count, 0), rel, range);
+    assert.deepEqual(r.versions.map((b) => b.label), ["PhotoCraft v1.0.0"], range);
+    assert.deepEqual(r.releases.map((x) => [x.tag, x.latest]), [["v1.0.0", true]], range);
+  }
 });

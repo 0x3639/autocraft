@@ -2,7 +2,7 @@
 // and a few dozen tasks in every state.
 import { mayRunMock } from "./adminMock";
 import type { Api } from "../client";
-import type { ItemShown, BuildEnv, BuildFeatureName, BuildFeatures, ScreenshotConfigJson, ScreenshotSetup, BuildTask, PrBuildScope, BuildTaskDetail, TaskResult, TaskState, TaskStep, User } from "../types";
+import type { ItemShown, BuildEnv, BuildFeatureName, BuildFeatures, BuildTask, PrBuildScope, BuildTaskDetail, TaskResult, TaskState, TaskStep, User } from "../types";
 import { NOW, REPOS } from "./fixtures";
 import { cachesMock } from "./cachesMock";
 
@@ -40,7 +40,7 @@ const envs: BuildEnv[] = [
       ephemeralRequest: "4Gi", ephemeralLimit: "16Gi", storage: "40Gi", storageClass: "local-path", deadlineSec: 10800, maxStepSec: 7200, runtimeClassName: null, arch: "x86_64", display: false,
       workspaceSlots: 12, workspaceCpuRequest: "2", workspaceCpuLimit: "16", workspaceMemoryRequest: "12Gi", workspaceMemoryLimit: "40Gi",
       workspaceEphemeralRequest: "4Gi", workspaceEphemeralLimit: "16Gi", workspaceStorage: "40Gi", sccacheUrl: null,
-      warmWriter: false, cacheWriteUrl: null, writerSecret: null, signingSecret: null, crateMirror: null,
+      warmWriter: false, cacheWriteUrl: null, writerSecret: null, signingSecret: null, crateMirror: null, postgresImage: null,
     },
   },
   { id: "old-box", label: "Old build box", kind: "remote", enabled: false, online: false, lastSeenAt: iso(9 * 24 * HOUR), slots: 2, running: 0, tasks: [], version: null, pausedReason: null, confidential: true, settings: null, capabilities: null },
@@ -105,7 +105,7 @@ function build(state: TaskState, agoMin: number, over: Partial<BuildTask>): Buil
     results, artifacts: state === "done" ? [{ name: "junit.xml", bytes: 18_400, contentType: "application/xml" }, { name: "shot-main.png", bytes: 212_000, contentType: "image/png" }] : [],
     summary: state === "done" ? "build and 412 tests passed" : state === "failed" ? "test failed: 3 of 412" : state === "cancelled" ? "Cancelled before it started." : null,
     patchBytes: null, warm: id % 2 === 0 ? { key: "main-3f9a2c1", role: "use" } : null, batch: null, item: null, baseline: null,
-    sandbox: id % 2 === 0 ? { image: "craft-sandbox/rust-stable-0123456789abcdef", baseImage: "docker.io/library/rust:1-bookworm", packages: ["mesa-vulkan-drivers", "pkg-config"], craftFontsRef: "b076417b5880bd4154bd22f00695b1d28c6bea83", craftI18nRev: null } : null,
+    sandbox: id % 2 === 0 ? { image: "craft-sandbox/rust-stable-0123456789abcdef", baseImage: "docker.io/library/rust:1-bookworm", packages: ["mesa-vulkan-drivers", "pkg-config"], checkouts: [{ repo: "fonts", ref: "b076417b5880bd4154bd22f00695b1d28c6bea83" }, { repo: "strings", ref: null }] } : null,
     ...over,
   };
 }
@@ -131,56 +131,26 @@ for (const e of envs) {
   e.tasks = on.map((t) => ({ id: t.id, step: t.step, repo: t.repo, number: t.number, current: t.plan.find((s) => !t.results.some((r) => r.step === s.name))?.name ?? null, startedAt: t.startedAt ?? t.claimedAt ?? iso(0) }));
 }
 
-export function createBuildMock(me: User, changed: () => void): Pick<Api, "envs" | "tasks" | "buildFeatures" | "screenshotSetup"> {
-  const featureOn = new Set<string>(["implement:designcraft", "implement:photocraft", "push-tests:designcraft", "screenshots:photocraft", "screenshots:pdfcraft", "pr-builds:photocraft", "pr-builds:pdfcraft"]);
+export function createBuildMock(me: User, changed: () => void): Pick<Api, "envs" | "tasks" | "buildFeatures"> {
+  const featureOn = new Set<string>(["implement:designcraft", "implement:photocraft", "push-tests:designcraft", "pr-builds:photocraft", "pr-builds:pdfcraft"]);
   const scopes: Record<string, PrBuildScope> = { pdfcraft: "all" };
   let perDay = 10;
-  const SHOWN: BuildFeatureName[] = ["screenshots", "push-tests", "batch-build", "nightly", "implement"];
-  const SCOPED: Record<BuildFeatureName, boolean> = { screenshots: true, "push-tests": true, "batch-build": true, "scan-tests": false, nightly: true, "pr-builds": true, implement: true };
+  const SHOWN: BuildFeatureName[] = ["push-tests", "batch-build", "implement"];
+  const SCOPED: Partial<Record<BuildFeatureName, boolean>> = { "push-tests": true, "batch-build": true, "pr-builds": true, implement: true };
   const features = (): BuildFeatures => ({
     features: (Object.keys(SCOPED) as BuildFeatureName[]).map((feature) => ({
-      feature, on: !SCOPED[feature] && featureOn.has(feature), repoScoped: SCOPED[feature], shown: SHOWN.includes(feature),
+      feature, on: !SCOPED[feature] && featureOn.has(feature), repoScoped: !!SCOPED[feature], shown: SHOWN.includes(feature),
       repos: SCOPED[feature] ? REPOS.filter((r) => featureOn.has(`${feature}:${r}`)) : [],
     })),
     repos: [...REPOS],
     manageable: REPOS.filter((r) => mayRunMock(me, r)),
     prBuilds: { scopes: Object.fromEntries(REPOS.map((r) => [r, scopes[r] ?? "outside"])), perDay },
   });
-  const setups: ScreenshotSetup[] = [{
-    repo: "photocraft", updatedBy: "dylan", updatedAt: iso(3 * 86_400_000),
-    config: {
-      package: "photocraft-ui-egui", example: "snapshot", driver: "args", size: "1440x900",
-      ui_paths: ["crates/ui*/**", "**/*.ftl"],
-      commands: { snap: { doc: "Render the main window.", params: { size: { enum: ["1440x900", "1024x768"] } }, argv: ["--out", "{out}", "--size", "{size}", "--scale", "2"], capture: true }, open_doc: { doc: "Open a document by name.", params: { name: { chars: "A-Za-z0-9_. -", min: 1, max: 60 } }, argv: ["--open", "{name}"] } },
-    },
-  }];
-  const setupsOut = () => ({ setups: structuredClone(setups), manageable: [...new Set([...setups.map((x) => x.repo), "designcraft", "pdfcraft", "craft-libs"])].filter((r) => mayRunMock(me, r)) });
   const visible = (t: BuildTask) => me.role === "operator" || t.repo !== "vault";
   const operator = () => {
     if (me.role !== "operator") throw new Error("only operators change build environments");
   };
   return {
-    screenshotSetup: {
-      list: () => wait(setupsOut()),
-      async put(repo: string, config: ScreenshotConfigJson) {
-        operator();
-        if (!config.package || !config.commands || !config.ui_paths) throw new Error("package, commands and ui_paths are required");
-        const row: ScreenshotSetup = { repo, config, updatedBy: me.login, updatedAt: new Date().toISOString() };
-        const i = setups.findIndex((x) => x.repo === repo);
-        if (i < 0) setups.push(row);
-        else setups[i] = row;
-        changed();
-        return wait(setupsOut());
-      },
-      async remove(repo: string) {
-        operator();
-        const i = setups.findIndex((x) => x.repo === repo);
-        if (i < 0) throw new Error("no screenshot setup for that repo");
-        setups.splice(i, 1);
-        changed();
-        return wait(setupsOut());
-      },
-    },
     buildFeatures: {
       list: () => wait(features()),
       async set(input) {
@@ -250,11 +220,6 @@ export function createBuildMock(me: User, changed: () => void): Pick<Api, "envs"
         else t.cancelRequested = true;
         changed();
         return wait(t, 30);
-      },
-      summary() {
-        const online = envs.filter((e) => e.enabled && e.online);
-        const slots = online.reduce((s, e) => s + e.slots, 0);
-        return wait({ queued: TASKS.filter((t) => t.state === "queued").length, running: TASKS.filter((t) => t.state === "running" || t.state === "claimed").length, slots, free: slots - online.reduce((s, e) => s + e.running, 0), online: online.length });
       },
     },
   };

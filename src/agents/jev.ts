@@ -4,22 +4,31 @@
 // - Not installed (the `jev` command cannot start): checked on every pass, cheap, until the command exists.
 // - The account fails (out of credit, missing or rejected key): tried again on the first pass an hour after the last failure.
 //
-// The state is one settings row, settings.jev_unavailable, shown on the Accounts page.
+// - Answers cannot be read (JEV_UNREADABLE_LIMIT in a row, counted from the recorded Jev runs): same hourly retry; one readable answer ends it.
+//
+// The state is one settings row, settings.jev_unavailable, shown to operators.
 import { accessSync, constants } from "node:fs";
 import { delimiter, join } from "node:path";
 import { jevCloudflareConfig } from "./jev-cloudflare.ts";
 import { audit } from "../dash/audit.ts";
 import type { Db } from "../db/index.ts";
-import { deleteSetting, setting, writeSetting } from "../settings-read.ts";
+import { loadRecentJevSummaries } from "../data/inference/index.ts";
+import { deleteSetting, setting, writeSetting } from "../data/control/index.ts";
 
 export const JEV_ENABLED_KEY = "jev_enabled";
 export const JEV_UNAVAILABLE_KEY = "jev_unavailable";
 /** How long after the last account failure the next pass tries Jev again. */
 export const JEV_RETRY_MS = 60 * 60_000;
+/** The same for a model the API does not serve: provider glitches end within minutes, and a retired model costs one failed call per try. */
+export const JEV_MODEL_RETRY_MS = 10 * 60_000;
 
-export type JevOutage = { kind: "off" | "missing" | "account"; reason: string; since: string; at: string };
+/** Consecutive Jev runs recorded as an unreadable answer that count as an outage. */
+export const JEV_UNREADABLE_LIMIT = 20;
+export const JEV_UNREADABLE_SUMMARY = "unreadable answer";
 
-// Through settings-read, so a planner pass reads them from its snapshot.
+export type JevOutage = { kind: "off" | "missing" | "account" | "format" | "model"; reason: string; since: string; at: string };
+
+// Through the control module, so a planner pass reads them from its snapshot.
 const get = setting;
 const put = writeSetting;
 
@@ -70,7 +79,7 @@ export async function jevUsable(db: Db, nowMs: number = Date.now()): Promise<boo
   const o = await jevOutage(db);
   if (!o) return true;
   if (o.kind === "missing") return jevInstalled();
-  if (o.kind === "account") return nowMs - Date.parse(o.at) >= JEV_RETRY_MS;
+  if (o.kind === "account" || o.kind === "format" || o.kind === "model") return nowMs - Date.parse(o.at) >= (o.kind === "model" ? JEV_MODEL_RETRY_MS : JEV_RETRY_MS);
   return true;
 }
 
@@ -81,13 +90,13 @@ export async function jevAvailable(db: Db, nowMs: number = Date.now()): Promise<
     return false;
   }
   const usable = await jevUsable(db, nowMs), o = await jevOutage(db);
-  // A switch turned back on or a command installed since the outage was recorded ends it; an account outage ends with a call that works.
-  if (usable && o && o.kind !== "account") await clear(db);
+  // A switch turned back on or a command installed since the outage was recorded ends it; an account or format outage ends with a call that works.
+  if (usable && o && o.kind !== "account" && o.kind !== "format" && o.kind !== "model") await clear(db);
   return usable;
 }
 
 /** Records a failure; `since` stays at the first failure of an outage. */
-export async function markJevUnavailable(db: Db, kind: "missing" | "account", reason: string, nowMs: number = Date.now()): Promise<void> {
+export async function markJevUnavailable(db: Db, kind: "missing" | "account" | "format" | "model", reason: string, nowMs: number = Date.now()): Promise<void> {
   const prev = await jevOutage(db);
   const at = new Date(nowMs).toISOString();
   await put(db, JEV_UNAVAILABLE_KEY, JSON.stringify({ kind, reason, since: prev?.kind === kind ? prev.since : at, at } satisfies JevOutage));
@@ -100,11 +109,26 @@ export async function markJevWorking(db: Db, startedMs: number): Promise<void> {
 }
 
 /**
+ * Marks Jev unavailable when the latest JEV_UNREADABLE_LIMIT finished Jev runs (any process) were all unreadable answers.
+ * Call after the run is recorded. Returns whether it marked.
+ */
+export async function markJevUnreadable(db: Db, nowMs: number = Date.now()): Promise<boolean> {
+  const rows = await loadRecentJevSummaries(db, JEV_UNREADABLE_LIMIT);
+  if (rows.length < JEV_UNREADABLE_LIMIT || rows.some((summary) => summary !== JEV_UNREADABLE_SUMMARY)) return false;
+  await markJevUnavailable(db, "format", `Jev answers could not be read (${JEV_UNREADABLE_LIMIT} in a row)`, nowMs);
+  return true;
+}
+
+// The API names a model it does not serve (unknown, missing, deprecated): every request fails the same way until the model is back.
+const UNKNOWN_MODEL = /(?:unknown model|no such model|model not found|model does not exist|model (?:is )?(?:unavailable|deprecated|not available))(?::?\s*([\w./:-]+))?/i;
+const modelReason = (name: string | undefined): string => name ? `model unavailable (${name})` : "model unavailable";
+
+/**
  * Whether a finished `jev` process failed because Jev is unavailable (as opposed to a timeout, a server error or a bad answer,
- * which are retried): the command is missing, or the API refused the account.
+ * which are retried): the command is missing, the API refused the account, or the API does not know the model.
  * The CLI prints `jev: API error status=<N> request_id=...: <message>` or `jev: <message>` on stderr.
  */
-export function jevFailure(r: { code: number | null; stderr: string }): { kind: "missing" | "account"; reason: string } | null {
+export function jevFailure(r: { code: number | null; stderr: string }): { kind: "missing" | "account" | "model"; reason: string } | null {
   if (r.code === -1 && /ENOENT/.test(r.stderr)) return { kind: "missing", reason: "not installed" };
   // The jev script exits 127 when the interpreter it starts through is missing.
   if (r.code === 127 && /no such file or directory|not found/i.test(r.stderr)) return { kind: "missing", reason: "not installed" };
@@ -112,8 +136,16 @@ export function jevFailure(r: { code: number | null; stderr: string }): { kind: 
   const line = r.stderr.split("\n").find((l) => l.startsWith("jev: ")) ?? "";
   const status = /API error status=(\d+)/.exec(line)?.[1];
   // With a status, the status decides: a 429 "quota" or a 503 "insufficient capacity" is not an account problem.
+  if (status === "400" || status === "404") {
+    const m = UNKNOWN_MODEL.exec(line);
+    return m ? { kind: "model", reason: modelReason(m[1]) } : null;
+  }
   if (status !== undefined) return status === "402" ? { kind: "account", reason: "out of credit" } : status === "401" || status === "403" ? { kind: "account", reason: "key rejected" } : null;
   if (/credit|balance|billing|payment|insufficient|quota/i.test(line)) return { kind: "account", reason: "out of credit" };
   if (/api key/i.test(line)) return { kind: "account", reason: "key rejected" };
-  return null;
+  const m = UNKNOWN_MODEL.exec(line);
+  return m ? { kind: "model", reason: modelReason(m[1]) } : null;
 }
+
+/** The API status a failed `jev ask` printed (`jev: API error status=<N> ...`), or null when it printed none. */
+export const jevStatus = (stderr: string): string | null => /API error status=(\d+)/.exec(stderr)?.[1] ?? null;

@@ -1,0 +1,444 @@
+// No new failures (design 4.3): while the default branch is red, a PR's (or batch PR's) CI counts as passing when every failing test
+// or location it names is in the stored set of the default branch at the CI's base or at its current head. The logs are read whole
+// (up to COMPARE_CAP per check, never shown to a model) with the CI fix's reader and parsed with the shared parser
+// (src/core/failure-locations.ts); main's are read once per red head and kept (main_ci_failures), a PR head's once per head
+// (pr_head_failures). Read-only on GitHub.
+import type { Gh } from "../github/gh.ts";
+import { gh as ghRead } from "../task/review/diff.ts";
+import { readFailure, type CiFailure, type CompareRead, type FailedCheck, type Reading } from "../task/ci-logs.ts";
+import { crashed, failedTargets, summaryTests, testLocations } from "../core/failure-locations.ts";
+import { optionalChecks } from "../optional-checks.ts";
+import { failureIds, failureKey, loadMainFailures, loadPrHeadFailures, saveMainFailures, savePrHeadFailures, type CheckFailures, type CheckRun } from "../data/merge/index.ts";
+import { loadLatestMainHeads, loadMainCiAt, loadMainHeadTimes } from "../data/mirror/index.ts";
+import { logSignals } from "../task/ci-triage.ts";
+import { slugOf } from "../owners.ts";
+import { CI_CHECK_NAME } from "../autoci/report.ts";
+import { loadCiStop } from "../data/build/index.ts";
+import type { Db } from "../db/index.ts";
+import type { FailingTest } from "../item/contract.ts";
+
+/**
+ * A red default-branch head a PR's failures are compared with: its sha, the checks that failed there, when it stops counting as red
+ * with nothing new read (null: only a new result ends it), and when it was seen red (null: no check of the runs' creation).
+ */
+export type RedMain = { sha: string; failing: string[]; until: number | null; redAt: string | null };
+
+/** Failures per check of one head. */
+export type HeadFailures = Record<string, CheckFailures>;
+
+/** Characters of failed-step text a comparison reads per check; a check with more counts as new. */
+export const COMPARE_CAP = 2_000_000;
+
+/**
+ * How a comparison reads the logs at a head: AutoCraft CI's whole log comes from its build (build_task_logs), not from the check's
+ * output, which holds only the failed step's tail. Its build stops at the first failed step, so the read names that step; a check
+ * whose run AutoCraft does not know cannot be compared.
+ */
+function compareRead(db: Db, repo: string, head: string): CompareRead {
+  return {
+    cap: COMPARE_CAP,
+    ownLog: async (c) => {
+      if (c.name !== CI_CHECK_NAME) return null;
+      const run = await loadCiStop(db, { repo, head, checkId: c.checkId === null ? null : String(c.checkId), maxBytes: COMPARE_CAP });
+      if (!run) return { steps: [], stoppedAt: null, cut: false, bad: `no ${CI_CHECK_NAME} build is known at this head` };
+      return { steps: run.failed ? [{ job: c.name, step: run.failed.step, tail: run.failed.text }] : [], stoppedAt: run.stoppedAt, cut: !!run.failed?.cut };
+    },
+  };
+}
+
+/** The identity of a failure: each panicking test by name (its line moves with edits), a failure of no named test by file and line. */
+const keyOf = (l: { file: string; line: number; test: string | null }): string => (l.test ? `test ${l.test}` : `${l.file}:${l.line}`);
+
+/**
+ * One failed check as a comparison reads it: per failed step its keys, the test targets cargo reports failed and whether a test binary
+ * died; its failing tests (summary and panics), and why it cannot be compared.
+ */
+function checkFailures(c: FailedCheck): CheckFailures {
+  const steps = c.steps.map((s) => ({ step: s.step, keys: [...new Set(testLocations(s.tail, Infinity, true).places.map(keyOf))], targets: failedTargets(s.tail), crash: crashed(s.tail) }));
+  const summary = summaryTests(c.steps.map((s) => s.tail).join("\n"));
+  const tests = [...new Set([...(summary ?? []), ...steps.flatMap((s) => s.keys.filter((k) => k.startsWith("test ")).map((k) => k.slice(5)))])];
+  const bad = c.cut ? "its log is over the comparison's limit" : c.bad ?? null;
+  return {
+    steps, tests, summary, bad, runId: c.runId, signals: logSignals(c.steps.map((s) => s.tail).join("\n")), ...(c.run !== undefined && { run: c.run }), ...(c.passed && { passed: true as const }),
+    ...(c.stoppedAt !== undefined && { stoppedAt: c.stoppedAt }),
+  };
+}
+
+/**
+ * A head's failed checks by name. Two workflows can each have a check of one name (an Actions check is named after its job); their
+ * failures are kept together under it, and it counts as passed only when every one of them did. Runs that differ fold to the
+ * strictest: none (a run that tested the branch alone) over the earliest `pull_request` run.
+ */
+export function headFailures(f: CiFailure): HeadFailures {
+  const out: HeadFailures = {};
+  for (const c of f.checks) {
+    const next = checkFailures(c), prev = out[c.name];
+    if (!prev || prev.passed) { if (!prev || !next.passed) out[c.name] = next; continue; }
+    if (next.passed) continue;
+    const signals = prev.signals && next.signals
+      ? { infra: prev.signals.infra && next.signals.infra, build: prev.signals.build || next.signals.build, places: [...new Set([...prev.signals.places, ...next.signals.places])] }
+      : prev.signals ?? next.signals;
+    const run = prev.run === undefined || next.run === undefined ? prev.run ?? next.run
+      : prev.run === null || next.run === null ? null
+      : prev.run.createdAt <= next.run.createdAt ? prev.run : next.run;
+    out[c.name] = {
+      steps: [...prev.steps, ...next.steps], tests: [...new Set([...prev.tests, ...next.tests])],
+      summary: prev.summary || next.summary ? [...new Set([...(prev.summary ?? []), ...(next.summary ?? [])])] : null,
+      bad: prev.bad ?? next.bad, runId: prev.runId ?? next.runId,
+      ...(signals && { signals }), ...(run !== undefined && { run }), ...((prev.stoppedAt ?? next.stoppedAt) !== undefined && { stoppedAt: prev.stoppedAt ?? next.stoppedAt }),
+    };
+  }
+  return out;
+}
+
+const oneLine = (s: string): string => s.replace(/\s+/g, " ").trim().slice(0, 300);
+
+/** Main's failures at its red head `sha`, read once and kept; `why` while a log cannot be read, `permanent` when GitHub no longer serves one. */
+async function mainFailures(db: Db, gh: Gh, repo: string, sha: string, optional: string[], at: string): Promise<{ keys: HeadFailures } | { why: string; permanent: boolean }> {
+  const stored = await loadMainFailures(db, repo, sha);
+  if (stored?.state === "read") return { keys: stored.keys };
+  if (stored?.state === "gone") return { why: `main's failure log: ${stored.reason ?? "gone"}`, permanent: true };
+  const reading = await readFailure(gh, repo, sha, optional, compareRead(db, repo, sha));
+  if (reading.kind === "unread") {
+    const why = oneLine(reading.why);
+    await saveMainFailures(db, { repo, headSha: sha, state: reading.permanent ? "gone" : "unread", keys: {}, reason: why, readAt: at });
+    return { why: `main's failure log: ${why}`, permanent: reading.permanent };
+  }
+  const keys = reading.kind === "failure" ? headFailures(reading.failure) : {};
+  await saveMainFailures(db, { repo, headSha: sha, state: "read", keys, reason: null, readAt: at });
+  return { keys };
+}
+
+/** Stored failures of a head that stays unread this long count as new (design 4.3). */
+export const UNREAD_BOUND_MS = 24 * 3600_000;
+
+/**
+ * Core v2 (design 4.3): reads the failing tests and locations of the default-branch head `sha` once and stores them (keyed by test id
+ * or location, whatever check reported them). The emitter calls it when a head settles red; a log that cannot be read is stored
+ * unread and read again when this runs again.
+ */
+export async function recordMainFailures(db: Db, gh: Gh, repo: string, sha: string, now: Date = new Date()): Promise<"read" | "unread" | "gone"> {
+  const r = await mainFailures(db, gh, repo, sha, await optionalChecks(db, repo), now.toISOString());
+  if ("keys" in r) return "read";
+  return r.permanent ? "gone" : "unread";
+}
+
+/** The checks that failed at the default-branch head `sha` by name (the mirror's and its stored read's); none when it is not red. */
+async function checksRedAt(db: Db, repo: string, sha: string): Promise<Set<string>> {
+  const head = (await loadMainCiAt(db, [{ repo, sha }])).get(`${repo}@${sha}`);
+  if (!head || (head.state !== "red" && head.settled_state !== "red")) return new Set();
+  const out = new Set<string>();
+  try { for (const f of JSON.parse(head.failing) as { name?: string }[]) if (f.name) out.add(f.name); } catch { /* malformed: none by name */ }
+  const stored = await loadMainFailures(db, repo, sha);
+  if (stored?.state === "read") for (const name of Object.keys(stored.keys)) out.add(name);
+  return out;
+}
+
+/** What one default-branch head contributes: its failing set, nothing when it is green or its log is gone, `unknown` while unread. */
+async function setAt(db: Db, repo: string, sha: string, now: number): Promise<Set<string> | "unknown" | "late"> {
+  const head = (await loadMainCiAt(db, [{ repo, sha }])).get(`${repo}@${sha}`);
+  if (head && head.state !== "red" && head.settled_state !== "red") return new Set();
+  const stored = await loadMainFailures(db, repo, sha);
+  if (stored?.state === "read") return failureIds(stored.keys);
+  if (stored?.state === "gone") return new Set();
+  const since = Date.parse(head?.state_changed_at ?? stored?.readAt ?? "");
+  return Number.isFinite(since) && now - since >= UNREAD_BOUND_MS ? "late" : "unknown";
+}
+
+/** Reads a PR head's failed checks (src/task/ci-logs.ts readFailure with the comparison's cap). */
+export type HeadRead = (db: Db, repo: string, head: string) => Promise<Reading>;
+
+type RunJson = { event?: string; run_attempt?: number; created_at?: string; pull_requests?: { head?: { sha?: string }; base?: { sha?: string } }[] };
+const SHA = /^[0-9a-f]{40}$/;
+
+/** The base commit a run names for the PRs at `head`, when they all name the same one (a fork's run often names none). */
+function baseOfRun(run: RunJson, head: string): { base?: string } {
+  const bases = new Set((run.pull_requests ?? []).filter((p) => p.head?.sha === head).map((p) => p.base?.sha ?? ""));
+  const [base] = bases;
+  return bases.size === 1 && base !== undefined && SHA.test(base) ? { base } : {};
+}
+
+/**
+ * The workflow run of each failed check, which fixes the default-branch head its CI tested: a `pull_request` run tests the PR
+ * merged with the default branch as it was when GitHub made the run, and a rerun keeps that merge commit. Any other event tests
+ * the branch alone (null). One read per run.
+ */
+async function withRuns(gh: Gh, repo: string, r: Reading): Promise<Reading> {
+  if (r.kind !== "failure") return r;
+  const runs = new Map<number, CheckRun | null>();
+  for (const c of r.failure.checks) {
+    if (c.runId === null) continue;
+    if (!runs.has(c.runId)) {
+      const run = JSON.parse(await gh(["api", `repos/${slugOf(repo)}/actions/runs/${c.runId}`])) as RunJson;
+      runs.set(c.runId, run.event === "pull_request" && typeof run.created_at === "string" ? { attempt: typeof run.run_attempt === "number" ? run.run_attempt : 1, createdAt: run.created_at, ...baseOfRun(run, r.failure.head) } : null);
+    }
+    c.run = runs.get(c.runId)!;
+  }
+  return r;
+}
+
+const readHeadLive: HeadRead = async (db, repo, head) => {
+  const ghText: Gh = async (args) => {
+    const r = await ghRead(args);
+    if (r.code !== 0) throw new Error(r.err.trim().split("\n")[0] || `gh exited ${r.code}`);
+    return r.out;
+  };
+  try { return await withRuns(ghText, repo, await readFailure(ghText, repo, head, await optionalChecks(db, repo), compareRead(db, repo, head))); }
+  catch (e) { return { kind: "unread", why: oneLine(String((e as Error).message ?? e)), failure: { head, checks: [] }, permanent: false }; }
+};
+export const readHead: HeadRead = readHeadLive;
+
+/**
+ * How noNewFailures reads a PR head's logs inside a transaction. With `missed`, it never reads GitHub there: it takes the
+ * reading `given` holds for the head (read before the transaction, by `headReadKey`), or calls `missed` and answers unknown.
+ * Without it, the logs are read in place.
+ */
+export type HeadReadsInTx = { given?: ReadonlyMap<string, Reading>; missed?: () => void };
+
+export const headReadKey = (repo: string, head: string): string => `${repo}@${head}`;
+
+/**
+ * `byName`: a failing check whose log names nothing to compare counts as the default branch's where the same check failed there
+ * by name: at the CI's base, a head its run's merge commit may hold, or the current head. Only readings that make an item wait
+ * for the default branch or update from it use this (src/item/facts.ts fromDefault); the reading a merge takes never does.
+ */
+export type CompareOptions = HeadReadsInTx & { byName?: boolean };
+
+/** Parsed failures of PR heads already read, by `<repo>@<head>`; a head's logs do not change once its CI is red. Unread ones are not kept. */
+const headReads = new Map<string, HeadFailures>();
+const HEAD_READS_MAX = 500;
+
+const bare = (k: string): string => (k.startsWith("test ") ? k.slice(5) : k);
+
+/**
+ * The tests and locations one failed check of a PR head names, as failing entries: none when the run of its name the read took
+ * passed; null when the check cannot be compared.
+ */
+function entriesOf(c: CheckFailures | undefined): FailingTest[] | null {
+  if (c?.passed) return [];
+  if (!c || c.bad) return null;
+  const keys = new Set<string>(c.tests);
+  for (const s of c.steps) for (const k of s.keys) keys.add(bare(k));
+  return keys.size ? [...keys].map((id) => ({ id })) : null;
+}
+
+/** The stand-in for a failing check the head's read has no failed run of (a commit status, or a check that ended after the read). */
+const NO_RUN: CheckFailures = { steps: [], tests: [], summary: null, bad: "no failed check run of this name at the head", runId: null };
+
+/**
+ * The parsed failed logs of a PR head that name each of `checks`: from this process, else the stored read, else read from
+ * GitHub and stored. A read that lacks a failing check (made while it still ran) is read again once; a check the new read
+ * still lacks is stored as one that cannot be compared. `unknown` while a log is unread, false (new) once it stayed unread past
+ * UNREAD_BOUND_MS or GitHub no longer serves it.
+ */
+async function prHeadRead(db: Db, repo: string, head: string, checks: readonly string[], now: number, read: HeadRead, o: HeadReadsInTx): Promise<HeadFailures | "unknown" | false> {
+  const key = headReadKey(repo, head);
+  const covers = (h: HeadFailures): boolean => checks.every((c) => c in h);
+  const remember = (keys: HeadFailures): HeadFailures => {
+    if (headReads.size >= HEAD_READS_MAX) headReads.delete(headReads.keys().next().value!);
+    headReads.set(key, keys);
+    return keys;
+  };
+  const memo = headReads.get(key);
+  if (memo && covers(memo)) return memo;
+  // Every core job is its own process, so the stored read of the head stands in for the logs across processes.
+  const stored = await loadPrHeadFailures(db, repo, head);
+  if (stored?.state === "read" && covers(stored.keys)) return remember(stored.keys);
+  const given = o.missed && db.inTransaction() ? o.given?.get(key) : undefined;
+  if (o.missed && db.inTransaction() && !given) {
+    // GitHub is not read under the transaction's locks: the caller reads the head after its commit.
+    o.missed();
+    return stored?.state === "unread" && now - Date.parse(stored.readAt) >= UNREAD_BOUND_MS ? false : "unknown";
+  }
+  const r = given ?? (await read(db, repo, head));
+  const stamp = new Date(now).toISOString();
+  if (r.kind === "failure") {
+    const keys = headFailures(r.failure);
+    for (const c of checks) keys[c] ??= NO_RUN;
+    await savePrHeadFailures(db, { repo, headSha: head, state: "read", keys, reason: null, readAt: stamp });
+    return remember(keys);
+  }
+  if (r.kind === "unread" && !r.permanent) {
+    // The first unread read of the head is stored, so the bound holds across restarts; a read in between starts it again.
+    if (stored?.state !== "unread") await savePrHeadFailures(db, { repo, headSha: head, state: "unread", keys: {}, reason: oneLine(r.why), readAt: stamp });
+    else if (now - Date.parse(stored.readAt) >= UNREAD_BOUND_MS) return false;
+    return "unknown";
+  }
+  return false;
+}
+
+/** The parsed failed logs of a PR head as already read (this process or stored), with no GitHub read; null when none is. */
+export async function knownHeadRead(db: Db, repo: string, head: string): Promise<HeadFailures | null> {
+  const memo = headReads.get(headReadKey(repo, head));
+  if (memo) return memo;
+  const stored = await loadPrHeadFailures(db, repo, head);
+  return stored?.state === "read" ? stored.keys : null;
+}
+
+/**
+ * The default-branch heads a `pull_request` run may have merged the PR with: the base the run names, when AutoCraft saw that head;
+ * else the newest head AutoCraft saw by the run's creation, and any later-seen head whose commit time is not after it (pushed before
+ * the run, seen after). None when no head was seen by then.
+ */
+function basesOfRun(heads: readonly { head_sha: string; first_seen_at: string; committed_at: string | null }[], run: CheckRun): string[] {
+  if (run.base !== undefined && heads.some((h) => h.head_sha === run.base)) return [run.base];
+  const t = Date.parse(run.createdAt);
+  let seen: { head_sha: string; first_seen_at: string } | null = null;
+  for (const h of heads) if (Date.parse(h.first_seen_at) <= t && (!seen || h.first_seen_at > seen.first_seen_at)) seen = h;
+  if (!seen) return [];
+  const pushed = heads.filter((h) => h.first_seen_at > seen.first_seen_at && h.committed_at !== null && Date.parse(h.committed_at) <= t);
+  return [seen.head_sha, ...pushed.map((h) => h.head_sha)];
+}
+
+/**
+ * Core v2 (design 4.3, T1.11): whether every failing test or location of a PR's (or batch's) CI is in the stored set for the
+ * default branch at the CI's base; `unknown` while a log is unread (read again when the run settles), and new once it has stayed
+ * unread past UNREAD_BOUND_MS. Check names play no part in the comparison: a failing entry the mirror names by check alone
+ * (`check:<name>`, src/item/facts.ts ciSummary) is turned into the tests and locations the head's failed log names (stored per head
+ * in pr_head_failures and kept in process). A check whose log cannot be read yet makes the answer unknown, and new once the head's
+ * logs have stayed unread past UNREAD_BOUND_MS since the first unread read; one GitHub no longer serves, one that names nothing or
+ * one over the comparison's limit makes it new (with `byName`, it is compared by its name instead). A check that several runs
+ * carry is read from one of them (src/task/ci-logs.ts oneRunPerName); when that run passed, the check fails nothing here. A check
+ * whose build stops at its first failed step (AutoCraft CI) never ran the steps after it, so its failures count only at a
+ * default-branch head where the same check stopped at the same step. `targets` are a red-main PR's target failures (design 4.4):
+ * they count as red, never as not new.
+ *
+ * The CI's base: for a batch PR `at.base`, or the default branch's current head. For a PR (`at.base` null) each check's own run
+ * decides: a `pull_request` run tested the PR merged with the default branch as it was when GitHub made the run (a rerun keeps that
+ * merge commit), so its failures count only where they fail at that head; a run of another event tested the branch alone, so its
+ * failures are new. A PR whose CI ran before the default branch broke a test, and that broke the same test itself, is not excused
+ * by the default branch failing it now. Entries no run is known for (not read from a check) compare with the current head.
+ */
+export async function noNewFailures(db: Db, repo: string, at: { head: string; base: string | null }, failingIn: FailingTest[], targets: FailingTest[] | null = null, now: number = Date.now(), read: HeadRead = readHead, o: CompareOptions = {}): Promise<boolean | "unknown"> {
+  if (!failingIn.length) return true;
+  const isCheck = (f: FailingTest): boolean => f.id.startsWith("check:") && f.check !== undefined;
+  /**
+   * `run`: undefined when no run is known for the entry; null when its run tested no merge with the default branch. `name`: a
+   * check compared by its name (`byName`). `stop`: the check stopped at that step (AutoCraft CI), so the entry counts only at a
+   * default-branch head where the same check stopped at the same step: the steps after it ran on neither.
+   */
+  type Stop = { check: string; step: string };
+  let failing: { f: FailingTest; run?: CheckRun | null; name?: string; stop?: Stop }[] = failingIn.map((f) => ({ f }));
+  if (failingIn.some(isCheck)) {
+    const pr = await prHeadRead(db, repo, at.head, [...new Set(failingIn.filter(isCheck).map((f) => f.check!))], now, read, o);
+    if (pr !== "unknown" && pr !== false) {
+      const out: typeof failing = [];
+      for (const f of failingIn) {
+        if (!isCheck(f)) { out.push({ f }); continue; }
+        const c = pr[f.check!];
+        const e = entriesOf(c);
+        const stop = c?.stoppedAt !== undefined ? { stop: { check: f.check!, step: c.stoppedAt } } : {};
+        if (!e) {
+          if (!o.byName) return false;
+          out.push({ f, name: f.check!, ...(c?.run !== undefined && { run: c.run }), ...stop });
+          continue;
+        }
+        out.push(...e.map((x) => ({ f: { ...x, check: f.check }, ...(at.base === null && c!.run !== undefined && { run: c!.run }), ...stop })));
+      }
+      failing = out;
+    } else return pr;
+  }
+  const norm = (f: FailingTest): string[] => failureKey(f).map(bare);
+  const target = new Set((targets ?? []).flatMap(norm));
+  if (failing.some(({ f }) => norm(f).some((k) => target.has(k)))) return false;
+  if (failing.some((x) => x.run === null && !x.name)) return false;
+  const current = (await loadLatestMainHeads(db, [repo])).get(repo);
+  const heads = failing.some((x) => x.run) ? await loadMainHeadTimes(db, repo) : [];
+  const sets = new Map<string, Promise<Set<string> | "unknown" | "late">>();
+  const setOf = (sha: string): Promise<Set<string> | "unknown" | "late"> =>
+    sets.get(sha) ?? sets.set(sha, setAt(db, repo, sha, now).then((x) => (typeof x === "string" ? x : new Set([...x].map(bare))))).get(sha)!;
+  const names = new Map<string, Promise<Set<string>>>();
+  const namesOf = (sha: string): Promise<Set<string>> => names.get(sha) ?? names.set(sha, checksRedAt(db, repo, sha)).get(sha)!;
+  const stored = new Map<string, Promise<Awaited<ReturnType<typeof loadMainFailures>>>>();
+  /** Whether the default branch's head `sha` stopped the entry's check at its step; true for an entry of any other check. */
+  const sameStop = async (sha: string, stop: Stop | undefined): Promise<boolean> => {
+    if (!stop) return true;
+    const m = await (stored.get(sha) ?? stored.set(sha, loadMainFailures(db, repo, sha)).get(sha)!);
+    return m?.state === "read" && m.keys[stop.check]?.stoppedAt === stop.step;
+  };
+  let unread = false, outside = false;
+  for (const { f, run, name, stop } of failing) {
+    if (name) {
+      const shas = [...new Set([...(run ? basesOfRun(heads, run) : []), at.base, current?.head_sha].filter((s): s is string => !!s))];
+      let any = false;
+      for (const sha of shas) if ((await namesOf(sha)).has(name) && (await sameStop(sha, stop))) any = true;
+      if (!any) outside = true;
+      continue;
+    }
+    const keys = norm(f);
+    const has = (s: Set<string> | "unknown" | "late"): boolean => {
+      if (s === "unknown") { unread = true; return false; }
+      return s !== "late" && keys.some((k) => s.has(k));
+    };
+    if (run) {
+      // In the set of every head the run's merge commit may hold.
+      const bases = basesOfRun(heads, run);
+      if (!bases.length) { outside = true; continue; }
+      let all = true;
+      for (const sha of bases) if (!has(await setOf(sha)) || !(await sameStop(sha, stop))) all = false;
+      if (!all) outside = true;
+      continue;
+    }
+    const shas = [...new Set([at.base, current?.head_sha].filter((s): s is string => !!s))];
+    let any = false;
+    for (const sha of shas) if (has(await setOf(sha)) && (await sameStop(sha, stop))) any = true;
+    if (!any) outside = true;
+  }
+  if (!outside) return true;
+  return unread ? "unknown" : false;
+}
+/**
+ * The failing required checks of a PR (or batch PR) head that its merge may accept, by the core's no-new-failures reading (the item
+ * facts' `noNewFailures`): every one when noNewFailures finds all their tests and locations in the default branch's stored set at
+ * `at.base` or at its current head, none when one is new, `unknown` while a log is unread. For a red-main PR (`targets`, design 4.4
+ * step 3) none while a target check fails or no target is known.
+ */
+export async function excusedChecks(db: Db, repo: string, at: { head: string; base: string | null }, failing: readonly string[], targets: readonly FailingTest[] | null, now: number = Date.now(), read: HeadRead = readHead): Promise<string[] | "unknown"> {
+  if (!failing.length) return [];
+  if (targets) {
+    if (!targets.length) return [];
+    const targetChecks = new Set(targets.flatMap((t) => (t.check ? [t.check] : [])));
+    if (failing.some((c) => targetChecks.has(c))) return [];
+  }
+  const r = await noNewFailures(db, repo, at, failing.map((c) => ({ id: `check:${c}`, check: c })), null, now, read);
+  return r === "unknown" ? "unknown" : r ? [...failing] : [];
+}
+
+// ---- merge train cars -----------------------------------------------------------------------------------------------------
+// A car is compared with the commit it is built on: the tip of the car below (its failing set is that car's own tip read, a
+// pr_head_failures row like a PR head's) or, for the bottom car, the default branch head (main_ci_failures). So a red default branch
+// never stops a car, and a failure a car below brought in is not counted again in the cars above it.
+
+/** The failing tests and locations of default-branch head `sha` as failing entries: none when it is green or its log is gone, `unread` while a log is unread. */
+export async function mainFailingAt(db: Db, repo: string, sha: string, now: number = Date.now()): Promise<FailingTest[] | "unread"> {
+  const set = await setAt(db, repo, sha, now);
+  if (set === "unknown") return "unread";
+  // Unread past the bound: the head counts as failing nothing, so every failure of a car on it is new.
+  if (set === "late") return [];
+  return [...set].map((id) => ({ id: bare(id) }));
+}
+
+/** The failing tests and locations of a car tip (or PR head) as already read and stored, or `unread` when no read is stored. */
+export async function headFailingAt(db: Db, repo: string, sha: string): Promise<FailingTest[] | "unread"> {
+  const keys = await knownHeadRead(db, repo, sha);
+  if (!keys) return "unread";
+  const out: FailingTest[] = [];
+  for (const [check, c] of Object.entries(keys)) {
+    const e = entriesOf(c);
+    // A check that cannot be compared stays by its name, so it matches only the same check failing at the other commit.
+    out.push(...(e ?? [{ id: `check:${check}` }]).map((x) => ({ ...x, check })));
+  }
+  return out;
+}
+
+/**
+ * The entries of `tip` that `baseline` does not fail, by test or location (check names play no part, as in noNewFailures). A check
+ * stored by its name alone (`check:<name>`, no test or location named) cannot be compared and always counts as new, as do a red-main
+ * PR's `targets` whatever the baseline holds.
+ */
+export function newAgainst(tip: readonly FailingTest[], baseline: readonly FailingTest[], targets: readonly FailingTest[] = []): FailingTest[] {
+  const norm = (f: FailingTest): string[] => failureKey(f).map(bare);
+  const base = new Set(baseline.flatMap(norm));
+  const target = new Set(targets.flatMap(norm));
+  return tip.filter((f) => f.id.startsWith("check:") || norm(f).some((k) => target.has(k)) || !norm(f).some((k) => base.has(k)));
+}

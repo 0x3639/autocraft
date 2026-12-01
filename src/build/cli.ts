@@ -3,28 +3,34 @@
 // Recorded as `cli`: only someone with a shell on the host can run these. Worker keys go to a
 // file (mode 0600) and are printed only with --print. Text a worker sent is shown with control
 // characters removed, so it cannot drive the terminal.
-import { closeSync, openSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, openSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import type { CacheReport, EnvKind, KubeSettings } from "../../web/src/api/types.ts";
 import { envVar } from "../env.ts";
-import { trackedNames } from "../repos.ts";
+import { addWorkspaceCalls, claimSession, loadCheckpoint, loadRepoToolchains, loadSessions, loadToolCalls, loadWorkspaceCalls, loadWorkspacePage, loadWorkspaces, patchSessions } from "../data/build/index.ts";
+import { loadTrackedRepos } from "../data/control/index.ts";
+import { loadRepos } from "../data/mirror/index.ts";
+import { loadCallReply } from "../data/runners/index.ts";
 import { warmLineText } from "./warm-status.ts";
 import { cacheReport } from "./caches.ts";
 import { BuildError, createEnv, KINDS, listEnvs, rotateKey, updateEnv } from "./envs.ts";
 import { cancelTask, createTask, getTaskDetail, listTasks, memorySummary } from "./tasks.ts";
 import { autoBuildSize, clearBuildSize, gib, listSizings, setBuildSize, setWarmTarget, type RepoSizing } from "./sizing.ts";
-import { baseScopeRepos } from "../pilot.ts";
+import { scopeRepos } from "../runner/scope.ts";
 import { quantity } from "./pods.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
 import { inClusterApi } from "./kube-api.ts";
-import { changeWarmRepos, setWarmMinInterval, warmCoverage, WARM_INTERVAL_KEY, warmMinInterval, type WarmCoverage } from "./warm-queue.ts";
+import { gateConfig, setExtCheckouts, setGateWorkflow } from "./gate-settings.ts";
+import { changeWarmRepos, rebuildWarm, setWarmMinInterval, warmCoverage, WARM_INTERVAL_KEY, warmMinInterval, type WarmCoverage } from "./warm-queue.ts";
 import { FETCH_SCRIPT } from "../worker/rust.ts";
+import { nodePlan } from "../worker/node.ts";
+import { isNodeToolchain, repoToolchain, repoToolchains, setRepoToolchain } from "./toolchain-choice.ts";
 import { WorkspaceSession } from "./workspace-tools.ts";
 import { LAYOUT_CI, warmOf } from "./workspace-layout.ts";
 import { listHelpers } from "../remote/helpers.ts";
 import { capReply, requestTrySession, TRY_DEADLINE_SEC, TRY_PROMPT_MAX_BYTES, TRY_STEP } from "./workspace-session.ts";
 import { CLI_QUEUE_BY, enqueue, JobError } from "../runner/jobs.ts";
-import { capJson, createWorkspace, describeHeader, endWorkspace, execWs, getWorkspace, LIVE_STATES, WORKSPACE_COLUMNS, type WorkspaceRow, type WsHeader } from "./workspaces.ts";
+import { capJson, createWorkspace, describeHeader, endWorkspace, execWs, getWorkspace, type WorkspaceRow, type WsHeader } from "./workspaces.ts";
 
 const USAGE = `usage: autocraft-server envs list
        autocraft-server envs add <id> --label TEXT --kind local-sandbox|remote --slots N [--confidential yes|no] (--out FILE | --print)
@@ -37,10 +43,18 @@ const USAGE = `usage: autocraft-server envs list
            --workspace-ephemeral-request Q --workspace-ephemeral-limit Q --workspace-storage Q --sccache-url URL|none
            --crate-mirror IP|none  --display yes|no  --warm-writer yes|no --cache-write-url URL|none --writer-secret NAME|none --signing-secret NAME|none
            --capacity cluster|fixed --priority-class NAME|none --node-reserve-cpu Q --node-reserve-memory Q --max-pod-memory Q
+           --postgres-image REF|none   (the Postgres server a step with @postgres runs beside; none: no such step runs here)
        autocraft-server envs rotate-key <id> (--out FILE | --print)
        autocraft-server envs warm-repos [add|exclude|remove <owner/name>]   (repos the warm producer builds: every pipeline repo once a publish was trimmed; add and exclude override, remove undoes either)
+       autocraft-server envs warm rebuild <owner/name>   (queue a warm build of the repo's current head now, even if it was built)
        autocraft-server envs warm-interval [<minutes>]   (least time between two warm builds of a repo)
+       autocraft-server envs gate-workflow [<owner>/<repo>/.github/workflows/<file>.yml | none]   (the reusable workflow a repo's CI calls:
+         a build takes its packages, env and extra checkouts from that call at the base commit; none: every build runs in the toolchain image)
+       autocraft-server envs ext-checkouts ['<json list>' | none]   (the gate's extra read-only checkouts; each entry
+         {"repo","refInput"|"refFile","mount","dirEnv","requiredEnv","requiredInput"?}; their order is part of the warm CI env hash)
        autocraft-server envs caches [--json]   (warm versions per node, placement, warm state per repo, crate mirror allowlist)
+       autocraft-server envs toolchains [<repo>]   (the toolchain each tracked repo builds in, why, and what its default branch asks for)
+       autocraft-server envs toolchain <repo> <name>|auto   (override the repo's detected toolchain, e.g. node-24; auto: use the detected one)
        autocraft-server tasks list [--state S] [--env ID] [--repo NAME] [--limit N]
        autocraft-server tasks show <id>
        autocraft-server tasks cancel <id>
@@ -51,7 +65,8 @@ const USAGE = `usage: autocraft-server envs list
        autocraft-server workspace list [--all]
        autocraft-server workspace show <id>
        autocraft-server workspace run <id> -- <command...>     (in the runner container: needs pods/exec)
-       autocraft-server workspace tool <id> <tool> '<json args>'  (a session tool call, as a session makes it; same container)
+       autocraft-server workspace tool <id> <tool> '<json args>' [--out FILE]  (a session tool call, as a session makes it; same container;
+         --out writes the result's image to FILE, or to stdout with -, the text then going to stderr)
        autocraft-server workspace try <repo> <sha> --item N --prompt TEXT [--workspace ID] [--env ID] --for LOGIN [--keep] [--deadline-sec N]
          (queues a test session job; its log has the result)
        autocraft-server workspace end <id>`;
@@ -117,8 +132,9 @@ const POD_OPTIONS: Record<string, keyof KubeSettings> = {
   "workspace-ephemeral-limit": "workspaceEphemeralLimit", "workspace-storage": "workspaceStorage", "sccache-url": "sccacheUrl",
   "crate-mirror": "crateMirror", "warm-writer": "warmWriter", display: "display", "cache-write-url": "cacheWriteUrl", "writer-secret": "writerSecret", "signing-secret": "signingSecret",
   capacity: "capacity", "priority-class": "priorityClassName", "node-reserve-cpu": "nodeReserveCpu", "node-reserve-memory": "nodeReserveMemory", "max-pod-memory": "maxPodMemory",
+  "postgres-image": "postgresImage",
 };
-const NULLABLE = new Set<keyof KubeSettings>(["runtimeClassName", "sccacheUrl", "crateMirror", "cacheWriteUrl", "writerSecret", "signingSecret", "priorityClassName"]);
+const NULLABLE = new Set<keyof KubeSettings>(["runtimeClassName", "sccacheUrl", "crateMirror", "cacheWriteUrl", "writerSecret", "signingSecret", "priorityClassName", "postgresImage"]);
 
 /** The pod settings given as options, for a kubernetes environment; undefined when none is given. `--toolchain-image` merges into `current`. */
 function podSettings(opt: Map<string, string>, current: KubeSettings | null): Partial<KubeSettings> | undefined {
@@ -146,7 +162,7 @@ const settingsLine = (s: KubeSettings): string =>
   `step cpu ${s.cpuRequest}/${s.cpuLimit}, memory ${s.memoryRequest}/${s.memoryLimit} (at most ${s.maxPodMemory}), ephemeral ${s.ephemeralRequest}/${s.ephemeralLimit}, volume ${s.storage} (${s.storageClass}), ` +
   `deadline ${s.deadlineSec} s, step limit ${s.maxStepSec} s${s.runtimeClassName ? `, runtime class ${s.runtimeClassName}` : ""}, ` +
   `workspaces ${s.workspaceSlots} (cpu ${s.workspaceCpuRequest}/${s.workspaceCpuLimit}, memory ${s.workspaceMemoryRequest}/${s.workspaceMemoryLimit}, ` +
-  `ephemeral ${s.workspaceEphemeralRequest}/${s.workspaceEphemeralLimit}, volume ${s.workspaceStorage}), display ${s.display ? "yes" : "no"}, compile cache ${s.sccacheUrl ?? "none"}, crate mirror ${s.crateMirror ?? "none"}` +
+  `ephemeral ${s.workspaceEphemeralRequest}/${s.workspaceEphemeralLimit}, volume ${s.workspaceStorage}), display ${s.display ? "yes" : "no"}, compile cache ${s.sccacheUrl ?? "none"}, crate mirror ${s.crateMirror ?? "none"}, postgres ${s.postgresImage ?? "none"}` +
   (s.warmWriter ? `, warm writer (writes ${s.cacheWriteUrl}, credentials ${s.writerSecret}, signing key ${s.signingSecret})` : "");
 
 /** A yes|no option as a boolean; undefined when it is not given. */
@@ -220,16 +236,48 @@ async function envs(args: string[]): Promise<void> {
     if (rest.length === 1 || rest.length > 2 || (rest.length === 2 && !["add", "exclude", "remove"].includes(rest[0]!))) die(USAGE);
     const cov = rest.length === 2 ? await run(async () => await changeWarmRepos(db, rest[0] as "add" | "exclude" | "remove", rest[1]!, "cli")) : await warmCoverage(db);
     printCoverage(cov);
+  } else if (sub === "warm") {
+    if (rest.length !== 2 || rest[0] !== "rebuild") die(USAGE);
+    const id = await run(async () => await rebuildWarm(db, rest[1]!, "cli"));
+    console.log(`queued warm build task ${id} for ${safe(rest[1]!)}`);
   } else if (sub === "caches") {
     const { pos, opt } = options(rest, ["json"]);
     if (pos.length) die(USAGE);
     const r = await cacheReport(db, []);
     if (opt.has("json")) console.log(JSON.stringify(r, null, 2));
     else printCaches(r);
+  } else if (sub === "toolchains") {
+    if (rest.length > 1) die(USAGE);
+    const tracked = [...(await loadTrackedRepos(db)).keys()].sort();
+    if (rest[0] !== undefined && !tracked.includes(rest[0])) die(`${rest[0]} is not a tracked repo`);
+    const repos = rest[0] !== undefined ? [rest[0]] : tracked;
+    const [choices, reads] = [await repoToolchains(db, repos), await loadRepoToolchains(db, repos)];
+    for (const r of repos) {
+      const c = choices.get(r)!, read = reads.get(r);
+      const detected = read ? `detected ${read.toolchain ?? "none"} at ${read.sha.slice(0, 12)}${read.scripts?.length ? `, scripts ${read.scripts.join(" ")}` : ""}` : "not read yet";
+      console.log(`${r.padEnd(28)} ${c.toolchain.padEnd(14)} ${c.source.padEnd(8)} ${safe(c.why)}${c.source === "setting" ? ` (${detected})` : read?.scripts?.length ? ` (scripts ${read.scripts.join(" ")})` : ""}`);
+    }
+  } else if (sub === "toolchain") {
+    if (rest.length !== 2) die(USAGE);
+    const [repo, name] = rest as [string, string];
+    if (!(await loadTrackedRepos(db, [repo])).has(repo)) die(`${repo} is not a tracked repo`);
+    let v: string | null;
+    try { v = await setRepoToolchain(db, repo, name, "cli"); } catch (e) { die((e as Error).message); }
+    const c = await repoToolchain(db, repo);
+    console.log(`${repo}: ${v === null ? "no override" : `override ${v}`}; builds in ${c.toolchain} (${c.source}: ${safe(c.why)})`);
   } else if (sub === "warm-interval") {
     if (rest.length > 1) die(USAGE);
     if (rest[0] !== undefined) await run(async () => await setWarmMinInterval(db, rest[0]!, "cli"));
     console.log(`${WARM_INTERVAL_KEY} ${await warmMinInterval(db)}`);
+  } else if (sub === "gate-workflow") {
+    if (rest.length > 1) die(USAGE);
+    const v = rest[0] !== undefined ? await run(async () => await setGateWorkflow(db, rest[0]!, "cli")) : (await gateConfig(db)).workflow;
+    console.log(`build_gate_workflow ${v ?? "none"}`);
+  } else if (sub === "ext-checkouts") {
+    if (rest.length > 1) die(USAGE);
+    const v = rest[0] !== undefined ? await run(async () => await setExtCheckouts(db, rest[0]!, "cli")) : (await gateConfig(db)).checkouts;
+    console.log(v.length ? "build_ext_checkouts" : "build_ext_checkouts none");
+    for (const c of v) console.log(JSON.stringify(c));
   } else if (sub === "rotate-key") {
     const { pos, opt } = options(rest, ["print"]);
     if (!pos[0]) die(USAGE);
@@ -311,7 +359,7 @@ async function sizes(db: Db, args: string[]): Promise<void> {
     return b > 0 ? b : die(`--${name} must be a Kubernetes quantity such as 6Gi`);
   };
   if (sub === "list") {
-    const rows = await listSizings(db, await baseScopeRepos(db));
+    const rows = await listSizings(db, await scopeRepos(db, { for: "builds" }));
     if (!rows.length) console.log("no repo in the pipeline scope: step pods get their environment's memory");
     for (const r of rows) console.log(sizingLine(r));
   } else if (sub === "set") {
@@ -382,8 +430,9 @@ async function tasks(args: string[]): Promise<void> {
 }
 
 /**
- * A smoke-test task: system facts with no network, then the cargo version. `--build` instead fetches the crates and builds
- * the workspace's tests (`cargo test --no-run`) in the rust-stable toolchain with the CI gate of that commit, as the pipeline's builds do.
+ * A smoke-test task: system facts with no network, then the cargo version. `--build` instead runs, in the repo's toolchain
+ * (src/build/toolchain-choice.ts) with the CI gate of that commit as the pipeline's builds do: for Rust, the crate fetch and
+ * the workspace's test build (`cargo test --no-run`); for Node, the package fetch and the repo's gate scripts.
  */
 async function enqueueTest(db: Db, args: string[]): Promise<void> {
   const { opt } = options(args, ["build"]);
@@ -392,15 +441,18 @@ async function enqueueTest(db: Db, args: string[]): Promise<void> {
   const sha = opt.get("sha");
   if (!os || !repo || !sha) die(USAGE);
   if (!OS.includes(os)) die(`--env-requires must be one of ${OS.join(", ")}`);
-  if (!(await trackedNames(db)).includes(repo)) die(`${repo} is not a tracked repo`);
-  const vis = (await db.get(db.k.selectFrom("main.repos").select("visibility").where("name", "=", repo)))?.visibility;
+  if (!(await loadTrackedRepos(db, [repo])).has(repo)) die(`${repo} is not a tracked repo`);
+  const vis = (await loadRepos(db, { names: [repo], all: true })).get(repo)?.visibility;
   if (vis?.toLowerCase() !== "public") die(`${repo} is not public; workers fetch source anonymously`);
   const build = opt.has("build");
+  const tc = build ? await repoToolchain(db, repo) : null;
   const id = await run(async () => await createTask(db, {
     // A build reads the CI gate at the commit itself, so it gets the gate's env and compile cache as CI's run of that commit.
-    step: "smoke-test", repo, headSha: sha, ...(build ? { baseSha: sha } : {}), requires: { os: os as "linux" | "macos" | "windows", ...(build ? { toolchains: ["rust-stable"] } : {}) },
-    plan: build
-      ? [
+    step: "smoke-test", repo, headSha: sha, ...(build ? { baseSha: sha } : {}), requires: { os: os as "linux" | "macos" | "windows", ...(tc ? { toolchains: [tc.toolchain] } : {}) },
+    plan: tc
+      ? isNodeToolchain(tc.toolchain)
+        ? nodePlan(tc.scripts)
+        : [
           { name: "fetch deps", cmd: ["sh", "-c", FETCH_SCRIPT], network: "fetch", timeoutSec: 900 },
           { name: "build tests", cmd: ["cargo", "test", "--workspace", "--no-run", "--offline", "--locked"], network: "none", timeoutSec: 7200 },
         ]
@@ -433,32 +485,37 @@ async function workspace(args: string[]): Promise<void> {
     const { pos, opt } = options(rest);
     const [repo, sha] = pos;
     if (!repo || !sha) die(USAGE);
-    if (!(await trackedNames(db)).includes(repo)) die(`${repo} is not a tracked repo`);
+    if (!(await loadTrackedRepos(db, [repo])).has(repo)) die(`${repo} is not a tracked repo`);
     const envId = await envOf(opt);
     const deadline = opt.has("deadline-sec") ? Number(opt.get("deadline-sec")) : undefined;
     const id = await run(async () => await createWorkspace(db, { repo, baseSha: sha, envId, app: opt.get("app") ?? null, ...(deadline !== undefined && { limits: { deadlineSec: deadline } }), owner: "cli" }));
     console.log(`workspace ${id} requested on ${envId}`);
   } else if (sub === "list") {
     const { opt } = options(rest, ["all"]);
-    let q = db.k.selectFrom("workspaces").select(WORKSPACE_COLUMNS).orderBy("id", "desc").limit(50);
-    if (!opt.has("all")) q = q.where("state", "in", LIVE_STATES);
-    for (const w of await db.all(q)) console.log(line(w));
+    const page = await loadWorkspacePage(db, { state: opt.has("all") ? "all" : "live", limit: 50 }, { hiddenRepos: [], staff: true });
+    const rows = await loadWorkspaces(db, { ids: page.rows.map((r) => r.id) });
+    for (const r of page.rows) console.log(line(rows.get(r.id)!));
   } else if (sub === "show") {
     const w = await getWorkspace(db, idOf(rest[0])) ?? die("no such workspace");
     console.log(line(w));
     console.log(`base ${w.base_sha}${w.base_commit ? ` (in the pod ${w.base_commit})` : ""}${w.app ? `  app ${safe(w.app)}` : ""}  limits ${w.limits}`);
     console.log(`pod ${w.pod ?? "-"}  volume ${w.pvc ?? "-"}  since ${w.state_at}${w.last_call_at ? `  last call ${w.last_call_at}` : ""}${w.ended_at ? `  ended ${w.ended_at}` : ""}`);
-    const size = (await db.get(db.k.selectFrom("workspaces").select((eb) => eb.fn<number | null>("length", ["checkpoint"]).as("bytes")).where("id", "=", w.id)))?.bytes;
+    const size = (await loadCheckpoint(db, w.id))?.length;
     console.log(`checkpoint ${size != null ? `${size} bytes at ${w.checkpoint_at}` : "none"}`);
     if (w.layout === LAYOUT_CI) {
       const warm = warmOf(w);
       console.log(`layout 2 (CI paths)  warm target ${warm?.target ?? "-"}  volume ${warm ? `${(warm.storageBytes / 1024 ** 3).toFixed(0)} GiB` : "-"}  ${warm?.note ? safe(warm.note) : warm?.use ? `copying ${warm.use.key}@${warm.use.commit.slice(0, 12)} on ${warm.use.node}` : warm?.why ? `cold: ${safe(warm.why)}` : w.prepared ? "" : "reading the CI gate"}`);
     }
     if (w.error) console.log(`error: ${safe(w.error)}`);
-    const reply = await db.get(db.k.selectFrom("workspace_sessions as s").innerJoin("remote_calls as c", "c.id", "s.remote_call_id").select(["s.id", "c.reply"])
-      .where("s.workspace_id", "=", w.id).where("s.kind", "=", "try").where("c.reply", "is not", null).orderBy("s.id", "desc").limit(1));
-    if (reply?.reply?.trim()) console.log(`reply of try session ${reply.id}:\n${safe(capReply(reply.reply.trim()))}`);
-    const calls = await db.all(db.k.selectFrom("workspace_calls").select(["id", "n", "tool", "state", "created_at", "finished_at", "result"]).where("workspace_id", "=", w.id).orderBy("id", "desc").limit(10));
+    const sessions = ((await loadSessions(db, { workspaceIds: [w.id] })).get(w.id) ?? []).filter((x) => x.kind === "try" && x.remote_call_id !== null).reverse();
+    for (const x of sessions) {
+      const reply = (await loadCallReply(db, x.remote_call_id!))?.reply;
+      if (!reply?.trim()) continue;
+      console.log(`reply of try session ${x.id}:\n${safe(capReply(reply.trim()))}`);
+      break;
+    }
+    const recent = await loadWorkspaceCalls(db, w.id, { limit: 10, ownTools: [] });
+    const calls = [...(await loadToolCalls(db, w.id, { ids: recent.rows.map((r) => r.id) }))].sort((a, b) => b.id - a.id);
     for (const c of calls.reverse()) {
       let summary = "";
       try {
@@ -479,22 +536,35 @@ async function workspace(args: string[]): Promise<void> {
     if (r.stderr) process.stderr.write(r.stderr);
     if (r.error) console.error(`exec: ${r.error}`);
   } else if (sub === "tool") {
-    const id = idOf(rest[0]);
-    const name = rest[1] ?? die(USAGE);
+    const { pos, opt } = options(rest);
+    const id = idOf(pos[0]);
+    const name = pos[1] ?? die(USAGE);
+    const outFile = opt.get("out");
     let args: unknown;
     try {
-      args = JSON.parse(rest[2] ?? "{}");
+      args = JSON.parse(pos[2] ?? "{}");
     } catch {
       die("the arguments must be JSON");
     }
     if (!await getWorkspace(db, id)) die("no such workspace");
     const api = inClusterApi() ?? die("this shell is not in the cluster: run it in the runner container, whose service account may exec in workspace pods");
     const at = new Date().toISOString();
-    const row = Number((await db.get(db.k.insertInto("workspace_calls").values({ workspace_id: id, tool: name, args: JSON.stringify(capJson(args)), state: "queued", created_at: at }).returning("id")))!.id);
+    const row = (await addWorkspaceCalls(db, [{ workspace_id: id, n: null, tool: name, args: JSON.stringify(capJson(args)), state: "queued", result: null, created_at: at, started_at: null, deadline_at: null, finished_at: null, run_id: null }]))[0]!;
     const r = await new WorkspaceSession(db, api, id).call(name, args, row);
-    console.log(`call ${row}${r.isError ? " (error)" : ""}`);
-    process.stdout.write(r.text.endsWith("\n") ? r.text : `${r.text}\n`);
-    for (const im of r.images ?? []) console.log(`[image ${im.mimeType}, ${Buffer.from(im.data, "base64").length} bytes]`);
+    // With the image on stdout, the text goes to stderr so the bytes stay whole.
+    const say = (line: string): void => void (outFile === "-" ? process.stderr : process.stdout).write(line.endsWith("\n") ? line : `${line}\n`);
+    say(`call ${row}${r.isError ? " (error)" : ""}`);
+    say(r.text);
+    for (const im of r.images ?? []) say(`[image ${im.mimeType}, ${Buffer.from(im.data, "base64").length} bytes]`);
+    if (outFile !== undefined) {
+      const im = r.images?.[0] ?? die("the call returned no image");
+      const bytes = Buffer.from(im.data, "base64");
+      if (outFile === "-") process.stdout.write(bytes);
+      else {
+        writeFileSync(outFile, bytes);
+        say(`wrote ${bytes.length} bytes to ${safe(outFile)}`);
+      }
+    }
   } else if (sub === "try") {
     const { pos, opt } = options(rest, ["keep"]);
     const [repo, sha] = pos;
@@ -514,12 +584,11 @@ async function workspace(args: string[]): Promise<void> {
       // Queued, not run here: the runner runs the job, so a runner restart resumes it.
       const job = await enqueue(db, TRY_STEP, { repo, session }, CLI_QUEUE_BY);
       // Recorded now so the session sweep sees a job that ends before it starts; a job that already claimed it keeps it.
-      await db.run(db.k.updateTable("workspace_sessions").set({ job_id: job.id }).where("id", "=", session).where("job_id", "is", null));
+      await claimSession(db, session, job.id);
       console.log(`session ${session}: job ${job.id} queued; its log has the result`);
     } catch (e) {
       const why = (e as Error).message ?? String(e);
-      await db.run(db.k.updateTable("workspace_sessions").set({ state: "failed", outcome: `not queued: ${why}`.slice(0, 300), ended_at: new Date().toISOString() })
-        .where("id", "=", session).where("job_id", "is", null));
+      await patchSessions(db, [{ id: session, whereState: ["queued"], set: { state: "failed", outcome: `not queued: ${why}`.slice(0, 300), ended_at: new Date().toISOString() } }]);
       if (!(e instanceof JobError)) throw e;
       die(`session ${session} not queued: ${why}`);
     }
@@ -530,7 +599,7 @@ async function workspace(args: string[]): Promise<void> {
 }
 
 export const commands = {
-  envs: { summary: "build environments: list | add <id> | set <id> | rotate-key <id> | warm-repos | warm-interval [<minutes>] | caches", run: async (args: string[]) => await envs(args) },
+  envs: { summary: "build environments: list | add <id> | set <id> | rotate-key <id> | warm-repos | warm-interval [<minutes>] | gate-workflow | ext-checkouts | caches | toolchains | toolchain <repo> <name>|auto", run: async (args: string[]) => await envs(args) },
   tasks: { summary: "build tasks: list | show <id> | cancel <id> | mem | sizes list|set|clear | enqueue-test", run: async (args: string[]) => await tasks(args) },
   workspace: { summary: "workspace pods: start <repo> <sha> | list | show <id> | run <id> -- <cmd> | tool <id> <tool> <json> | try <repo> <sha> | end <id>", run: async (args: string[]) => await workspace(args) },
 };

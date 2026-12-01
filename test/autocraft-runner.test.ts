@@ -60,6 +60,9 @@ test("stream-json output gives the reply, the called model's usage, usage per mo
   const cut = helper.parseClaudeOutput(SAMPLE.split("\n").slice(0, 3).join("\n"), "opus");
   assert.equal(cut.ok, false);
   assert.deepEqual(cut.usage, { inputTokens: 9, outputTokens: 120, cacheReadTokens: 15000, cacheWriteTokens: 4000 });
+  // A refused run: the failure carries the result's stop reason and subtype for the server's record.
+  const refused = helper.parseClaudeOutput(JSON.stringify({ type: "result", subtype: "success", is_error: true, stop_reason: "refusal", result: "API Error: declined", usage: { input_tokens: 5, output_tokens: 70000 } }), "opus");
+  assert.deepEqual({ ok: refused.ok, refused: refused.refused, stopReason: refused.stopReason, subtype: refused.subtype, output: refused.usage?.outputTokens }, { ok: false, refused: true, stopReason: "refusal", subtype: "success", output: 70000 });
   // Tool uses for the run's record, timed by the arrival of their lines; the explorer's included.
   const stamps = SAMPLE.split("\n").map((_, i) => `2026-11-19T10:00:0${i}.000Z`);
   const tools = helper.claudeTools(SAMPLE, stamps);
@@ -360,4 +363,15 @@ test("Codex gets at most its top effort; Claude takes the whole ladder", () => {
   assert.equal(helper.harnessEffort("max", "xhigh"), "xhigh");
   assert.equal(helper.harnessEffort("medium", "xhigh"), "medium");
   assert.equal(helper.harnessEffort("max", "max"), "max");
+});
+
+test("an open tool call counts as progress up to its own limit and the grace, and the run counts as idle after that", () => {
+  const line = (name: string, input: unknown) => JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id: "t1", name, input }] } });
+  const build = helper.claudeActivity(line("mcp__work__shell", { command: "cargo build", timeout_sec: 600 }))!.opened[0]!;
+  const quick = helper.claudeActivity(line("mcp__work__shell", { command: "ls" }))!.opened[0]!;
+  assert.ok(build.limitMs > quick.limitMs, "a shell call's limit is its own timeout");
+  const until = build.limitMs + helper.TOOL_GRACE_MS;
+  assert.equal(helper.idleFor(until - 1, 0, [until]), 0, "covered within its limit and the grace");
+  assert.ok(helper.idleFor(until + 60_000, 0, [until]) > 0, "idle once the cover ends, while the call is still open");
+  assert.ok(helper.idleFor(until + 60_000, until + 30_000, [until]) < helper.idleFor(until + 60_000, 0, [until]), "an output line is progress");
 });

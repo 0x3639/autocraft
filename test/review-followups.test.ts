@@ -4,14 +4,16 @@ import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { backfillAuthorIds } from "../src/author-ids.ts";
-import { stripLinks } from "../src/review/post-template.ts";
+import { stripLinks } from "../src/task/review/post-format.ts";
 import { tierKey, tiersOf } from "../src/whitelist.ts";
 import { SCRATCH } from "./scratch.ts";
-import { connectDb } from "../src/db/open.ts";
+import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 test("backfill binds logins with merge history, and a different account under the login is not whitelisted", async () => {
   mkdirSync(SCRATCH, { recursive: true });
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "followups-")), "m.db"));
+  await putRepos(db, { name: "r" });
   const ins = async (number: number, author: string) => await db.run(db.k.insertInto("items").values({ repo: "r", number, kind: "pr", state: "MERGED", title: "t", author, created_at: "2026-01-01T00:00:00Z", merged_at: "2026-01-02T00:00:00Z" }));
   for (let i = 1; i <= 6; i++) await ins(i, "old-dev");
   const asked: string[] = [];

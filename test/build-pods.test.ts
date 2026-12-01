@@ -7,25 +7,30 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { after, test } from "node:test";
+import { after, beforeEach, test } from "node:test";
 import { decodeManifest, encodeManifest, makeHeader } from "../src/warm/manifest.ts";
 import { authenticate, createEnv, kubeReport } from "../src/build/envs.ts";
 import type { CapacityApi, ExecResult, KNode, KPod, KResourceQuota, KubeApi } from "../src/build/kube-api.ts";
 import { launcherPass, LauncherState } from "../src/build/launcher.ts";
 import { DEFAULT_SETTINGS, groupsOf, kubeCapabilities, parseSettings, quantity, stepPod, type Prepared } from "../src/build/pods.ts";
 import { claim, createTask, getTask } from "../src/build/tasks.ts";
-import { queueWarm } from "../src/build/warm-queue.ts";
+import { queueWarm, WARM_PRODUCER_REV } from "../src/build/warm-queue.ts";
 import { createWorkspace } from "../src/build/workspaces.ts";
 import { warmPlan } from "../src/worker/rust.ts";
 import { startWorkerServer } from "../src/build/worker-api.ts";
 import { SCRATCH } from "./scratch.ts";
-import { connectDb } from "../src/db/open.ts";
+import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
+import { watchRepoOwners } from "../src/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "build-pods-"));
 process.env.AUTOCRAFT_ARTIFACT_DIR = join(dir, "artifacts");
 const db = await connectDb(join(dir, "pods.db"));
-await db.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('open-app', 1); INSERT INTO repos (name, visibility) VALUES ('open-app', 'public')");
+await db.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('open-app', 1)");
+await putRepos(db, { name: "open-app", visibility: "public" });
+// The process's repo owners are those of the database opened last; a test that opens its own hands them back to the shared one.
+beforeEach(() => watchRepoOwners(db));
 after(async () => {
   await db.close();
   rmSync(dir, { recursive: true, force: true });
@@ -151,7 +156,7 @@ test("a task runs through its pods and its results come from pod status", async 
   assert.equal(source.metadata.labels!["craft.build/network"], "fetch");
   assert.equal(envOf(source.spec.containers[0]).AUTOCRAFT_POD_KEY, undefined);
 
-  kube.end(source, { source: { exitCode: 0, message: JSON.stringify({ ok: true, env: { GATE_FLAG: "1" }, mounts: [], packages: [], craftFontsRef: null, craftI18nRev: null }) } });
+  kube.end(source, { source: { exitCode: 0, message: JSON.stringify({ ok: true, env: { GATE_FLAG: "1" }, mounts: [], packages: [], checkouts: [] }) } });
   await pass();
   const fetchPod = kube.only(id);
   assert.equal(fetchPod.metadata.labels!["craft.build/network"], "fetch");
@@ -195,7 +200,7 @@ test("a failing step ends the task without running later pods", async () => {
   await pass();
   kube.end(kube.only(id));
   await pass();
-  kube.end(kube.only(id), { source: { exitCode: 0, message: JSON.stringify({ ok: true, env: {}, mounts: [], packages: [], craftFontsRef: null, craftI18nRev: null }) } });
+  kube.end(kube.only(id), { source: { exitCode: 0, message: JSON.stringify({ ok: true, env: {}, mounts: [], packages: [], checkouts: [] }) } });
   await pass();
   kube.end(kube.only(id), { "step-0": { exitCode: 101 } });
   await pass();
@@ -226,7 +231,7 @@ test("a task whose pod disappears is requeued once, then failed", async () => {
 const queued = async (id: number) => (await db.get(db.k.selectFrom("build_tasks").select(["state", "attempts"]).where("id", "=", id)))!;
 const runOf = async (id: number) => await db.get(db.k.selectFrom("build_pod_runs").select(["stage", "pod"]).where("task_id", "=", id));
 const simple = async () => await createTask(db, { step: "verify", repo: "open-app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [{ name: "t", cmd: ["true"], network: "none", timeoutSec: 60 }] });
-const SOURCE_OK = JSON.stringify({ ok: true, env: {}, mounts: [], packages: [], craftFontsRef: null, craftI18nRev: null });
+const SOURCE_OK = JSON.stringify({ ok: true, env: {}, mounts: [], packages: [], checkouts: [] });
 
 test("claims that cannot start go back to the queue without using an attempt", async () => {
   const a = await simple(), b = await simple();
@@ -375,7 +380,7 @@ test("with a compile cache, offline build steps read it at the CI runners' paths
     { name: "build", cmd: ["cargo", "build"], network: "none" as const, timeoutSec: 600 },
     { name: "format", cmd: ["cargo", "fmt"], network: "none" as const, timeoutSec: 600, bare: true },
   ];
-  const gate: Prepared = { env: { CARGO_PROFILE_DEV_DEBUG: "0" }, mounts: [], packages: [], craftFontsRef: null, craftI18nRev: null, cacheVersion: "v2" };
+  const gate: Prepared = { env: { CARGO_PROFILE_DEV_DEBUG: "0" }, mounts: [], packages: [], checkouts: [], cacheVersion: "v2" };
   const [fetchGroup, offlineGroup] = groupsOf(plan);
   const podOf = (group: typeof fetchGroup, prepared: Prepared) =>
     stepPod({ s, envId: "pods", taskId: 1, stage: 2, name: "p", pvc: "v", deadlineSec: 600 }, "rust-stable:test", "autocraft:test", plan, group!, prepared, false, "open-app") as unknown as Pod;
@@ -398,6 +403,30 @@ test("with a compile cache, offline build steps read it at the CI runners' paths
   assert.equal(podOf(offlineGroup, { ...gate, cacheVersion: null }).metadata.labels!["craft.build/cache"], undefined, "no CI gate, no cache");
 });
 
+test("a fetch pod before a warm offline pod copies only CARGO_HOME first; only that copy mounts the node's warm dir", () => {
+  const plan = [
+    { name: "fetch deps", cmd: ["cargo", "fetch"], network: "fetch" as const, timeoutSec: 600 },
+    { name: "build", cmd: ["cargo", "build"], network: "none" as const, timeoutSec: 600 },
+  ];
+  const gate: Prepared = { env: {}, mounts: [], packages: [], checkouts: [], cacheVersion: "v2" };
+  const [fetchGroup] = groupsOf(plan);
+  const ctx = { s: DEFAULT_SETTINGS, envId: "pods", taskId: 1, stage: 2, name: "p", pvc: "v", deadlineSec: 600 };
+  const use = { target: "pvc" as const, node: "node-1", key: "open-app-0123", commit: SHA, bytes: 1e9, sameLock: true };
+  const podOf = (u?: typeof use) => stepPod(ctx, "rust-stable:test", "autocraft:test", plan, fetchGroup!, gate, false, "open-app", undefined, u) as unknown as Pod;
+  const all = (p: Pod): Record<string, any>[] => [...(p.spec.initContainers ?? []), ...p.spec.containers];
+  const seeded = podOf(use), plain = podOf();
+  const warmMounts = all(seeded).filter((c) => (c.volumeMounts ?? []).some((m: { name: string }) => m.name === "warm-node")).map((c) => c.name);
+  assert.deepEqual(warmMounts, ["warm-copy"]);
+  const copy = all(seeded).find((c) => c.name === "warm-copy")!;
+  assert.equal(envOf(copy).AUTOCRAFT_WARM_PART, "cargo");
+  assert.equal(envOf(copy).AUTOCRAFT_WARM_SAME_LOCK, undefined, "the fetch adds what another Cargo.lock needs");
+  assert.ok(!copy.volumeMounts.some((m: { mountPath: string }) => m.mountPath.endsWith("/target")), "the copy before the fetch has no target");
+  const step = (p: Pod) => all(p).find((c) => c.name === "step-0")!;
+  assert.deepEqual(step(seeded).env, step(plain).env);
+  assert.deepEqual(step(seeded).volumeMounts, step(plain).volumeMounts);
+  assert.equal(seeded.metadata.labels!["craft.build/network"], "fetch");
+});
+
 const WARM = parseSettings({
   namespace: "craft-warm", image: "autocraft:test", toolchainImages: { "rust-stable": "rust-stable:test" }, warmWriter: true, crateMirror: "10.43.250.25",
   sccacheUrl: "http://cache.test:8080", cacheWriteUrl: "http://cache.test:8081", writerSecret: "writer", signingSecret: "signing",
@@ -405,7 +434,7 @@ const WARM = parseSettings({
 
 test("a warm producer's pods: the mirror for the fetch, then restore, build with cache writes and publish, each with only the secrets it needs", () => {
   const plan = warmPlan({ mirror: true });
-  const gate: Prepared = { env: {}, mounts: [], packages: [], craftFontsRef: null, craftI18nRev: null, cacheVersion: "v2", warmCommand: "cargo test --workspace --no-run --locked" };
+  const gate: Prepared = { env: {}, mounts: [], packages: [], checkouts: [], cacheVersion: "v2", warmCommand: "cargo test --workspace --no-run --locked" };
   const [fetchGroup, buildGroup] = groupsOf(plan);
   const ctx = { s: WARM, envId: "warm", taskId: 1, stage: 2, name: "p", pvc: "v", deadlineSec: 600 };
   const all = (p: Pod): Record<string, any>[] => [...(p.spec.initContainers ?? []), ...p.spec.containers];
@@ -449,7 +478,7 @@ test("a warm producer's pods: the mirror for the fetch, then restore, build with
 
 test("a warm producer's memory limit grows with the expected warm bytes; a large or unknown version puts the target on the volume", () => {
   const plan = warmPlan({ mirror: true });
-  const gate: Prepared = { env: {}, mounts: [], packages: [], craftFontsRef: null, craftI18nRev: null, cacheVersion: "v2", warmCommand: null };
+  const gate: Prepared = { env: {}, mounts: [], packages: [], checkouts: [], cacheVersion: "v2", warmCommand: null };
   const buildGroup = groupsOf(plan)[1]!;
   const ctx = { s: WARM, envId: "warm", taskId: 1, stage: 2, name: "p", pvc: "v", deadlineSec: 600 };
   const podOf = (bytes?: number) => stepPod(ctx, "rust-stable:test", "autocraft:test", plan, buildGroup, gate, false, "open-app", { key: "k", gc: false, ...(bytes !== undefined && { bytes }) }) as unknown as Pod;
@@ -468,13 +497,37 @@ test("a warm producer's memory limit grows with the expected warm bytes; a large
 
 test("a workspace is refused on a warm writer environment", async () => {
   const d = await connectDb(":memory:");
+  await putRepos(d, { name: "app" });
   await createEnv(d, { id: "warm", label: "Warm", kind: "kubernetes", slots: 1, settings: WARM }, "op");
   await assert.rejects(createWorkspace(d, { repo: "app", baseSha: "a".repeat(40), envId: "warm", owner: null }), /warm writer/);
 });
 
+test("a finished warm build blocks a new one only when it was queued under the current producer revision", async () => {
+  const d = await connectDb(":memory:");
+  await d.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1)");
+  await putRepos(d, { name: "app", visibility: "public" });
+  const at = "2026-01-01T00:00:00Z";
+  await d.run(d.k.insertInto("main_ci").values({
+    repo: "app", head_sha: "a".repeat(40), branch: "main", state: "green", failing: "[]", checks: "[]", committed_at: at, headline: null, first_seen_at: at, state_changed_at: at, updated_at: at,
+  }));
+  const first = await queueWarm(d, "app", WARM);
+  assert.ok(first);
+  await d.run(d.k.updateTable("build_tasks").set({ state: "done" }).where("id", "=", first));
+  assert.equal(await queueWarm(d, "app", WARM), null, "a done build of the current revision blocks");
+  for (const rev of [null, WARM_PRODUCER_REV - 1]) {
+    await d.run(d.k.updateTable("build_tasks").set({ warm_rev: rev }).where("id", "=", first));
+    const again = await queueWarm(d, "app", WARM);
+    assert.ok(again, `a done build of revision ${rev} does not block`);
+    await d.run(d.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", again));
+  }
+  await d.run(d.k.updateTable("build_tasks").set({ warm_rev: WARM_PRODUCER_REV }).where("id", "=", first));
+  assert.ok(await queueWarm(d, "app", WARM, true), "a forced rebuild queues anyway");
+});
+
 test("a failed warm build is retried under a new AutoCraft version, once per version", async () => {
   const d = await connectDb(":memory:");
-  await d.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1); INSERT INTO repos (name, visibility) VALUES ('app', 'public')");
+  await d.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1)");
+  await putRepos(d, { name: "app", visibility: "public" });
   const at = "2026-01-01T00:00:00Z";
   await d.run(d.k.insertInto("main_ci").values({
     repo: "app", head_sha: "a".repeat(40), branch: "main", state: "green", failing: "[]", checks: "[]", committed_at: at, headline: null, first_seen_at: at, state_changed_at: at, updated_at: at,
@@ -501,7 +554,8 @@ test("a failed warm build is retried under a new AutoCraft version, once per ver
 
 test("a warm writer takes only warm builds, at the newest default-branch head; no other environment takes them", async () => {
   const d = await connectDb(":memory:");
-  await d.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1); INSERT INTO repos (name, visibility) VALUES ('app', 'public')");
+  await d.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1)");
+  await putRepos(d, { name: "app", visibility: "public" });
   const pods = parseSettings({ toolchainImages: { "rust-stable": "rust-stable:test" } });
   await createEnv(d, { id: "pods", label: "Pods", kind: "kubernetes", slots: 4, settings: pods }, "op");
   await createEnv(d, { id: "warm", label: "Warm", kind: "kubernetes", slots: 4, settings: WARM }, "op");

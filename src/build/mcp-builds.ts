@@ -9,6 +9,8 @@ import { FETCH_SCRIPT } from "../worker/rust.ts";
 import { BuildError } from "./envs.ts";
 import { mainCiRepos } from "../mainci/index.ts";
 import { audit } from "../dash/audit.ts";
+import { countOpenStepTasks, loadLogStep, loadQueuePosition, loadStartedTaskIds, loadTaskStartedBy, saveTaskStartedBy } from "../data/build/index.ts";
+import { loadMainCiAt } from "../data/mirror/index.ts";
 import { cancelTask, createTask, getTask, logTail, MAX_PATCH_BYTES, MCP_BUILD_STEP, TERMINAL, warmKeyOf } from "./tasks.ts";
 import type { Db } from "../db/index.ts";
 
@@ -24,7 +26,6 @@ const LOG_LINES = { default: 120, max: 400 };
 export const MAX_LOG_LINES = LOG_LINES.max;
 export const MAX_LIST = 50;
 const SHA_RE = /^[0-9a-f]{40}$/;
-const OPEN_STATES = ["queued", "claimed", "running"] as const;
 const FETCH = "fetch deps";
 
 export type StartInput = { repo: string; base: string; patch?: string; steps: string[]; stepMinutes: number; display: boolean; artifacts: string[] };
@@ -97,7 +98,7 @@ export async function currentBase(db: Db, repo: string): Promise<Base | null> {
 
 /** Whether `sha` is a default-branch commit of `repo` that AutoCraft recorded (main_ci keeps the recent heads). */
 export async function knownBase(db: Db, repo: string, sha: string): Promise<boolean> {
-  return !!await db.prepare("SELECT 1 FROM main_ci WHERE repo = ? AND head_sha = ? LIMIT 1").get(repo, sha);
+  return (await loadMainCiAt(db, [{ repo, sha }])).size > 0;
 }
 
 /** Queues the build for `by`; returns its task id. The open-build count, the insert and the audit row are one write, so the cap holds under parallel calls and no build is queued without its audit row. */
@@ -106,13 +107,12 @@ export async function startBuild(db: Db, i: StartInput, by: string): Promise<num
   if (!head) throw new BuildError(409, `AutoCraft has recorded no default-branch commit of ${i.repo} yet`);
   if (i.base !== head.sha && !await knownBase(db, i.repo, i.base)) throw new BuildError(400, `base must be a default-branch commit AutoCraft has seen; the current one is ${head.sha} (${head.branch}). Make the patch against it.`);
   return await db.write(async () => {
-    const open = (await db.prepare(`SELECT COUNT(*) AS n FROM build_tasks WHERE step = ? AND state IN (${OPEN_STATES.map(() => "?").join(", ")})`).get(MCP_BUILD_STEP, ...OPEN_STATES) as { n: number }).n;
-    if (open >= MAX_OPEN) throw new BuildError(429, `${MAX_OPEN} builds from agents are already queued or running; wait for one to end`);
+    if (await countOpenStepTasks(db, MCP_BUILD_STEP) >= MAX_OPEN) throw new BuildError(429, `${MAX_OPEN} builds from agents are already queued or running; wait for one to end`);
     const id = await createTask(db, {
       step: MCP_BUILD_STEP, repo: i.repo, headSha: i.base, baseSha: i.base, requires: { os: "linux", toolchains: ["rust-stable"], ...(i.display && { display: true }) },
       plan: buildPlan(i.steps, i.stepMinutes, i.artifacts), ...(i.patch !== undefined && { patch: i.patch }), warm: { key: warmKeyOf(i.repo), role: "use" },
     });
-    await db.prepare("UPDATE build_tasks SET started_by = ? WHERE id = ?").run(by, id);
+    await saveTaskStartedBy(db, id, by);
     await audit(db, by, "mcp-build", `${i.repo}@${i.base}`, { task: id, steps: i.steps.length, patchBytes: i.patch ? Buffer.byteLength(i.patch) : 0, display: i.display, via: "mcp" });
     return id;
   });
@@ -161,12 +161,6 @@ const exitOf = async (read: ReadArtifact, t: BuildTask, i: number): Promise<numb
   return text !== undefined && /^\d{1,3}$/.test(text) ? Number(text) : null;
 };
 
-/** The plan step the task's newest log chunk belongs to (the step running now), or null. */
-async function loggingStep(db: Db, id: number): Promise<string | null> {
-  const r = await db.prepare("SELECT step FROM build_task_logs WHERE task_id = ? ORDER BY seq DESC LIMIT 1").get(id) as { step: string } | undefined;
-  return r?.step ?? null;
-}
-
 /**
  * Each line's state. Results come with the task's end; a line's exit code comes earlier, as its artifact, from a worker
  * that uploads artifacts after each step (a build pod uploads them at the end). Until then the running line is the one
@@ -195,16 +189,11 @@ async function linesOf(read: ReadArtifact, t: BuildTask, done: boolean, current:
   return out;
 }
 
-async function queuePosition(db: Db, t: BuildTask): Promise<number | null> {
-  if (t.state !== "queued") return null;
-  const r = await db.prepare("SELECT COUNT(*) AS n FROM build_tasks WHERE state = 'queued' AND (priority > ? OR (priority = ? AND id < ?))").get(t.priority, t.priority, t.id) as { n: number };
-  return r.n + 1;
-}
-
 /** The view of one build. */
 export async function viewOf(db: Db, t: BuildTask, read: ReadArtifact, nowMs: number = Date.now()): Promise<BuildView> {
   const done = TERMINAL.includes(t.state);
-  const current = done ? null : await loggingStep(db, t.id);
+  // The step running now: the one the task's newest log chunk belongs to.
+  const current = done ? null : await loadLogStep(db, t.id);
   const lines = await linesOf(read, t, done, current);
   const fetch = t.results.find((r) => r.step === FETCH);
   const running = lines.find((l) => l.state === "running");
@@ -212,10 +201,10 @@ export async function viewOf(db: Db, t: BuildTask, read: ReadArtifact, nowMs: nu
     : running ? `line ${running.line}` : lines.some((l) => l.state !== "waiting") ? "finishing" : current === FETCH ? FETCH : "source";
   const started = t.startedAt ?? t.claimedAt;
   const end = t.endedAt ? Date.parse(t.endedAt) : nowMs;
-  const row = await db.prepare("SELECT started_by FROM build_tasks WHERE id = ?").get(t.id) as { started_by: string | null } | undefined;
+  const startedBy = await loadTaskStartedBy(db, t.id);
   return {
-    id: t.id, repo: t.repo, base: t.headSha, patchBytes: t.patchBytes, startedBy: row?.started_by ?? null,
-    state: t.state, environment: t.envLabel ?? t.envId, phase, queuePosition: await queuePosition(db, t),
+    id: t.id, repo: t.repo, base: t.headSha, patchBytes: t.patchBytes, startedBy,
+    state: t.state, environment: t.envLabel ?? t.envId, phase, queuePosition: t.state === "queued" ? await loadQueuePosition(db, t) : null,
     ok: !done ? null : t.state === "done" && !!fetch && fetch.exitCode === 0 && lines.every((l) => l.state === "ok"),
     queuedAt: t.queuedAt, startedAt: started, endedAt: t.endedAt,
     elapsedSec: started ? Math.max(0, Math.round((end - Date.parse(started)) / 1000)) : null,
@@ -238,14 +227,9 @@ export type ListFilter = { repos: string[]; open: boolean; startedBy?: string; l
 
 /** Builds from these tools in `repos`, newest first: the open ones, or all. */
 export async function listBuilds(db: Db, f: ListFilter, read: ReadArtifact): Promise<BuildView[]> {
-  if (!f.repos.length) return [];
-  const where = [`step = ?`, `repo IN (${f.repos.map(() => "?").join(", ")})`];
-  const params: (string | number)[] = [MCP_BUILD_STEP, ...f.repos];
-  if (f.open) { where.push(`state IN (${OPEN_STATES.map(() => "?").join(", ")})`); params.push(...OPEN_STATES); }
-  if (f.startedBy) { where.push("started_by = ?"); params.push(f.startedBy); }
-  const ids = await db.prepare(`SELECT id FROM build_tasks WHERE ${where.join(" AND ")} ORDER BY id DESC LIMIT ?`).all(...params, Math.min(Math.max(1, f.limit), MAX_LIST)) as { id: number }[];
+  const ids = await loadStartedTaskIds(db, { ...f, step: MCP_BUILD_STEP, limit: Math.min(Math.max(1, f.limit), MAX_LIST) });
   const out: BuildView[] = [];
-  for (const { id } of ids) {
+  for (const id of ids) {
     const t = await getTask(db, id);
     if (t) out.push(await viewOf(db, t, read));
   }

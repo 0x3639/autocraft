@@ -1,26 +1,22 @@
 // autocraft-server runner serve | exec | enqueue | jobs | cancel | steps; autocraft-server pipeline on | off | status | limit
 import { readSecrets } from "../dash/server/config.ts";
-import { writeSetting } from "../settings-read.ts";
-import { resumeStage, TripError } from "../push-outcomes.ts";
+import { resumeStage, TripError } from "../data/control/index.ts";
 import { DEFAULT_WORKER_LISTEN, startWorkerServer } from "../build/worker-api.ts";
 import { startPodLauncher } from "../build/launcher.ts";
 import { startAgentWorkspaces } from "../build/agent-workspaces.ts";
 import { acquireLock } from "../mirror.ts";
 import { audit } from "../dash/audit.ts";
 import { scopeToTracked } from "../repos.ts";
-import { convertOpenDecisionsOnce } from "../decide/choices-convert.ts";
-import { linkRepeatedFindings } from "../security/scan.ts";
-import { autoFixConfirmed } from "../security/actions.ts";
 import { execJob } from "./exec.ts";
+import { exitCodeOf } from "./lifecycle.ts";
 import { isDraining, isEnabled, LimitError, pipelineState, resetLimitCount, setEnabled, setLimit } from "./autopilot.ts";
-import { PilotError, pilotItems, setPilot } from "../pilot.ts";
 import { enqueue, JobError, listJobs, requestCancel } from "./jobs.ts";
-import { MIN_INTERVAL_KEY, reviewMinInterval, setReviewMinInterval } from "../review/gate.ts";
 import { PICK_MINUTES_KEY, pickMinutes, setPickMinutes } from "../remote/picks.ts";
 import { ParallelError, setStepParallel, stepParallelSetting } from "./concurrency.ts";
-import { DEFAULT_MAX_JOBS, Runner, runnerLockPath } from "./runner.ts";
+import { DEFAULT_MAX_JOBS, JOB_CAPACITY_MARK, Runner, runnerLockPath } from "./runner.ts";
+import { capacityOf, capacityText } from "./capacity.ts";
+import { loadLaneState } from "../data/jobs/index.ts";
 import { loadSteps } from "./steps.ts";
-import { dropPlanChanges } from "../db/sqlite-backfill.ts";
 import { dbReady, startHealthServer } from "../health.ts";
 import { envVar } from "../env.ts";
 import { startDiscord } from "../discord/index.ts";
@@ -29,7 +25,9 @@ import { elect, LOST_LEADER_EXIT } from "../db/leader.ts";
 import { assertFence, FencedError, isFenced, setFence } from "../db/fence.ts";
 import { inClusterApi } from "../build/kube-api.ts";
 import { workerEndpointFromEnv, WorkerEndpointPublisher } from "../build/worker-endpoint.ts";
+import { keepSnapshot } from "../itemtools/keeper.ts";
 import { writeSync } from "node:fs";
+import { watchStalls } from "./stalls.ts";
 
 const USAGE = `usage: autocraft-server runner serve
        autocraft-server runner steps
@@ -84,9 +82,10 @@ async function serve(): Promise<void> {
       standbyProbes = startHealthServer(workerListen, async () => false, state).catch((e: Error) => (console.error(`runner: standby probes not started: ${e.message}`), null));
     },
   });
-  // The worker API takes the address over.
-  await (await (standbyProbes as Promise<{ close: () => Promise<void> } | null> | null))?.close();
+  // Kept answering through the startup work below, until the worker API takes the address over.
+  const closeStandbyProbes = async () => await (await (standbyProbes as Promise<{ close: () => Promise<void> } | null> | null))?.close();
   if (!lease) {
+    await closeStandbyProbes();
     await health?.close();
     release();
     await closeDb();
@@ -95,50 +94,63 @@ async function serve(): Promise<void> {
   }
   if (lease.epoch) setFence({ role: "runner", epoch: lease.epoch });
   leading = true;
+  const stalls = watchStalls((l) => console.error(`runner: ${l}`));
 
-  // Once per database: open decisions' proposed cards become choices. Here rather than in db.ts migrations, which cannot import the decision modules.
-  const conv = await convertOpenDecisionsOnce(db);
-  if (conv) console.log(`runner: converted ${conv.converted} open decisions to choices (${conv.skipped} skipped, ${conv.stale} stale cards, ${conv.unconverted} cards matching no choice)`);
-  for (const note of conv?.notes ?? []) console.log(`runner: choices conversion: ${note}`);
-  const linked = await linkRepeatedFindings(db);
-  if (linked) console.log(`runner: linked ${linked} security findings to the earlier findings they repeat`);
-  const fixes = await autoFixConfirmed(db);
-  if (fixes) console.log(`runner: started the private fix of ${fixes} confirmed security findings`);
+  // The switch may take a while: the probes answer meanwhile. What fails here stops the runner, and the next start completes it.
+  standbyProbes ??= startHealthServer(workerListen, async () => false, state).catch((e: Error) => (console.error(`runner: startup probes not started: ${e.message}`), null));
+  stalls.step("the worker API start");
   const runner = new Runner({ db, lockFile: lock, maxJobs: Number(envVar("RUNNER_JOBS")) || DEFAULT_MAX_JOBS });
   // Fencing: a leader that lost its lease starts nothing more, kills its jobs and exits at once, so its container restarts
   // as a standby. Its writes already fail (src/db/fence.ts); the new leader resumes the jobs as after a crash. GitHub and
   // Kubernetes calls already in flight finish; the pod launcher checks the fence before each Kubernetes change.
   const fenced = () => {
     runner.abandon();
+    stalls.check();
     writeSync(2, `runner: lost the leader lease (${String((lease.lost.reason as Error | undefined)?.message ?? "")}); jobs killed, exiting\n`);
     process.exit(LOST_LEADER_EXIT);
   };
   if (lease.lost.aborted) fenced();
   lease.lost.addEventListener("abort", fenced, { once: true });
   console.log(`runner: started on ${(await loadSteps()).size} steps`);
-  // A failure to listen (port in use) must not stop the pipeline; workers just cannot connect.
-  // The session key signs the dashboard's requests for the runner's files (build artifacts, Claude accounts).
+  // The session key signs the dashboard's requests for the runner's files (build artifacts).
   let internalKey: string | null = null;
   try { internalKey = readSecrets(envVar("SECRETS_FILE")).sessionKey; } catch { /* logged at the first dashboard request, when a split install makes it matter */ }
-  const workers = await startWorkerServer({ db, internalKey, log: (l) => console.log(l) }).then(
-    (w) => (console.log(`runner: worker API on ${w.url}`), w),
-    (e: Error) => (console.error(`runner: worker API not started: ${e.message}`), null),
-  );
   const fenceGuard = async () => {
     if (lease.lost.aborted) throw new FencedError("this process no longer leads the runner");
     await assertFence(db);
   };
+  let ep: ReturnType<typeof workerEndpointFromEnv> = null;
+  let api: ReturnType<typeof inClusterApi> = null;
   try {
-    const ep = workerEndpointFromEnv(workerListen);
-    const api = ep ? inClusterApi() : null;
+    ep = workerEndpointFromEnv(workerListen);
+    api = ep ? inClusterApi() : null;
     if (ep && !api) console.error("runner: AUTOCRAFT_WORKER_ENDPOINTSLICE is set outside a cluster; the worker API's EndpointSlice is not written");
-    if (ep && api) {
-      endpoint = new WorkerEndpointPublisher(db, api, ep, fenceGuard, (l) => console.log(l));
-      void endpoint.sync().catch((e: unknown) => { if (!isFenced(e)) console.error(`runner: worker API EndpointSlice: ${(e as Error).message}`); });
-    }
   } catch (e) {
     console.error(`runner: the worker API's EndpointSlice is not written: ${(e as Error).message}`);
   }
+  await closeStandbyProbes();
+  const workers = await startWorkerServer({ db, internalKey, log: (l) => console.log(l) }).then(
+    (w) => (console.log(`runner: worker API on ${w.url}`), w),
+    (e: Error) => (console.error(`runner: worker API not started: ${e.message}`), null),
+  );
+  if (!workers && ep && api) {
+    // A leader the EndpointSlice would name without a worker API serves no worker: it gives the lease up, so a standby
+    // takes over, and exits for its supervisor to restart it.
+    lease.lost.removeEventListener("abort", fenced);
+    await lease.release();
+    await health?.close();
+    release();
+    await closeDb();
+    console.error("runner: takeover failed without the worker API; lease released, exiting");
+    process.exit(1);
+  }
+  // Without an EndpointSlice a failure to listen (port in use) does not stop the pipeline; workers just cannot connect.
+  if (workers && ep && api) {
+    endpoint = new WorkerEndpointPublisher(db, api, ep, fenceGuard, (l) => console.log(l));
+    void endpoint.sync().catch((e: unknown) => { if (!isFenced(e)) console.error(`runner: worker API EndpointSlice: ${(e as Error).message}`); });
+  }
+  stalls.step("the snapshot, pod launcher and Discord start");
+  keepSnapshot(db, ac.signal, (l) => console.log(`runner: ${l}`));
   // Starts and follows the build pods of kubernetes environments; outside a cluster they report that they cannot.
   startPodLauncher(db, ac.signal, (l) => console.log(l), fenceGuard);
   // Runs the tool calls of workspaces agents opened through the MCP Connector (src/build/agent-workspaces.ts).
@@ -149,10 +161,12 @@ async function serve(): Promise<void> {
   } catch (e) {
     console.error(`runner: Discord not started: ${(e as Error).message}`);
   }
+  stalls.step("the pipeline");
   try {
     await runner.serve(ac.signal, Number(envVar("RUNNER_POLL_MS")) || 2000);
   } finally {
     lease.lost.removeEventListener("abort", fenced);
+    stalls.stop();
     await health?.close();
     await workers?.close();
     await lease.release();
@@ -165,7 +179,9 @@ async function serve(): Promise<void> {
 async function exec(args: string[]): Promise<void> {
   const id = Number(args[0]);
   if (!Number.isInteger(id)) die(USAGE);
-  process.exit(await execJob(id));
+  setDbRole("job");
+  // An error past the step (opening the database, storing the outcome) ends the process too; a broken connection resumes the job.
+  process.exit(await execJob(id).catch((e: unknown) => { console.error((e as Error).stack ?? e); return exitCodeOf(e); }));
 }
 
 async function steps(): Promise<void> {
@@ -232,43 +248,14 @@ export const commands = {
       await f(args.slice(1));
     },
   },
-  "plan-log": {
-    summary: "the incremental planner's change log: status | shadow on|off (compare every incremental pass with a full load) | drop (before a rollback to a release without it)",
-    run: async (args: string[]) => await planLog(args),
-  },
 };
-
-async function planLog(args: string[]): Promise<void> {
-  const db = await openDb();
-  if (args[0] === "status") {
-    console.log(JSON.stringify({
-      logged: (await db.get(db.k.selectFrom("main.item_changes").select((eb) => eb.fn.countAll<number>().as("n"))))!.n,
-      passes: await db.all(db.k.selectFrom("main.plan_pass_stats").select(["kind", "passes", "refs", "ms", "max_ms", "last_at"]).orderBy("kind")),
-      fullCauses: await db.all(db.k.selectFrom("main.plan_full_causes").select(["source", "n"]).orderBy("n", "desc").limit(10)),
-      shadowDiffs: (await db.get(db.k.selectFrom("main.plan_shadow_diffs").select((eb) => eb.fn.countAll<number>().as("n"))))!.n,
-    }, null, 2));
-    return;
-  }
-  if (args[0] === "shadow" && (args[1] === "on" || args[1] === "off")) {
-    await writeSetting(db, "plan_shadow", args[1]);
-    console.log(`plan shadow ${args[1]}`);
-    return;
-  }
-  if (args[0] === "drop") {
-    console.log(`dropped ${await dropPlanChanges(db)} triggers and the change log; the next connect migrates the schema`);
-    return;
-  }
-  die("usage: autocraft-server plan-log status | shadow on|off | drop");
-}
 
 const PIPELINE_USAGE = `usage: autocraft-server pipeline on [--if-draining] | off | drain | status
        autocraft-server pipeline limit <step> --per-day <N|none>
        autocraft-server pipeline limit reset <step>|--all
        autocraft-server pipeline parallel [<N|none>]
-       autocraft-server pipeline review-interval [<minutes>]
        autocraft-server pipeline pick-minutes [<minutes>]
-       autocraft-server pipeline resume <fixup|cifix|implement|merge>[:<repo>] | outside-surge
-       autocraft-server pipeline pilot set <repo#number>... | show | clear`;
+       autocraft-server pipeline resume <stage>[:<repo>] | outside-surge`;
 
 // Recorded as `cli`: only someone with a shell on the host can run this.
 async function pipeline(args: string[]): Promise<void> {
@@ -294,15 +281,6 @@ async function pipeline(args: string[]): Promise<void> {
       throw e;
     }
     console.log(`step_parallel ${await stepParallelSetting(db)}`);
-    return;
-  } else if (sub === "review-interval") {
-    if (rest.length > 1) die(PIPELINE_USAGE);
-    try {
-      if (rest[0] !== undefined) await setReviewMinInterval(db, rest[0], "cli");
-    } catch (e) {
-      die((e as Error).message);
-    }
-    console.log(`${MIN_INTERVAL_KEY} ${await reviewMinInterval(db)}`);
     return;
   } else if (sub === "pick-minutes") {
     if (rest.length > 1) die(PIPELINE_USAGE);
@@ -341,25 +319,12 @@ async function pipeline(args: string[]): Promise<void> {
       if (e instanceof LimitError) die(e.message);
       throw e;
     }
-  } else if (sub === "pilot") {
-    const [action, ...refs] = rest;
-    if (action === "set" && refs.length) {
-      try {
-        await setPilot(db, "cli", refs);
-      } catch (e) {
-        if (e instanceof PilotError) die(e.message);
-        throw e;
-      }
-    } else if (action === "clear") await setPilot(db, "cli", []);
-    else if (action !== "show") die(PIPELINE_USAGE);
-    const p = await pilotItems(db);
-    console.log(p.length ? `pilot: ${p.length} items: ${p.join(" ")}` : "no pilot");
-    return;
   } else if (sub !== "status") die(PIPELINE_USAGE);
   const s = await pipelineState(db);
   console.log(`pipeline ${s.enabled ? "ON" : s.draining ? "DRAINING" : "OFF"}${s.changedAt ? ` (set by ${s.changedBy} at ${s.changedAt.slice(0, 16)})` : ""}`);
+  const cap = capacityOf((await loadLaneState(db, ["mark"])).get(`mark|${JOB_CAPACITY_MARK}|`)?.value);
+  if (cap) console.log(capacityText(cap));
   for (const l of s.limits) {
     console.log(`${l.step.padEnd(14)} ${String(l.usedToday).padStart(5)} / ${l.perDay === null ? "no limit" : l.perDay}${l.pausedReason ? `  ${l.pausedReason}` : ""}`);
-    for (const t of l.trips ?? []) console.log(`${"".padEnd(14)} tripped ${t.repo ? `in ${t.repo}` : "on every repo"}: ${t.reason} (resume ${t.key})`);
   }
 }

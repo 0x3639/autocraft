@@ -4,24 +4,26 @@ import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { SCRATCH } from "./scratch.ts";
-import { addLabels, closeItem, commentOn, PACE_PER_MINUTE, WritePacedError, type Writer } from "../src/github/write.ts";
-import type { Grant } from "../src/core/guard.ts";
+import { addLabels, assignTo, closeItem, PACE_PER_MINUTE, WritePacedError, type Writer } from "../src/github/write.ts";
+import type { Grant } from "../src/github/guard.ts";
 import type { Querier } from "../src/mirror.ts";
-import { connectDb } from "../src/db/open.ts";
+import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 
 async function setup(as: string, repoIdentity = "app", failing = false) {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "write-pacing-")), "t.db"));
+  await putRepos(db, { name: "app1" });
   if (repoIdentity === "app") await db.run(db.k.insertInto("main.settings").values({ key: "github_identity", value: "app" }));
   let t = Date.parse("2026-01-01T00:00:00Z");
   const sleeps: number[] = [];
   const w: Writer = { db, login: "t", mint: async () => "tok", appClient: () => q, now: () => t, sleep: async (ms) => { sleeps.push(ms); t += ms; } };
   const q = { query: async () => { if (failing) throw new Error("You have exceeded a secondary rate limit"); return { addComment: { commentEdge: { node: { url: "u" } } } }; } } as unknown as Querier;
   const g = { scope: "item", repo: "app1", number: 1, as } as unknown as Grant;
-  const post = () => commentOn(w, g, q, "act-comment", { repo: "app1", number: 1, id: "x" }, { kind: "none" } as never, "hi");
+  const post = () => assignTo(w, g, q, { repo: "app1", number: 1, id: "x" }, { id: "u", login: "bot" });
   const closeIt = () => closeItem(w, g as never, q, { repo: "app1", number: 1, id: "x", pr: false });
-  const rows = async () => (await db.get(db.k.selectFrom("audit").select((eb) => eb.fn.countAll<number>().as("n")).where("action", "in", ["act-comment", "act-close"])))!.n;
+  const rows = async () => (await db.get(db.k.selectFrom("audit").select((eb) => eb.fn.countAll<number>().as("n")).where("action", "in", ["assign", "act-close"])))!.n;
   return { w, post, closeIt, rows, sleeps, advance: (ms: number) => { t += ms; } };
 }
 

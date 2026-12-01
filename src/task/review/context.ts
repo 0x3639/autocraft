@@ -1,0 +1,131 @@
+// What a review task needs beyond the item session's inputs (design 3.1, 3.3): for a delta review, what the PR's own diff
+// gained and lost since the accepted head, so a merge of the default branch shows only where it touched the PR's own lines;
+// for a post-merge review, what the merge landed in place of the PR's diff at a head. Every change is reviewed whatever its
+// size: a diff GitHub does not serve is read from git, and one over a read's size gets a file index in the prompt
+// (src/task/review/prompts.ts). Commits that cannot be told apart from the rest of the PR are judged in the whole diff.
+import type { Db } from "../../db/index.ts";
+import type { KindContext, RunEnd, Task } from "../contract.ts";
+import { loadItems, refKey } from "../../data/mirror/index.ts";
+import { InfraError } from "../../effects/infra.ts";
+import { mergedVia, splitDiff, type DiffResult, type MergedFetcher } from "./diff.ts";
+import { changedHunks } from "./own-diff.ts";
+import { prDiffOrGit, roundOwnDiffs, type OwnDiffReader } from "./own-diffs.ts";
+import { DELTA_PATH, INDEX_FILES_MAX } from "./prompts.ts";
+import { PR_DIFF_PATH } from "../workspace.ts";
+import { loadRepoDeps } from "../../data/deps/index.ts";
+import { loadTrackedRepos } from "../../data/control/index.ts";
+import { repoGuidance } from "../../prompts/index.ts";
+import { ensurePrompts } from "../../data/prompts/index.ts";
+import { loadRepos } from "../../data/mirror/index.ts";
+
+export type { KindContext } from "../contract.ts";
+
+export type ReviewContextDeps = {
+  ownDiffs: OwnDiffReader;
+  merged: MergedFetcher;
+  /** The PR's base branch, as the mirror has it. */
+  baseRef(db: Db, task: Task): Promise<string | null>;
+  /** The PR's diff at the task's head, from GitHub or git: the session's own read (InputDeps.prDiff), null when the task names no head. */
+  prDiff(db: Db, task: Task): Promise<DiffResult | null>;
+  /** The tracked repos `repo`'s default branch depends on, when the repo has guidance (which says what belongs upstream); else none. */
+  upstreams(db: Db, repo: string): Promise<string[]>;
+};
+
+/**
+ * The tracked repos a repo with guidance depends on (repo_deps), by name. A public repo's list leaves out upstreams that are not
+ * public, so its review never names one.
+ */
+export async function guidedUpstreams(db: Db, repo: string): Promise<string[]> {
+  await ensurePrompts(db);
+  if (!repoGuidance(repo).trim()) return [];
+  const names = [...new Set((await loadRepoDeps(db, { repos: [repo] })).map((d) => d.upstream))].filter((u) => u !== repo);
+  if (!names.length) return [];
+  const [tracked, repos] = await Promise.all([loadTrackedRepos(db, names), loadRepos(db, { names: [repo, ...names], all: true })]);
+  const pub = (r: string): boolean => repos.get(r)?.visibility?.toLowerCase() === "public";
+  return names.filter((n) => tracked.has(n) && (!pub(repo) || pub(n)));
+}
+
+export const reviewContextDeps: ReviewContextDeps = {
+  ownDiffs: roundOwnDiffs,
+  merged: mergedVia(prDiffOrGit),
+  async baseRef(db, task) {
+    const row = (await loadItems(db, [task.item], "pr")).get(refKey(task.item.repo, task.item.number));
+    return row?.base_ref ?? null;
+  },
+  prDiff: async (_db, task) => task.headAtStart ? await prDiffOrGit(task.item.repo, task.item.number, task.headAtStart) : null,
+  upstreams: guidedUpstreams,
+};
+
+const short = (sha: string): string => sha.slice(0, 8);
+/** The delta's changed files, at most INDEX_FILES_MAX of them, with how many more there are. */
+const filesLine = (paths: string[]): string =>
+  paths.length > INDEX_FILES_MAX ? `${paths.slice(0, INDEX_FILES_MAX).join(", ")} and ${paths.length - INDEX_FILES_MAX} more (\`grep '^diff --git' ${DELTA_PATH}\` lists them all)` : paths.join(", ");
+
+type Delta = { from: string; to: string; base: string; delta: string };
+/** The commits after the accepted head could not be told apart from the PR's own diff (`error` says why). */
+type Unseparated = { from: string; to: string; unseparated: string };
+
+/**
+ * What the commits after the accepted head changed in the PR's own diff (empty when nothing); null for a delta with no
+ * accepted head. Own diffs neither git nor GitHub can give are `Unseparated`: the review judges the whole diff instead.
+ */
+async function deltaOf(db: Db, task: Task, deps: ReviewContextDeps): Promise<Delta | Unseparated | null> {
+  const ref = `${task.item.repo}#${task.item.number}`;
+  const from = task.trigger.from, to = task.headAtStart;
+  if (!from || !to) return null;
+  const base = await deps.baseRef(db, task);
+  if (!base) throw new InfraError("github", `the base branch of ${ref} is not known yet`);
+  const own = await deps.ownDiffs(task.item.repo, task.item.number, base, from, to);
+  if (!own.ok) return { from, to, unseparated: own.error };
+  return { from, to, base, delta: changedHunks(own.before, own.after) };
+}
+
+/**
+ * Before a review's seed, with no pod: the diff it judges (the PR's at the head, or what a merge landed) is read, and one that
+ * neither GitHub nor git gives ends the run as UnreadEnd (the item's named wait, then a `cannot` question). For a delta review,
+ * commits that leave the PR's own diff as it was (a merge of the base branch, a rebase) are accepted with no model call (owner,
+ * 11-26). Every other review runs, whatever the size of its change.
+ */
+export async function reviewBeforeRun(db: Db, task: Task, deps: ReviewContextDeps = reviewContextDeps): Promise<{ task: Task } | { end: RunEnd }> {
+  const head = task.headAtStart;
+  if (head) {
+    const r = task.scope === "post-merge" ? await deps.merged(task.item.repo, task.item.number) : await deps.prDiff(db, task);
+    if (r && !r.ok) return { end: { end: "unread", head, error: r.error } };
+  }
+  if (task.scope !== "delta") return { task };
+  const d = await deltaOf(db, task, deps);
+  if (!d || "unseparated" in d || d.delta) return { task };
+  const summary = `The commits after ${short(d.from)} leave the pull request's own diff as it was (a merge of ${d.base} or a rebase); accepted without a review.`;
+  return { end: { end: "outcome", outcome: "replied", result: { summary, accepted: true } } };
+}
+
+/**
+ * The review task's own inputs by scope. What a merge landed, read before the seed (reviewBeforeRun), that cannot be read again
+ * here is an infra failure of layer github. A full review
+ * and the final check list the upstreams a placement finding may name.
+ */
+export async function reviewContext(db: Db, task: Task, deps: ReviewContextDeps = reviewContextDeps): Promise<KindContext> {
+  const ref = `${task.item.repo}#${task.item.number}`;
+  if (task.scope === "post-merge") {
+    const m = await deps.merged(task.item.repo, task.item.number);
+    if (!m.ok) throw new InfraError("github", `what ${ref} landed could not be read: ${m.error}`);
+    return { text: null, files: [], diff: m.text };
+  }
+  if (task.scope === "full" || task.scope === "final") {
+    const upstreams = await deps.upstreams(db, task.item.repo);
+    return { text: null, files: [], ...(upstreams.length && { upstreams }) };
+  }
+  if (task.scope !== "delta" || !task.headAtStart) return { text: null, files: [] };
+  const d = await deltaOf(db, task, deps);
+  if (!d) return { text: "No head of this pull request was accepted before, so the commits to judge are all of it: the pull request's diff.", files: [] };
+  if ("unseparated" in d) {
+    return { text: `What the commits after ${short(d.from)} up to ${short(d.to)} changed could not be told apart from the rest of the pull request (${d.unseparated}). Judge them in the whole diff at ${PR_DIFF_PATH} and in the commits between the two heads where /work/src has them: accept them only when everything in the diff stays within what the pull request set out to do.`, files: [] };
+  }
+  // An unchanged own diff ended the run before the seed (reviewBeforeRun); a delta read empty here says so rather than guess.
+  if (!d.delta) return { text: `The commits after ${short(d.from)} leave the pull request's own diff as it was.`, files: [] };
+  const paths = splitDiff(d.delta).map((f) => f.path);
+  return {
+    text: `${DELTA_PATH} holds what the commits after ${short(d.from)} up to ${short(d.to)} changed in the pull request's own diff: each head's diff against its merge base with ${d.base}, so a merge of ${d.base} shows only where it changed the pull request's lines. Lines marked "(gone)" were in the pull request before and are no longer. Files: ${filesLine(paths)}. The pull request's whole diff is at ${PR_DIFF_PATH} for context.`,
+    files: [{ path: DELTA_PATH, text: d.delta }],
+  };
+}

@@ -1,0 +1,46 @@
+// The live topics this module's tables feed (src/db/live.ts).
+import { registerTriggerSource, shownSettings } from "../../db/live.ts";
+import { GITHUB_ACTIONS } from "../../github/actions.ts";
+
+registerTriggerSource("repos",
+  { table: "tracked_repos" },
+);
+
+registerTriggerSource("jobs",
+  { table: "stage_limits" },
+  { table: "stage_trips" },
+);
+
+// The breaker and limit rows alone, for pages that do not follow every job.
+registerTriggerSource("limits",
+  { table: "stage_limits" },
+  { table: "stage_trips" },
+);
+
+// Settings a page shows and the Fix red main approvals (the repo switches are on `repos`).
+registerTriggerSource("settings",
+  { table: "settings", when: shownSettings("new_key") },
+  { table: "repo_step_approvals" },
+);
+
+// Rows of the audit table that record a write on GitHub.
+registerTriggerSource("github",
+  { table: "audit", ops: ["INSERT", "UPDATE"], when: `new.action IN (${Object.keys(GITHUB_ACTIONS).map((a) => `'${a}'`).join(", ")})` },
+);
+
+// A purge of old audit rows. Their inserts and updates are the `github` topic's; the access topic follows the same table's deletes only.
+registerTriggerSource("access",
+  { table: "audit", ops: ["DELETE"] },
+);
+
+// What decides an item's next pipeline step: its repo's switch, the breakers and the pipeline login.
+registerTriggerSource("steps",
+  { table: "stage_trips" },
+  { table: "tracked_repos" },
+  { table: "settings", when: "new_key = 'pipeline_login'" },
+);
+
+// What runRank reads (src/rank/index.ts): which repos are tracked.
+registerTriggerSource("rank-inputs",
+  { table: "tracked_repos" },
+);

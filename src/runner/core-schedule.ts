@@ -1,0 +1,57 @@
+// The item core's schedule (core v2): the runner queues the core's jobs from its tick, while the core_v2 setting is on and
+// whatever the pipeline switch says (the switches gate only automatic work, which the facts read). One `item` job when a
+// wait comes due by time, new code is to release faults or a layer's health check is due; one `effects` job when writes
+// are due, or a merge queue or batch is waiting or a PR's CI read is due (at most once a minute for those alone: CI and
+// mergeable state move outside AutoCraft); a `sweep` job every SWEEP_EVERY_MS; and one `task` job per task a Task Runner may
+// take now or whose run is open.
+import type { Db } from "../db/index.ts";
+import { enqueueJobs, loadLastJobPerStep, loadLiveJobs, type NewJob } from "../data/jobs/index.ts";
+import { SWEEP_EVERY_MS } from "../item/sweep.ts";
+import { CI_READ_MS } from "../item/ci-poll.ts";
+import { coreOn, effectsWork, itemWork, taskWork } from "./core-steps.ts";
+import { APPROVED_LANE } from "./steps.ts";
+
+/** Who the core's jobs are requested by: not the autopilot, so they run while the pipeline switch is off. */
+export const CORE_USER = "core";
+/** Least time between two effects jobs that only poll the merge queues. */
+export const QUEUE_POLL_MS = 60_000;
+/** Least time between two effects jobs that only read CI (src/item/ci-poll.ts). */
+export { CI_READ_MS };
+
+/** Queues the core's due jobs; returns how many were queued. */
+export async function scheduleCore(db: Db, nowMs: number = Date.now()): Promise<number> {
+  if (!(await coreOn(db))) return 0;
+  const now = new Date(nowMs).toISOString();
+  const live = await loadLiveJobs(db);
+  const has = (step: string) => live.some((j) => j.step === step);
+  const last = await loadLastJobPerStep(db, ["effects", "sweep"]);
+  const ago = (step: string) => {
+    const at = last.get(step)?.requested_at;
+    return at ? nowMs - Date.parse(at) : Infinity;
+  };
+  const jobs: NewJob[] = [];
+  const job = (step: string, params: Record<string, unknown> = {}, repo: string | null = null) => jobs.push({ step, params, repo, by: CORE_USER });
+
+  if (!has("item") && (await itemWork(db, now))) job("item");
+  if (!has("effects")) {
+    const since = ago("effects");
+    if (await effectsWork(db, now, { queues: since >= QUEUE_POLL_MS, ci: since >= CI_READ_MS })) job("effects");
+  }
+  if (!has("sweep") && ago("sweep") >= SWEEP_EVERY_MS) job("sweep");
+  const taken = new Set(live.filter((j) => j.step === "task").map((j) => taskOfParams(j.params)));
+  for (const t of await taskWork(db, now)) {
+    if (taken.has(t.id)) continue;
+    job("task", { repo: t.item.repo, number: t.item.number, task: t.id, lane: APPROVED_LANE }, t.item.repo);
+  }
+  if (!jobs.length) return 0;
+  return (await enqueueJobs(db, jobs)).queued.size;
+}
+
+function taskOfParams(params: string): number | null {
+  try {
+    const t = (JSON.parse(params) as { task?: unknown }).task;
+    return typeof t === "number" ? t : null;
+  } catch {
+    return null;
+  }
+}

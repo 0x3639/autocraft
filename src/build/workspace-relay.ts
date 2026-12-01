@@ -3,9 +3,11 @@
 // rows and runs them on its WorkspaceSession, which settles each row (state and result). The rows are the record a resume reads; the wake only
 // shortens the waits. On Postgres both sides wake on NOTIFY and poll slowly behind it; on SQLite both poll at the model
 // queue's interval. workspace_calls is in no change topic, so the relay's writes never wake the planner.
-import { createHash } from "node:crypto";
 import { allocation } from "../agents/call.ts";
 import type { Db } from "../db/index.ts";
+import {
+  addWorkspaceCalls, claimQueuedCalls, countKeptImages, loadCallResult, loadFailedRunOf, loadRunningCalls, loadRunShells, loadWorkspaces, markCalls, pruneWorkspaceImageBatch, refuseQueuedCalls, stubbedImages, stubImages as stubRows,
+} from "../data/build/index.ts";
 import { scaled } from "../remote/time-scale.ts";
 import { assertFence } from "../db/fence.ts";
 import { guardedApi, inClusterApi } from "./kube-api.ts";
@@ -21,12 +23,26 @@ export const REPLY_CHANNEL = "workspace_reply";
 const TICK_MS = scaled(15_000);
 /** The poll behind the wake on Postgres; while a side is not listening (connecting, or the connection failed) it polls at the model queue's interval. */
 const SAFETY_POLL_MS = scaled(10_000);
+/** A session's first images keep their bytes on the row, for the Workspaces page; later ones keep only type, size and hash. */
+export const KEPT_IMAGES = 60;
+/** Kept image bytes are dropped this long after their workspace ended. */
+export const IMAGE_KEEP_MS = 30 * 24 * 3600_000;
+/**
+ * A call no job has taken this long after it was queued is refused: the job that serves the workspace is not running. The
+ * helper counts an open tool call as progress up to the tool's own limit plus this long (TOOL_GRACE_MS in worker/autocraft.mjs).
+ */
+export const QUEUED_LIMIT_MS = scaled(5 * 60_000);
 
 /** What the job runs a tool call on: a WorkspaceSession, or a stand-in in tests. */
-export type ToolSession = Pick<WorkspaceSession, "call">;
+export type ToolSession = Pick<WorkspaceSession, "call"> & Partial<Pick<WorkspaceSession, "stopShells">>;
 
 const refusal = (why: string): WorkspaceToolResult => ({ text: `refused: ${why}`, isError: true });
 const iso = (): string => new Date().toISOString();
+
+/** The live workspace bound to a remote call, if any. */
+async function boundWorkspace(db: Db, callId: number): Promise<{ id: number } | undefined> {
+  return [...(await loadWorkspaces(db, { remoteCallIds: [callId] })).values()].find((w) => (LIVE_STATES as readonly string[]).includes(w.state));
+}
 
 /** Resolves a waiter early: `poke` before `wait` makes the next wait return at once. */
 class Waker {
@@ -72,38 +88,49 @@ export function parseResult(text: string): WorkspaceToolResult {
  * Dashboard side: queues tool `name` of the lease's workspace, with the arguments whole, and waits for the row's result.
  * `live` says whether the lease still holds (checked on each poll; a call still queued when it ends is withdrawn, one
  * already running is left to finish in the job), `signal` is the client going away, `tick` is called about every 15 s
- * while waiting.
+ * while a job runs the call. A call no job takes within QUEUED_LIMIT_MS is withdrawn.
  */
 export async function relayWorkspaceCall(db: Db, lease: { id: number; runId: number | null }, name: string, args: unknown,
   opts: { live: () => Promise<boolean>; signal?: AbortSignal; tick?: () => void }): Promise<WorkspaceToolResult> {
-  const ws = await db.get(db.k.selectFrom("workspaces").select("id").where("remote_call_id", "=", lease.id).where("state", "in", LIVE_STATES));
+  const ws = await boundWorkspace(db, lease.id);
   if (!ws) return refusal("this call has no live workspace");
   const waker = new Waker();
   let id = -1;
   const sub = db.listen(REPLY_CHANNEL, (p) => { if (p === null || p === String(id)) waker.poke(); });
   try {
-    id = Number((await db.get(db.k.insertInto("workspace_calls").values({
-      workspace_id: ws.id, run_id: lease.runId, tool: name, args: JSON.stringify(args ?? {}), state: "queued", created_at: iso(),
-    }).returning("id")))!.id);
+    id = (await addWorkspaceCalls(db, [{
+      workspace_id: ws.id, n: null, run_id: lease.runId, tool: name, args: JSON.stringify(args ?? {}), state: "queued", result: null, created_at: iso(), started_at: null, deadline_at: null, finished_at: null,
+    }]))[0]!;
     await db.notify(CALL_CHANNEL, String(ws.id));
+    const queuedAt = Date.now();
     let lastTick = Date.now(), listening = false;
     for (;;) {
       await waker.wait(Math.min(listening ? SAFETY_POLL_MS : allocation.pollMs, TICK_MS), opts.signal);
       // Read before the row: a result written after the read is then sure to wake the next wait.
       listening = sub?.listening() ?? false;
-      const r = await db.fresh(() => db.get(db.k.selectFrom("workspace_calls").select(["state", "result"]).where("id", "=", id)));
+      const r = await db.fresh(() => loadCallResult(db, id));
       if ((r?.state === "done" || r?.state === "failed") && r.result) {
         const out = parseResult(r.result);
-        if (out.images) await stubImages(db, id, r.result);
+        if (out.images) await settleImages(db, ws.id, lease.runId, id, r.result);
         return out;
+      }
+      if (r?.state === "queued" && Date.now() - queuedAt >= QUEUED_LIMIT_MS) {
+        const why = `no job took the call within ${Math.round(QUEUED_LIMIT_MS / 60_000)} min, so nothing serves the workspace now; the call did not run`;
+        // A job that claimed it meanwhile runs it: the wait goes on.
+        if ((await markCalls(db, [{ id, where: ["queued"], set: { state: "failed", result: JSON.stringify(refusal(why)), finished_at: iso() } }])).size) return refusal(why);
+        continue;
       }
       const gone = opts.signal?.aborted ? "the request was cancelled" : !r ? "the call is gone" : !await opts.live() ? "the lease is gone" : null;
       if (gone) {
-        const withdrawn = await db.run(db.k.updateTable("workspace_calls").set({ state: "failed", result: JSON.stringify(refusal(gone)), finished_at: iso() })
-          .where("id", "=", id).where("state", "=", "queued"));
-        return withdrawn.changes ? refusal(gone) : { text: `call ${id} did not finish before ${gone}; it runs on in the workspace (for a shell command: shell_status ${id})`, isError: true };
+        const withdrawn = await markCalls(db, [{ id, where: ["queued"], set: { state: "failed", result: JSON.stringify(refusal(gone)), finished_at: iso() } }]);
+        if (withdrawn.size) return refusal(gone);
+        // A foreground command whose caller left (the harness ended the request, or the connection dropped) has nobody to read
+        // its result, and its build would hold cargo's locks against the call the session makes next: it is killed. A lease that
+        // is over has its commands killed by the job instead (WorkspaceServer: a failed call, or the call's next lease).
+        if (opts.signal?.aborted && name === "shell" && (args as { background?: unknown } | null)?.background !== true && await opts.live()) await abandon(db, ws.id, lease.runId, id);
+        return { text: `call ${id} did not finish before ${gone}; it runs on in the workspace (for a shell command: shell_status ${id})`, isError: true };
       }
-      if (opts.tick && Date.now() - lastTick >= TICK_MS) {
+      if (opts.tick && r?.state === "running" && Date.now() - lastTick >= TICK_MS) {
         lastTick = Date.now();
         opts.tick();
       }
@@ -113,17 +140,33 @@ export async function relayWorkspaceCall(db: Db, lease: { id: number; runId: num
   }
 }
 
-/** Once the session has a result's images, the row keeps only their type, size and hash; the rest of the result stays as the record. */
-export async function stubImages(db: Db, id: number, stored: string): Promise<void> {
-  let o: { images?: { data?: unknown; mimeType?: unknown }[] };
-  try { o = JSON.parse(stored) as typeof o; } catch { return; }
-  if (!Array.isArray(o.images)) return;
-  const images = o.images.map((i) => {
-    if (typeof i?.data !== "string") return i;
-    const bytes = Buffer.from(i.data, "base64");
-    return { mimeType: i.mimeType, bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
-  });
-  await db.run(db.k.updateTable("workspace_calls").set({ result: JSON.stringify({ ...o, images }) }).where("id", "=", id).where("result", "=", stored));
+/** Queues a shell_kill of foreground shell call `id` under the lease's run, which is live, for the job that serves the workspace. */
+async function abandon(db: Db, workspaceId: number, runId: number | null, id: number): Promise<void> {
+  await addWorkspaceCalls(db, [{
+    workspace_id: workspaceId, n: null, run_id: runId, tool: "shell_kill", args: JSON.stringify({ id }), state: "queued", result: null, created_at: iso(), started_at: null, deadline_at: null, finished_at: null,
+  }]);
+  await db.notify(CALL_CHANNEL, String(workspaceId));
+}
+
+/**
+ * Once the session has a result's images, the row keeps their bytes while the session has kept fewer than KEPT_IMAGES;
+ * past that it keeps only their type, size and hash. The rest of the result stays as the record.
+ */
+export async function settleImages(db: Db, workspaceId: number, runId: number | null, id: number, stored: string): Promise<void> {
+  if (await countKeptImages(db, workspaceId, runId, id) < KEPT_IMAGES) return;
+  const stubbed = stubbedImages(stored, "session image limit");
+  if (stubbed !== null) await stubRows(db, [{ id, stored, stubbed }]);
+}
+
+/** Drops the image bytes of calls in workspaces that ended more than IMAGE_KEEP_MS ago. Returns the rows changed. */
+export async function pruneWorkspaceImages(db: Db, nowMs: number = Date.now()): Promise<number> {
+  let n = 0, last = 0;
+  for (;;) {
+    const r = await pruneWorkspaceImageBatch(db, nowMs, last);
+    if (!r.rows) return n;
+    n += r.rows;
+    last = r.last;
+  }
 }
 
 // ---- the job's side -------------------------------------------------------------
@@ -151,9 +194,6 @@ const parseArgs = (text: string): unknown => {
   try { return JSON.parse(text); } catch { return null; }
 };
 
-/** The run of the call's live lease: only calls queued under it are served, so a row queued around a requeue never runs without a lease. */
-const leasedRun = (db: Db, callId: number) => db.k.selectFrom("remote_calls").select("run_id").where("id", "=", callId).where("state", "=", "leased");
-
 /**
  * Job side: serves the workspace bound to one remote call while the job waits for that call. `serve` claims the queued
  * calls that came under the call's live lease and runs them side by side on the session (which queues beyond its own
@@ -168,6 +208,10 @@ export class WorkspaceServer {
   #sub: { off(): void } | null = null;
   /** Rows this process handed to the session and that have not settled. */
   readonly #running = new Set<number>();
+  /** The model run (lease) whose calls this server ran last. */
+  #runId: number | null = null;
+  /** The kill of the previous run's shells, which the new run's calls wait for. */
+  #stopping: Promise<void> | null = null;
 
   private constructor(db: Db, callId: number, workspaceId: number, session: ToolSession) {
     this.db = db;
@@ -183,11 +227,10 @@ export class WorkspaceServer {
    * is failed, since its outcome is unknown and its stored arguments are cut.
    */
   static async open(db: Db, callId: number, sessionOf: (db: Db, workspaceId: number) => ToolSession = jobSession): Promise<WorkspaceServer | null> {
-    const ws = await db.get(db.k.selectFrom("workspaces").select("id").where("remote_call_id", "=", callId).where("state", "in", LIVE_STATES));
+    const ws = await boundWorkspace(db, callId);
     if (!ws) return null;
     const s = new WorkspaceServer(db, callId, ws.id, sessionOf(db, ws.id));
-    const left = await db.all(db.k.selectFrom("workspace_calls").select(["id", "tool", "args", "n"]).where("workspace_id", "=", ws.id).where("state", "=", "running")
-      .where("run_id", "=", leasedRun(db, callId)).orderBy("id"));
+    const left = await loadRunningCalls(db, ws.id, callId);
     for (const r of left) {
       if (r.n !== null) s.#run(r.id, r.tool, parseArgs(r.args));
       else if (await s.#settle(r.id, "failed", { text: "failed: the runner restarted while this call ran, so its outcome is unknown; check the workspace and call it again", isError: true })) await db.notify(REPLY_CHANNEL, String(r.id));
@@ -203,21 +246,23 @@ export class WorkspaceServer {
 
   async serve(): Promise<void> {
     const { db } = this;
-    const rows = await db.all(db.k.selectFrom("workspace_calls").select(["id", "tool", "args"]).where("workspace_id", "=", this.workspaceId).where("state", "=", "queued")
-      .where("run_id", "=", leasedRun(db, this.callId)).orderBy("id"));
-    for (const r of rows) {
-      if (this.#running.has(r.id)) continue;
-      this.#running.add(r.id);
-      const args = parseArgs(r.args);
+    // One transaction: a call claimed by a pass that then fails would stay running with nothing that runs it.
+    const { parsed, runId } = await db.write(async () => {
+      const rows = (await claimQueuedCalls(db, this.workspaceId, this.callId)).filter((r) => !this.#running.has(r.id));
       // The session gets the whole arguments; the row keeps them cut to its record size.
-      const claimed = await db.run(db.k.updateTable("workspace_calls").set({ state: "running", started_at: iso(), args: JSON.stringify(capJson(args ?? {})) })
-        .where("id", "=", r.id).where("state", "=", "queued"));
-      if (Number(claimed.changes) !== 1) {
-        this.#running.delete(r.id);
-        continue;
-      }
-      this.#run(r.id, r.tool, args);
+      const parsed = rows.map((r) => ({ ...r, parsed: parseArgs(r.args) }));
+      if (parsed.length) await markCalls(db, parsed.map((r) => ({ id: r.id, set: { args: JSON.stringify(capJson(r.parsed ?? {})) } })));
+      return { parsed, runId: rows.find((r) => r.runId !== null)?.runId ?? null };
+    });
+    // A later lease of the call: the earlier one ended without its reply (stopped, lost or given back), so its shells are
+    // killed before the new run's calls start. The kills exec in the pod, so they run after the claim's transaction.
+    if (runId !== null && runId !== this.#runId) {
+      const old = this.#runId;
+      this.#runId = runId;
+      if (old !== null) this.#stopping = this.#stopRun(old).catch(() => { /* the pod's own limits end them */ });
     }
+    if (this.#stopping) await this.#stopping;
+    for (const r of parsed) this.#run(r.id, r.tool, r.parsed);
   }
 
   /** Runs one claimed row on the session and wakes the dashboard. A row the session left unsettled gets the result it returned. */
@@ -234,14 +279,21 @@ export class WorkspaceServer {
 
   /** Settles a row that is still queued or running; true when it did. */
   async #settle(id: number, state: "done" | "failed", res: WorkspaceToolResult): Promise<boolean> {
-    const r = await this.db.run(this.db.k.updateTable("workspace_calls").set({ state, result: JSON.stringify(res), finished_at: iso() })
-      .where("id", "=", id).where("state", "in", ["queued", "running"]));
-    return Number(r.changes) === 1;
+    return (await markCalls(this.db, [{ id, where: ["queued", "running"], set: { state, result: JSON.stringify(res), finished_at: iso() } }])).has(id);
+  }
+
+  /** Kills the shell commands the run started that still run (WorkspaceSession.stopShells). */
+  async #stopRun(runId: number): Promise<void> {
+    if (!this.session.stopShells) return;
+    const rows = await loadRunShells(this.db, this.workspaceId, runId);
+    if (rows.length) await this.session.stopShells(rows);
   }
 
   /**
    * The call has ended: stops listening and refuses the calls of its last lease that nobody will run. Refusing needs no
-   * live lease, since nothing runs. Calls running on the session finish and settle their rows.
+   * live lease, since nothing runs. Calls running on the session finish and settle their rows. A call that failed (stopped at
+   * its limits, its lease lost for good, withdrawn) has the shell commands of its last run killed: no session reads them, and
+   * their builds would hold cargo's locks against the next run. A call still queued or leased (a job restart) keeps them.
    */
   async end(): Promise<void> {
     try {
@@ -250,10 +302,9 @@ export class WorkspaceServer {
       this.#sub = null;
     }
     const { db } = this;
-    const refused = await db.all(db.k.updateTable("workspace_calls").set({ state: "failed", result: JSON.stringify(refusal("the model call is over")), finished_at: iso() })
-      .where("workspace_id", "=", this.workspaceId).where("state", "=", "queued")
-      .where((eb) => eb("run_id", "=", eb.selectFrom("remote_calls").select("run_id").where("id", "=", this.callId)))
-      .returning("id"));
-    for (const r of refused) await db.notify(REPLY_CHANNEL, String(r.id));
+    const refused = await refuseQueuedCalls(db, this.workspaceId, this.callId, JSON.stringify(refusal("the model call is over")));
+    for (const id of refused) await db.notify(REPLY_CHANNEL, String(id));
+    const failed = await loadFailedRunOf(db, this.callId);
+    if (failed !== null) await this.#stopRun(failed);
   }
 }

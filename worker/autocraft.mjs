@@ -5,7 +5,7 @@
 // sandbox confined to the task directory, sends heartbeats and submits the reply. Planner, gates, GitHub writes and builds
 // stay on the server.
 //
-// One file, only `node:` imports, Node 22 or later. The dashboard serves it at /worker/autocraft.mjs.
+// One file, only `node:` imports, Node 22 or later. The dashboard serves it at /mcp/autocraft.mjs and /worker/autocraft.mjs.
 // The harness runs inside bubblewrap on Linux and WSL, inside sandbox-exec on macOS.
 //
 //   autocraft login <server-url> [--label X] [--no-wait] [--answer] [--no-agent]  makes a credential and has it approved on the dashboard
@@ -19,7 +19,7 @@
 //   autocraft update                  replaces this file with the server's current runner
 //   autocraft service install | uninstall | status  runs `work` as a systemd user unit or launchd agent
 //   autocraft runner status | logs | pause | resume | reserve  readiness and plan usage, the service log, pausing, the usage reserve
-//   autocraft inbox | queue | calls | settings | repos | fixups ...  the server's tools as commands (MCP over HTTP); `call <tool>` reaches any tool
+//   autocraft queue | calls | settings | repos ...  the server's tools as commands (MCP over HTTP); `call <tool>` reaches any tool
 //   autocraft work [--parallel N] [--no-auto-update]  claims, runs and submits in a loop; updates itself when the server has a newer runner
 //   autocraft claim                   claims one call; prints its lease id
 //   autocraft run [--detach] [<lease>]  runs a claimed lease (claims one when none is given)
@@ -42,7 +42,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.5.0";
+export const HELPER_VERSION = "1.8.0";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -61,12 +61,15 @@ export const ROUTES = {
   bundle: "/api/remote/bundle",
   heartbeat: "/api/remote/heartbeat",
   submit: "/api/remote/submit",
+  transcript: "/api/remote/transcript",
+  live: "/api/remote/live",
   release: "/api/remote/release",
   tarball: "/api/remote/tarball",
   tool: "/api/remote/tool",
   mcp: "/mcp/task",
   loginStart: "/api/remote/login/start",
   loginPoll: "/api/remote/login/poll",
+  helperMcp: "/mcp/autocraft.mjs",
   helper: "/worker/autocraft.mjs",
   legacyHelper: "/worker/autocraft-task.mjs",
 };
@@ -115,6 +118,7 @@ export const ENCODINGS = /** @type {const} */ (["gzip+base64"]);
  * @property {{ text: string, at: string }} [lastError]
  * @property {string} [helperVersion]
  * @property {Machine} [machine]
+ * @property {boolean} [interactiveLane]  whether `work` runs an interactive lane
  */
 /** @typedef {{ ok: true, reserve: Reserve, encodings?: Encoding[] }} StatusReply */
 /** @typedef {{ hostname: string, platform: string, arch: string }} Machine */
@@ -125,8 +129,8 @@ export const ENCODINGS = /** @type {const} */ (["gzip+base64"]);
 /** The machine this runner runs on, for the login and status reports. @returns {Machine} */
 const machine = () => ({ hostname: hostname(), platform: process.platform, arch: process.arch });
 
-/** The calls this process runs at once and how many run now, for status reports (set by `work`). */
-const capacity = { slots: 1, busy: 0 };
+/** The calls this process runs at once, how many run now and whether it runs an interactive lane, for status reports (set by `work`). */
+const capacity = { slots: 1, busy: 0, interactive: false };
 /**
  * @typedef {{ kind: "git", path: string, owner: string, repo: string, sha: string, ref?: string }
  *   | { kind: "tarball", path: string, repo: string, sha: string }
@@ -139,13 +143,17 @@ const capacity = { slots: 1, busy: 0 };
  * @property {string} promptVersion
  * @property {Tier} tier
  * @property {"low" | "medium" | "high" | "xhigh" | "max"} effort
- * @property {number} timeoutSeconds
+ * @property {number} timeoutSeconds  the run's wall-clock limit, from its spawn, when the bundle has no `capSeconds`
+ * @property {number} [capSeconds]  the run's hard cap, from its spawn, in place of `timeoutSeconds` (helpers from 1.6.0)
+ * @property {number} [idleSeconds]  the run is stopped when it shows no progress for this long (no output line, and no tool call open within its own limit and TOOL_GRACE_MS; helpers from 1.6.0)
  * @property {number | null} maxTurns
  * @property {string} stdin
  * @property {string | null} system
  * @property {Mount[]} mounts
  * @property {string[]} mcpServers
  * @property {boolean} keepSession  keep the harness session after the call, for follow-up turns
+ * @property {boolean} [transcriptAfter]  the server stores the full session: send it to ROUTES.transcript once the submit is accepted
+ * @property {boolean} [liveEvents]  the server shows the session while it runs: send its events to ROUTES.live in batches (liveSender)
  * @property {{ parentCallId: number }} [resume]
  * @property {{ claude?: { args: string[], agents?: string } }} hints
  */
@@ -174,10 +182,11 @@ const HEARTBEAT_MS = scaled(HEARTBEAT_S * 1000), PREPARE_MAX_MS = scaled(PREPARE
 /** @typedef {{ name: string, args: string, resultBytes: number | null, isError: boolean, startedAt?: string, endedAt?: string }} SubmitTool */
 /**
  * @typedef {{ ok: true, text: string, model: string, usage: Usage, modelUsage?: Record<string, Usage>, costUsd?: number, turns?: number, sessionId?: string, tools?: SubmitTool[], durationMs: number }
- *   | { ok: false, error: string, usage?: Usage, durationMs: number, refused?: boolean }} Submit
+ *   | { ok: false, error: string, usage?: Usage, durationMs: number, refused?: boolean, stopReason?: string, subtype?: string, limit?: "idle" | "cap", lastText?: string }} Submit
+ * `limit`: the helper stopped the run at its hard cap or for no progress (helpers from 1.6.0); `lastText`: then, or with any failure of a bundle with `idleSeconds`, the model's last text.
  */
 /** @typedef {{ accepted: boolean, reason?: string }} SubmitReply */
-/** @typedef {{ reason: string }} Release */
+/** @typedef {{ reason: string, setup?: boolean, stopped?: boolean }} Release */
 
 // ---------------------------------------------------------------------------
 // Harness adapters: `claudeAdapter` and `codexAdapter`, listed in ADAPTERS.
@@ -210,6 +219,8 @@ const HEARTBEAT_MS = scaled(HEARTBEAT_S * 1000), PREPARE_MAX_MS = scaled(PREPARE
  * @property {string} [sessionId]
  * @property {string} [error]
  * @property {boolean} [refused]  the model's safety filter declined the request
+ * @property {string} [stopReason]  a failed run: the harness's last stop reason (Claude: the result's `stop_reason`, such as refusal or max_tokens)
+ * @property {string} [subtype]  a failed run: the harness's kind of result (Claude: the result's `subtype`, such as error_max_turns)
  */
 /**
  * @typedef {object} Adapter
@@ -219,6 +230,7 @@ const HEARTBEAT_MS = scaled(HEARTBEAT_S * 1000), PREPARE_MAX_MS = scaled(PREPARE
  * @property {(stdout: string, model: string) => Reply} parse
  * @property {(args: string[], sessionId: string) => string[]} resume  harness arguments for a follow-up turn
  * @property {(line: string) => string | null} progress  a progress line from one output line, or null
+ * @property {(line: string) => Activity | null} [activity]  the tool calls one output line opens and closes and the model text it holds; without it the run has no progress limit
  * @property {(cfg: Config) => string | undefined} token  the stored harness credential
  * @property {(cfg: Config, timeoutSeconds: number) => { token: string } | { problem: string }} [tokenFor]  the credential for a call of this timeout, or why the call can't run now (released, not failed)
  * @property {(cfg: Config) => { room: number, refreshAt: number } | null} [loginRoom]  the longest call timeout a claim may take before the login's refresh point (`refreshAt`, ms since epoch), or null when the login sets no limit
@@ -235,6 +247,8 @@ const HEARTBEAT_MS = scaled(HEARTBEAT_S * 1000), PREPARE_MAX_MS = scaled(PREPARE
  * @property {(stdout: string, stamps: string[]) => SubmitTool[]} [tools]  the tool uses from the output; `stamps` holds the arrival time of each complete output line
  * @property {(line: string) => string | null} compact  the part of one output line that `parse` and `tools` read, or null: the run keeps only these
  */
+
+/** @typedef {{ opened: { id: string, limitMs: number }[], closed: string[], text: string | null }} Activity  `limitMs`: the tool call's own limit (toolLimitMs) */
 
 // ---------------------------------------------------------------------------
 // Pure functions (exported for tests).
@@ -411,6 +425,11 @@ function events(stdout) {
   }
 }
 
+/** How much of a failed run's own text (the refusal or error the harness printed) a failure report carries. */
+const FAILURE_TEXT_MAX = 1500;
+/** A stop reason or result subtype as the harness wrote it: a short snake_case word, or nothing. @param {unknown} v @returns {v is string} */
+const stopWord = (v) => typeof v === "string" && /^[a-z][a-z0-9_]{0,39}$/.test(v);
+
 /** The CLI's text for a request the model's safety filter declined (as src/remote/calls.ts SAFETY_REFUSAL). */
 const SAFETY_REFUSAL = /safeguards flagged this message|appears to violate our usage policy/i;
 
@@ -458,11 +477,12 @@ export function parseClaudeOutput(stdout, model) {
   const base = { model: reported, usage, ...(per.length > 0 && { modelUsage }), ...(typeof result?.total_cost_usd === "number" && { costUsd: result.total_cost_usd }),
     ...(typeof result?.num_turns === "number" && { turns: result.num_turns }), ...(sessionId && { sessionId }) };
   if (!result) return { ok: false, text: "", ...base, error: evs.length ? "no result" : "unreadable output" };
-  if (result.subtype === "error_max_turns") return { ok: false, text: "", ...base, error: "turn limit: the model used every turn the prompt allows without an answer" };
+  const stop = { ...(stopWord(result.stop_reason) && { stopReason: result.stop_reason }), ...(stopWord(result.subtype) && { subtype: result.subtype }) };
+  if (result.subtype === "error_max_turns") return { ok: false, text: "", ...base, ...stop, error: "turn limit: the model used every turn the prompt allows without an answer" };
   if (result.is_error || typeof result.result !== "string") {
     const said = typeof result.result === "string" ? result.result : "";
     const refused = result.stop_reason === "refusal" || SAFETY_REFUSAL.test(said);
-    return { ok: false, text: "", ...base, error: `model error ${said}`.trim().slice(0, 400), ...(refused && { refused: true }) };
+    return { ok: false, text: "", ...base, ...stop, error: `model error ${said}`.trim().slice(0, FAILURE_TEXT_MAX), ...(refused && { refused: true }) };
   }
   return { ok: true, text: result.result, ...base };
 }
@@ -579,6 +599,68 @@ export function claudeProgress(raw) {
   } catch { return null; }
 }
 
+/**
+ * How long a tool call may run by its own limit, from its name and input: the workspace shell's `timeout_sec` and
+ * `shell_status`'s `wait_sec`, the dependency fetch's whole limit, Bash's `timeout`; TOOL_DEFAULT_MS for any other tool.
+ * @param {string} name @param {unknown} input
+ */
+export function toolLimitMs(name, input) {
+  const i = /** @type {Record<string, unknown>} */ (input && typeof input === "object" ? input : {});
+  const num = (/** @type {unknown} */ v) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
+  if (name === "Bash") return i.run_in_background === true ? 60_000 : num(i.timeout) ?? 120_000;
+  const tool = /^mcp__.+?__([a-z_]+)$/.exec(name)?.[1];
+  // The job's own grace past the pod's limit (src/build/workspace-tools.ts) is inside TOOL_GRACE_MS.
+  if (tool === "shell") return i.background === true ? 60_000 : (num(i.timeout_sec) ?? 120) * 1000;
+  if (tool === "shell_status") return (num(i.wait_sec) ?? 0) * 1000 + 30_000;
+  if (tool === "fetch_dependencies") return 16 * 60_000;
+  return TOOL_DEFAULT_MS;
+}
+/** A tool call's own limit when toolLimitMs knows none for it. */
+export const TOOL_DEFAULT_MS = 10 * 60_000;
+/**
+ * How long past its own limit an open tool call still counts as progress: the workspace relay refuses a call no job has taken
+ * within 5 minutes (src/build/workspace-relay.ts QUEUED_LIMIT_MS), and a call can wait that long for the workspace's turn.
+ */
+export const TOOL_GRACE_MS = 5 * 60_000;
+
+/**
+ * How long a run has shown no progress at `now`: since its last output line, or since the latest point an open tool call
+ * covers (its start, its own limit and TOOL_GRACE_MS), whichever is later. @param {number} now @param {number} lastActive
+ * @param {Iterable<number>} openUntil the end of each open tool call's cover
+ */
+export function idleFor(now, lastActive, openUntil) {
+  let covered = lastActive;
+  for (const until of openUntil) covered = Math.max(covered, Math.min(now, until));
+  return now - covered;
+}
+
+/**
+ * The tool calls one stream-json line opens (tool_use in an assistant message) and closes (tool_result in a user message), and
+ * the assistant's text in it, for the run's progress limit. Subagent lines count like the main session's. @param {string} raw
+ * @returns {Activity | null}
+ */
+export function claudeActivity(raw) {
+  if (!raw.startsWith("{")) return null;
+  try {
+    const e = JSON.parse(raw);
+    const content = Array.isArray(e.message?.content) ? e.message.content : [];
+    /** @type {Activity} */
+    const a = { opened: [], closed: [], text: null };
+    for (const b of content) {
+      if (e.type === "assistant" && b?.type === "tool_use" && typeof b.id === "string") a.opened.push({ id: b.id, limitMs: toolLimitMs(typeof b.name === "string" ? b.name : "", b.input) });
+      else if (e.type === "assistant" && b?.type === "text" && typeof b.text === "string" && b.text.trim() && typeof e.parent_tool_use_id !== "string") a.text = b.text;
+      else if (e.type === "user" && b?.type === "tool_result" && typeof b.tool_use_id === "string") a.closed.push(b.tool_use_id);
+    }
+    return a;
+  } catch { return null; }
+}
+
+/** A bundle's hard cap in seconds: `capSeconds` when the server sends the progress limits, else its fixed `timeoutSeconds`. @param {{ timeoutSeconds: number, capSeconds?: number }} b */
+export const capOf = (b) => b.capSeconds ?? b.timeoutSeconds;
+
+/** The most of the model's last text a limit stop sends. */
+export const LAST_TEXT_CAP = 4000;
+
 const MOUNT_PATH = /^\/[A-Za-z0-9._/-]{1,200}$/;
 /** Paths the sandbox itself uses; a bundle mount may not sit on or under them. */
 const FIXED_PATHS = ["/usr", "/lib", "/lib64", "/bin", "/etc", "/proc", "/dev", "/tmp", "/home", "/work", "/opt", "/mcp.json", "/agents.json", "/codex-home"];
@@ -600,7 +682,8 @@ export const BWRAP = "/usr/bin/bwrap";
  * paths, empty home, the binary read-only, every mount read-only, network shared, everything else a new
  * namespace. `env` is the process's whole environment; the token is only there, never in `args`.
  * Every `--add-dir` the arguments name exists, empty when nothing is mounted there.
- * @param {{ claudeBin: string, oauthToken?: string, claudeArgs: string[], mounts: { host: string, path: string }[], agentsFile?: string, mcpFile?: string, sessionDir?: string }} s
+ * `mcpToolTimeoutMs` sets MCP_TOOL_TIMEOUT, which bounds a tool call for a client that sends no progress token.
+ * @param {{ claudeBin: string, oauthToken?: string, claudeArgs: string[], mounts: { host: string, path: string }[], agentsFile?: string, mcpFile?: string, sessionDir?: string, mcpToolTimeoutMs?: number }} s
  */
 export function claudeSandbox(s) {
   const mounts = s.mounts.map((m) => ({ host: m.host, path: checkMountPath(m.path) }));
@@ -608,7 +691,7 @@ export function claudeSandbox(s) {
   const empty = addDirs.filter((d) => !mounts.some((m) => m.path === d)).map(checkMountPath);
   // Parents of nested mounts (`/repos` for `/repos/<name>`) exist even when the arguments do not name them.
   const parents = [...new Set(mounts.map((m) => dirname(m.path)).filter((d) => d !== "/" && !mounts.some((m) => m.path === d)))];
-  const env = { HOME: SANDBOX_HOME, CLAUDE_CONFIG_DIR: SANDBOX_CONFIG, PATH: "/usr/bin", LANG: "C.UTF-8", DISABLE_AUTOUPDATER: "1" };
+  const env = { HOME: SANDBOX_HOME, CLAUDE_CONFIG_DIR: SANDBOX_CONFIG, PATH: "/usr/bin", LANG: "C.UTF-8", DISABLE_AUTOUPDATER: "1", ...(s.mcpToolTimeoutMs && { MCP_TOOL_TIMEOUT: String(s.mcpToolTimeoutMs) }) };
   const repo = mounts.filter((m) => m.path === "/repo"), rest = mounts.filter((m) => m.path !== "/repo");
   const args = [
     "--unshare-all", "--share-net", "--die-with-parent", "--new-session",
@@ -714,11 +797,13 @@ const claudeAdapter = {
     if (!hint) throw new Error("the bundle has no claude arguments");
     let args = withoutResume(withModel(hint.args, t.model));
     if (t.resumeId) args = claudeResume(args, t.resumeId);
+    // A tool call may run as long as the run: the workspace tools send progress, and this bounds them for a client that does not ask for it.
+    const mcpToolTimeoutMs = t.bundle.mcpServers.length ? capOf(t.bundle) * 1000 : undefined;
     // macOS: the session store is the whole config directory (a resume finds its session there); otherwise one under tmp/.
-    if (t.mac) return macCommand({ profile: t.mac.profile, root: t.mac.root, argv: [...t.mac.install.argv, ...args], env: { CLAUDE_CONFIG_DIR: t.sessionDir ?? `${t.mac.root}/tmp/home/.claude`, DISABLE_AUTOUPDATER: "1", CLAUDE_CODE_OAUTH_TOKEN: t.token } });
+    if (t.mac) return macCommand({ profile: t.mac.profile, root: t.mac.root, argv: [...t.mac.install.argv, ...args], env: { CLAUDE_CONFIG_DIR: t.sessionDir ?? `${t.mac.root}/tmp/home/.claude`, DISABLE_AUTOUPDATER: "1", CLAUDE_CODE_OAUTH_TOKEN: t.token, ...(mcpToolTimeoutMs && { MCP_TOOL_TIMEOUT: String(mcpToolTimeoutMs) }) } });
     const agentsFile = hint.agents !== undefined ? join(t.taskDir, "agents.json") : undefined;
     if (agentsFile) writeFileSync(agentsFile, hint.agents ?? "", { mode: 0o600 });
-    return claudeSandbox({ claudeBin: t.bin, oauthToken: t.token, claudeArgs: args, mounts: t.mounts, agentsFile, mcpFile: t.mcpFile || undefined, sessionDir: t.sessionDir });
+    return claudeSandbox({ claudeBin: t.bin, oauthToken: t.token, claudeArgs: args, mounts: t.mounts, agentsFile, mcpFile: t.mcpFile || undefined, sessionDir: t.sessionDir, mcpToolTimeoutMs });
   },
   parse: parseClaudeOutput,
   guard: claudeMcpProblem,
@@ -726,6 +811,7 @@ const claudeAdapter = {
   compact: claudeCompact,
   resume: (args, sessionId) => claudeResume(args, sessionId),
   progress: claudeProgress,
+  activity: claudeActivity,
   versionInSandbox: (bin) => claudeSandbox({ claudeBin: bin, claudeArgs: ["--version"], mounts: [] }),
   install: (bin) => macInstall(bin, nodeOnPath()),
 };
@@ -1843,13 +1929,17 @@ function writeStatus(id, s) {
   renameSync(`${statusFile(id)}.tmp`, statusFile(id));
 }
 
-/** Secrets never appear in printed or submitted text. @param {string} s */
-function redact(s) {
-  let out = s;
+/** The secrets that never appear in printed or submitted text. @returns {string[]} */
+function secretKeys() {
   const cfg = loadConfig();
   const creds = loadCredentials();
-  for (const k of [cfg.agentToken, creds.credential, creds.pending?.credential, cfg.claudeToken, ...secretsInUse]) if (k && k.length >= 8) out = out.split(k).join("[redacted]");
-  return out;
+  return /** @type {string[]} */ ([cfg.agentToken, creds.credential, creds.pending?.credential, cfg.claudeToken, ...secretsInUse].filter((k) => typeof k === "string" && k.length >= 8));
+}
+/** `s` with every key replaced. @param {string} s @param {string[]} keys */
+const redactWith = (s, keys) => keys.reduce((out, k) => (out.includes(k) ? out.split(k).join("[redacted]") : out), s);
+/** Secrets never appear in printed or submitted text. @param {string} s */
+function redact(s) {
+  return redactWith(s, secretKeys());
 }
 /** @type {Set<string>} */
 const secretsInUse = new Set();
@@ -2146,7 +2236,12 @@ export const holdRetryDelay = (rand = Math.random) => Math.round(HOLD_RETRY_MS *
 const USAGE_ERROR_RETRY_MS = scaled(30_000);
 /** The last good reading keeps counting this long when a new read fails or is refused, while every window keeps the reserve plus LAST_GOOD_MARGIN free. */
 export const LAST_GOOD_MS = 15 * 60_000;
-export const LAST_GOOD_MARGIN = 10;
+export const LAST_GOOD_MARGIN = 3;
+/**
+ * The Claude usage endpoint is asked at most this often per user, whatever the answer: it answers 429 to more, and every helper
+ * process of the user shares the asking time and the reading through usage.json.
+ */
+export const CLAUDE_ASK_EVERY_MS = scaled(5 * 60_000);
 /** The longest a process waits for another process's usage read. */
 const USAGE_LOCK_WAIT_MS = 20_000;
 export const STATUS_EVERY_MS = scaled(5 * 60_000);
@@ -2304,7 +2399,7 @@ export function parseCodexRateLimits(res, models, now = Date.now()) {
   return { at: now, windows, ...(blocked && { blocked }) };
 }
 
-/** Reads Claude Code's plan usage with the harness credential: no model call. @param {string} token @param {string[]} models @returns {Promise<{ reading: QuotaReading, retryAt?: number }>} */
+/** Reads Claude Code's plan usage with the harness credential: no model call. `raw`: the good reply, parsed again for other models. @param {string} token @param {string[]} models @returns {Promise<{ reading: QuotaReading, raw?: unknown, retryAt?: number }>} */
 async function claudeQuota(token, models) {
   const now = Date.now();
   let res;
@@ -2328,13 +2423,13 @@ async function claudeQuota(token, models) {
   if (!res.ok) return { reading: { at: now, error: `the usage endpoint answered HTTP ${res.status}` } };
   let body;
   try { body = await res.json(); } catch { return { reading: { at: now, error: "unreadable usage reply" } }; }
-  return { reading: parseClaudeUsage(body, models, now) };
+  return { reading: parseClaudeUsage(body, models, now), raw: body };
 }
 
 /**
  * Asks the Codex app-server (`codex app-server`, JSON-RPC lines on stdio) for `account/rateLimits/read`, with the helper's
  * own CODEX_HOME. It may refresh the login, so it holds the Codex lock that calls hold; while a call runs there is no reading.
- * @param {string} bin @param {string} home @param {string[]} models @returns {Promise<{ reading: QuotaReading }>}
+ * @param {string} bin @param {string} home @param {string[]} models @returns {Promise<{ reading: QuotaReading, raw?: unknown }>}
  */
 async function codexQuota(bin, home, models) {
   const now = Date.now();
@@ -2372,7 +2467,7 @@ async function codexQuota(bin, home, models) {
       send({ id: 1, method: "initialize", params: { clientInfo: { name: "autocraft", title: null, version: HELPER_VERSION } } });
     });
     const r = /** @type {{ error?: string, result?: unknown }} */ (result);
-    return { reading: r.error ? { at: now, error: r.error } : parseCodexRateLimits(r.result, models, now) };
+    return r.error ? { reading: { at: now, error: r.error } } : { reading: parseCodexRateLimits(r.result, models, now), raw: r.result };
   } finally {
     unlock();
   }
@@ -2387,13 +2482,32 @@ function withLastGood(failed, good, now) {
   return { ...good, lastGood: failed.error };
 }
 
-/** @typedef {{ harness: string, models: string[], reading: QuotaReading, good?: QuotaReading, retryAt?: number }} UsageCache */
+/**
+ * `goodRaw`: the provider's reply behind `good`, so another model list (a config or helper update) reads it again instead of
+ * dropping it. `askedAt`: when the Claude usage endpoint was last asked (CLAUDE_ASK_EVERY_MS).
+ * @typedef {{ harness: string, models: string[], reading: QuotaReading, good?: QuotaReading, goodRaw?: unknown, retryAt?: number, askedAt?: number }} UsageCache
+ */
 
-/** The usage cache when it belongs to this harness and these models. @param {Adapter} adapter @param {string[]} models @returns {UsageCache | null} */
+/** @param {string} harness @param {unknown} raw @param {string[]} models @param {number} at @returns {QuotaReading} */
+const parseUsageRaw = (harness, raw, models, at) => (harness === "claude" ? parseClaudeUsage(raw, models, at) : parseCodexRateLimits(raw, models, at));
+
+/**
+ * The usage cache of this harness, its readings for these models. Readings taken for other models are parsed again from the
+ * reply behind them; without that reply (an older cache) the cache does not count.
+ * @param {Adapter} adapter @param {string[]} models @returns {UsageCache | null}
+ */
 function usageCache(adapter, models) {
   /** @type {UsageCache | null} */
   const c = readJson(usageFile());
-  return c && c.harness === adapter.id && JSON.stringify(c.models) === JSON.stringify(models) && c.reading ? c : null;
+  if (!c || c.harness !== adapter.id || !c.reading) return null;
+  if (JSON.stringify(c.models) === JSON.stringify(models)) return c;
+  /** @param {QuotaReading} r */
+  const again = (r) => ("error" in r || c.goodRaw === undefined ? null : parseUsageRaw(c.harness, c.goodRaw, models, r.at));
+  const reading = "error" in c.reading ? c.reading : again(c.reading);
+  const good = c.good && again(c.good);
+  if (!reading) return null;
+  const { good: _old, ...rest } = c;
+  return { ...rest, models, reading, ...(good && !("error" in good) && { good }) };
 }
 
 /** What the cache answers without asking the provider, or null when a new read is due. @param {UsageCache | null} c @param {number} now @returns {QuotaReading | null} */
@@ -2402,6 +2516,7 @@ function usageFromCache(c, now) {
   if (c.retryAt && now < c.retryAt) return withLastGood({ at: now, error: `${"error" in c.reading ? c.reading.error : "the provider asked to wait"}; asking again after ${clock(c.retryAt)}` }, c.good, now);
   const age = now - c.reading.at;
   if (age < 0) return null;
+  if (c.askedAt !== undefined && now >= c.askedAt && now - c.askedAt < CLAUDE_ASK_EVERY_MS) return withLastGood(c.reading, c.good, now);
   if ("error" in c.reading) return age < USAGE_ERROR_RETRY_MS ? withLastGood(c.reading, c.good, now) : null;
   return age < USAGE_REUSE_MS ? c.reading : null;
 }
@@ -2432,6 +2547,7 @@ const usageFlights = new Map();
  * The harness's plan usage, one read at a time per machine: slots of this process share one promise, other processes a
  * lock file and the cached reading. A reading of the last USAGE_REUSE_MS is reused; a failed or refused read is shared
  * only for USAGE_ERROR_RETRY_MS (or the provider's own wait), and the last good reading stands in for it for LAST_GOOD_MS.
+ * Claude's endpoint is asked at most every CLAUDE_ASK_EVERY_MS, whatever it answered.
  * @param {Config} cfg @param {Adapter} adapter @param {string} bin @param {string[]} models @returns {Promise<QuotaReading>}
  */
 export function readQuota(cfg, adapter, bin, models) {
@@ -2454,21 +2570,25 @@ async function readQuotaShared(cfg, adapter, bin, models) {
     const again = usageFromCache(usageCache(adapter, models), Date.now());
     if (again) return again;
   }
-  if (!unlock) return { at: Date.now(), error: "another helper process is reading the usage" };
+  if (!unlock) return withLastGood({ at: Date.now(), error: "another helper process is reading the usage" }, usageCache(adapter, models)?.good, Date.now());
   try {
     const now = Date.now();
     const prev = usageCache(adapter, models);
     const raced = usageFromCache(prev, now);
     if (raced) return raced;
     const good = prev && !("error" in prev.reading) ? prev.reading : prev?.good;
-    /** @type {{ reading: QuotaReading, retryAt?: number }} */
+    /** @type {{ reading: QuotaReading, raw?: unknown, retryAt?: number }} */
     let r;
+    let askedAt = prev?.askedAt;
     if (adapter.id === "claude") {
       const token = adapter.token(cfg);
+      if (token) askedAt = now;
       r = token ? await claudeQuota(token, models) : { reading: { at: now, error: "no Claude login" } };
     } else r = await codexQuota(bin, codexHome(), models);
-    const keep = "error" in r.reading ? good : r.reading;
-    writePrivate(usageFile(), { harness: adapter.id, models, reading: r.reading, ...(keep && { good: keep }), ...(r.retryAt && { retryAt: r.retryAt }) });
+    const fresh = !("error" in r.reading);
+    const keep = fresh ? r.reading : good;
+    const keepRaw = fresh ? r.raw : prev?.goodRaw;
+    writePrivate(usageFile(), { harness: adapter.id, models, reading: r.reading, ...(keep && { good: keep }), ...(keep && keepRaw !== undefined && { goodRaw: keepRaw }), ...(r.retryAt && { retryAt: r.retryAt }), ...(askedAt !== undefined && { askedAt }) });
     return withLastGood(r.reading, good, Date.now());
   } finally {
     unlock();
@@ -2649,7 +2769,7 @@ async function sendStatus(cfg, harness, st, usage) {
   const token = credentialOf(cfg);
   if (!cfg.server || !token) return;
   /** @type {HelperStatus} */
-  const body = { readiness: st.readiness, ...(st.until !== null && { until: new Date(st.until).toISOString() }), ...(st.reason && { reason: redact(st.reason).slice(0, 300) }), harness, models: st.models, reserve: st.reserve, ...(usage && { usage }), slots: capacity.slots, busy: capacity.busy, ...errorField(), helperVersion: HELPER_VERSION, machine: machine() };
+  const body = { readiness: st.readiness, ...(st.until !== null && { until: new Date(st.until).toISOString() }), ...(st.reason && { reason: redact(st.reason).slice(0, 300) }), harness, models: st.models, reserve: st.reserve, ...(usage && { usage }), slots: capacity.slots, busy: capacity.busy, interactiveLane: capacity.interactive, ...errorField(), helperVersion: HELPER_VERSION, machine: machine() };
   const key = JSON.stringify({ ...body, usage: undefined });
   const prev = readHelperStatus();
   if (prev.sentKey === key && prev.sentAt !== undefined && Date.now() - prev.sentAt < STATUS_EVERY_MS) return;
@@ -2674,7 +2794,7 @@ async function keepStatusFresh() {
   if (!cfg.server || !token || !s.sent || (s.sentAt !== undefined && Date.now() - s.sentAt < STATUS_EVERY_MS)) return;
   try {
     const { lastError: _e, ...sent } = s.sent;
-    await apiRetrying(cfg.server, ROUTES.status, token, { ...sent, slots: capacity.slots, busy: capacity.busy, ...errorField(), helperVersion: HELPER_VERSION, machine: machine() });
+    await apiRetrying(cfg.server, ROUTES.status, token, { ...sent, slots: capacity.slots, busy: capacity.busy, interactiveLane: capacity.interactive, ...errorField(), helperVersion: HELPER_VERSION, machine: machine() });
     updateHelperStatus((x) => ({ ...x, sentAt: Date.now() }));
     clearError("server");
   } catch (e) { noteError(msg(e), "server"); /* next heartbeat */ }
@@ -2851,14 +2971,21 @@ async function gitTree(m) {
     utimesSync(bare, now, now);
     const has = async () => (await run("git", ["-C", bare, "cat-file", "-e", `${m.sha}^{commit}`])).code === 0;
     if (await has()) return;
-    const bySha = await run("git", ["-C", bare, "fetch", "-q", "--depth", "1", "origin", m.sha]);
+    const fetchSha = () => run("git", ["-C", bare, "fetch", "-q", "--depth", "1", "origin", m.sha]);
+    let bySha = await fetchSha();
+    // A gc that an older helper left running detached rewrites `shallow` under a fetch; it finishes within seconds.
+    if (bySha.code !== 0 && bySha.stderr.includes("shallow file has changed")) {
+      await new Promise((r) => setTimeout(r, 5000));
+      bySha = await fetchSha();
+    }
     if (bySha.code !== 0 && m.ref) await run("git", ["-C", bare, "fetch", "-q", "--depth", "1", "origin", m.ref]);
     if (!(await has())) throw new Error(`could not fetch ${m.owner}/${m.repo}@${m.sha.slice(0, 12)}: ${bySha.stderr.trim().slice(0, 200)}`);
-    // Each fetch adds a pack; `gc --auto` packs them once enough piled up, checked at most once a day per repo.
+    // Each fetch adds a pack; `gc --auto` packs them once enough piled up, checked at most once a day per repo. It runs in the
+    // foreground: detached, it would outlive the lock and rewrite `shallow` under the next fetch.
     const stamp = join(bare, "autocraft-gc");
     let gcAt = 0;
     try { gcAt = statSync(stamp).mtimeMs; } catch { /* never */ }
-    if (Date.now() - gcAt > GC_EVERY_MS) { await run("git", ["-C", bare, "gc", "--auto", "--quiet"]); writeFileSync(stamp, ""); }
+    if (Date.now() - gcAt > GC_EVERY_MS) { await run("git", ["-C", bare, "-c", "gc.autoDetach=false", "gc", "--auto", "--quiet"]); writeFileSync(stamp, ""); }
   }));
   return cachedTree(tree, (tmp) => untar(tmp, (stdin) => new Promise((resolve, reject) => {
     const a = spawn("git", ["-C", bare, "archive", "--format=tar", m.sha], { env: GIT_ENV, stdio: ["ignore", "pipe", "ignore"] });
@@ -3041,6 +3168,9 @@ async function claimOnce(cfg, slot, fastLane = false, requestId = newClaimId(), 
   return reply;
 }
 
+/** The give-back reason when the helper process is stopping (a signal): it says nothing about the call or the runner. */
+const STOPPING = "stopped on the helper";
+
 /**
  * Runs one claimed lease to its end: heartbeats from the start, bundle, mounts, sandboxed harness, submit.
  * Returns the status line; never throws. `slotHeld`: the caller holds the lease's slot (macOS).
@@ -3072,26 +3202,32 @@ async function runLease(cfg, id, opt = {}) {
   const lost = () => end("lost", `lost: ${lease.title}: the lease was withdrawn`);
   /** @param {string} what @param {unknown} e */
   const undelivered = (what, e) => (e instanceof Gone ? lost() : end("lost", `lost: ${lease.title}: ${what} did not reach the server: ${msg(e)}`));
-  /** @param {string} error @param {Usage} [usage] @param {boolean} [refused] */
-  const fail = async (error, usage, refused) => {
+  /**
+   * @param {string} error @param {Usage} [usage] @param {boolean} [refused] @param {{ stopReason?: string, subtype?: string }} [stop] the harness's stop reason and result subtype @param {string} [transcript]
+   * @param {{ limit?: "idle" | "cap", lastText?: string }} [limit] the run was stopped at its limit, and the model's last text (a bundle with `idleSeconds`)
+   */
+  const fail = async (error, usage, refused, stop, transcript, limit) => {
     /** @type {Submit} */
-    const body = { ok: false, error: redact(error).slice(0, 2000), ...(usage && { usage }), durationMs: Date.now() - started, ...(refused && { refused: true }) };
+    const body = { ok: false, error: redact(error).slice(0, 2000), ...(usage && { usage }), durationMs: Date.now() - started, ...(refused && { refused: true }), ...(stop?.stopReason && { stopReason: stop.stopReason }), ...(stop?.subtype && { subtype: stop.subtype }), ...(limit?.limit && { limit: limit.limit }), ...(limit?.lastText && { lastText: limit.lastText.slice(-LAST_TEXT_CAP) }) };
     try { await call(ROUTES.submit, body); } catch (e) { return undelivered(`the failure (${error})`, e); }
+    if (transcript) sendTranscript(lease, transcript);
     noteError(`${lease.title}: ${error}`, "call");
     return end("failed", `failed: ${lease.title}: ${error}`);
   };
   /**
    * The helper's own fault, not the call's: the call goes back to the queue without using an attempt.
    * @param {string} reason @param {RunHold} [hold] the helper can take no call for a while @param {boolean} [noStrike] RunStatus.noStrike
+   * @param {boolean} [setup] setting up the files or the slot failed here (Release.setup): this helper may take the call again soon
+   * @param {boolean} [stopped] the helper is stopping (Release.stopped): any runner of this login may take the call again at once
    */
-  const giveBack = async (reason, hold, noStrike) => {
+  const giveBack = async (reason, hold, noStrike, setup, stopped) => {
     /** @type {Release} */
-    const body = { reason: redact(reason).slice(0, 300) };
+    const body = { reason: redact(reason).slice(0, 300), ...(setup && { setup: true }), ...(stopped && { stopped: true }) };
     try { await call(ROUTES.release, body); } catch (e) { return undelivered(`the release (${reason})`, e); }
     return end("released", `released: ${lease.title}: ${reason}`, hold, noStrike);
   };
   /** Why the preparation stopped, when one of its signals did. */
-  const prepStopped = () => (opt.signal?.aborted ? "stopped on the helper" : prepTimeout.aborted ? `preparing took longer than ${(PREPARE_MAX_MS - 2 * RETRY_MARGIN_MS) / 60_000} min` : null);
+  const prepStopped = () => (opt.signal?.aborted ? STOPPING : prepTimeout.aborted ? `preparing took longer than ${(PREPARE_MAX_MS - 2 * RETRY_MARGIN_MS) / 60_000} min` : null);
   /** @type {string[]} */
   const tokens = [];
   let releaseSlot = () => {};
@@ -3130,13 +3266,13 @@ async function runLease(cfg, id, opt = {}) {
     const b = await call(ROUTES.bundle, undefined, prep);
     // A bundle of the wrong shape is the server's fault, the same for every helper: the call fails rather than circling.
     if (typeof b?.callId !== "number" || typeof b.stdin !== "string" || !Array.isArray(b.mounts) || !Array.isArray(b.mcpServers)) return await fail("unreadable bundle");
-    timeoutSeconds = b.timeoutSeconds;
+    timeoutSeconds = capOf(b);
     const model = { ...adapter.defaultTiers, ...cfg.tiers }[b.tier];
     if (!model) return await giveBack(`no ${adapter.id} model is set for the ${b.tier} tier ("tiers" in the config)`);
     let runToken = token;
     if (adapter.tokenFor) {
-      let t = adapter.tokenFor(cfg, b.timeoutSeconds);
-      if ("problem" in t && t.problem !== CLAUDE_LOGIN_EXPIRES) { await sleep(2000); t = adapter.tokenFor(cfg, b.timeoutSeconds); }
+      let t = adapter.tokenFor(cfg, capOf(b));
+      if ("problem" in t && t.problem !== CLAUDE_LOGIN_EXPIRES) { await sleep(2000); t = adapter.tokenFor(cfg, capOf(b)); }
       // A call too long for the login goes back without a hold: shorter calls still fit, and readiness says when none does.
       if ("problem" in t) return t.problem === CLAUDE_LOGIN_EXPIRES ? await giveBack(t.problem, undefined, true) : await giveBack(t.problem, { readiness: "harness-missing", ms: TOKEN_HOLD_MS });
       runToken = t.token;
@@ -3144,14 +3280,18 @@ async function runLease(cfg, id, opt = {}) {
     tokens.push(runToken); secretsInUse.add(runToken);
     privateDir(join(cacheDir(), "tasks"));
     taskDir = mkdtempSync(join(cacheDir(), "tasks", `${b.callId}-`));
-    const late = adapter.tokenFor && (() => { const t = adapter.tokenFor?.(cfg, b.timeoutSeconds); return t && "problem" in t && t.problem === CLAUDE_LOGIN_EXPIRES ? t.problem : null; });
+    const late = adapter.tokenFor && (() => { const t = adapter.tokenFor?.(cfg, capOf(b)); return t && "problem" in t && t.problem === CLAUDE_LOGIN_EXPIRES ? t.problem : null; });
     const out = await execute(b, { adapter, bin: d.bin, token: runToken, model, taskDir, lease, root: lease.root ?? "", ...(lease.slot !== undefined && { slot: lease.slot }), ...(opt.signal && { signal: opt.signal }), prep, beat, ...(late && { late }) });
-    if ("giveBack" in out) { const stopped = prepStopped(); return await giveBack(stopped ?? out.giveBack, undefined, !stopped && out.noStrike); }
+    if ("giveBack" in out) { const stopped = prepStopped(); return await giveBack(stopped ?? out.giveBack, undefined, !stopped && out.noStrike, !stopped && out.setup, stopped === STOPPING); }
     if ("fail" in out) return await fail(out.fail, out.usage);
     const { r, reply, tools } = out;
     if (r.gone) return lost();
-    if (r.timedOut) return await fail(`timed out after ${b.timeoutSeconds} s`, reply.usage);
-    if (r.stopped) return await giveBack("stopped on the helper");
+    const transcript = b.transcriptAfter && r.events ? transcriptOf(r.events) : undefined;
+    if (r.timedOut) {
+      const why = r.limit === "idle" ? `stopped after ${b.idleSeconds} s without progress` : `timed out after ${capOf(b)} s`;
+      return await fail(why, reply.usage, false, reply, transcript, b.idleSeconds ? { limit: r.limit ?? "cap", ...(r.lastText && { lastText: redact(r.lastText) }) } : undefined);
+    }
+    if (r.stopped) return await giveBack(STOPPING, undefined, undefined, undefined, true);
     if (!reply.ok) {
       // The provider's usage limit: the call goes back without using an attempt, and the helper parks until the reset.
       const refusal = parseRefusal(`${reply.error ?? ""}\n${r.stderr}`);
@@ -3161,7 +3301,8 @@ async function runLease(cfg, id, opt = {}) {
         try { await checkReady(cfg); } catch { /* reported with the next check */ }
         return await giveBack(`the provider refused the run for its usage limit: ${refusal.line}`);
       }
-      return await fail(`${reply.error ?? "no result"} (exit ${r.code}) ${r.stderr.trim().slice(-300)}`.trim(), reply.usage, reply.refused);
+      // The model's last text goes with the failure: an item session's turn cut at its turn limit goes on from it.
+      return await fail(`${reply.error ?? "no result"} (exit ${r.code}) ${r.stderr.trim().slice(-300)}`.trim(), reply.usage, reply.refused, reply, transcript, b.idleSeconds && r.lastText ? { lastText: redact(r.lastText) } : undefined);
     }
     const usage = reply.usage ?? { inputTokens: 0, outputTokens: 0 };
     /** @type {Submit} */
@@ -3177,12 +3318,13 @@ async function runLease(cfg, id, opt = {}) {
       throw e;
     });
     try { s = await withRetry(submit, { deadline: deadline() + SUBMIT_OUTAGE_MS }); } catch (e) { return undelivered("the reply", e); }
+    if (transcript) sendTranscript(lease, transcript);
     if (!s.accepted) return end("failed", `rejected: ${lease.title}: ${s.reason ?? "no reason given"}`);
     clearError("call");
     return end("submitted", `submitted: ${lease.title}, ${kTokens(tokensOf(usage))} tokens`);
   } catch (e) {
     if (e instanceof Gone || beat.gone.aborted) return lost();
-    if (beat.runStart === null) return await giveBack(prepStopped() ?? `preparing failed: ${msg(e)}`);
+    if (beat.runStart === null) { const stopped = prepStopped(); return await giveBack(stopped ?? `preparing failed: ${msg(e)}`, undefined, undefined, !stopped, stopped === STOPPING); }
     return await fail(msg(e));
   } finally {
     beat.stop();
@@ -3201,7 +3343,7 @@ async function runLease(cfg, id, opt = {}) {
  * @param {TaskBundle} b
  * `late`: why the call may no longer start once its files are ready (its login no longer outlasts it), or null.
  * @param {{ adapter: Adapter, bin: string, token: string, model: string, taskDir: string, lease: LeaseRecord | null, root: string, slot?: number, signal?: AbortSignal, prep?: AbortSignal, beat?: ReturnType<typeof heartbeats>, late?: () => string | null }} x
- * @returns {Promise<{ giveBack: string, noStrike?: boolean } | { fail: string, usage?: Usage } | { r: Awaited<ReturnType<typeof harness>>, reply: Reply, tools: SubmitTool[] }>}
+ * @returns {Promise<{ giveBack: string, noStrike?: boolean, setup?: boolean } | { fail: string, usage?: Usage } | { r: Awaited<ReturnType<typeof harness>>, reply: Reply, tools: SubmitTool[] }>}
  */
 async function execute(b, x) {
   const { adapter } = x;
@@ -3209,7 +3351,7 @@ async function execute(b, x) {
   let mounts;
   try { mounts = await prepareMounts(server, secret, b, x.taskDir, x.prep); } catch (e) {
     if (e instanceof Gone || x.prep?.aborted) throw e;
-    return { giveBack: `setting up the files failed: ${msg(e)}` };
+    return { giveBack: `setting up the files failed: ${msg(e)}`, setup: true };
   }
   for (const n of b.mcpServers) if (!NAME.test(n)) return { fail: `bad MCP server name ${n}` };
   const mcp = b.mcpServers.length ? JSON.stringify(mcpConfig(server, b.mcpServers, secret)) : "";
@@ -3254,7 +3396,8 @@ async function execute(b, x) {
       return { giveBack: late, noStrike: true };
     }
     const c = adapter.command({ bundle: b, model: x.model, bin: x.bin, token: x.token, mounts, taskDir: x.taskDir, mcpFile, sessionDir, resumeId, lease: { server, secret }, ...(files && { files: { url: files.url, token: files.token } }), ...(mac && { mac }) });
-    const r = await harness(c, b, x.beat ?? null, x.signal, adapter, x.root);
+    const live = b.liveEvents && x.lease ? liveSender(x.lease) : null;
+    const r = await harness(c, b, x.beat ?? null, x.signal, adapter, x.root, live);
     const reply = adapter.parse(r.stdout, x.model);
     if (r.gone) {
       if (sessionDir && !resumeId) rmSync(sessionDir, { recursive: true, force: true });
@@ -3279,17 +3422,160 @@ async function execute(b, x) {
 
 /** Bytes of the harness's plain-text output (lines that are no event) kept for the error line. */
 const STDOUT_TAIL = 4000;
+/** Characters of event lines kept for the transcript: the start of the session up to the first, its end up to the second. */
+const EVENTS_HEAD = 24 * 1024 * 1024;
+const EVENTS_TAIL = 24 * 1024 * 1024;
+/** The server's limit on a submitted transcript (src/remote/protocol.ts TRANSCRIPT_MAX). */
+const TRANSCRIPT_MAX = 16 * 1024 * 1024;
+
+/** @typedef {{ head: string[], tail: string[], omitted: number }} Events  the harness's event lines as transcript lines, `{"at","event"}` */
+
+/** @param {unknown} v @param {string} root @returns {unknown} */
+const unrootedValue = (v, root) => {
+  if (typeof v === "string") return v.includes(root) ? v.split(root).join("") : v;
+  if (Array.isArray(v)) return v.map((x) => unrootedValue(x, root));
+  if (!v || typeof v !== "object") return v;
+  return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, unrootedValue(x, root)]));
+};
 
 /**
- * Runs the sandboxed harness: stdin in, stopped at the bundle's timeout, when the lease is gone or when `signal` aborts.
+ * An event line with the slot's root taken out of its string values: parsed, so the root's escaped form in the JSON text
+ * (a Windows path's doubled backslashes) goes too. Lines that name neither form are kept as they are.
+ * @param {string} l @param {string} root
+ */
+export function unrootedEvent(l, root) {
+  if (!l.includes(root) && !l.includes(JSON.stringify(root).slice(1, -1))) return l;
+  try { return JSON.stringify(unrootedValue(JSON.parse(l), root)); } catch { return l.split(root).join(""); }
+}
+
+/** How long the server takes a transcript after the submit (src/remote/protocol.ts TRANSCRIPT_WAIT_S). */
+const TRANSCRIPT_WAIT_MS = scaled(10 * 60_000);
+
+/**
+ * Sends a submitted attempt's transcript in the background: the reply is already in, so a slow or failed upload costs
+ * only the transcript. Retried within the server's window; a 410 (too late, or not awaited) ends it quietly.
+ * @param {LeaseRecord} lease @param {string} transcript
+ */
+function sendTranscript(lease, transcript) {
+  const deadline = Date.now() + TRANSCRIPT_WAIT_MS;
+  void withRetry(() => api(lease.server, ROUTES.transcript, lease.secret, { transcript }, { timeoutMs: Math.max(1000, deadline - Date.now()) }), { deadline })
+    .catch((e) => { if (!(e instanceof Gone)) console.log(`${lease.title}: the transcript did not reach the server: ${msg(e)}`); });
+}
+
+/**
+ * The attempt's transcript: the event lines as gzip JSONL, base64, with known secrets redacted. A session too large for
+ * TRANSCRIPT_MAX keeps its start and end, with a line counting the events left out between them.
+ * @param {Events} ev @returns {string | undefined}
+ */
+export function transcriptOf(ev) {
+  let head = ev.head, tail = ev.tail, omitted = ev.omitted;
+  for (let i = 0; i < 6; i++) {
+    if (head.length + tail.length === 0) return undefined;
+    const mark = omitted > 0 ? [JSON.stringify({ at: new Date().toISOString(), omitted })] : [];
+    const b64 = gzipSync(redact([...head, ...mark, ...tail].join("\n"))).toString("base64");
+    if (b64.length <= TRANSCRIPT_MAX) return b64;
+    const keep = Math.floor((head.length + tail.length) * (TRANSCRIPT_MAX / b64.length) * 0.8 / 2);
+    const h = Math.min(head.length, keep), t = Math.min(tail.length, keep);
+    omitted += head.length - h + tail.length - t;
+    head = head.slice(0, h); tail = t > 0 ? tail.slice(-t) : [];
+  }
+  return undefined;
+}
+
+/** How often a batch of live events goes, and the most a batch holds, LIVE_BATCH_MAX in UTF-8 bytes (src/remote/protocol.ts LIVE_FLUSH_S, LIVE_BATCH_EVENTS, LIVE_BATCH_MAX, LIVE_STRING_MAX). */
+const LIVE_FLUSH_MS = scaled(2000);
+const LIVE_BATCH_EVENTS = 50;
+const LIVE_BATCH_MAX = 512 * 1024;
+const LIVE_STRING_MAX = 16_000;
+/** Bytes (UTF-8) of live events one call sends at most; later events are only counted. */
+const LIVE_CALL_MAX = 8 * 1024 * 1024;
+/** Harness events the live view never shows: partial-message deltas and rate-limit notices. */
+const LIVE_SKIP = /^\{\s*"type"\s*:\s*"(?:stream_event|rate_limit_event)"/;
+
+/**
+ * A value with every string longer than LIVE_STRING_MAX cut, saying how much was cut, and image data replaced by its size.
+ * @param {unknown} v @returns {unknown}
+ */
+function liveValue(v) {
+  if (typeof v === "string") return v.length > LIVE_STRING_MAX ? `${v.slice(0, LIVE_STRING_MAX)}\n[${v.length - LIVE_STRING_MAX} more characters in the stored transcript]` : v;
+  if (Array.isArray(v)) return v.map(liveValue);
+  if (!v || typeof v !== "object") return v;
+  const o = /** @type {Record<string, any>} */ (v);
+  const data = o.type === "image" ? (typeof o.source?.data === "string" ? o.source.data : typeof o.data === "string" ? o.data : null) : null;
+  if (data !== null) return { type: "image", omitted: `${Math.round(data.length * 0.75)} bytes` };
+  return Object.fromEntries(Object.entries(o).map(([k, x]) => [k, liveValue(x)]));
+}
+
+/** A transcript line for the live view: long strings cut (liveValue). @param {string} line */
+export function liveLine(line) {
+  if (line.length <= LIVE_STRING_MAX) return line;
+  try { return JSON.stringify(liveValue(JSON.parse(line))); } catch { return null; }
+}
+
+/**
+ * Sends a running call's events to ROUTES.live for its live transcript, in batches: one LIVE_FLUSH_MS after the first event
+ * of a batch, or at once when LIVE_BATCH_EVENTS are waiting. Best effort: one send at a time, no retry, a short timeout; the
+ * events of a failed send, and those past the batch or call limits, are only counted (`omitted` of the next send). A 410
+ * ends the sending. Nothing here waits on the harness or slows it.
+ * @param {LeaseRecord} lease
+ */
+function liveSender(lease) {
+  /** @type {string[]} */
+  let batch = [];
+  // `chars` and `total`: UTF-8 bytes of the waiting batch and of everything sent.
+  let chars = 0, omitted = 0, total = 0, busy = false, ended = false, closed = false, gone = false;
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let timer;
+  // The secrets to redact, read again at most every flush interval (reading them reads the config files).
+  let keys = secretKeys(), keysAt = Date.now();
+  const flush = () => {
+    clearTimeout(timer); timer = undefined;
+    if (busy || gone || (!batch.length && !omitted)) return;
+    const lines = batch, left = omitted;
+    batch = []; chars = 0; omitted = 0; busy = true;
+    void api(lease.server, ROUTES.live, lease.secret, { events: lines, ...(left > 0 && { omitted: left }) }, { timeoutMs: 10_000 })
+      .catch((e) => { if (e instanceof Gone) gone = true; else omitted += left + lines.length; })
+      .finally(() => {
+        busy = false;
+        if (closed) return;
+        if (ended) { closed = true; flush(); }
+        else if (batch.length >= LIVE_BATCH_EVENTS) flush();
+        else if (batch.length && !timer) { timer = setTimeout(flush, LIVE_FLUSH_MS); timer.unref?.(); }
+      });
+  };
+  return {
+    /** @param {string} line a transcript line, `{"at","event"}` */
+    add(line) {
+      if (gone || ended) return;
+      if (Date.now() - keysAt > LIVE_FLUSH_MS) { keys = secretKeys(); keysAt = Date.now(); }
+      // Redacted whole before long strings are cut, so no part of a secret is left at a cut.
+      const l = liveLine(redactWith(line, keys));
+      const size = l === null ? 0 : Buffer.byteLength(l, "utf8");
+      if (l === null || total + size > LIVE_CALL_MAX || chars + size > LIVE_BATCH_MAX) { omitted++; return; }
+      batch.push(l); chars += size; total += size;
+      if (batch.length >= LIVE_BATCH_EVENTS && !busy) flush();
+      else if (!timer) { timer = setTimeout(flush, LIVE_FLUSH_MS); timer.unref?.(); }
+    },
+    /** The harness ended: what is waiting goes in one last send (after the one in flight), then nothing more. */
+    end() {
+      if (ended) return;
+      ended = true;
+      if (!busy) { closed = true; flush(); }
+    },
+  };
+}
+
+/**
+ * Runs the sandboxed harness: stdin in, stopped at the bundle's timeout, after `idleSeconds` without progress (the adapter's activity), when the lease is gone or when `signal` aborts.
  * With a lease, the spawn moves its heartbeats to `running` (the time limit counts from there, here and on the server)
  * and they carry the last progress line. Progress lines name paths without the slot's root. Of the output it keeps only
  * what the adapter reads (`compact`), and the tail of plain-text lines, which goes with stderr.
  * On macOS the harness runs in its own process group, recorded beside the slot, so a helper that crashed leaves a group
  * the next taker of the slot can stop (stopOrphan).
- * @param {{ cmd: string, args: string[], env: Record<string, string>, cwd?: string }} c @param {TaskBundle} b @param {ReturnType<typeof heartbeats> | null} beat @param {AbortSignal | undefined} signal @param {Adapter} adapter @param {string} root
+ * With `live`, each event line also goes to the live transcript.
+ * @param {{ cmd: string, args: string[], env: Record<string, string>, cwd?: string }} c @param {TaskBundle} b @param {ReturnType<typeof heartbeats> | null} beat @param {AbortSignal | undefined} signal @param {Adapter} adapter @param {string} root @param {ReturnType<typeof liveSender> | null} [live]
  */
-function harness(c, b, beat, signal, adapter, root) {
+function harness(c, b, beat, signal, adapter, root, live = null) {
   return new Promise((resolve) => {
     const group = process.platform === "darwin" && !!root;
     const p = spawn(c.cmd, c.args, { env: c.env, stdio: ["pipe", "pipe", "pipe"], ...(c.cwd && { cwd: c.cwd }), ...(group && { detached: true }) });
@@ -3300,10 +3586,27 @@ function harness(c, b, beat, signal, adapter, root) {
       try { writeFileSync(groupFile, JSON.stringify({ pgid: p.pid, started }), { mode: 0o600 }); } catch { /* the slot lock still guards the slot */ }
     }
     let stderr = "", partial = "", tail = "", gone = false, timedOut = false, stopped = false, settled = false;
+    // The progress limit: any output line is progress, and so is a tool call still open, up to its own limit and TOOL_GRACE_MS.
+    /** @type {"idle" | "cap" | undefined} */
+    let limit;
+    let lastActive = Date.now();
+    /** @type {string | undefined} */
+    let lastText;
+    /** @type {Map<string, number>} each open tool call's id and the end of its cover */
+    const open = new Map();
     /** @type {string[]} the compacted output lines */
     const kept = [];
     /** @type {string[]} the arrival time of each kept line */
     const stamps = [];
+    /** @type {Events} */
+    const events = { head: [], tail: [], omitted: 0 };
+    let headChars = 0, tailChars = 0;
+    /** One event line for the transcript, the slot's root taken off. @param {string} line the `{"at","event"}` line */
+    const record = (line) => {
+      if (events.tail.length === 0 && headChars + line.length <= EVENTS_HEAD) { events.head.push(line); headChars += line.length; return; }
+      events.tail.push(line); tailChars += line.length;
+      while (tailChars > EVENTS_TAIL && events.tail.length > 1) { tailChars -= /** @type {string} */ (events.tail.shift()).length; events.omitted++; }
+    };
     /** @type {string | undefined} */
     let unexpected;
     /** @param {NodeJS.Signals} sig */
@@ -3311,6 +3614,11 @@ function harness(c, b, beat, signal, adapter, root) {
     const kill = () => { signalRun("SIGTERM"); setTimeout(() => signalRun("SIGKILL"), 5000).unref(); };
     /** @param {string} l @param {string} at */
     const keep = (l, at) => {
+      if ((b.transcriptAfter || live) && l.startsWith("{") && l.trimEnd().endsWith("}")) {
+        const e = l.trimEnd(), line = `{"at":"${at}","event":${root ? unrootedEvent(e, root) : e}}`;
+        if (b.transcriptAfter) record(line);
+        if (live && !LIVE_SKIP.test(e)) live.add(line);
+      }
       const k = adapter.compact(l);
       if (k !== null) { kept.push(k); stamps.push(at); }
       else if (!l.startsWith("{") && l.trim()) tail = `${tail}${l}\n`.slice(-STDOUT_TAIL);
@@ -3320,8 +3628,15 @@ function harness(c, b, beat, signal, adapter, root) {
       const lines = (partial + d).split("\n");
       partial = lines.pop() ?? "";
       const at = new Date().toISOString();
+      if (lines.length) lastActive = Date.now();
       for (const l of lines) {
         keep(l, at);
+        const act = adapter.activity?.(l);
+        if (act) {
+          for (const o of act.opened) open.set(o.id, Date.now() + o.limitMs + TOOL_GRACE_MS);
+          for (const id of act.closed) open.delete(id);
+          if (act.text) lastText = act.text.slice(-LAST_TEXT_CAP);
+        }
         const x = adapter.progress(root ? l.split(root).join("") : l);
         if (x) beat?.progress(x);
         const bad = !unexpected && adapter.guard?.(l, b.mcpServers);
@@ -3331,7 +3646,11 @@ function harness(c, b, beat, signal, adapter, root) {
     p.stderr.on("data", (d) => { if (stderr.length < 16_000) stderr += d; });
     p.stdin.on("error", () => {});
     p.stdin.end(b.stdin);
-    const timer = setTimeout(() => { timedOut = true; kill(); }, b.timeoutSeconds * 1000);
+    const timer = setTimeout(() => { timedOut = true; limit = "cap"; kill(); }, capOf(b) * 1000);
+    const idleMs = b.idleSeconds && adapter.activity ? b.idleSeconds * 1000 : 0;
+    const idleTimer = idleMs ? setInterval(() => {
+      if (!limit && idleFor(Date.now(), lastActive, open.values()) >= idleMs) { timedOut = true; limit = "idle"; kill(); }
+    }, Math.min(30_000, Math.max(1000, Math.floor(idleMs / 4)))) : undefined;
     const onAbort = () => { stopped = true; kill(); };
     const onGone = () => { gone = true; kill(); };
     signal?.addEventListener("abort", onAbort);
@@ -3340,11 +3659,12 @@ function harness(c, b, beat, signal, adapter, root) {
     const done = (code) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer); signal?.removeEventListener("abort", onAbort); beat?.gone.removeEventListener("abort", onGone);
+      clearTimeout(timer); clearInterval(idleTimer); signal?.removeEventListener("abort", onAbort); beat?.gone.removeEventListener("abort", onGone);
       if (group) rmSync(groupFile, { force: true });
       if (partial) keep(partial, new Date().toISOString());
+      live?.end();
       const text = tail ? `${stderr}${stderr && !stderr.endsWith("\n") ? "\n" : ""}stdout: ${tail}` : stderr;
-      resolve({ code, stdout: kept.join("\n"), stamps, stderr: redact(text), gone, timedOut, stopped, unexpected });
+      resolve({ code, stdout: kept.join("\n"), stamps, events, stderr: redact(text), gone, timedOut, stopped, unexpected, limit, lastText });
     };
     p.on("error", (e) => { stderr += String(e); done(-1); });
     p.on("close", done);
@@ -3812,6 +4132,7 @@ async function cmdWork(argv) {
   // Status reports carry these (sendStatus); the loops below count busy around each run.
   capacity.slots = n + (fast ? 1 : 0);
   capacity.busy = 0;
+  capacity.interactive = interactiveOn;
   let idleSaid = "", heldSaid = "", failures = 0, notBefore = 0;
   /** @param {number} ms */
   const pause = (ms) => sleep(ms, undefined, { signal: AbortSignal.any([ac.signal, wake.signal]) }).catch(() => {});
@@ -3833,7 +4154,11 @@ async function cmdWork(argv) {
   /** @type {Promise<void>[]} */
   const interactiveRuns = [];
   /** @param {number} want */
-  const startInteractive = (want) => { while (interactiveLoops < want) { interactiveLoops++; interactiveRuns.push(loop(false, false, true).then(() => {})); } };
+  const startInteractive = (want) => { while (interactiveLoops < want) { interactiveLoops++; interactiveRuns.push(loop(false, false, true).catch((e) => {
+    // The server's next reply starts another.
+    interactiveLoops--;
+    console.log(`an interactive lane ended: ${msg(e)}`);
+  })); } };
   /** @param {number | undefined} slot @param {boolean} fastLane @param {boolean} ownLane @param {boolean} [interactiveLane] */
   const claimLoop = async (slot, fastLane, ownLane, interactiveLane = false) => {
     let claimId = newClaimId();
@@ -3999,7 +4324,7 @@ async function cmdTry(argv) {
   const cfg = loadConfig();
   const adapter = adapterOf(cfg);
   const d = adapter.detect(cfg);
-  const t = adapter.tokenFor ? adapter.tokenFor(cfg, b.timeoutSeconds) : { token: adapter.token(cfg) ?? "" };
+  const t = adapter.tokenFor ? adapter.tokenFor(cfg, capOf(b)) : { token: adapter.token(cfg) ?? "" };
   if ("problem" in t) throw new Error(t.problem);
   const token = t.token;
   if (!d.bin || !token) throw new Error(`${adapter.id} binary or login missing`);
@@ -4073,8 +4398,9 @@ async function cmdDoctor() {
   check(!!cfg.server && !!token, cfg.server ? `server ${cfg.server}${token ? ", credential stored" : ", no credential: run `autocraft login <server-url>`"}` : "not logged in: run `autocraft login <server-url>`");
   if (cfg.server) {
     try {
-      const res = await fetch(`${cfg.server}${ROUTES.helper}`, { method: "HEAD", signal: AbortSignal.timeout(15_000) });
-      check(res.ok, res.ok ? "server reachable" : `server answered HTTP ${res.status}`);
+      let res = await fetch(`${cfg.server}${ROUTES.helperMcp}`, { method: "HEAD", signal: AbortSignal.timeout(15_000) });
+      if (!res.ok || isHtml(res)) res = await fetch(`${cfg.server}${ROUTES.helper}`, { method: "HEAD", signal: AbortSignal.timeout(15_000) });
+      check(res.ok && !isHtml(res), res.ok && !isHtml(res) ? "server reachable" : isHtml(res) ? ACCESS_PROXY_MESSAGE : `server answered HTTP ${res.status}`);
     } catch (e) { check(false, `server unreachable: ${msg(e)}`); }
   }
   const tiers = Object.entries({ ...adapter.defaultTiers, ...cfg.tiers });
@@ -4537,9 +4863,12 @@ ${Object.entries(s.env).map(([k, v]) => `    <key>${k}</key>${x(v)}`).join("\n")
 
 const LINGER_HINT = "The service stops when you log out. To keep it running: loginctl enable-linger";
 
+/** This user's uid. os.userInfo() looks the user up in the passwd file, which a container's user may be missing from. */
+const myUid = () => process.getuid?.() ?? -1;
+
 /** True when systemd reports lingering off for this user; false when it is on or `loginctl` is missing or fails. */
 function lingerOff() {
-  const r = spawnSync("loginctl", ["show-user", userInfo().username, "--property=Linger", "--value"], { encoding: "utf8", timeout: 10_000 });
+  const r = spawnSync("loginctl", ["show-user", String(myUid()), "--property=Linger", "--value"], { encoding: "utf8", timeout: 10_000 });
   return r.status === 0 && r.stdout.trim() === "no";
 }
 
@@ -4550,7 +4879,7 @@ async function cmdService(argv) {
   if (!mac && process.platform !== "linux") throw new Error("service runs on Linux (a systemd user unit) and macOS (a launchd agent)");
   const file = mac ? launchdPlistFile(SERVICE_NAME) : systemdUnitFile(SERVICE_NAME);
   const log = join(cacheDir(), "service.log");
-  const job = `gui/${userInfo().uid}/${SERVICE_NAME}`;
+  const job = `gui/${myUid()}/${SERVICE_NAME}`;
   const logLine = mac ? `log: tail -f ${log}` : `log: journalctl --user -u ${SERVICE_NAME} -f`;
   if (action === "install") {
     parallelOf(rest);
@@ -4562,7 +4891,7 @@ async function cmdService(argv) {
       privateDir(cacheDir());
       writeFileSync(file, launchdPlist({ label: SERVICE_NAME, argv: run, env, log }), { mode: 0o644 });
       sys("/bin/launchctl", ["bootout", job]);
-      must("/bin/launchctl", ["bootstrap", `gui/${userInfo().uid}`, file]);
+      must("/bin/launchctl", ["bootstrap", `gui/${myUid()}`, file]);
     } else {
       writeFileSync(file, systemdUnit({ argv: run, env }), { mode: 0o644 });
       must("systemctl", ["--user", "daemon-reload"]);
@@ -4572,7 +4901,7 @@ async function cmdService(argv) {
     // The service of autocraft-task up to 1.2.0 would run a second `work` beside this one.
     const legacy = mac ? launchdPlistFile(LEGACY_SERVICE) : systemdUnitFile(LEGACY_SERVICE);
     if (existsSync(legacy)) {
-      if (mac) sys("/bin/launchctl", ["bootout", `gui/${userInfo().uid}/${LEGACY_SERVICE}`]);
+      if (mac) sys("/bin/launchctl", ["bootout", `gui/${myUid()}/${LEGACY_SERVICE}`]);
       else sys("systemctl", ["--user", "disable", "--now", LEGACY_SERVICE]);
       rmSync(legacy, { force: true });
       if (!mac) sys("systemctl", ["--user", "daemon-reload"]);
@@ -4750,7 +5079,7 @@ export function migrateLegacy(o = {}) {
     const inUnit = mac ? process.env.XPC_SERVICE_NAME === LEGACY_SERVICE
       : (() => { try { return /\/autocraft-task\.service(\/|$)/m.test(readFileSync(o.cgroup ?? "/proc/self/cgroup", "utf8")); } catch { return false; } })();
     const old = existsSync(oldFile) ? legacyService(oldFile, mac) : null;
-    const job = `gui/${userInfo().uid}/${LEGACY_SERVICE}`;
+    const job = `gui/${myUid()}/${LEGACY_SERVICE}`;
     // Run by hand while the old service holds no call: it stops first, so nothing uses the directories while they move.
     let stopped = false;
     if (old && o.manual && !inUnit) {
@@ -4796,7 +5125,7 @@ export function migrateLegacy(o = {}) {
         writeFileSync(newFile, mac ? launchdPlist({ label: SERVICE_NAME, argv, env: old.env, log: join(xdgCache(), RUNNER_DIR, "service.log") }) : systemdUnit({ argv, env: old.env }), { mode: 0o644 });
       }
       if (mac) {
-        must("/bin/launchctl", ["bootstrap", `gui/${userInfo().uid}`, newFile]);
+        must("/bin/launchctl", ["bootstrap", `gui/${myUid()}`, newFile]);
         rmSync(oldFile, { force: true });
         // Last: from inside the old agent this stops this process, so the lock goes first.
         unlock();
@@ -4825,7 +5154,7 @@ export function migrateLegacy(o = {}) {
       lines.push(`the ${SERVICE_NAME} service replaces ${LEGACY_SERVICE}: ${argv.slice(1).join(" ")}`);
     } else if (stopped) {
       // The directories could not move: the old service goes on as it was.
-      if (mac) sys("/bin/launchctl", ["bootstrap", `gui/${userInfo().uid}`, oldFile]); else sys("systemctl", ["--user", "start", LEGACY_SERVICE]);
+      if (mac) sys("/bin/launchctl", ["bootstrap", `gui/${myUid()}`, oldFile]); else sys("systemctl", ["--user", "start", LEGACY_SERVICE]);
     } else if (old && !inUnit && !o.manual) lines.push(`the ${LEGACY_SERVICE} service switches to ${SERVICE_NAME} at its next restart, or with \`autocraft migrate\``);
     // The agent token leaves config.json once no 1.2.0 service may still read it there (through the symlink).
     const cfg = loadConfig();
@@ -4865,7 +5194,7 @@ function migrateAtStart() {
 }
 
 // ---------------------------------------------------------------------------
-// Server commands: the server's MCP tools (/mcp, Streamable HTTP, JSON-RPC) behind command groups (inbox, queue, calls, ...),
+// Server commands: the server's MCP tools (/mcp, Streamable HTTP, JSON-RPC) behind command groups (queue, calls, ...),
 // with the runner's own credential. CLI_COMMANDS maps each command to its tool; `call` reaches any tool by its name.
 // Arguments are typed by the tool's inputSchema.
 
@@ -4873,56 +5202,94 @@ function migrateAtStart() {
 class UsageError extends Error {}
 
 /** @param {Set<string>} has */
-const answerWhy = (has) => (has.has("set_weight")
-  ? "this Task Runner cannot approve merges: tick \"Can answer decisions and approve merges\" for it on the Connect page (the server must offer answering)"
-  : "only operators, and maintainers who answer decisions (an answering Task Runner while maintainer writes are on), approve merges");
-/** Withdrawing an approved merge stays with operators, also where a maintainer may approve one. @param {Set<string>} has */
-const cancelWhy = (has) => (has.has("set_weight") ? answerWhy(has) : "only operators withdraw an approved merge");
-const WS_WHY = "only operators, and maintainers with write access to the repo, open workspaces, and only where a kubernetes environment takes them";
+const commandWhy = (has) => (has.has("my_items")
+  ? "this Task Runner cannot send commands: allow commands for it on the Connect page, and use a maintainer or operator login"
+  : "the server did not offer it");
+/** @param {Set<string>} has */
+const buildWhy = (has) => (has.has("my_items")
+  ? "only operators, and maintainers with write access to the repository, start builds, with the workspaces permission an operator grants and a credential that sends commands (allow commands for this Task Runner on the Connect page)"
+  : "the server did not offer it");
+/** @param {Set<string>} has */
+const workspaceWhy = (has) => (has.has("my_items")
+  ? "only operators, and maintainers with write access to the repository, open workspaces, with the workspaces permission an operator grants and a credential that sends commands (allow commands for this Task Runner on the Connect page), and only where a kubernetes environment takes them"
+  : "the server did not offer it");
 const LOCAL_WHY = "model calls run on the server's accounts here: the server is not in the user-local inference mode";
+/** @param {Set<string>} has */
+const repoWhy = (has) => (has.has("my_items")
+  ? "only operators, and maintainers with write access to the repository, change its settings or cancel its work, with a credential that sends commands (allow commands for this Task Runner on the Connect page)"
+  : "the server did not offer it");
 /** @param {Set<string>} has */
 const pickWhy = (has) => (has.has("list_model_calls") ? "only maintainers and operators pick model calls" : LOCAL_WHY);
 
 /**
  * A server command. `args`: the tool arguments its positional words fill, in order; `flags`: CLI flag → tool argument;
+ * `files`: CLI flag → tool argument filled with the text of the local file the flag names;
  * `why`: one line on why the credential is not offered the tool. Options not named here pass through as `--<argument>`.
- * @typedef {{ path: string[], tool: string, usage: string, summary: string, args?: string[], flags?: Record<string, string>, why?: (has: Set<string>) => string }} CliCommand
+ * @typedef {{ path: string[], tool: string, usage: string, summary: string, args?: string[], flags?: Record<string, string>, files?: Record<string, string>, why?: (has: Set<string>) => string }} CliCommand
  */
 /** @type {readonly CliCommand[]} */
 export const CLI_COMMANDS = [
-  { path: ["inbox"], tool: "list_inbox", usage: "[--repo R] [--kind K] [--limit N] [--cursor C]", summary: "open decisions, oldest first" },
-  { path: ["inbox", "show"], tool: "get_inbox_item", args: ["id"], usage: "<id>", summary: "one decision: question, options, summary, item text, feedback" },
-  { path: ["inbox", "feedback"], tool: "send_feedback", args: ["id"], flags: { pick: "option", note: "text" }, usage: "<id> --pick <key> --note \"...\"", summary: "your pick of one option and/or a note; an operator answers" },
-  { path: ["queue"], tool: "list_merge_queue", usage: "[--repo R] [--limit N] [--cursor C]", summary: "each PR's state, weight and what it waits for" },
-  { path: ["queue", "add"], tool: "queue_pr", args: ["item"], usage: "<pr> [--weight N]", summary: "approve a PR's merge ahead and fast-track it", why: answerWhy },
-  { path: ["queue", "weight"], tool: "set_weight", args: ["item", "weight"], usage: "<item> <N>", summary: "set an item's fast-track weight; --remove takes it off", why: () => "only operators steer the merge queue" },
-  { path: ["queue", "remove"], tool: "cancel_queued", args: ["item"], usage: "<pr>", summary: "withdraw a PR's approved merge", why: cancelWhy },
+  { path: ["queue"], tool: "list_merge_queue", usage: "[--repo R] [--limit N] [--cursor C]", summary: "each PR's state, weight, car and what it waits for, and each repository's cars with their CI minutes left" },
+  { path: ["queue", "report"], tool: "get_merge_report", args: ["repo"], usage: "<repo> [--days N]", summary: "a repository's merge report: merges, latency, cars, CI minutes, ejections, culprit accuracy, known flakes", why: () => "only maintainers and operators read the merge report" },
   { path: ["calls"], tool: "list_model_calls", usage: "", summary: "model calls waiting for a Task Runner, and why each waits", why: () => LOCAL_WHY },
   { path: ["calls", "pick"], tool: "pick_model_call", args: ["id"], usage: "<id>", summary: "reserve a call for your own Task Runners", why: pickWhy },
   { path: ["calls", "unpick"], tool: "unpick_model_call", args: ["id"], usage: "<id>", summary: "end a pick", why: pickWhy },
   { path: ["calls", "mine"], tool: "my_work", usage: "", summary: "today's calls on your machine, and your Task Runners", why: () => "needs one of your Task Runners reporting in, while the server is in the user-local inference mode" },
-  { path: ["settings"], tool: "my_settings", usage: "", summary: "your reserve, repos, calls at once and interactive slots", why: () => "only maintainers and operators have settings" },
-  { path: ["settings", "set"], tool: "set_my_settings", usage: "[--reserve <5h> <weekly>] [--max-calls N | --no-max-calls] [--repos <a,b>|all] [--interactive-slots N]", summary: "change them, as the Connect page does", why: () => "only maintainers and operators have settings" },
-  { path: ["build"], tool: "list_builds", usage: "[--repo R] [--all] [--mine] [--limit N]", summary: "queued and running builds (--all adds ended ones)", why: () => "only operators, and maintainers with write access to the repo, start builds" },
-  { path: ["build", "base"], tool: "build_base", args: ["repo"], usage: "<repo>", summary: "the default-branch commit a build starts from", why: () => "only operators, and maintainers with write access to the repo, start builds" },
-  { path: ["build", "status"], tool: "build_status", args: ["id"], usage: "<id> [--log-lines N]", summary: "a build's phase, each line's state and exit code, and the end of its log", why: () => "only operators, and maintainers with write access to the repo, start builds" },
-  { path: ["build", "cancel"], tool: "cancel_build", args: ["id"], usage: "<id>", summary: "stop a queued or running build", why: () => "only operators, and maintainers with write access to the repo, start builds" },
-  { path: ["workspace"], tool: "list_workspaces", usage: "[--repo R] [--all] [--mine] [--limit N]", summary: "live workspaces opened through the agent tools (--all adds ended ones)", why: () => WS_WHY },
-  { path: ["workspace", "open"], tool: "workspace_open", args: ["repo"], usage: "<repo> [--base SHA] [--hours N] [--env ID]", summary: "open a workspace on a default-branch commit (an agent sends a patch with it)", why: () => WS_WHY },
-  { path: ["workspace", "status"], tool: "workspace_status", args: ["workspace"], usage: "<id>", summary: "a workspace's state, patch and last calls", why: () => WS_WHY },
-  { path: ["workspace", "diff"], tool: "workspace_diff", args: ["workspace"], usage: "<id> [--format json]", summary: "its changes against the base, as a patch", why: () => WS_WHY },
-  { path: ["workspace", "close"], tool: "workspace_close", args: ["workspace"], usage: "<id>", summary: "end it; what workspace diff did not save is lost", why: () => WS_WHY },
-  { path: ["repos"], tool: "list_repos", usage: "", summary: "tracked repositories with their open decisions and fix-ups" },
-  { path: ["fixups"], tool: "list_fixups", usage: "[--repo R] [--limit N]", summary: "PRs whose review fixes the pipeline could not apply" },
+  { path: ["settings"], tool: "my_settings", usage: "", summary: "your reserve, repos, calls at once, interactive slots, manual only and Fix red main", why: () => "only maintainers and operators have settings" },
+  { path: ["settings", "set"], tool: "set_my_settings", usage: "[--reserve <5h> <weekly>] [--max-calls N | --no-max-calls] [--repos <a,b>|all] [--interactive-slots N] [--manual-only on|off] [--fix-red-main on|off] [--fix-red-main-repos <a,b>|all]", summary: "change them, as the Connect page does", why: () => "only maintainers and operators have settings" },
+  { path: ["build"], tool: "list_builds", usage: "[--repo R] [--all] [--mine] [--limit N]", summary: "queued and running builds (--all adds ended ones)", why: buildWhy },
+  { path: ["build", "base"], tool: "build_base", args: ["repo"], usage: "<repo>", summary: "the default-branch commit a build starts from", why: buildWhy },
+  { path: ["build", "status"], tool: "build_status", args: ["id"], usage: "<id> [--log-lines N]", summary: "a build's phase, each line's state and exit code, and the end of its log", why: buildWhy },
+  { path: ["build", "cancel"], tool: "cancel_build", args: ["id"], usage: "<id>", summary: "stop a queued or running build", why: buildWhy },
+  { path: ["workspace"], tool: "list_workspaces", usage: "[--repo R] [--all] [--mine] [--limit N]", summary: "live workspaces opened through the agent tools (--all adds ended ones)", why: workspaceWhy },
+  { path: ["workspace", "open"], tool: "workspace_open", args: ["repo"], usage: "<repo> [--base SHA] [--hours N] [--env ID]", summary: "open a workspace on a default-branch commit (an agent sends a patch with it)", why: workspaceWhy },
+  { path: ["workspace", "status"], tool: "workspace_status", args: ["workspace"], usage: "<id>", summary: "a workspace's state, patch and last calls", why: workspaceWhy },
+  { path: ["workspace", "diff"], tool: "workspace_diff", args: ["workspace"], usage: "<id> [--format json]", summary: "its changes against the base, as a patch", why: workspaceWhy },
+  { path: ["workspace", "close"], tool: "workspace_close", args: ["workspace"], usage: "<id>", summary: "end it; what workspace diff did not save is lost", why: workspaceWhy },
+  { path: ["do"], tool: "command", args: ["item", "text"], usage: "<item> \"<command>\" [--asked Q]", summary: "send AutoCraft a command on an item, as on GitHub: \"fix-up and merge\", \"yes\", \"stop\"; --asked: the question id `item` showed, so an answer to a question replaced since runs nothing", why: commandWhy },
+  { path: ["skill"], tool: "run_skill", args: ["item", "skill"], flags: { merge: "approveMerge" }, usage: "<item> <skill> [--instructions T] [--parts 1,3] [--merge]", summary: "start one skill on an item without free text, with its instructions, part numbers and merge approval; `commands` lists the skills", why: commandWhy },
+  { path: ["withdraw"], tool: "withdraw_message", args: ["item"], usage: "<item> [--message K]", summary: "withdraw your message on an item while its work still waits for a Task Runner (--message: its key from `history`; default your newest such message)", why: commandWhy },
+  { path: ["item"], tool: "get_item", args: ["item"], usage: "<item>", summary: "an item's workflow: state, open recommendation, who started and approved it" },
+  { path: ["history"], tool: "item_history", args: ["item"], usage: "<item> [--github] [--limit N] [--before C]", summary: "an item's history, oldest first (--before: the page before); --github: its body, comments and CI" },
+  { path: ["notes", "read"], tool: "mark_notes_read", args: ["item"], usage: "<item>", summary: "mark the notes to you on an item read" },
+  { path: ["items"], tool: "my_items", usage: "", summary: "items waiting for your answer, and the ones you started or approved" },
+  { path: ["commands"], tool: "help", usage: "", summary: "the commands AutoCraft takes, what each does and when it comes back to you" },
+  { path: ["repos"], tool: "list_repos", usage: "", summary: "tracked repositories with their switch; for maintainers and operators, their settings" },
+  { path: ["repos", "switch"], tool: "set_repo_switch", args: ["repo", "on"], usage: "<repo> on|off", summary: "switch automatic work on or off for a repository: off, only what people start runs there", why: repoWhy },
+  { path: ["repos", "fix-red-main"], tool: "set_fix_red_main", args: ["repo", "on"], usage: "<repo> on|off", summary: "approve or revoke Fix red main for a repository", why: repoWhy },
+  { path: ["repos", "optional-check"], tool: "set_optional_check", args: ["repo", "check", "optional"], usage: "<repo> <check> on|off", summary: "add or remove a check whose failure does not stop a merge", why: repoWhy },
+  { path: ["repos", "build-feature"], tool: "set_build_feature", args: ["repo", "feature", "on"], usage: "<repo> <feature> on|off", summary: "switch a build feature for a repository", why: repoWhy },
+  { path: ["repos", "merge-settings"], tool: "set_merge_settings", args: ["repo"], flags: { quiet: "quiet_minutes", hold: "hold_minutes", "hold-auto": "hold_auto" }, usage: "<repo> [--quiet M] [--hold M | --hold-auto] [--runs K] [--beta B]", summary: "set a repository's merge train settings: quiet time, hold limit, runs in flight, beta", why: repoWhy },
+  { path: ["repos", "merge-dry-run"], tool: "set_merge_dry_run", args: ["repo", "on"], usage: "<repo> on|off", summary: "run a repository's merge queue dry (nothing pushed, opened or merged) or live", why: repoWhy },
+  { path: ["repos", "merge-check"], tool: "set_merge_check", args: ["repo", "on"], usage: "<repo> on|off", summary: "post AutoCraft's merge check on a repository's pull requests, or stop", why: repoWhy },
+  { path: ["repos", "resume-breaker"], tool: "resume_breaker", args: ["breaker"], usage: "merge:<repo>|outside-surge", summary: "resume a tripped circuit breaker (outside-surge: operators only)", why: repoWhy },
+  { path: ["stats"], tool: "stats", usage: "", summary: "items per state and repository, tasks running now, and the last 7 days of tasks" },
+  { path: ["tokens"], tool: "list_tokens", usage: "", summary: "your MCP Connector tokens" },
+  { path: ["tokens", "revoke"], tool: "revoke_token", args: ["id"], usage: "<id>", summary: "revoke one of your tokens (make one on the Connect page)" },
+  { path: ["runners"], tool: "list_runners", usage: "", summary: "your Task Runners: id, name, machine, readiness, last seen" },
+  { path: ["runners", "rename"], tool: "rename_runner", args: ["id", "label"], usage: "<id> \"<name>\"", summary: "rename one" },
+  { path: ["runners", "revoke"], tool: "revoke_runner", args: ["id"], usage: "<id>", summary: "remove one: its credential ends" },
+  { path: ["jobs"], tool: "list_jobs", usage: "[--state S] [--step S] [--limit N] [--cursor C]", summary: "pipeline jobs as on the Pipeline page" },
+  { path: ["jobs", "cancel"], tool: "cancel_job", args: ["id"], usage: "<id>", summary: "cancel a pipeline job", why: repoWhy },
+  { path: ["tasks"], tool: "list_tasks", usage: "[--repo R] [--state S] [--limit N] [--cursor C]", summary: "build tasks as on the Tasks page (--state active: queued or running)" },
+  { path: ["tasks", "cancel"], tool: "cancel_task", args: ["task"], usage: "<task-id>|<item>", summary: "cancel a build task, or an item's queued and running ones", why: repoWhy },
+  { path: ["prompts"], tool: "list_prompts", usage: "", summary: "the model prompts, each with its active revision and whether an edit runs; the repos with guidance" },
+  { path: ["prompts", "show"], tool: "get_prompt", args: ["id"], usage: "<id> [--repo R] [--raw]", summary: "a prompt's text form with its locked blocks (--raw: only the text, to edit; repo.guidance --repo R: a repo's guidance)" },
+  { path: ["prompts", "history"], tool: "prompt_history", args: ["id"], usage: "<id> [--repo R]", summary: "its revisions: who, when, why" },
+  { path: ["prompts", "diff"], tool: "prompt_diff", args: ["id", "from", "to"], usage: "<id> <rev> [<rev>] [--repo R]", summary: "the changes between two revisions (a number, release or active; the second defaults to active)" },
+  { path: ["prompts", "check"], tool: "check_prompt", args: ["id"], files: { file: "body" }, usage: "<id> --file F [--note T] [--repo R] [--base-rev N]", summary: "check the text form in F as a save would, without saving: problems, changes and version", why: () => "only maintainers and operators change prompts" },
+  { path: ["prompts", "edit"], tool: "edit_prompt", args: ["id"], files: { file: "body" }, usage: "<id> --file F --note T [--repo R] [--base-rev N]", summary: "save the text form in F as a new revision, checked as on the Prompts page", why: () => "only maintainers and operators change prompts" },
+  { path: ["prompts", "rollback"], tool: "rollback_prompt", args: ["id", "rev"], usage: "<id> <rev>|release --note T [--repo R]", summary: "run an earlier revision's text again, or the release default, as a new revision", why: () => "only maintainers and operators change prompts" },
 ];
 
 /**
- * Server tools without a command: the task tools tell an MCP agent to run this runner's own commands, and answering is
- * the operator's call on the dashboard until it opens to agents, start_build takes a patch and command lines, which an
+ * Server tools without a command: the task tools tell an MCP agent to run this runner's own commands, create_token is
+ * refused to a Task Runner credential, the one these commands use, start_build takes a patch and command lines, which an
  * agent or a script sends better than a command line, build_artifact returns images, which a terminal does not show, and the
- * workspace tools are an agent's working tools, whose results (images among them) an agent reads. `autocraft call <tool>` still reaches each one.
+ * workspace tools are an agent's working tools, whose results (images among them) an agent reads. `autocraft call <tool>`
+ * still reaches each one but create_token.
  */
-export const MCP_ONLY = ["next_task", "task_status", "answer_decision", "undo_answer", "start_build", "build_artifact", "workspace_result",
+export const MCP_ONLY = ["next_task", "task_status", "create_token", "start_build", "build_artifact", "workspace_result",
   ...["shell", "shell_status", "shell_kill", "read", "write", "edit", "glob", "grep", "app_start", "app_stop", "screenshot", "fetch_dependencies"].map((t) => `workspace_${t}`)];
 
 const SERVER_GROUPS = new Set(CLI_COMMANDS.map((c) => c.path[0]));
@@ -5072,6 +5439,8 @@ export function parseToolArgs(tool, argv, cmd) {
   const shownAs = new Map(Object.entries(flags).map(([f, k]) => [k, f]));
   const byFlag = new Map(Object.keys(props).map((k) => [toolKey(k), k]));
   for (const [f, k] of Object.entries(flags)) byFlag.set(toolKey(f), k);
+  const fileFlags = new Map(Object.entries(cmd?.files ?? {}).map(([f, k]) => [toolKey(f), k]));
+  for (const [f, k] of fileFlags) { byFlag.set(f, k); shownAs.set(k, f); }
   const name = cmd ? cmd.path.join(" ") : tool.name;
   const flagOf = (/** @type {string} */ k) => `--${(shownAs.get(k) ?? k).replace(/_/g, "-")}`;
   const valid = () => Object.keys(props).filter((k) => !cmd?.args?.includes(k)).map(flagOf).join(", ") || "(none)";
@@ -5097,8 +5466,8 @@ export function parseToolArgs(tool, argv, cmd) {
         if (spec.minimum !== undefined && out < spec.minimum) throw bad(`${v} is below the minimum ${spec.minimum}`);
         if (spec.maximum !== undefined && out > spec.maximum) throw bad(`${v} is above the maximum ${spec.maximum}`);
       } else if (st === "boolean") {
-        if (!/^(true|false)$/.test(v)) throw bad(`${JSON.stringify(v)} is not true or false`);
-        out = v === "true";
+        if (!/^(true|false|on|off)$/.test(v)) throw bad(`${JSON.stringify(v)} is not on or off`);
+        out = v === "true" || v === "on";
       } else if (st === "object" || st === "array") {
         try { out = JSON.parse(v); } catch { throw bad("not valid JSON"); }
       }
@@ -5112,6 +5481,18 @@ export function parseToolArgs(tool, argv, cmd) {
     }
     return one(p, raw);
   };
+  // A boolean flag may take a separate on/off value; such a word is the flag's value only while there are more bare words than
+  // positional arguments, so `<cmd> --flag on` sets the flag and a positional on/off after a boolean flag stays positional.
+  const slots = cmd ? (cmd.args?.length ?? 0) : positionalOf(tool.inputSchema) ? 1 : 0;
+  let spare = -slots;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--") { spare += argv.length - i - 1; break; }
+    if (a === "--json") continue;
+    if (!a.startsWith("--")) { spare++; continue; }
+    const k = a.includes("=") ? undefined : byFlag.get(toolKey(a.slice(2)));
+    if (k && typeOf(props[k]) !== "boolean") i++;
+  }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--") { positional.push(...argv.slice(i + 1)); break; }
@@ -5126,9 +5507,17 @@ export function parseToolArgs(tool, argv, cmd) {
       if (k && typeOf(props[k]) === "boolean") { args[k] = false; continue; }
     }
     if (!key) throw new UsageError(`unknown option ${a.slice(0, eq < 0 ? undefined : eq)} for ${name}; valid: ${valid()}`);
+    if (fileFlags.has(toolKey(flag))) {
+      if (inline === undefined) {
+        if (i + 1 >= argv.length) throw new UsageError(`--${flag} needs a file`);
+        inline = argv[++i];
+      }
+      try { args[key] = readFileSync(inline, "utf8"); } catch (e) { throw new UsageError(`--${flag}: cannot read ${inline}: ${msg(e)}`); }
+      continue;
+    }
     const t = typeOf(props[key]);
     if (t === "boolean") {
-      if (inline === undefined && /^(true|false)$/.test(argv[i + 1] ?? "")) inline = argv[++i];
+      if (inline === undefined && spare > 0 && /^(true|false|on|off)$/.test(argv[i + 1] ?? "")) { inline = argv[++i]; spare--; }
       args[key] = inline === undefined ? true : typed(key, inline);
       continue;
     }
@@ -5168,15 +5557,14 @@ function printResult(r, json) {
   return r?.isError ? 1 : 0;
 }
 
-/** `inbox`, `queue`, `calls`, `repos`, `fixups` and their subcommands. @param {string} group @param {string[]} argv */
+/** `queue`, `calls`, `repos` and their subcommands. @param {string} group @param {string[]} argv */
 async function cmdServer(group, argv) {
   if (argv.includes("--help") || argv.includes("-h")) { console.log(groupHelp(group)); return 0; }
   const sub = CLI_COMMANDS.find((c) => c.path[0] === group && c.path[1] !== undefined && c.path[1] === argv[0]);
-  const cmd = sub ?? /** @type {CliCommand} */ (CLI_COMMANDS.find((c) => c.path.length === 1 && c.path[0] === group));
-  if (!sub && argv[0] !== undefined && !argv[0].startsWith("-") && CLI_COMMANDS.some((c) => c.path[0] === group && c.path.length > 1)) {
-    throw new UsageError(`no command ${group} ${argv[0]}: \`autocraft ${group} --help\` lists them`);
+  const cmd = sub ?? CLI_COMMANDS.find((c) => c.path.length === 1 && c.path[0] === group);
+  if (!cmd || (!sub && argv[0] !== undefined && !argv[0].startsWith("-") && CLI_COMMANDS.some((c) => c.path[0] === group && c.path.length > 1))) {
+    throw new UsageError(argv[0] === undefined ? `${group} needs a command: \`autocraft ${group} --help\` lists them` : `no command ${group} ${argv[0]}: \`autocraft ${group} --help\` lists them`);
   }
-  if (!cmd) throw new UsageError(`autocraft ${group} needs a command: \`autocraft ${group} --help\` lists them`);
   const { client } = await agentSession();
   const tools = await client.tools();
   const tool = tools.find((t) => t.name === cmd.tool);
@@ -5286,7 +5674,12 @@ const TASK_HELP = [
   ["autocraft config reserve <5h> <weekly> | off", "runner reserve"],
 ];
 
-const GROUP_TITLES = /** @type {const} */ ({ inbox: "Inbox", queue: "Merge queue", calls: "Model calls", settings: "Settings", build: "Builds", workspace: "Workspaces" });
+const GROUP_TITLES = /** @type {const} */ ({ queue: "Merge queue", calls: "Model calls", settings: "Settings", prompts: "Prompts", build: "Builds", workspace: "Workspaces" });
+
+/** The workflow commands: send a command, read an item, list your items, list the commands. */
+const ITEM_GROUPS = ["do", "skill", "withdraw", "item", "history", "notes", "items", "commands"];
+/** The other server commands: repositories, the overview, pipeline jobs and build tasks, your tokens and Task Runners. */
+const OTHER_GROUPS = ["repos", "stats", "jobs", "tasks", "tokens", "runners"];
 
 /** @param {string} group @returns {HelpLine[]} */
 const serverHelp = (group) => CLI_COMMANDS.filter((c) => c.path[0] === group).map((c) => [`autocraft ${[...c.path, c.usage].filter(Boolean).join(" ")}`, c.summary]);
@@ -5295,7 +5688,8 @@ const serverHelp = (group) => CLI_COMMANDS.filter((c) => c.path[0] === group).ma
 const helpSections = (all) => [
   ["Setup", SETUP_HELP], ["Runner", RUNNER_HELP],
   ...Object.entries(GROUP_TITLES).map(([g, title]) => /** @type {[string, HelpLine[]]} */ ([title, serverHelp(g)])),
-  ["Other", [...serverHelp("repos"), ...serverHelp("fixups"), ...CALL_HELP]],
+  ["Items", ITEM_GROUPS.flatMap(serverHelp)],
+  ["Other", [...OTHER_GROUPS.flatMap(serverHelp), ...CALL_HELP]],
   ...(all ? [/** @type {[string, HelpLine[]]} */ (["Task commands (used by the service and by agents)", TASK_HELP])] : []),
 ];
 
@@ -5314,18 +5708,18 @@ const section = (title, lines) => [title, ...lines.map(([c, s]) => {
   return c.length < HELP_COLUMN ? `  ${c.padEnd(HELP_COLUMN)}${text}` : `  ${c}${pad}${text}`;
 })].join("\n");
 
-const SERVER_NOTE = `Inbox, merge queue, model call and other server commands need Agent access for this Task Runner (the dashboard's Connect page).
+const SERVER_NOTE = `Item, merge queue, model call and other server commands need Agent access for this Task Runner (the dashboard's Connect page).
 Options of a command's tool that are not shown pass through as --<argument>; \`autocraft call <tool> --help\` lists them.
 Add --json for the raw result. Exit 0 done, 1 refused or failed, 2 wrong command line.`;
 
 /** `help [--all]`: the groups and two lines; `--all` adds the task commands and the details. @param {boolean} all */
 function helpText(all) {
   const intro = `autocraft ${HELPER_VERSION}: the AutoCraft Task Runner runs AutoCraft model calls under your own harness subscription,
-and gives you AutoCraft's inbox, merge queue and model calls on the command line.`;
+and gives you AutoCraft's merge queue and model calls on the command line.`;
   const sections = helpSections(all).map(([t, l]) => section(t, l));
   if (!all) return [intro, ...sections, "Server commands need Agent access for this Task Runner (Connect page).\n--json prints the raw result; `autocraft help --all` lists everything."].join("\n\n");
   return [intro, ...sections,
-    `login --answer also asks to answer decisions and approve merges; --no-agent asks for no agent access.
+    `login --answer also asks to send commands; --no-agent asks for no agent access.
 ${SERVER_NOTE}`,
     `The runner claims only while every plan window keeps more than the reserve free (set per user on the
 dashboard, default 20%), and holds whenever it cannot read the usage.
@@ -5339,19 +5733,36 @@ Config: ${"$XDG_CONFIG_HOME"}/autocraft-runner/config.json, the credential in cr
 function groupHelp(group) {
   if (group === "runner") return section("Runner", RUNNER_HELP);
   if (group in GROUP_TITLES) return `${section(GROUP_TITLES[/** @type {keyof typeof GROUP_TITLES} */ (group)], serverHelp(group))}\n\n${SERVER_NOTE}`;
-  if (group === "repos" || group === "fixups" || group === "call") return `${section("Other", [...serverHelp("repos"), ...serverHelp("fixups"), ...CALL_HELP])}\n\n${SERVER_NOTE}`;
+  if (ITEM_GROUPS.includes(group)) return `${section("Items", ITEM_GROUPS.flatMap(serverHelp))}\n\n${SERVER_NOTE}`;
+  if (OTHER_GROUPS.includes(group) || group === "call") return `${section("Other", [...OTHER_GROUPS.flatMap(serverHelp), ...CALL_HELP])}\n\n${SERVER_NOTE}`;
   return helpText(false);
 }
 
 /** The command that replaces this runner; version refusals print it. */
 const UPDATE_COMMAND = `node ${realpathSync(fileURLToPath(import.meta.url))} update`;
 
-/** Downloads the server's current runner. A server from before the rename serves it only at its earlier path. @param {string} server */
+const ACCESS_PROXY_MESSAGE = "the server answered with a web page (a login page), not the Task Runner: the access proxy in front of the dashboard blocks this path; use <server>/mcp/autocraft.mjs";
+
+/** Whether a response is an HTML page, which is what an access proxy's login answers with. @param {Response} res */
+const isHtml = (res) => /html/i.test(res.headers.get("content-type") ?? "");
+
+/** Downloads the server's current runner from /mcp/autocraft.mjs (the path an access proxy lets through), then the earlier paths. @param {string} server */
 async function downloadHelper(server) {
-  let res = await fetch(`${server}${ROUTES.helper}`, { signal: AbortSignal.timeout(60_000) });
-  if (res.status === 404) res = await fetch(`${server}${ROUTES.legacyHelper}`, { signal: AbortSignal.timeout(60_000) });
+  let res = null;
+  let html = false;
+  for (const path of [ROUTES.helperMcp, ROUTES.helper, ROUTES.legacyHelper]) {
+    let r;
+    try { r = await fetch(`${server}${path}`, { signal: AbortSignal.timeout(60_000) }); } catch (e) { if (res) continue; throw e; }
+    if (r.ok && isHtml(r)) { html = true; continue; }
+    if (r.ok) { res = r; break; }
+    res ??= r;
+    if (r.status !== 404 && r.status !== 401 && r.status !== 403 && r.status < 500) break;
+  }
+  if (html && !res?.ok) throw new Error(ACCESS_PROXY_MESSAGE);
+  if (!res) throw new Error(`${server}: no download`);
   if (!res.ok) throw new Error(`${res.url}: HTTP ${res.status}`);
   const text = await res.text();
+  if (/^\s*<(!doctype|html)/i.test(text)) throw new Error(ACCESS_PROXY_MESSAGE);
   const version = /export const HELPER_VERSION = "([^"]+)"/.exec(text)?.[1];
   if (!version) throw new Error("the download is not an AutoCraft Task Runner");
   return { text, version };
@@ -5377,11 +5788,19 @@ function installStaged(tmp) {
   return spawnSync(process.execPath, [target, "migrate"], { stdio: "inherit" }).status ?? 1;
 }
 
-/** Whether the file lives in a git checkout (a `.git` in any parent directory): such an install updates by git. @param {string} file */
+/**
+ * Whether git tracks the file in a checkout above it: such an install updates by git. A runner copied into a directory that only
+ * happens to sit inside a repository (a home directory kept in git) is not tracked there, so it updates itself.
+ * @param {string} file
+ */
 export function inGitCheckout(file) {
-  let d = dirname(realpathSync(file));
+  const real = realpathSync(file);
+  let d = dirname(real);
   for (;;) {
-    if (existsSync(join(d, ".git"))) return true;
+    if (existsSync(join(d, ".git"))) {
+      const r = spawnSync("git", ["-C", d, "ls-files", "--error-unmatch", "--", real], { stdio: "ignore", timeout: 10_000, env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: homedir() } });
+      return r.status === 0;
+    }
     const up = dirname(d);
     if (up === d) return false;
     d = up;

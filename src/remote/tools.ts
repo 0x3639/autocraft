@@ -1,30 +1,27 @@
 // The per-lease tools of a remote call (src/remote/protocol.ts ROUTES.tool and ROUTES.mcp): the item tools over the
-// snapshot, the repo's reference documentation, the `check` build tool and the workspace tools, each served only to a call
-// whose bundle lists its server. The first two and the tarball mounts read the runner's disk (the snapshot, the diff
-// cache, the reference index, the clones): the dashboard serves them itself when it shares that disk, and otherwise asks
-// the runner's worker API (AUTOCRAFT_RUNNER_URL, src/build/worker-api.ts /remote/), which checks the lease again. `check`
-// is relayed to the job process that holds the call's CheckTool, and the workspace tools to the job that owns the
-// workspace (src/build/workspace-relay.ts).
+// snapshot, the repo's reference documentation and the workspace tools, each served only to a call whose bundle lists its
+// server. The first two and the tarball mounts read the runner's disk (the snapshot, the diff cache, the reference index,
+// the clones): the dashboard serves them itself when it shares that disk, and otherwise asks the runner's worker API
+// (AUTOCRAFT_RUNNER_URL, src/build/worker-api.ts /remote/), which checks the lease again. The workspace tools are relayed
+// to the job that owns the workspace (src/build/workspace-relay.ts).
 import { spawn, type ChildProcess } from "node:child_process";
 import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, utimesSync } from "node:fs";
 import { finished, PassThrough, Readable } from "node:stream";
 import { dirname, join } from "node:path";
-import { CHECK_SERVER } from "../checktool/bridge.ts";
-import { TOOL as CHECK_TOOL } from "../checktool/server/tool.ts";
-import { fixupDir, GIT_ENV, gitDirEnv, HARDENING } from "../fixup/git.ts";
+import { fixupDir, GIT_ENV, gitDirEnv, HARDENING } from "../github/git.ts";
 import { ITEM_SERVER } from "../itemtools/index.ts";
-import { callTool as itemTool, openDb, TOOLS as ITEM_TOOLS, type ToolResult } from "../itemtools/server/tools.ts";
+import { TOOLS as ITEM_TOOLS, type ToolResult } from "../itemtools/server/tools.ts";
+import type { ItemsCall } from "./items-worker.ts";
+import { ThreadCall } from "../thread-call.ts";
 import { snapshotFile } from "../itemtools/snapshot.ts";
-import { MAX_AROUND, MAX_RESULTS, referenceAround, referenceSearch, type Passage, type SearchOptions } from "../reference-search.ts";
-import { diffCacheDir } from "../review/diff.ts";
+import { MAX_AROUND, MAX_RESULTS, referenceAround, referenceSearch, type Passage, type SearchOptions } from "../data/external/index.ts";
+import { diffCacheDir } from "../task/review/diff.ts";
 import { REFERENCE_SERVER } from "./bundle.ts";
-import { liveLease } from "./calls.ts";
-import { relayCheck } from "./check-relay.ts";
 import { relayWorkspaceCall } from "../build/workspace-relay.ts";
 import { WORKSPACE_SERVER, WORKSPACE_TOOLS, type WorkspaceToolResult } from "../build/workspace-tools.ts";
 import type { Mount, TaskBundle } from "./protocol.ts";
-import type { DatabaseSync } from "node:sqlite";
 import type { Db } from "../db/index.ts";
+import { addPassages, loadLeaseBundle, loadLiveLease, loadPassageCount } from "../data/runners/index.ts";
 import { envVar } from "../env.ts";
 
 export type { ToolResult };
@@ -61,17 +58,16 @@ const REFERENCE_TOOLS = [
 ];
 
 /** The tool definitions of each task server, as tools/list returns them. */
-export const TASK_TOOLS: Record<string, readonly unknown[]> = { [ITEM_SERVER]: ITEM_TOOLS, [CHECK_SERVER]: [CHECK_TOOL], [REFERENCE_SERVER]: REFERENCE_TOOLS, [WORKSPACE_SERVER]: WORKSPACE_TOOLS };
+export const TASK_TOOLS: Record<string, readonly unknown[]> = { [ITEM_SERVER]: ITEM_TOOLS, [REFERENCE_SERVER]: REFERENCE_TOOLS, [WORKSPACE_SERVER]: WORKSPACE_TOOLS };
 
 export type TaskLease = { id: number; runId: number | null; login: string; servers: string[]; mounts: Mount[]; referenceRepo: string | null };
 
 /** The live lease of a secret with what its tools need from the call, or null. */
 export async function taskLease(db: Db, secret: string | undefined): Promise<TaskLease | null> {
-  const l = await liveLease(db, secret);
-  if (!l) return null;
-  const r = (await db.get(db.k.selectFrom("main.remote_calls").select(["bundle", "reference_repo"]).where("id", "=", l.id)))!;
-  const b = JSON.parse(r.bundle) as Omit<TaskBundle, "callId">;
-  return { id: l.id, runId: l.runId, login: l.login, servers: b.mcpServers, mounts: b.mounts, referenceRepo: r.reference_repo };
+  const f = secret ? await loadLeaseBundle(db, secret, Date.now()) : null;
+  if (!f) return null;
+  const b = JSON.parse(f.bundle) as Omit<TaskBundle, "callId">;
+  return { id: f.lease.id, runId: f.lease.runId, login: f.lease.login, servers: b.mcpServers, mounts: b.mounts, referenceRepo: f.referenceRepo };
 }
 
 class BadArgs extends Error {}
@@ -99,8 +95,7 @@ const reserved = new Map<string, number>();
 async function reference(db: Db, lease: TaskLease, name: string, raw: unknown): Promise<ToolResult> {
   const repo = lease.referenceRepo;
   if (!repo) return { text: "this call has no reference documentation", isError: true };
-  const used = (await db.get(db.k.selectFrom("main.remote_passages").select((eb) => eb.fn.countAll<number>().as("n")).where("call_id", "=", lease.id)
-    .where("run_id", "is not distinct from", lease.runId)))!.n;
+  const used = await loadPassageCount(db, lease.id, lease.runId);
   const key = `${lease.id}:${lease.runId}`;
   const left = PASSAGES_PER_LEASE - Number(used) - (reserved.get(key) ?? 0);
   if (left <= 0) return { text: `refused: the ${PASSAGES_PER_LEASE} reference passages of this call are used up; answer with what you know`, isError: true };
@@ -120,7 +115,7 @@ async function reference(db: Db, lease: TaskLease, name: string, raw: unknown): 
     }
     served = found.slice(0, left);
     const now = Date.now();
-    for (const p of served) await db.run(db.k.insertInto("main.remote_passages").values({ call_id: lease.id, run_id: lease.runId, user_login: lease.login, repo, passage_id: p.id, page: p.page, at: now }));
+    await addPassages(db, served.map((p) => ({ callId: lease.id, runId: lease.runId, login: lease.login, repo, passageId: p.id, page: p.page, at: now })));
   } finally {
     const rest = (reserved.get(key) ?? 0) - left;
     if (rest > 0) reserved.set(key, rest);
@@ -131,36 +126,12 @@ async function reference(db: Db, lease: TaskLease, name: string, raw: unknown): 
   return { text: served.map(passageText).join("\n\n") + cut };
 }
 
-const SNAPSHOT_IDLE_MS = 60_000;
-let snapshotHandle: { file: string; stamp: string; db: DatabaseSync; timer: NodeJS.Timeout } | undefined;
-
-function closeSnapshot(): void {
-  if (!snapshotHandle) return;
-  clearTimeout(snapshotHandle.timer);
-  try { snapshotHandle.db.close(); } catch { /* already closed */ }
-  snapshotHandle = undefined;
-}
-
-/** The read-only handle of the snapshot database, kept open between tool calls; reopened when the file is replaced, closed after an idle minute. */
-function snapshotDb(file: string): DatabaseSync {
-  const st = statSync(file), stamp = `${st.mtimeMs}:${st.size}:${st.ino}`;
-  if (snapshotHandle && (snapshotHandle.file !== file || snapshotHandle.stamp !== stamp)) closeSnapshot();
-  if (!snapshotHandle) snapshotHandle = { file, stamp, db: openDb(file), timer: setTimeout(closeSnapshot, SNAPSHOT_IDLE_MS).unref() };
-  else snapshotHandle.timer.refresh();
-  return snapshotHandle.db;
-}
-
-function items(name: string, raw: unknown): ToolResult {
-  const file = snapshotFile();
-  let db: DatabaseSync;
-  try {
-    db = snapshotDb(file);
-  } catch {
-    closeSnapshot();
-    return { text: "the item tools are not available right now", isError: true };
-  }
-  return itemTool(db, { db: file, diffs: diffCacheDir() }, name, raw);
-}
+// One worker for the item tools of this process; it opens the snapshot on its first call. A read can wait up to the
+// snapshot's 30 s busy timeout while a refresh writes; the call limit leaves room for that wait plus the query, and stays
+// under the runner's tool timeout so the caller gets this error instead of a dropped request.
+const ITEMS_CALL_TIMEOUT_MS = 50_000;
+const itemsThread = new ThreadCall<ItemsCall, ToolResult>(new URL("./items-worker.ts", import.meta.url), "item tools", undefined, { timeoutMs: ITEMS_CALL_TIMEOUT_MS });
+const items = (name: string, raw: unknown): Promise<ToolResult> => itemsThread.call({ file: snapshotFile(), diffs: diffCacheDir(), name, raw });
 
 /** The runner's worker API, for a dashboard that does not share the runner's disk (AUTOCRAFT_RUNNER_URL); null: the files are local. */
 export const runnerUrl = (env: NodeJS.ProcessEnv = process.env): string | null => envVar("RUNNER_URL", env)?.replace(/\/+$/, "") || null;
@@ -184,7 +155,7 @@ async function runnerTool(base: string, secret: string, server: string, name: st
 
 /**
  * Runs one tool of `server` for the lease, which must list the server. Bad arguments and refusals come back as an error
- * result. `check` and the workspace tools wait for a job process: `tick` is called about every 15 s meanwhile, and
+ * result. The workspace tools wait for a job process: `tick` is called about every 15 s meanwhile, and
  * `signal` ends the wait. Only workspace tools return images.
  */
 export async function callTaskTool(db: Db, lease: TaskLease, secret: string, server: string, name: unknown, raw: unknown, opts: { signal?: AbortSignal; tick?: () => void; local?: boolean } = {}): Promise<WorkspaceToolResult> {
@@ -196,9 +167,8 @@ export async function callTaskTool(db: Db, lease: TaskLease, secret: string, ser
     if (runner && (server === ITEM_SERVER || server === REFERENCE_SERVER)) return await runnerTool(runner, secret, server, name, raw, opts.signal);
     if (server === ITEM_SERVER) return await items(name, raw);
     if (server === REFERENCE_SERVER) return await reference(db, lease, name, raw);
-    const live = async (): Promise<boolean> => (await db.fresh(() => liveLease(db, secret)))?.id === lease.id;
-    if (server === WORKSPACE_SERVER) return await relayWorkspaceCall(db, { id: lease.id, runId: lease.runId }, name, raw, { live, ...opts });
-    return await relayCheck(db, { id: lease.id, runId: lease.runId }, raw, { live, ...opts });
+    const live = async (): Promise<boolean> => (await db.fresh(() => loadLiveLease(db, secret, Date.now())))?.id === lease.id;
+    return await relayWorkspaceCall(db, { id: lease.id, runId: lease.runId }, name, raw, { live, ...opts });
   } catch (e) {
     if (e instanceof BadArgs) return { text: e.message, isError: true };
     console.error(`task tool ${server}/${name}: ${(e as Error).stack ?? e}`);
@@ -317,6 +287,9 @@ export async function archiveOf(lease: TaskLease, repo: string, sha: string, opt
         try { renameSync(tmp, file); pruneArchives(dir, name); } catch { rmSync(tmp, { force: true }); }
       });
     });
-  })();
+  })().catch((e: unknown) => {
+    release();
+    out.destroy(e as Error);
+  });
   return out;
 }

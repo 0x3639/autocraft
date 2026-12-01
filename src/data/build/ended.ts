@@ -1,0 +1,57 @@
+// The end of a build task as a signal. Every write that moves a build task to a terminal state (a worker's or pod's finish,
+// a cancel, a queued task no environment can run, a lost task) calls taskEnded after it: this process's waiters wake at once,
+// and on Postgres every other process's waiters through NOTIFY. A waiter reads the task again on each wake, so a wake is a
+// hint, never the data. The runner's tick also wakes this process's waiters (wakeWaiters), for an end written by another
+// process on SQLite, which has no NOTIFY.
+import type { Db } from "../../db/index.ts";
+import * as kx from "../../db/kx.ts";
+import { queryDb } from "../../db/query-db.ts";
+import { BUILD_CHECK_STEP } from "./types.ts";
+
+export const ENDED_CHANNEL = "build_task_ended";
+
+/** A waiter, called with the id of a task that ended, or null when any may have. */
+type Waiter = (id: number | null) => void;
+const waiters = new Set<Waiter>();
+
+/** Signals that tasks `ids` ended. Called after the write that ended them; inside a transaction the NOTIFY goes out at commit. */
+export async function taskEnded(db: Db, ids: readonly number[]): Promise<void> {
+  if (!ids.length) return;
+  // After the current turn, so a waiter that reads the task at once sees the write that ended it.
+  setImmediate(() => { for (const id of ids) for (const w of [...waiters]) w(id); });
+  for (const id of ids) await db.notify(ENDED_CHANNEL, String(id)).catch(() => { /* this process's waiters woke; another process's wake on the runner's tick */ });
+  await headBuildsEnded(db, ids).catch((e: unknown) => console.error(`build: the end of tasks ${ids.join(", ")} was not sent to the item core: ${e instanceof Error ? e.message : String(e)}`));
+}
+
+/**
+ * A PR head's own build and test in a repo with no CI is that head's check (design Q5): its end is a `checks-changed` event, so
+ * the item core re-plans the PR. The gate's tasks (a patch on the base) are awaited by the gate itself.
+ */
+async function headBuildsEnded(db: Db, ids: readonly number[]): Promise<void> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("build_tasks").select(["repo", "number", "head_sha"]).where(kx.inList(db, "id", [...ids], "bigint"))
+    .where("step", "=", BUILD_CHECK_STEP).where("number", "is not", null).where("patch", "is", null), { label: "build.headBuildsEnded" });
+  if (!rows.length) return;
+  // Loaded here: the item core sits above the build data, and a static import would make this module load the whole core.
+  const { emit } = await import("../../item/events.ts");
+  const at = new Date().toISOString();
+  await emit(db, ...rows.map((r) => ({ kind: "checks-changed" as const, item: { repo: r.repo, number: Number(r.number) }, at, head: r.head_sha })));
+}
+
+/** Wakes every waiter of this process to read its task again. */
+export function wakeWaiters(): void {
+  for (const w of [...waiters]) w(null);
+}
+
+/** Calls `fn` on each end signal until the returned function is called. */
+export function onTaskEnded(db: Db, fn: Waiter): () => void {
+  waiters.add(fn);
+  const sub = db.listen(ENDED_CHANNEL, (p) => {
+    const id = p === null ? null : Number(p);
+    fn(id !== null && Number.isInteger(id) ? id : null);
+  });
+  return () => {
+    waiters.delete(fn);
+    sub?.off();
+  };
+}

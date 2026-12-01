@@ -18,7 +18,8 @@ export type { KubeSettings };
 import { BuildError } from "./envs.ts";
 import { slugOf } from "../owners.ts";
 import { CACHE_VERSION, MAX_WARM_COMMAND } from "../worker/gate.ts";
-import { toolchainIdParts, WARM_COPY_CONTAINER, WARM_MEMORY_FACTOR, WARM_MEMORY_MAX_BYTES, WARM_VERIFY_CONFIGMAP, warmCopyParts, warmNodeVolume, warmTmpfsBytes, warmVerifyVolume, type WarmUse } from "./warm-mount.ts";
+import { checkoutsOf, isMount, MAX_CHECKOUTS, type CheckoutRef } from "../worker/ext-checkouts.ts";
+import { toolchainIdParts, WARM_COPY_CONTAINER, WARM_MEMORY_FACTOR, WARM_MEMORY_MAX_BYTES, WARM_MOUNT, WARM_VERIFY_CONFIGMAP, warmCopyParts, warmNodeVolume, warmTmpfsBytes, warmVerifyVolume, type WarmUse } from "./warm-mount.ts";
 import { TOOLCHAIN_ID_CONTAINER } from "../warm/toolchain.ts";
 
 
@@ -30,6 +31,7 @@ export const DEFAULT_SETTINGS: KubeSettings = {
   workspaceSlots: 12, workspaceCpuRequest: "2", workspaceCpuLimit: "16", workspaceMemoryRequest: "12Gi", workspaceMemoryLimit: "40Gi",
   workspaceEphemeralRequest: "4Gi", workspaceEphemeralLimit: "16Gi", workspaceStorage: "40Gi", sccacheUrl: null,
   warmWriter: false, display: false, cacheWriteUrl: null, writerSecret: null, signingSecret: null, crateMirror: null,
+  postgresImage: null,
 };
 
 export const APP_LABEL = { "app.kubernetes.io/name": "autocraft-build" } as const;
@@ -155,6 +157,9 @@ export function parseSettings(input: unknown, base: KubeSettings = DEFAULT_SETTI
         if (v !== null && (typeof v !== "string" || !IPV4.test(v))) throw new BuildError(400, "crateMirror must be the mirror's ClusterIP (IPv4) or null");
         out.crateMirror = v as string | null;
         break;
+      case "postgresImage":
+        out.postgresImage = v === null ? null : checkImage(v, "postgresImage");
+        break;
       case "warmWriter":
         if (typeof v !== "boolean") throw new BuildError(400, "warmWriter must be true or false");
         out.warmWriter = v;
@@ -188,6 +193,7 @@ export function kubeCapabilities(s: KubeSettings): Capabilities {
   return {
     os: "linux", arch: s.arch, cpus: Math.max(1, Math.floor(quantity(s.cpuLimit))), memGb: Math.floor(quantity(s.memoryLimit) / 1024 ** 3),
     diskGb: Math.floor(quantity(s.storage) / 1024 ** 3), display: s.display, gpu: false, toolchains: Object.keys(s.toolchainImages).sort(),
+    ...(s.postgresImage ? { services: ["postgres"] } : {}),
   };
 }
 
@@ -236,7 +242,9 @@ export function toolchainImage(s: KubeSettings, toolchains: string[] | undefined
 
 /** What the source pod found, from its termination message. */
 export type Prepared = {
-  env: Record<string, string>; mounts: { sub: string; target: string }[]; packages: string[]; craftFontsRef: string | null; craftI18nRev: string | null;
+  env: Record<string, string>; mounts: { sub: string; target: string }[]; packages: string[];
+  /** One per configured checkout, in the configured order, with the commit the gate gave (null: none). */
+  checkouts: CheckoutRef[];
   /** The CI gate's cache-version; null (or absent, in a run prepared before it was reported) when the repo has no gate. */
   cacheVersion?: string | null;
   /** The CI gate's warm-command, reported for warm tasks only; null: the default warm build. */
@@ -246,11 +254,10 @@ export type Prepared = {
 };
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
-const MOUNT_SUB = /^ext\/(craft-fonts|craft-i18n)\/[0-9a-f]{40}$/;
+const MOUNT_SUB = /^ext\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/[0-9a-f]{40}$/;
 const PKG_RE = /^[a-z0-9][a-z0-9+.-]{0,99}$/;
-const REF = /^[0-9a-f]{40}$/;
 
-/** Reads the source pod's termination message; anything malformed is a failure with that reason. */
+/** Reads the source pod's termination message (or a stored copy of it); anything malformed is a failure with that reason. */
 export function parsePrepared(message: string | undefined): { ok: true; prepared: Prepared } | { ok: false; summary: string } {
   let o: Record<string, unknown>;
   try {
@@ -263,17 +270,16 @@ export function parsePrepared(message: string | undefined): { ok: true; prepared
   const env = o.env as Record<string, unknown> | undefined;
   const mounts = o.mounts as { sub?: unknown; target?: unknown }[] | undefined;
   const packages = o.packages as unknown[] | undefined;
-  const ref = (v: unknown) => (v === null || v === undefined ? null : typeof v === "string" && REF.test(v) ? v : undefined);
-  const fonts = ref(o.craftFontsRef), i18n = ref(o.craftI18nRev);
+  const checkouts = checkoutsOf(o);
   const cacheVersion = o.cacheVersion === undefined || o.cacheVersion === null ? null : typeof o.cacheVersion === "string" && CACHE_VERSION.test(o.cacheVersion) ? o.cacheVersion : undefined;
   const cargoLock = o.cargoLock === undefined || o.cargoLock === null ? null : typeof o.cargoLock === "string" && /^[0-9a-f]{64}$/.test(o.cargoLock) ? o.cargoLock : undefined;
   const warmCommand = o.warmCommand === undefined || o.warmCommand === null ? null : typeof o.warmCommand === "string" && o.warmCommand.length <= MAX_WARM_COMMAND && !o.warmCommand.includes("\0") ? o.warmCommand : undefined;
   const bad =
     !env || typeof env !== "object" || Array.isArray(env) || Object.keys(env).length > 40 || Object.entries(env).some(([k, v]) => !ENV_NAME.test(k) || typeof v !== "string" || v.length > 1000 || v.includes("\0")) ||
-    !Array.isArray(mounts) || mounts.length > 2 || mounts.some((m) => typeof m.sub !== "string" || !MOUNT_SUB.test(m.sub) || (m.target !== "/craft-fonts" && m.target !== "/craft-i18n")) ||
-    !Array.isArray(packages) || packages.length > 100 || packages.some((p) => typeof p !== "string" || !PKG_RE.test(p)) || fonts === undefined || i18n === undefined || cacheVersion === undefined || warmCommand === undefined || cargoLock === undefined;
+    !Array.isArray(mounts) || mounts.length > MAX_CHECKOUTS || mounts.some((m) => typeof m.sub !== "string" || !MOUNT_SUB.test(m.sub) || typeof m.target !== "string" || !isMount(m.target)) ||
+    !Array.isArray(packages) || packages.length > 100 || packages.some((p) => typeof p !== "string" || !PKG_RE.test(p)) || checkouts === undefined || cacheVersion === undefined || warmCommand === undefined || cargoLock === undefined;
   if (bad) return { ok: false, summary: "source: the source pod's report is not valid" };
-  return { ok: true, prepared: { env: env as Record<string, string>, mounts: mounts as Prepared["mounts"], packages: packages as string[], craftFontsRef: fonts, craftI18nRev: i18n, cacheVersion, warmCommand, cargoLock } };
+  return { ok: true, prepared: { env: env as Record<string, string>, mounts: mounts as Prepared["mounts"], packages: packages as string[], checkouts: checkouts!, cacheVersion, warmCommand, cargoLock } };
 }
 
 // ---- specs -------------------------------------------------------------------
@@ -367,6 +373,10 @@ export const PACKAGES_CONTAINER = "packages";
 export const DISK_CONTAINER = "disk";
 /** After `disk` in a mirror pod: waits until the crate mirror accepts connections (`worker pod mirror-wait`). */
 export const MIRROR_WAIT_CONTAINER = "mirror-wait";
+/** The Postgres server of a pod with a `postgres` step: a native sidecar (an init container that keeps running) before that step. */
+export const POSTGRES_CONTAINER = "postgres";
+/** After the sidecar: waits until the server accepts connections over TCP, so the step starts against a ready server. */
+export const POSTGRES_WAIT_CONTAINER = "postgres-wait";
 export const WARM_RESTORE_CONTAINER = "warm-restore";
 export const WARM_PUBLISH_CONTAINER = "warm-publish";
 export const WARM_GC_CONTAINER = "warm-gc";
@@ -389,11 +399,46 @@ export function mirrorParts(s: KubeSettings, appImage: string, tmpVolume: string
     mount: { name: "mirror-ca", mountPath: "/etc/craft-mirror", readOnly: true },
     env: MIRROR_ENV,
     wait: s.crateMirror
-      ? [container(MIRROR_WAIT_CONTAINER, appImage, appResources(s), { args: ["worker", "pod", "mirror-wait"], env: envList({ HOME: "/tmp", AUTOCRAFT_MIRROR_ADDR: s.crateMirror }), volumeMounts: [{ name: tmpVolume, mountPath: "/tmp" }] })]
+      ? [container(MIRROR_WAIT_CONTAINER, appImage, waitResources(s), { args: ["worker", "pod", "mirror-wait"], env: envList({ HOME: "/tmp", AUTOCRAFT_MIRROR_ADDR: s.crateMirror }), volumeMounts: [{ name: tmpVolume, mountPath: "/tmp" }] })]
       : [],
     spec: s.crateMirror ? { hostAliases: [{ ip: s.crateMirror, hostnames: MIRROR_HOSTS }] } : {},
   };
 }
+/** What a `postgres` step gets: libpq's variables and DATABASE_URL for the sidecar's superuser, which may create databases. */
+export const POSTGRES_ENV = { DATABASE_URL: "postgres://postgres@127.0.0.1:5432/postgres", PGHOST: "127.0.0.1", PGPORT: "5432", PGUSER: "postgres", PGDATABASE: "postgres" };
+/** The sidecar's room, held beside every step after it in its pod (taskRequest and taskLimits add it). */
+const POSTGRES_RESOURCES: Resources = {
+  requests: { cpu: "500m", memory: "1Gi", "ephemeral-storage": "1Gi" },
+  limits: { cpu: "4", memory: "4Gi", "ephemeral-storage": "8Gi" },
+};
+// The data is thrown away with the pod, so nothing is written for a crash, a replica or a vacuum (as scripts/pg-test.sh runs it).
+const POSTGRES_ARGS = [
+  "listen_addresses=127.0.0.1", "fsync=off", "synchronous_commit=off", "full_page_writes=off", "wal_level=minimal", "max_wal_senders=0",
+  "autovacuum=off", "jit=off", "checkpoint_timeout=1d", "max_wal_size=2GB", "shared_buffers=512MB", "max_connections=400",
+].flatMap((a) => ["-c", a]);
+const POSTGRES_WAIT_SEC = 120;
+// The image's init runs a server on its Unix socket only, then restarts it on TCP: an answer over TCP means the init is done.
+const POSTGRES_WAIT = `i=0; until pg_isready -q -h 127.0.0.1 -p 5432 -U postgres -t 2; do i=$((i+1)); if [ "$i" -ge ${POSTGRES_WAIT_SEC} ]; then ` +
+  `echo "the Postgres service did not accept connections within ${POSTGRES_WAIT_SEC} s" | tee /dev/termination-log >&2; exit 4; fi; sleep 1; done`;
+
+/**
+ * The Postgres sidecar of a pod with a `postgres` step and the wait after it. The server runs the image's entrypoint as the pod's
+ * uid with a read-only root: its data, socket and temp dirs are emptyDirs. It listens on 127.0.0.1 only and trusts every local
+ * connection, so nothing outside the pod reaches it and the step's superuser needs no password.
+ */
+function postgresParts(image: string, s: KubeSettings) {
+  return {
+    volumes: [{ name: "pg-data", emptyDir: { sizeLimit: POSTGRES_RESOURCES.limits["ephemeral-storage"] } }, { name: "pg-run", emptyDir: { sizeLimit: "1Mi" } }, { name: "pg-tmp", emptyDir: { sizeLimit: "64Mi" } }],
+    server: container(POSTGRES_CONTAINER, image, POSTGRES_RESOURCES, {
+      restartPolicy: "Always",
+      args: ["postgres", ...POSTGRES_ARGS],
+      env: envList({ POSTGRES_HOST_AUTH_METHOD: "trust", PGDATA: "/var/lib/postgresql/data", POSTGRES_INITDB_ARGS: "--no-sync" }),
+      volumeMounts: [{ name: "pg-data", mountPath: "/var/lib/postgresql" }, { name: "pg-run", mountPath: "/var/run/postgresql" }, { name: "pg-tmp", mountPath: "/tmp" }],
+    }),
+    wait: container(POSTGRES_WAIT_CONTAINER, image, waitResources(s), { command: ["/bin/sh", "-c", POSTGRES_WAIT] }),
+  };
+}
+
 const SIGNING_KEY = "/keys/signing/private.pem";
 /** ConfigMap in the build namespace with the public half of the signing key (`public.pem`): restore and gc verify with it, so only the publish holds the private key. */
 export { WARM_VERIFY_CONFIGMAP };
@@ -416,6 +461,14 @@ const APP_CPU_LIMIT = "4";
 const APP_MEMORY_LIMIT = "8Gi";
 
 type Resources = { requests: Record<string, string>; limits: Record<string, string> };
+
+/** The mirror wait only polls an address; a small request lets it start on a node whose CPU its workspace already holds. */
+function waitResources(s: KubeSettings): Resources {
+  return {
+    requests: { cpu: "50m", memory: "64Mi", "ephemeral-storage": s.ephemeralRequest },
+    limits: { cpu: APP_CPU_LIMIT, memory: APP_MEMORY_LIMIT, "ephemeral-storage": s.ephemeralLimit },
+  };
+}
 
 function appResources(s: KubeSettings): Resources {
   return {
@@ -446,7 +499,7 @@ function stepResources(s: KubeSettings, m: StepMemory | null | undefined, extraM
 export { WARM_MEMORY_FACTOR, WARM_MEMORY_MAX_BYTES };
 /** The memory a producer's pod adds for an in-memory target, or null when the target goes on the volume: no published version is known yet (the first build), or it is large. */
 export function warmMemory(warm: WarmPod): number | null {
-  if (!warm.bytes || warm.bytes <= 0) return null;
+  if (warm.volume || !warm.bytes || warm.bytes <= 0) return null;
   const bytes = Math.ceil(warm.bytes * WARM_MEMORY_FACTOR);
   return bytes > WARM_MEMORY_MAX_BYTES ? null : bytes;
 }
@@ -463,10 +516,11 @@ export function warmCopyMemory(bytes: number | null | undefined): number | null 
  * of an app pod and a step pod. `extra` is an in-memory warm target's bytes (warmMemory for a producer, warmCopyMemory for a
  * consumer), which the offline pod's step containers add.
  */
-export function taskRequest(s: KubeSettings, memory?: StepMemory | null, extra = 0): { cpuM: number; memBytes: number } {
+export function taskRequest(s: KubeSettings, memory?: StepMemory | null, extra = 0, postgres = false): { cpuM: number; memBytes: number } {
+  const pg = (k: "cpu" | "memory") => (postgres ? quantity(POSTGRES_RESOURCES.requests[k]!) : 0);
   return {
-    cpuM: Math.ceil(Math.max(quantity(APP_CPU_REQUEST), quantity(s.cpuRequest)) * 1000),
-    memBytes: Math.ceil(Math.max(quantity(APP_MEMORY_REQUEST), quantity(stepMemory(s, memory).request) + extra)),
+    cpuM: Math.ceil(Math.max(quantity(APP_CPU_REQUEST), quantity(s.cpuRequest) + pg("cpu")) * 1000),
+    memBytes: Math.ceil(Math.max(quantity(APP_MEMORY_REQUEST), quantity(stepMemory(s, memory).request) + extra + pg("memory"))),
   };
 }
 
@@ -474,11 +528,12 @@ export function taskRequest(s: KubeSettings, memory?: StepMemory | null, extra =
  * The limits and ephemeral storage one stage counts against a quota, beside taskRequest's requests: the largest container's,
  * since every pod runs its containers one after another (steps are init containers).
  */
-export function taskLimits(s: KubeSettings, memory?: StepMemory | null, extra = 0): { cpuM: number; memBytes: number; ephRequest: number; ephLimit: number } {
+export function taskLimits(s: KubeSettings, memory?: StepMemory | null, extra = 0, postgres = false): { cpuM: number; memBytes: number; ephRequest: number; ephLimit: number } {
+  const pg = (side: "requests" | "limits", k: "cpu" | "memory" | "ephemeral-storage") => (postgres ? quantity(POSTGRES_RESOURCES[side][k]!) : 0);
   return {
-    cpuM: Math.ceil(Math.max(quantity(APP_CPU_LIMIT), quantity(s.cpuLimit)) * 1000),
-    memBytes: Math.ceil(Math.max(quantity(APP_MEMORY_LIMIT), quantity(stepMemory(s, memory).limit) + extra)),
-    ephRequest: Math.ceil(quantity(s.ephemeralRequest)), ephLimit: Math.ceil(quantity(s.ephemeralLimit)),
+    cpuM: Math.ceil(Math.max(quantity(APP_CPU_LIMIT), quantity(s.cpuLimit) + pg("limits", "cpu")) * 1000),
+    memBytes: Math.ceil(Math.max(quantity(APP_MEMORY_LIMIT), quantity(stepMemory(s, memory).limit) + extra + pg("limits", "memory"))),
+    ephRequest: Math.ceil(quantity(s.ephemeralRequest) + pg("requests", "ephemeral-storage")), ephLimit: Math.ceil(quantity(s.ephemeralLimit) + pg("limits", "ephemeral-storage")),
   };
 }
 
@@ -576,12 +631,13 @@ export const renderEnv = (arch: KubeSettings["arch"]): Record<string, string> =>
 /** The env every step at the CI paths shares: the gate's (ciEnv), HOME, CARGO_HOME and CI. */
 export const gateEnvOf = (prepared: Pick<Prepared, "env">): Record<string, string> => ({ ...ciEnv(prepared.env), HOME: "/tmp", CARGO_HOME: "/cache/cargo", CI: "1" });
 /**
- * What a warm tree was built with besides the image and the paths: the shared step env, the cache version, and the
- * craft-fonts and craft-i18n commits. Those checkouts are mounted at fixed paths, and a build script that reads them without
- * a rerun-if-changed for them would otherwise count as fresh against another commit's files.
+ * What a warm tree was built with besides the image and the paths: the shared step env, the cache version, and the commit
+ * of each configured checkout, in the configured order (null where the gate gave none). Those checkouts are mounted at fixed
+ * paths, and a build script that reads them without a rerun-if-changed for them would otherwise count as fresh against
+ * another commit's files.
  */
-export const warmEnvHash = (prepared: Pick<Prepared, "env" | "cacheVersion" | "craftFontsRef" | "craftI18nRev">): string =>
-  createHash("sha256").update(JSON.stringify([Object.entries(gateEnvOf(prepared)).sort(), prepared.cacheVersion ?? null, prepared.craftFontsRef ?? null, prepared.craftI18nRev ?? null])).digest("hex");
+export const warmEnvHash = (prepared: Pick<Prepared, "env" | "cacheVersion" | "checkouts">): string =>
+  createHash("sha256").update(JSON.stringify([Object.entries(gateEnvOf(prepared)).sort(), prepared.cacheVersion ?? null, ...prepared.checkouts.map((c) => c.ref)])).digest("hex");
 /** The writer Secret's credentials as env references: the values never pass through the runner or the pod spec. */
 const writerEnv = (secret: string, user: string, password: string) => [
   { name: user, valueFrom: { secretKeyRef: { name: secret, key: "username" } } },
@@ -595,13 +651,17 @@ export type WarmPod = {
   bytes?: number | null;
   /** Blob sha256s consumers failed on (warm-sync's status): the publish fetches and repairs them. */
   recheck?: string[];
+  /** The pod's node, when its warm store's volume (`craft-warm-<node>`) is in the namespace: the restore copies from it. */
+  node?: string;
+  /** The nodes reflink warm copies into a pod's volume (loadWarmReflink): the target goes on the volume, never in memory. */
+  volume?: boolean;
 };
 /** At most this many rechecked blobs go into one publish's env. */
 export const MAX_RECHECK = 200;
 
 /**
  * One group of steps, after a disk check (and, in the first group, a package check). Offline steps get the CI gate's env and
- * the craft-fonts / craft-i18n checkouts; a `fetch` or `mirror` step gets neither, as in the container runtime. A `mirror`
+ * its extra checkouts; a `fetch` or `mirror` step gets neither, as in the container runtime. A `mirror`
  * pod resolves crates.io and GitHub to the crate mirror and trusts its CA. With `sccacheUrl` set and a CI gate, offline
  * steps that mount the build dirs read the CI runners' compile cache (`ciEnv`, `sccacheEnv`), and their pod carries the
  * `craft.build/cache=read` label that lets it reach the cache's read-only port.
@@ -617,7 +677,12 @@ export const MAX_RECHECK = 200;
  *
  * With `use` (an offline group of any other build that starts warm, src/build/warm-mount.ts): `warm-copy` fills the target
  * at the checkout from the node's warm version, in memory (`tmpfs`) or on the task's volume (`pvc`), and the steps build at
- * the CI paths, as the version was built.
+ * the CI paths, as the version was built. A `fetch` or `mirror` group with `use` (one before such an offline group) runs
+ * `warm-copy` for CARGO_HOME only before its steps, so their fetch finds the version's crates in place. The copy is the
+ * AutoCraft image and runs no repository code; only it mounts the node's warm dir.
+ *
+ * A group with a `postgres` step runs the `postgres` sidecar and `postgres-wait` right before the first such step
+ * (postgresParts); those steps get POSTGRES_ENV. Without `postgresImage` the launcher refuses the group before this.
  */
 export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskStep[], group: Group, prepared: Prepared, checkPackages: boolean, repo: string, warm?: WarmPod, use?: WarmUse) {
   const offline = group.network === "none";
@@ -626,6 +691,7 @@ export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskSt
   const cacheVersion = prepared.cacheVersion;
   const writing = !!warm && offline && !!checkout;
   const starting = !writing && !!use && offline && !!checkout;
+  const seeding = !writing && !!use && !offline && !!checkout;
   const cacheUrl = writing ? c.s.cacheWriteUrl : c.s.sccacheUrl;
   const cached = (step: TaskStep): boolean => offline && !step.bare && !!cacheUrl && !!cacheVersion && !!checkout;
   const atCi = (step: TaskStep): boolean => cached(step) || ((writing || starting) && !step.bare);
@@ -640,7 +706,7 @@ export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskSt
   const targetVolume: { name: string; subPath?: string } = extraMemory !== null || copyMemory !== null
     ? { name: "warm-target" }
     : { name: "work", subPath: "target" };
-  if (starting) {
+  if (starting || seeding) {
     volumes.push(warmNodeVolume(use!), warmVerifyVolume());
     if (copyMemory !== null) volumes.push({ name: "warm-target", emptyDir: { medium: "Memory", sizeLimit: String(copyMemory) } });
   }
@@ -650,6 +716,7 @@ export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskSt
       { name: "warm-meta", emptyDir: { sizeLimit: "1Mi" } }, { name: "warm-tmp", emptyDir: { sizeLimit: "2Gi" } },
       { name: "warm-verify", configMap: { name: WARM_VERIFY_CONFIGMAP, items: [{ key: "public.pem", path: "public.pem" }] } },
       { name: "warm-signing", secret: { secretName: c.s.signingSecret, items: [{ key: "private.pem", path: "private.pem" }], defaultMode: 0o440 } },
+      ...(warm!.node ? [warmNodeVolume({ node: warm!.node })] : []),
     );
   }
   const gateEnv = gateEnvOf(prepared);
@@ -680,6 +747,7 @@ export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskSt
       }
       : { ...(offline ? prepared.env : {}), ...(mp ? mp.env : {}), HOME: "/tmp", CARGO_HOME: "/cache/cargo", CARGO_TARGET_DIR: "/target", CI: "1" };
     if (c.s.display && !writing) Object.assign(env, renderEnv(c.s.arch));
+    if (step.postgres) Object.assign(env, POSTGRES_ENV);
     return container(stepContainer(i), image, stepResources(c.s, c.memory, extraMemory ?? copyMemory ?? 0), {
       command: ["/bin/sh", "-c", writing && ci ? WARM_STEP_WRAPPER : cached(step) ? CACHE_STEP_WRAPPER : STEP_WRAPPER, "step", String(stepCap(c.s, step)), ...step.cmd],
       workingDir: ci ? checkout : "/src",
@@ -697,18 +765,23 @@ export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskSt
     ? [container(PACKAGES_CONTAINER, image, appResources(c.s), { command: ["/bin/sh", "-c", PACKAGES_CHECK, "check", ...prepared.packages], env: envList({ HOME: "/tmp" }), volumeMounts: [{ name: "check-tmp", mountPath: "/tmp" }] })]
     : [];
   const spec = mp?.spec ?? {};
+  // The sidecar starts right before the group's first `postgres` step, so the steps before it run without it.
+  const pgAt = group.steps.findIndex((i) => plan[i]!.postgres);
+  const pg = pgAt >= 0 && c.s.postgresImage ? postgresParts(c.s.postgresImage, c.s) : null;
+  if (pg) volumes.push(...pg.volumes);
+  const run = pg ? [...steps.slice(0, pgAt), pg.server, pg.wait, ...steps.slice(pgAt)] : steps;
   if (!writing) {
     const labels: Record<string, string> = group.steps.some((i) => cached(plan[i]!)) ? { "craft.build/cache": "read" } : {};
-    const copy = starting
+    const copy = starting || seeding
       ? [
         container(TOOLCHAIN_ID_CONTAINER, image, appResources(c.s), toolchainIdParts([{ name: "check-tmp", mountPath: "/tmp" }])),
-        container(WARM_COPY_CONTAINER, appImage, stepResources(c.s, c.memory, copyMemory ?? 0), warmCopyParts(use!, { checkout: checkout!, image, envHash: warmEnvHash(prepared), targetVolume, tmpVolume: "check-tmp" })),
+        container(WARM_COPY_CONTAINER, appImage, stepResources(c.s, c.memory, copyMemory ?? 0), warmCopyParts(use!, { checkout: checkout!, image, envHash: warmEnvHash(prepared), targetVolume, tmpVolume: "check-tmp", cargoOnly: seeding })),
       ]
       : [];
-    return pod(c, group.network, volumes, [disk, ...wait, ...check, ...copy, ...steps.slice(0, -1)], steps.slice(-1), labels, spec);
+    return pod(c, group.network, volumes, [disk, ...wait, ...check, ...copy, ...run.slice(0, -1)], run.slice(-1), labels, spec);
   }
   const w = warmPhases(c, appImage, warm!, slugOf(repo), target!, checkout!, image, warmEnvHash(prepared), targetVolume, extraMemory);
-  const [init, last] = warm!.gc ? [[...steps, w.publish], [w.gc]] : [steps, [w.publish]];
+  const [init, last] = warm!.gc ? [[...run, w.publish], [w.gc]] : [run, [w.publish]];
   const id = container(TOOLCHAIN_ID_CONTAINER, image, appResources(c.s), toolchainIdParts([{ name: "warm-meta", mountPath: "/meta" }, { name: "warm-tmp", mountPath: "/tmp" }], TOOLCHAIN_DIR));
   return pod(c, group.network, volumes, [disk, ...wait, ...check, id, w.restore, ...init], last, { "craft.build/cache": "write" }, spec);
 }
@@ -723,8 +796,10 @@ function warmPhases(c: PodCtx, appImage: string, warm: WarmPod, slug: string, ta
   const phase = (name: string, env: object[], mounts: object[], extraMemory: number | null = null) =>
     container(name, appImage, stepResources(c.s, c.memory, extraMemory ?? 0), { args: ["worker", "pod", name], env, volumeMounts: [...mounts, tmp] });
   return {
-    restore: phase(WARM_RESTORE_CONTAINER, v({ STORE_URL: c.s.sccacheUrl!, KEY: warm.key, TARGET: target, VERIFY_KEYS: VERIFY_KEY, IMAGE: image, TOOLCHAIN_DIR, BAD_BLOBS_FILE, STAMP_FILE }),
-      [{ ...targetVolume, mountPath: target }, { name: "warm-meta", mountPath: "/meta" }, verify], extraMemory),
+    // The restore sets the checkout's mtimes (in the task's volume, before the steps copy it) for the version it restored.
+    restore: phase(WARM_RESTORE_CONTAINER, v({ STORE_URL: c.s.sccacheUrl!, KEY: warm.key, TARGET: target, VERIFY_KEYS: VERIFY_KEY, IMAGE: image, ENV_HASH: envHash, TOOLCHAIN_DIR, BAD_BLOBS_FILE, STAMP_FILE, ...(warm.node ? { SOURCE: WARM_MOUNT } : {}) }),
+      [{ name: "work", mountPath: "/work" }, { ...targetVolume, mountPath: target }, { name: "warm-meta", mountPath: "/meta" }, verify,
+        ...(warm.node ? [{ name: "warm-node", mountPath: WARM_MOUNT, subPath: warm.key, readOnly: true }] : [])], extraMemory),
     publish: phase(WARM_PUBLISH_CONTAINER, [
       ...v({ STORE_WRITE_URL: c.s.cacheWriteUrl!, KEY: warm.key, REPO: slug, SIGNING_KEY, TARGET: target, CARGO_HOME: "/cache/cargo", CHECKOUT: checkout, IMAGE: image, ENV_HASH: envHash, TOOLCHAIN_DIR, BAD_BLOBS_FILE, STAMP_FILE,
         ...(warm.recheck?.length ? { RECHECK: warm.recheck.filter((x) => /^[0-9a-f]{64}$/.test(x)).slice(0, MAX_RECHECK).join(",") } : {}) }),
