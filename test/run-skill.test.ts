@@ -45,7 +45,7 @@ const opts = (w: ReturnType<typeof world>) => ({ store: w.store, readers: false 
 test("run_skill applies the skill as its words would, with the same confirmation, and a name that is no skill sends nothing", async () => {
   const words = "merge main first, then rename the flag to --strict";
   const s = world();
-  const r = await runSkillV2(null as never, USER, { item: ITEM, skill: "fix-up", instructions: words, approveMerge: true }, opts(s));
+  const r = await runSkillV2(null as never, USER, { items: [ITEM], skill: "fix-up", instructions: words, approveMerge: true }, opts(s));
   assert.ok(r.ok && r.text.length > 0);
   const said = s.events.find((e) => e.kind === "command");
   assert.ok(said && said.kind === "command");
@@ -58,7 +58,7 @@ test("run_skill applies the skill as its words would, with the same confirmation
   assert.equal(r.text, typed.kind === "applied" ? typed.items.map((x) => x.line).join("\n") : "");
 
   const p = world();
-  const none = await runSkillV2(null as never, USER, { item: ITEM, skill: "deploy" }, opts(p));
+  const none = await runSkillV2(null as never, USER, { items: [ITEM], skill: "deploy" }, opts(p));
   assert.equal(none.ok, false);
   assert.equal(p.events.length, 0);
 });
@@ -71,4 +71,15 @@ test("run_skill runs plan and its sequences, the merge approval carried into the
   assert.deepEqual(plan("review and plan and merge"), [{ word: "plan", reviewFirst: true, thenMerge: true }]);
   assert.deepEqual(plan("review and plan", { instructions: "keep the old flag" }), [{ word: "plan", reviewFirst: true, instructions: "keep the old flag" }]);
   assert.deepEqual(plan("plan", { instructions: "keep the old flag", approveMerge: true }), [{ word: "plan", instructions: "keep the old flag", thenMerge: true }]);
+});
+
+test("run_skill on a list of items applies the skill to each, a short reference completed with each item's own repo", async () => {
+  const s = world();
+  s.store.tracked = async () => new Set(["photocraft", "soundcraft"]);
+  const items = [ITEM, { repo: "photocraft", number: 13 }, { repo: "soundcraft", number: 4 }];
+  const r = await runSkillV2(null as never, USER, { items, skill: "close", instructions: "duplicate of #5" }, opts(s));
+  assert.ok(r.ok);
+  const said = s.events.filter((e) => e.kind === "command");
+  assert.deepEqual(said.map((e) => `${e.item.repo}#${e.item.number}`).sort(), ["photocraft#12", "photocraft#13", "soundcraft#4"]);
+  for (const e of said) assert.deepEqual(e.kind === "command" ? e.commands?.find((c) => c.word === "close") : null, { word: "close", reason: { as: "duplicate", of: { repo: e.item.repo, number: 5 } } });
 });

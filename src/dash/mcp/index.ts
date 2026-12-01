@@ -53,6 +53,7 @@ import { listRevisions, textAt } from "../../data/prompts/index.ts";
 import * as v2Item from "../api/v2/item.ts";
 import * as v2Events from "../api/v2/events.ts";
 import * as v2Request from "../api/v2/request.ts";
+import { ITEMS_MAX } from "../api/v2/request.ts";
 import * as v2Github from "../api/v2/github.ts";
 import * as v2Home from "../api/v2/home.ts";
 import * as v2Stats from "../api/v2/stats.ts";
@@ -137,7 +138,7 @@ const MODEL_PICK_INSTRUCTIONS = ` pick_model_call reserves a call for your user'
 // ---- arguments ------------------------------------------------------------
 
 class BadArgs extends Error {}
-type Kind = "reserve" | "count" | "number" | "repos" | "repo" | "id" | "text" | "body" | "rev" | "limit" | "cursor" | "item" | "flag" | "parts";
+type Kind = "reserve" | "count" | "number" | "repos" | "repo" | "id" | "text" | "body" | "rev" | "limit" | "cursor" | "item" | "items" | "flag" | "parts";
 const REPO = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 
 function args(raw: unknown, spec: Record<string, Kind>, required: string[] = []): Record<string, string | number | boolean> {
@@ -165,6 +166,11 @@ function args(raw: unknown, spec: Record<string, Kind>, required: string[] = [])
       const r = typeof v === "number" ? String(v) : v;
       if (typeof r !== "string" || !/^(?:[1-9]\d{0,8}|release|active)$/.test(r)) throw new BadArgs(`"${k}" must be a revision number, release or active`);
       out[k] = r;
+      continue;
+    }
+    if (t === "items") {
+      if (!Array.isArray(v) || v.length === 0 || v.length > ITEMS_MAX || !v.every((x) => typeof x === "string" && x.length <= 300 && !/[\0-\x1f]/.test(x))) throw new BadArgs(`"${k}" must be a list of 1 to ${ITEMS_MAX} items`);
+      out[k] = v as unknown as string;
       continue;
     }
     if (t === "parts") {
@@ -202,6 +208,7 @@ const reqOf = (user: User, o: { method?: Req["method"]; params?: Record<string, 
 // ---- tools ------------------------------------------------------------------
 
 const ITEM_HELP = "The item: a GitHub URL, repo#number or owner/repo#number.";
+const ITEMS_HELP = `Instead of item, up to ${ITEMS_MAX} items to send it to at once, each as item takes it: the same as selecting them on the Items page. Each item gets its own reply line.`;
 /** The longest read_item waits for a read from GitHub it asked for. */
 const REFRESH_WAIT_MAX = 30;
 /** search_items: the Items page's views, the GitHub states and AutoCraft states it filters by, and the steps. */
@@ -321,9 +328,10 @@ export const WORKFLOW_COMMAND_TOOLS = [
     name: "command",
     description: `Sends a command to an item, as your user and with their permissions: the same text and the same reply as a GitHub comment or the dashboard's command box. Commands: ${listed().filter((e) => e.kind !== "outcome" && !(e.kind === "skill" && e.answer)).map((e) => `${e.usage} (${t(e.summary)})`).join("; ")}. In answer to an open recommendation, "yes" runs it as written; drop and fix name its parts. The reply says what runs and when AutoCraft comes back; an unclear text runs nothing.`,
     inputSchema: {
-      type: "object", additionalProperties: false, required: ["item", "text"],
+      type: "object", additionalProperties: false, required: ["text"],
       properties: {
         item: { type: "string", description: ITEM_HELP },
+        items: { type: "array", minItems: 1, maxItems: ITEMS_MAX, items: { type: "string" }, description: ITEMS_HELP },
         text: { type: "string", maxLength: COMMAND_TEXT_MAX, description: "The command in words, e.g. \"fix-up and merge\", \"urgent\", \"yes\", \"drop 2\". Send only what your user chose." },
         asked: { type: "string", maxLength: 40, description: "With an answer to a recommendation: the question id get_item gave with the recommendation your user read. An answer to one that was replaced since runs nothing." },
       },
@@ -334,9 +342,10 @@ export const WORKFLOW_COMMAND_TOOLS = [
     name: "run_skill",
     description: `Starts one skill on an item, as your user and with their permissions, without free text: the same reply as the command tool. Skills: ${listed().filter((e) => e.kind !== "outcome").map((e) => `${e.name} (${t(e.summary)})`).join("; ")}. Also ask (a question for the model; instructions is the question) and do (a change in your user's words). Send only what your user chose.`,
     inputSchema: {
-      type: "object", additionalProperties: false, required: ["item", "skill"],
+      type: "object", additionalProperties: false, required: ["skill"],
       properties: {
         item: { type: "string", description: ITEM_HELP },
+        items: { type: "array", minItems: 1, maxItems: ITEMS_MAX, items: { type: "string" }, description: ITEMS_HELP },
         skill: { type: "string", enum: runnableSkillNames(), description: "The skill's name." },
         instructions: { type: "string", maxLength: COMMAND_TEXT_MAX, description: "Your user's words, passed on as written: instructions for fix-up, fix, implement, merge or do; the question for ask; words for the author for ask author; the reason for close (completed, not planned, duplicate of <item>); the weight for weight (urgent, high, low or 1-10); the pull request for autorepin and ignore." },
         parts: { type: "array", items: { type: "integer", minimum: 1 }, description: "Part numbers of the item's plan, for fix-up, fix and drop." },
@@ -1050,6 +1059,11 @@ const itemArg = (s: unknown): { repo: string; number: number } => {
   }
 };
 const refText = (r: { repo: string; number: number }): string => `${r.repo}#${r.number}`;
+/** The items of a command or skill call: `item`, or the `items` list; exactly one of them. */
+const itemsArg = (a: Record<string, unknown>): { repo: string; number: number }[] => {
+  if ((a.item === undefined) === (a.items === undefined)) throw new BadArgs(`give "item" or "items", not both or neither`);
+  return a.item !== undefined ? [itemArg(a.item)] : (a.items as unknown as string[]).map(itemArg);
+};
 
 async function needWorkflowItem(env: McpEnv, r: { repo: string }): Promise<User> {
   const user = await env.user(false);
@@ -1090,14 +1104,15 @@ async function setRepoSwitch(env: McpEnv, raw: unknown): Promise<ToolResult> {
 
 async function sendCommand(env: McpEnv, raw: unknown): Promise<ToolResult> {
   requireCommands(env);
-  const a = args(raw, { item: "item", text: "text", asked: "text" }, ["item", "text"]);
+  const a = args(raw, { item: "item", items: "items", text: "text", asked: "text" }, ["text"]);
   if (a.asked !== undefined && !/^\d{1,12}$/.test(a.asked as string)) throw new BadArgs(`"asked" must be the question id get_item gave`);
-  const r = itemArg(a.item);
+  const items = itemsArg(a);
+  if (a.asked !== undefined && items.length > 1) throw new BadArgs(`"asked" answers one item's question; send it with "item"`);
   const user = await env.user(true);
   if (user.role !== "operator" && user.role !== "maintainer") throw new HttpError(403, `only operators and maintainers send commands; ${user.login} is a ${user.role}`);
   const q = a.asked === undefined ? undefined : Number(a.asked);
   if (q !== undefined && !Number.isInteger(q)) throw new BadArgs(`"asked" must be the question id get_item gave`);
-  const text = await sendCommandV2(env.db, user, { item: r, text: a.text as string, ...(q !== undefined ? { question: q } : {}) });
+  const text = await sendCommandV2(env.db, user, { items, text: a.text as string, ...(q !== undefined ? { question: q } : {}) });
   return { text: /has no write access to/.test(text) ? text + PERMISSION_HINT : text };
 }
 
@@ -1122,12 +1137,12 @@ async function withdrawMessage(env: McpEnv, raw: unknown): Promise<ToolResult> {
 
 async function runSkill(env: McpEnv, raw: unknown): Promise<ToolResult> {
   requireCommands(env);
-  const a = args(raw, { item: "item", skill: "id", instructions: "text", parts: "parts", approveMerge: "flag" }, ["item", "skill"]);
-  const r = itemArg(a.item);
+  const a = args(raw, { item: "item", items: "items", skill: "id", instructions: "text", parts: "parts", approveMerge: "flag" }, ["skill"]);
+  const items = itemsArg(a);
   const user = await env.user(true);
   if (user.role !== "operator" && user.role !== "maintainer") throw new HttpError(403, `only operators and maintainers start skills; ${user.login} is a ${user.role}`);
   const res = await runSkillV2(env.db, user, {
-    item: r, skill: a.skill as string,
+    items, skill: a.skill as string,
     ...(a.instructions !== undefined ? { instructions: a.instructions as string } : {}),
     ...(a.parts !== undefined ? { parts: a.parts as unknown as number[] } : {}),
     ...(a.approveMerge !== undefined ? { approveMerge: a.approveMerge as boolean } : {}),

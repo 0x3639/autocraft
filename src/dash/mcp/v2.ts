@@ -56,12 +56,12 @@ export async function myItemsV2(db: Db, user: User): Promise<{ header: string; d
   return { header: `${n} item${n === 1 ? "" : "s"} waiting for your user's answer; ${data.mine.length} of their ${mine.length} open items.${noted}`, data };
 }
 
-/** `command`: the same request() as every other surface. `question`: the id get_item gave with the recommendation your user read. */
-export async function sendCommandV2(db: Db, user: User, o: { item: ItemKey; text: string; question?: number }): Promise<string> {
+/** `command`: the same request() as every other surface, on one item or on a list as the dashboard's selected rows. `question`: the id get_item gave with the recommendation your user read. */
+export async function sendCommandV2(db: Db, user: User, o: { items: ItemKey[]; text: string; question?: number }): Promise<string> {
   const req: Request = {
     actor: { login: user.login, githubId: null },
-    on: o.item,
-    items: [],
+    on: o.items.length === 1 ? o.items[0]! : null,
+    items: o.items.length > 1 ? o.items : [],
     text: o.text,
     via: "agent",
     ...(o.question !== undefined ? { questionId: o.question } : {}),
@@ -70,14 +70,22 @@ export async function sendCommandV2(db: Db, user: User, o: { item: ItemKey; text
 }
 
 /**
- * run_skill: one registry entry with its arguments, applied as the command tool applies text, with no reading. `ok: false`: the
- * skill or its arguments are not valid, and nothing was sent.
+ * run_skill: one registry entry with its arguments, applied as the command tool applies text, with no reading, on each of the
+ * items: one request per repo, as an item's own repo completes a short reference in the arguments. `ok: false`: the skill or its
+ * arguments are not valid, and nothing was sent.
  */
-export async function runSkillV2(db: Db, user: User, o: { item: ItemKey; skill: string } & SkillArgs, ro: RequestOptions = {}): Promise<{ ok: true; text: string } | { ok: false; line: string }> {
-  const got = skillCommands(o.skill, o, o.item.repo);
-  if (!got.ok) return got;
-  const req: Request = { actor: { login: user.login, githubId: null }, on: o.item, items: [], text: got.text, commands: got.commands, via: "agent" };
-  return { ok: true, text: await agentRequest(db, user, req, ro) };
+export async function runSkillV2(db: Db, user: User, o: { items: ItemKey[]; skill: string } & SkillArgs, ro: RequestOptions = {}): Promise<{ ok: true; text: string } | { ok: false; line: string }> {
+  const byRepo = new Map<string, ItemKey[]>();
+  for (const i of o.items) byRepo.set(i.repo, [...(byRepo.get(i.repo) ?? []), i]);
+  const reqs: Request[] = [];
+  for (const [repo, items] of byRepo) {
+    const got = skillCommands(o.skill, o, repo);
+    if (!got.ok) return got;
+    reqs.push({ actor: { login: user.login, githubId: null }, on: items.length === 1 ? items[0]! : null, items: items.length > 1 ? items : [], text: got.text, commands: got.commands, via: "agent" });
+  }
+  const lines: string[] = [];
+  for (const req of reqs) lines.push(await agentRequest(db, user, req, ro));
+  return { ok: true, text: lines.join("\n") };
 }
 
 /** `ro`: tests replace the store. */
