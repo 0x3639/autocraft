@@ -234,7 +234,7 @@ export const MAX_BUILD_IMAGES = 8;
 export const LOG_LINES = { min: 0, max: 400, default: 40 } as const;
 /** Where a build writes each line's whole log: `<dir>/<build call>/line-<n>.log`. */
 export const BUILD_LOG_DIR = "/work/.ws/builds";
-const GLOB_RE = /^[A-Za-z0-9._*?/{},-]{1,200}$/;
+const GLOB_RE = /^[A-Za-z0-9._*?/-]{1,200}$/;
 const IMAGE_FILE = /\.(png|jpe?g|gif|webp)$/i;
 
 export type BuildInput = { steps: string[]; stepMinutes: number; files: string[]; logLines: number };
@@ -526,7 +526,7 @@ export class AgentWorkspaceServer {
     if (input.files.length && !gone) {
       p.phase = "files";
       await save();
-      // The globs are checked (letters, digits and . _ * ? / { } , -), so they expand here as written.
+      // The globs are checked (letters, digits and . _ * ? / -; no braces, so nothing expands to a path of another tree), so they expand here as written.
       const list = await this.#sub(r, "shell", {
         command: `shopt -s globstar nullglob dotglob; for f in ${input.files.join(" ")}; do [ -f "$f" ] && stat -c '%s %n' -- "$f"; done | head -n 100`, timeout_sec: 60,
       });
@@ -534,6 +534,7 @@ export class AgentWorkspaceServer {
       for (const row of list.out.isError ? [] : outputOf(list.out).split("\n").filter(Boolean)) {
         const [bytes, ...name] = row.split(" ");
         const path = name.join(" ");
+        if (path.startsWith("/") ? !path.startsWith("/work/") : path.split("/").includes("..")) continue;
         if (IMAGE_FILE.test(path) && images.length < MAX_BUILD_IMAGES) {
           const read = await this.#sub(r, "read", { path });
           if (read.out.images?.length) {

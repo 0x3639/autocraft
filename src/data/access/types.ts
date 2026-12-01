@@ -13,7 +13,7 @@ export type Sealed = string & { readonly __sealed: true };
 export type AccessRow = Omit<Selectable<DB["access"]>, "role"> & { role: Role };
 export type PermRow = Selectable<DB["repo_permissions"]>;
 export type PermEntry = { permission: string; checkedAt: string };
-export type RemovedSummary = { role: string | null; sessions: number; tokens: number; userTokens: number; links: number };
+export type RemovedSummary = { login: string; role: string | null; sessions: number; tokens: number; userTokens: number; links: number };
 
 export type ActFacts = { login: string | null; role: Role | null; githubId: number | null; perm: PermEntry | null };
 export type ActRefusal = "no-login" | "no-role" | "no-write" | "box-identity";

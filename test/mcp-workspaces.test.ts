@@ -346,7 +346,7 @@ test("taking the workspaces permission back closes the login's workspaces and re
   const mine = (await json(envOf(w, "operator"), "workspace_open", { repo: "app" })).id;
   const queued = call(maint, "workspace_build", { workspace: ws, steps: ["cargo build"], wait_sec: 5 });
   await new Promise((r) => setTimeout(r, 20));
-  await setWorkspaces(w.db, OPERATOR, "maint", false);
+  await setWorkspaces(w.db, OPERATOR, "Maint", false); // another spelling of the login still closes its workspaces
   const r = await queued;
   assert.equal(r.isError, true);
   assert.match(r.text, /closed/);

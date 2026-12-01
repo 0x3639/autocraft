@@ -55,15 +55,15 @@ async function closeWorkspaces(db: Db, by: string, login: string): Promise<void>
 }
 
 export async function removeLogin(db: Db, by: string, login: string, opts: AccessWriteOptions = {}): Promise<void> {
-  await refusing(() => access.removeLogin(db, by, login, opts));
-  await closeWorkspaces(db, by, login);
+  const removed = await refusing(() => access.removeLogin(db, by, login, opts));
+  await closeWorkspaces(db, by, removed.login);
 }
 
 export async function setRole(db: Db, by: string, login: string, role: Role, opts: AccessWriteOptions = {}): Promise<boolean> {
   if (!isRole(role)) throw new AccessError(`role must be ${ROLES.join(", ")}`);
-  const changed = await refusing(() => access.setRole(db, by, login, role, opts));
-  if (changed && role === "viewer") await closeWorkspaces(db, by, login);
-  return changed;
+  const r = await refusing(() => access.setRole(db, by, login, role, opts));
+  if (r.changed && role === "viewer") await closeWorkspaces(db, by, r.login);
+  return r.changed;
 }
 
 /**
@@ -71,9 +71,9 @@ export async function setRole(db: Db, by: string, login: string, role: Role, opt
  * Taking it back closes the login's workspaces: their queued calls are refused and their running builds and commands stop.
  */
 export async function setWorkspaces(db: Db, by: string, login: string, on: boolean): Promise<boolean> {
-  const changed = await refusing(() => access.setWorkspaces(db, by, login, on));
-  if (!on) await closeWorkspaces(db, by, login);
-  return changed;
+  const r = await refusing(() => access.setWorkspaces(db, by, login, on));
+  if (!on) await closeWorkspaces(db, by, r.login);
+  return r.changed;
 }
 
 export const operatorCount = access.countOperators;
