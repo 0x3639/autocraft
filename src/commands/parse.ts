@@ -10,7 +10,8 @@
 //   fix the normals, urgent          up to a comma, full stop, `and` or `then` before the next command word or a weight
 //   implement: store it per document an entry word and a colon before words that name no item and no condition, hold, weight or part:
 //                                    instructions, every word after the colon and line breaks included; commands go before the colon
-//                                    ("fix-up and merge: ..."); a merge, hold or other command word after it is part of the instructions
+//                                    ("fix-up and merge: ..."); a command word after it is part of the instructions, but a clause about the
+//                                    process counts: one that puts the merge off ("keep it open") is don't merge, any other runs nothing
 //   the seams are off, fix them      a fix after words of the person's own is part of that text, which the model readers read (read.ts)
 //   fix the seams but don't merge    as the last clause after instructions, don't merge, review only or hold after end the work with the person
 //   merge: photocraft#12 #15         a list of items after a colon; a bare number takes the repo before it
@@ -102,8 +103,10 @@ export function parse(text: string, opts: ParseOptions = {}): Parsed {
   if (inside) return unclearInstruction(said.instruction!, code, inside.replace(/^[\s,;.:]+/, ""));
   // Instructions that talk about the merge or doubt the work in words of their own leave the end open: nothing runs, and the reply offers
   // both ends. A model reading of the text (read.ts) gets these as it gets any ambiguous text. Instructions after an entry word's colon
-  // are the person's words for the model whatever they say: only the command line before the colon says where the work ends.
-  const open = said.instruction === null || said.colon ? null : endInDoubt(said.instruction);
+  // are the person's words for the model, command words included; only their clauses about the process count (colonEnd): one that
+  // clearly puts the merge off keeps the work from merging, any other leaves the end open.
+  const colonEnds = said.instruction !== null && said.colon ? colonEnd(said.instruction) : null;
+  const open = said.instruction === null ? null : said.colon ? (colonEnds === "waits" ? null : colonEnds) : endInDoubt(said.instruction);
   if (open) return { ...unclearInstruction(said.instruction!, code, open.words), ends: endsOffer(open.keep, code) };
   s = said.text;
   const normal = normalise(s);
@@ -136,7 +139,9 @@ export function parse(text: string, opts: ParseOptions = {}): Parsed {
   }
   const r = readWords(marked.text, marked.marks, code, said.instruction, author.words);
   if (said.colon) for (const x of r.parts) if (x.word === "fix" && "text" in x && x.text) x.colon = true;
-  if (noMerge) r.parts.push({ word: "no-merge" });
+  // A merge on the command line and words after the colon that put it off contradict each other: nothing runs.
+  if (colonEnds === "waits" && r.parts.some((x) => x.word === "merge")) return unclearInstruction(said.instruction!, code, "merge");
+  if (noMerge || colonEnds === "waits") r.parts.push({ word: "no-merge" });
   const unmet = unmetConditions(normal.conditions, r.parts);
   // The instructions say what the code should do, so their own "not" or "should" doubts nothing; the words around them are read.
   const guard = GUARD.exec(marked.text.replace(INSTRUCTION_RE, " ").replace(MARK_RE, " ").replace(CODE_RE, " ").replace(/(?<![\w-])not[-\s]planned(?![\w-])/gi, " "))?.[0];
@@ -304,7 +309,7 @@ function readYes(s: string): { weight: number | null } | null {
 const FILLER_WORDS = [
   "thank you", "thanks", "thx", "please", "pls", "the pull request", "the pr", "this pull request", "this pr", "its pull request", "its pr",
   "the issue", "this issue", "this one", "the rest", "go ahead", "sounds good", "lgtm", "looks good to me", "looks good", "looks great",
-  "approve", "approved", "yes", "yep", "yeah", "yup", "ok", "okay", "sure", "great", "nice", "perfect", "cool", "nice work", "great work",
+  "approve", "approved", "yes", "yep", "yeah", "yup", "ok", "okay", "sure", "agreed", "alright", "great", "nice", "perfect", "cool", "nice work", "great work",
   "good work", "can you", "could you", "would you", "will you", "let's", "lets", "let us", "for now", "now", "it", "this", "that", "just",
 ];
 const THANKS_FOR = String.raw`thanks?(?: you)? for (?:the |this |your )?(?:fix|pr|pull request|change|changes|work|contribution|patch|report)`;
@@ -451,14 +456,14 @@ export function startsAsCommand(text: string, slug?: string | readonly string[])
   return OPENS_COMMAND.test(said);
 }
 
-/** Words that may stand before a fix whose words are instructions: other commands, part numbers, a yes and politeness. */
-const FIX_HEAD_WORDS = new Set([...COMMANDS.flatMap((c) => [c.word, ...c.aliases]), ...YES_WORDS, ...YES_TRAILERS, ...Object.keys(WEIGHT_WORDS), "weight", "fix", "please", "pls", "so", "and", "then", "also", "but", "first", "just", "thank", "you", "thx", "great", "nice", "perfect", "cool", "looks", "good"].flatMap((w) => w.toLowerCase().split(/\s+/)));
+/** Words that may stand before a fix whose words are instructions: other commands, part numbers, items, a yes or assent, and politeness. */
+const FIX_HEAD_WORDS = new Set([...COMMANDS.flatMap((c) => [c.word, ...c.aliases]), ...YES_WORDS, ...YES_TRAILERS, ...Object.keys(WEIGHT_WORDS), "weight", "fix", "please", "pls", "so", "and", "then", "also", "but", "first", "just", "thank", "you", "thx", "great", "nice", "perfect", "cool", "looks", "good", "sure", "agreed", "alright"].flatMap((w) => w.toLowerCase().split(/\s+/)));
 /**
  * Whether a fix stands at the start of the command ("fix the seams", "review and merge, but first fix the typo", "drop 3 and fix the
  * rest of the seams"): a fix after words of a sentence of the person's own is part of that text, which a model reads (read.ts).
  */
 const fixHead = (before: string): boolean =>
-  before.replace(CODE_RE, " x ").toLowerCase().split(/[\s,;.:!&]+/).filter(Boolean).every((w) => FIX_HEAD_WORDS.has(w) || /^#?\d+$/.test(w));
+  before.replace(CODE_RE, " x ").replace(/https?:\/\/\S+|(?<![\w./#-])(?:[\w.-]+\/)?[\w.-]*#\d+(?!\d)/g, " ").toLowerCase().split(/[\s,;.:!&]+/).filter(Boolean).every((w) => FIX_HEAD_WORDS.has(w) || /^#?\d+$/.test(w));
 
 /** An instruction's words without the colon before them and the punctuation and thanks after them. */
 const trimInstruction = (raw: string): string =>
@@ -538,6 +543,85 @@ function endInDoubt(instruction: string): { words: string; /** The clauses about
   // A condition clause about the code goes back on the clause before it ("the crash when the file is empty").
   const joined = keep.map((c) => c.replace(/^(?:and|then)\s+/i, "")).reduce((out, c) => (!out ? c : PROCESS_CONDITION.test(c) && PROCESS_CONDITION.exec(c)!.index === 0 ? `${out} ${c}` : `${out}; ${c}`), "");
   return words === null ? null : { words, keep: joined };
+}
+
+// After an entry word's colon a clause about the code is the person's instructions, whatever words it uses ("merge the two layers",
+// "we keep both rows"); only a clause about the process counts: the merge, waiting or holding, keeping the item open, a person looking
+// or approving first, or a time. One that clearly puts the merge off ("we'll merge it later", "let me look before it goes in") keeps the
+// work from merging; any other ("then merge", "once CI is green", "don't wait for me") leaves the end open. Code words err toward the
+// process: a clause about code that reads as a wait only keeps the work from merging, and one that reads as anything else runs nothing.
+/** Words after a merge that make it a merge of code: an object that is not the pull request ("merge the two layers", "merge them into one entry"). */
+const CODE_MERGE_AFTER = new RegExp(String.raw`^(?:\s+(?:(?:the|these|those|both|all|any|each|every|two|three|four|duplicate|adjacent|overlapping|matching|identical|equal|similar|its|their)\s+)*(?!(?:the|these|those|both|all|any|each|every|it|this|that|them|pr|prs|pull|requests?|changes?|branch(?:es)?|fix(?:es)?|work|later|now|soon|once|when|after|before|until|till|by|tomorrow|today|tonight|in|into|me|us|then|and|yet|right|first)(?![\w-]))[a-z][\w-]*|\s+(?:it|them|these|those|this|that)\s+(?:into|with)\s+(?!(?:the\s+)?(?:main|master|trunk|default|base|target|release|upstream|develop|dev)(?![\w-])))`, "i");
+/** A person, then looking, reviewing, approving or deciding: someone the merge waits for. */
+const COLON_GATE = /(?:(?<![\w-])(?:let\s+me|let\s+us|let's|lets|i|we|i'll|we'll|i'd|we'd|i\s+will|we\s+will)|(?<![\w.-])@[\w-]+)\s+(?:(?:will|can|should|must|want\s+to|need\s+to|like\s+to|have\s+to|to|first)\s+)*(?:(?:take|have)\s+a\s+)?(?:look|review|approve|sign\s+off|check|test|try|see|decide)(?![\w-])/i;
+/** Words that put the merge off: waiting or holding for the process, keeping the item open, a later time, or before or until a merge, release, review or person. */
+const COLON_WAIT = new RegExp([
+  String.raw`(?<![\w-])wait(?:s|ing)?(?:\s+(?:for\s+(?:me|us|my|our|@[\w-]+|approval|review|(?:the|a)\s+(?:release|review|approval|merge|go-ahead))|until|till|on\s+(?:me|us|@[\w-]+)|before|to\s+merge)(?![\w-])|\s*$)`,
+  String.raw`(?<![\w-])hold(?:s|ing)?(?:\s+(?:off|it|this|that|merging|the\s+(?:merge|pr|pull\s+request|merging)|for\s+now|until|till)(?![\w-])|\s*$)`,
+  String.raw`(?<![\w-])(?:keep|leave)\s+(?:it|this|that|the\s+(?:pr|pull\s+request|issue))\s+open(?![\w-])`,
+  String.raw`(?<![\w-])(?:later|tomorrow|tonight|eventually|someday|sometime|for\s+now|next\s+(?:week|time|release|sprint))(?![\w-])`,
+  String.raw`(?<![\w-])(?:before|until|till|after)\s+(?:.*\s)?(?:merg(?:e|es|ed|ing)|land(?:s|ed|ing)?|(?:goes|go|gets|get)\s+in|releases?|approv(?:e|es|ed|al)|reviews?|reviewed|sign(?:s|ed)?\s+off|i|we|me|us|you|@[\w-]+)(?![\w-])`,
+].join("|"), "i");
+/** The merge as the process: landing, shipping or going in, or a merge word that is not a merge of code. */
+const COLON_MERGE = /(?<![\w-])(?:land(?:s|ed)?|ship(?:s|ped)?\s+(?:it|this|that)|(?:goes|go|gets|get)\s+in)(?![\w-])/i;
+const MERGE_WORD = /(?<![\w-])merg(?:e|es|ed|ing)(?![\w-])/gi;
+/** Words that tell someone about the work rather than describe it ("ping me", "let me know"). */
+const COLON_TELL = /(?<![\w-])(?:ping|tell\s+(?:me|us|@[\w-]+)|notify\s+(?:me|us|@[\w-]+)|let\s+(?:me|us)\s+know|soon|asap|rush|hurry)(?![\w-])/i;
+/** Words that turn a wait round ("don't wait for me", "no need to hold it", "merge without waiting"). */
+const COLON_OTHER = /(?<![\w-])(?:not|never|no\s+need|without|dont)(?![\w-])|n't(?![\w-])/i;
+
+/** Whether a clause merges the pull request: a merge word other than a merge of code, the default branch or a conflict, or landing it. */
+function mergesItem(clause: string): boolean {
+  if (COLON_MERGE.test(clause)) return true;
+  for (const m of clause.matchAll(MERGE_WORD)) {
+    if (PROCESS_WORD.exec(clause.slice(m.index))?.index !== 0) continue;
+    if (!CODE_MERGE_AFTER.test(clause.slice(m.index + m[0].length))) return true;
+  }
+  return false;
+}
+
+/** What a clause after an entry word's colon is about: the code, a wait for the merge, or the process in some other way. */
+function colonClause(clause: string): "code" | "waits" | "unclear" {
+  const waits = COLON_WAIT.test(clause) || COLON_GATE.test(clause);
+  const merges = mergesItem(clause);
+  const cond = PROCESS_CONDITION.exec(clause);
+  const checks = cond !== null && CHECKS.test(cond[1]!);
+  if (COLON_TELL.test(clause)) return "unclear";
+  if (!waits && !merges && !checks) return "code";
+  if (checks || COLON_OTHER.test(clause) || HEDGE.test(clause)) return "unclear";
+  return waits ? "waits" : "unclear";
+}
+
+/**
+ * How the clauses after an entry word's colon end the work: null when they are all about the code, "waits" when the others clearly
+ * put the merge off, else the first clause about the process and the clauses about the code, as endInDoubt gives them.
+ */
+function colonEnd(instruction: string): "waits" | { words: string; keep: string } | null {
+  const clauses = instruction.split(/[,;.!\n]+|\s+(?=(?:but|though|although|and|then|as\s+soon\s+as|once|when|whenever|after|before|until|till)\s)/i).map((c) => c.trim().replace(/^[-*\u2022]\s+/, "")).filter(Boolean);
+  let words: string | null = null;
+  let waits = false;
+  const keep = clauses.filter((c) => {
+    const plain = c.replace(CODE_RE, " ").replace(/^(?:but|though|although|and|then)\s+/i, "");
+    const about = colonClause(plain);
+    if (about === "unclear") words ??= plain;
+    if (about === "waits") waits = true;
+    return about === "code";
+  });
+  if (words !== null) return { words, keep: keep.map((c) => c.replace(/^(?:and|then)\s+/i, "")).join("; ") };
+  return waits ? "waits" : null;
+}
+
+/** Words that put work off to a later time. */
+const LATER_TIME = /(?<![\w-])(?:later|until|till|tomorrow|tonight|unless|soon|eventually|someday|sometime|next\s+(?:week|time|release|sprint))(?![\w-])/i;
+
+/**
+ * Whether a person's text, read as instructions, still doubts or puts off the work: a question mark, a hedge ("maybe", "should we"), a
+ * later time, or a clause about the process as colonEnd reads one (the merge, waiting, a person looking first). Its "not", "if" and
+ * "when" inside clauses about the code doubt nothing.
+ */
+export function instructionsInDoubt(text: string): boolean {
+  const s = text.replace(/[\u2018\u2019]/g, "'");
+  return HEDGE.test(s) || LATER_TIME.test(s) || colonEnd(s) !== null;
 }
 
 /**

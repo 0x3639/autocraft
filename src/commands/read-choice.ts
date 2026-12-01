@@ -61,7 +61,11 @@ export function candidatesFor(items: readonly ChoiceItem[], message: string, o: 
   const words = said.length <= PROPOSED_CHARS ? said : "<instructions>";
   if (prs && said) {
     const fix = (merge: boolean): CommandPart[] => [{ word: "fix", part: said, text }, ...(merge ? [{ word: "merge" } as const] : [])];
-    add("fix as written", "Make the change the message describes, in its own words (a fix the plan does not list, or a part of it named in other words), then review again; no merge yet.", commands(fix(false)), `fix: ${words}`);
+    // A fix keeps the merge approval an item has: an approved item merges on green CI after it.
+    const then = all((i) => i.approved) ? "then AutoCraft merges it on green CI, as it is approved for merge already."
+      : items.some((i) => i.approved) ? "then the items approved for merge already merge on green CI, and the others are reviewed again, with no merge yet."
+      : "then review again; no merge yet.";
+    add("fix as written", `Make the change the message describes, in its own words (a fix the plan does not list, or a part of it named in other words), ${then}`, commands(fix(false)), `fix: ${words}`);
     add("fix as written and merge", "Make the change the message describes, in its own words, then merge.", commands(fix(true)), `merge, fix: ${words}`);
   }
   if (!all((i) => i.live && i.approved && !i.rec) && !issues) add("merge", one?.rec ? "Approve the merge: do what AutoCraft recommends, then merge, with no further question." : "Approve the merge, with no full review: AutoCraft makes any outstanding fixes and merges on green CI.", commands([{ word: "merge" }]));
@@ -77,7 +81,7 @@ export function candidatesFor(items: readonly ChoiceItem[], message: string, o: 
     add("implement and merge", "Write the change in a new pull request, review and fix it, then merge.", commands([{ word: "implement" }, { word: "merge" }]), "implement, merge");
     if (said) {
       const impl = (merge: boolean): CommandPart[] => [{ word: "implement" }, ...(merge ? [{ word: "merge" } as const] : []), { word: "fix", part: said, text }];
-      add("implement as written", "Write the change the message describes, following its words, in a new pull request, then review and fix it; no merge yet.", commands(impl(false)), `implement: ${words}`);
+      add("implement as written", "Write the change the message describes, following its words, in a new pull request, then review and fix it; it does not merge, whatever approval the issue had: the pull request comes back with one recommendation.", commands(impl(false)), `implement: ${words}`);
       add("implement as written and merge", "Write the change the message describes, following its words, in a new pull request, review and fix it, then merge.", commands(impl(true)), `implement and merge: ${words}`);
     }
   }
@@ -112,6 +116,22 @@ export function jevChoice(answers: unknown, cands: readonly Candidate[]): Distri
     out[choice] = a.confidence;
   }
   return out;
+}
+
+/**
+ * The most probable effect in Jev's distribution other than "none of these" and those `same` matches: what a reading from elsewhere (a
+ * translation) must lead by READ_MARGIN, as a choice must lead the next one. 0 when there is none.
+ */
+export function rivalScore(dist: Distribution, cands: readonly Candidate[], same: (c: Candidate) => boolean, effects: ReadonlyMap<string, string> = new Map()): number {
+  const groups = new Map<string, { score: number; out: boolean }>();
+  for (const c of cands) {
+    const key = effects.get(c.label) ?? `label:${c.label}`;
+    const g = groups.get(key) ?? { score: 0, out: false };
+    g.score += dist[c.label] ?? 0;
+    g.out ||= c.label === NONE_CHOICE || same(c);
+    groups.set(key, g);
+  }
+  return Math.min(1, Math.max(0, ...[...groups.values()].filter((g) => !g.out).map((g) => g.score)));
 }
 
 /** The likeliest effect: its clearest label and the summed probability of its labels, and the next effect the same way. */

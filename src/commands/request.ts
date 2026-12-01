@@ -273,7 +273,7 @@ async function modelReading(db: Db, req: Request, s: RequestStore, o: RequestOpt
   const quiet = await s.quiet(db, targets.map((x) => x.key));
   const seen = targets.map((x) => readItemOf(x.facts, quiet.has(itemId(x.key))));
   const read: ReadText = {
-    text: req.text, own: targets.map((x) => x.key), named: req.on === null && !req.items.length,
+    text: req.text, own: targets.map((x) => x.key), named: req.on === null && !req.items.length, approved: targets.some((x) => x.facts.row.approved !== null),
     waitMs: o.readWaitMs ?? READ_WAIT_MS, ...waits,
     parse: { repo: targets[0]!.key.repo, ...(o.slug ? { slug: o.slug } : {}) }, ...(o.readers ? { deps: o.readers } : {}),
   };

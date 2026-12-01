@@ -39,3 +39,24 @@ test("plain commands read as before, and a command word inside a sentence of the
   assert.deepEqual(words(parse("weight 8")), ["weight"]);
   assert.equal(parse("The export path is wrong on Windows; fix the separator handling, then merge.").kind, "ambiguous");
 });
+
+test("after a command word's colon, a clause that puts the merge off keeps the work from merging, and any other clause about the process runs nothing", () => {
+  for (const wait of ["we'll merge it later", "wait for me before merging", "keep it open", "hold the merge until the release", "let me look before it goes in", "I'll review before merge"]) {
+    const p = parse(`fix-up: rename the helper, ${wait}`);
+    assert.deepEqual(words(p), ["fix-up", "fix", "no-merge"], wait);
+    assert.ok(fixText(p)?.includes(wait), `${wait}: the instructions stay as written`);
+  }
+  assert.deepEqual(words(parse("implement: store it per document, we'll merge it later")), ["implement", "fix", "no-merge"]);
+  for (const unclear of ["then merge", "merge once CI is green", "don't wait for me", "ping me when it's done"]) {
+    assert.equal(parse(`fix-up: rename the helper, ${unclear}`).kind, "ambiguous", unclear);
+  }
+  assert.equal(parse("fix-up and merge: rename the helper, keep it open").kind, "ambiguous", "a merge before the colon and a wait after it contradict");
+  // Clauses about the code pass, whatever command words they use.
+  for (const code of ["merge main first", "merge the two layers", "close the dialog", "merge them into one entry"]) {
+    assert.deepEqual(words(parse(`fix-up: rename the helper, ${code}`)), ["fix-up", "fix"], code);
+  }
+});
+
+test("a fix after an item, a yes or an assent keeps its words as written", () => {
+  for (const lead of ["sure,", "agreed,", "ok", "photocraft#12"]) assert.equal(fixText(parse(`${lead} fix the typo`)), "the typo", lead);
+});

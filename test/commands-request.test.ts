@@ -211,6 +211,37 @@ test("prose goes to the readers whatever command words it holds: instructions be
   assert.equal(unread.now().row.goal, null);
 });
 
+test("on an item approved for merge, a reading that runs a fix merges after it: hedges, later times and process clauses stay proposals, and a merge Haiku reads needs Jev's clear lead", async () => {
+  const approved = { goal: "merge" as const, state: "working" as const, approved: { login: "ola", at: AT, via: "discord" as const } };
+  const asFix = { choose: async () => ({ "fix as written": 0.95, merge: 0.02 }), translate: async () => null, score: async () => null };
+  const hedged = world(rowOf(approved), null);
+  const r = await send("maybe rename the helper later?", hedged, {}, { readers: asFix });
+  assert.equal(r.kind, "ambiguous");
+  assert.equal(hedged.now().row.requests.length + hedged.events.filter((e) => e.kind === "command").length, 0, "nothing runs");
+
+  // The not and when of instructions doubt nothing on an item with no approval; on an approved one the fix would merge, so it is proposed.
+  const words = "When the file is empty, do not write the header.";
+  const free = await send(words, world(rowOf(), null), {}, { readers: asFix });
+  assert.equal(free.kind, "applied");
+  assert.equal((await send(words, world(rowOf(approved), null), {}, { readers: asFix })).kind, "ambiguous");
+
+  // Instructions after a colon that put the merge off run the fix and take the item off the merge until a person approves again.
+  const waits = world(rowOf(approved), null);
+  assert.equal((await send("fix-up: rename the helper, let me look before it goes in", waits)).kind, "applied");
+  assert.equal(waits.now().row.approved, null);
+
+  // Jev chose none and Haiku reads a merge that Jev scores low: proposed, not run.
+  const low = world(rowOf(), null);
+  const lowMerge = { choose: async () => ({ "none of these": 0.8 }), translate: async () => ({ command: "merge", confidence: 0.9 }), score: async () => 0.92 };
+  assert.equal((await send("could you get this one in for me", low, {}, { readers: lowMerge })).kind, "ambiguous");
+  assert.equal(low.now().row.goal, null);
+  // A high score with Jev's own choice close behind is proposed too.
+  const close = world(rowOf(), null);
+  const rivalled = { choose: async () => ({ hold: 0.85, "none of these": 0.1 }), translate: async () => ({ command: "merge", confidence: 0.9 }), score: async () => 0.97 };
+  assert.equal((await send("could you get this one in for me", close, {}, { readers: rivalled })).kind, "ambiguous");
+  assert.equal(close.now().row.goal, null);
+});
+
 test("a replayed surface message is recorded and read once, and its reply goes to the surface once, from the first item", async () => {
   const w = world(rowOf(), null);
   w.store.facts = async (_db, item) => factsOf({ ...w.now().row, item }, null);

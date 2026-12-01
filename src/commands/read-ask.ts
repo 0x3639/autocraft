@@ -8,6 +8,8 @@ import { COMMANDS, WEIGHT_HELP, YES_WORDS } from "./vocab.ts";
 export const READ_RUN_SCORE = 0.9;
 /** The lead Jev's chosen command must have over the next most probable choice to run without asking. */
 export const READ_MARGIN = 0.2;
+/** The score from which a translation that merges or closes runs without asking; it also needs READ_MARGIN over Jev's next choice. */
+export const READ_TRANSLATED_MERGE_SCORE = 0.95;
 /** The score from which the next most probable command is proposed beside the chosen one. */
 export const READ_SECOND_SCORE = 0.2;
 /** The label of the choice that is no command. */
