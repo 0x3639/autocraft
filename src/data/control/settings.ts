@@ -129,6 +129,8 @@ export const REPO_SETTINGS = {
   mergeCheck: reg("merge_check", "bool", false, { owner: "merge", scope: "repo" }, (r) => r === "on"),
   testRepo: reg("test_repo", "bool", false, { owner: "control", scope: "repo" }, (r) => r !== undefined),
   buildFeature: reg("build_feature", "bool", false, { owner: "build", scope: "repo", shown: false }, (r) => r === "on"),
+  /** The toolchain image the repo's builds and workspaces use, overriding the one detected at the default branch (src/build/toolchain-choice.ts). */
+  toolchain: reg<string | null>("toolchain", "text", null, { owner: "build", scope: "repo" }, (r) => (r !== undefined && /^[A-Za-z0-9][A-Za-z0-9._+-]{0,39}$/.test(r) ? r : null)),
 };
 
 /** Every declared key: instance keys by property, repo keys by property. */
@@ -177,6 +179,7 @@ function repoConfig(get: Get, repo: string): RepoConfig {
     get mergeDryRun() { return at(REPO_SETTINGS.mergeDryRun) as boolean; },
     get mergeCheck() { return at(REPO_SETTINGS.mergeCheck) as boolean; },
     get testRepo() { return at(REPO_SETTINGS.testRepo) as boolean; },
+    get toolchain() { return at(REPO_SETTINGS.toolchain) as string | null; },
     buildFeature: (feature: string) => at(REPO_SETTINGS.buildFeature, `${feature}:`) as boolean,
   };
 }

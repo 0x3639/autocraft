@@ -29,7 +29,7 @@ const REPO = /^[A-Za-z0-9._-]{1,100}$/;
 const COLUMNS = [
   "id", "repo", "base_sha", "base_commit", "app", "env_id", "state", "state_at", "pod", "pod_created_at", "create_tries", "pvc", "node", "limits",
   "checkpoint_at", "last_call_at", "next_call", "error", "owner", "created_at", "updated_at", "ended_at", "remote_call_id",
-  "volume_fresh", "resume_tries", "checkpoint_error", "restored", "restored_at", "layout", "prepared", "warm", "warm_commit",
+  "volume_fresh", "resume_tries", "checkpoint_error", "restored", "restored_at", "layout", "prepared", "warm", "warm_commit", "toolchain",
 ] as const;
 
 /** Workspace rows by ids, environment and states, remote call ids or an id subquery; `checkpoint` adds the checkpoint blob (and reads `alone`). 1 statement. */
@@ -118,7 +118,7 @@ export async function requestWorkspaces(db: Db, rows: WorkspaceRequest[], now: s
   }
   const values = rows.map((r) => ({
     repo: r.repo, base_sha: r.baseSha, app: r.app ?? null, env_id: r.envId, state: "requested", state_at: now, limits: JSON.stringify({ deadlineSec: deadline(r) }),
-    owner: r.owner, created_at: now, updated_at: now, layout: r.ciCheckout && sizings.get(r.repo)?.warmTarget !== "none" ? WORKSPACE_LAYOUT_CI : 1,
+    owner: r.owner, created_at: now, updated_at: now, layout: r.ciCheckout && sizings.get(r.repo)?.warmTarget !== "none" ? WORKSPACE_LAYOUT_CI : 1, toolchain: r.toolchain,
   }));
   const ids: number[] = [];
   await db.write(async () => {

@@ -23,6 +23,7 @@ import { ACTIVE_BATCH, BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, countMerges, loadBat
 import { loadPermissions, loadUserTokenStatus, permKey } from "../data/access/index.ts";
 import { BUILD_CHECK_STEP, loadEnvs, loadStepTasks, loadWorkspaces, POD_STATES, type EnvRecord, type TaskRecord, type WorkspaceStateName } from "../data/build/index.ts";
 import { readBuildTest, readKnownBuild, type BuildTestRead, type KnownBuildRead } from "../task/build-check.ts";
+import { buildManifestOf, repoToolchain } from "../build/toolchain-choice.ts";
 import type { MadePush } from "../data/control/types.ts";
 import { envSettings, sessionEnvProblem } from "../build/envs.ts";
 import { isOutsideAuthor, loadInsiders } from "../data/intake/index.ts";
@@ -191,11 +192,11 @@ const unreadOf = (key: string, triesSince: string | null) => {
 const knownBuildCache = new Map<string, boolean>();
 const KNOWN_BUILD_CACHE_MAX = 5_000;
 
-async function readKnownBuildInto(read: KnownBuildRead, repo: string, head: string): Promise<boolean | null> {
-  const key = `${repo}@${head}`;
+async function readKnownBuildInto(read: KnownBuildRead, repo: string, head: string, manifest: string): Promise<boolean | null> {
+  const key = `${repo}@${head}:${manifest}`;
   const hit = knownBuildCache.get(key);
   if (hit !== undefined) return hit;
-  const r = await read(repo, head).catch(() => null);
+  const r = await read(repo, head, manifest).catch(() => null);
   if (r === null) return null;
   if (knownBuildCache.size >= KNOWN_BUILD_CACHE_MAX) { const oldest = knownBuildCache.keys().next().value; if (oldest !== undefined) knownBuildCache.delete(oldest); }
   knownBuildCache.set(key, r);
@@ -269,7 +270,7 @@ export async function prefetchReads(db: Db, item: ItemKey, o: { deps?: Partial<F
   };
   const ci = await ciFacts(db, item, head, null, { readHead });
   // Whether a head in a repo with no CI has the build AutoCraft runs as its check (GitHub).
-  if (row.goal === "merge" && ci.total === 0 && (await repoHasNoCi(db, item.repo))) await readKnownBuildInto(deps.knownBuild, item.repo, head);
+  if (row.goal === "merge" && ci.total === 0 && (await repoHasNoCi(db, item.repo))) await readKnownBuildInto(deps.knownBuild, item.repo, head, buildManifestOf((await repoToolchain(db, item.repo)).toolchain));
   // What the tree CI tested holds (git, GitHub), for the update of a red head whose failures the default branch brought in.
   if (row.goal === "merge" && !row.redMain && ci.state === "red" && ci.noNewFailures === false) {
     const current = (await loadLatestMainHeads(db, [item.repo])).get(item.repo)?.head_sha ?? null;
@@ -1230,11 +1231,14 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   const health = new Map<HealthLayer, Promise<boolean>>();
   const healthy = (l: HealthLayer): Promise<boolean> => health.get(l) ?? health.set(l, deps.layerHealthy(l, db)).get(l)!;
   const deferred = deps.readLater !== undefined && db.inTransaction();
+  const manifests = new Map<string, Promise<string>>();
+  const manifestOf = (repo: string): Promise<string> => manifests.get(repo) ?? manifests.set(repo, repoToolchain(db, repo).then((c) => buildManifestOf(c.toolchain))).get(repo)!;
   const knownBuildAt = async (repo: string, head: string): Promise<boolean | "unread"> => {
-    const hit = knownBuildCache.get(`${repo}@${head}`);
+    const manifest = await manifestOf(repo);
+    const hit = knownBuildCache.get(`${repo}@${head}:${manifest}`);
     if (hit !== undefined) return hit;
-    if (deferred) { deps.readLater!(`known-build:${repo}@${head}`, () => readKnownBuildInto(deps.knownBuild, repo, head)); return "unread"; }
-    return (await readKnownBuildInto(deps.knownBuild, repo, head)) ?? "unread";
+    if (deferred) { deps.readLater!(`known-build:${repo}@${head}:${manifest}`, () => readKnownBuildInto(deps.knownBuild, repo, head, manifest)); return "unread"; }
+    return (await readKnownBuildInto(deps.knownBuild, repo, head, manifest)) ?? "unread";
   };
 
   /**

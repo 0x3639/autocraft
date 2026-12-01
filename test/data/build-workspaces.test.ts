@@ -27,7 +27,7 @@ async function seedEnv(db: Db, id = "kube", settings: object = {}): Promise<void
   await q.run(q.k.insertInto("main.build_envs").values({ id, label: id, kind: "kubernetes", slots: 1, key_hash: "x", created_at: AT, settings: JSON.stringify(settings) }));
 }
 
-const req = (repo: string, over: object = {}) => ({ repo, baseSha: SHA, envId: "kube", owner: "me", ciCheckout: false, ...over });
+const req = (repo: string, over: object = {}) => ({ repo, baseSha: SHA, envId: "kube", owner: "me", ciCheckout: false, toolchain: "rust-stable", ...over });
 
 async function ready(db: Db, ids: number[]): Promise<void> {
   await moveWorkspaces(db, ids.map((id) => ({ id, from: ["requested"], to: "ready" as const })), AT);

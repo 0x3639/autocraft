@@ -38,7 +38,7 @@ import { workspacePass, WorkspaceState } from "./workspace-launch.ts";
 import { claimConfigKeys } from "./choose.ts";
 import { readConfig } from "../data/control/index.ts";
 import { appendLog, finishTask, loseTask, pickTasks, satisfies, type ClaimFit, MAX_CHUNK_BYTES, MAX_LOG_BYTES, WARM_STEP, warmKeyOf } from "./tasks.ts";
-import { appendTaskLogs, claimRun, failQueuedTasks, loadClaimInputs, loadEnvPass, loadEnvTasks, loadTasks, reportKubeEnv, releaseClaims, removePodRuns, savePodRuns, saveWarmReflink, touchTasks } from "../data/build/index.ts";
+import { WARM_TOOLCHAINS, appendTaskLogs, claimRun, failQueuedTasks, loadClaimInputs, loadEnvPass, loadEnvTasks, loadTasks, reportKubeEnv, releaseClaims, removePodRuns, savePodRuns, saveWarmReflink, touchTasks } from "../data/build/index.ts";
 import type { ClaimInputs, EnvRecord, PodRun, PodRunPatch } from "../data/build/index.ts";
 import type { Db } from "../db/index.ts";
 import { effect } from "../db/effects.ts";
@@ -248,7 +248,7 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
     const unschedulable = cluster ? ctx.pods.find((p) => live.has(p.metadata.name) && feedbackCapacity(null, p).stop) : undefined;
     let active = current.length;
     // Read before claiming, outside its write transaction, and only when a task waits.
-    const writer = s.warmWriter ? { version: autocraftVersion(), rev: WARM_PRODUCER_REV, image: toolchainImage(s, ["rust-stable"]) } : undefined;
+    const writer = s.warmWriter ? { version: autocraftVersion(), rev: WARM_PRODUCER_REV, image: toolchainImage(s, [...WARM_TOOLCHAINS]) } : undefined;
     const inputs = !unschedulable && active < env.slots ? await loadClaimInputs(db, env.id, now(), writer) : null;
     const cfg = await readConfig(db, [...(inputs ? claimConfigKeys(inputs) : []), "warm_min_interval_minutes"]);
     ctx.inputs = inputs;

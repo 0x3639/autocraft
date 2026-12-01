@@ -3,6 +3,7 @@
 // third-party links or images in docs. Pure: it reads a unified diff and the whole files cached beside it (see facts.ts).
 import { isDeletedFile, isNewFile, splitDiff, textBefore, wholeInDiff, type FileDiff } from "../task/review/diff.ts";
 import { isTrustPath } from "./trust-paths.ts";
+import { packageJsonChanges } from "./package-json.ts";
 import { manifestRiskChanged } from "./cargo-manifest.ts";
 import { lockfileReasons } from "./lockfiles.ts";
 import { SCRIPT_LIKE, runByWorkflow, runPaths, type WorkflowSteps } from "./workflow-runs.ts";
@@ -65,15 +66,8 @@ function npmScriptsChanged(f: FileDiff, files: Record<string, string>): boolean 
   if (!f.body.length && f.path === f.oldPath) return false;
   const s = sides(f, files);
   if (!s) return true;
-  const scripts = (t: string | null): string | null => {
-    if (t === null) return "{}";
-    try {
-      const v = JSON.parse(t.replace(/^\uFEFF/, "")) as unknown;
-      return v && typeof v === "object" && !Array.isArray(v) ? JSON.stringify((v as Record<string, unknown>)["scripts"] ?? {}) : null;
-    } catch { return null; }
-  };
-  const a = scripts(s.before), b = scripts(s.after);
-  return a === null || b === null || a !== b;
+  const c = packageJsonChanges(s.before, s.after);
+  return c === null || c.some((x) => x.key.startsWith("scripts."));
 }
 
 const BRAND_FILE = /brand|logo/i;

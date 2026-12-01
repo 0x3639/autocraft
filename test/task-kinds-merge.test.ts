@@ -69,6 +69,7 @@ function gateSeams(checked: GateInput[], pushed: GateInput[], tree: TreeReader):
     pushCheck: async (i) => { checked.push(i); return []; },
     push: async (i) => { pushed.push(i); return { ok: true, head: i.commit }; },
     licences: async () => new Map(),
+    npmLicences: async () => new Map(),
   };
 }
 

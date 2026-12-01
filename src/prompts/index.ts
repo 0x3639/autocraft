@@ -27,7 +27,7 @@ import { JUNK_JEV_YES, JUNK_QUESTION, JUNK_TEXT_CHARS, SAMPLE_JUNK, junkState, t
 import { NONE_CHOICE, READ_COMMAND_CHARS, READ_ITEMS_MAX, READ_MARGIN, READ_PARTS_MAX, READ_RUN_SCORE, READ_SECOND_SCORE, READ_ASKS, READ_QUESTION, READ_TEXT_CHARS, READ_VOCABULARY, SAMPLE_READ, readState, type ReadAsk } from "../commands/read-ask.ts";
 import { RESULT_LINE_CHARS, RESULT_PARTS_MAX, RESULT_SUMMARY_LINES, RESULT_TITLE_CHARS, SAMPLE_RESULT, resultState, type ResultAsk } from "../discord/result-ask.ts";
 import { SAMPLE_SIGNAL, SIGNAL_JEV_YES, SIGNAL_QUESTION, SIGNAL_TEXT_CHARS, signalState, type SignalAsk } from "../discord/signal-ask.ts";
-import { SAMPLE_PUSH_CHECK, SAMPLE_SESSION_SYSTEM, SAMPLE_TASK_TURNS, TASK_PROMPTS, pushCheckValue, type PushCheckInput, type SessionSystemInput, type TaskPromptId, type TaskTurnInput } from "./tasks.ts";
+import { SAMPLE_PUSH_CHECK, SAMPLE_SESSION_SYSTEM, SAMPLE_TASK_TURNS, TASK_PROMPTS, TOOLCHAIN_RULES, pushCheckValue, type PushCheckInput, type SessionSystemInput, type TaskPromptId, type TaskTurnInput } from "./tasks.ts";
 import { EVAL_FIELDS, EVAL_OUTPUT, EVAL_TEMPLATE, EVAL_VALIDATION, SAMPLE_EVAL, type EvalInput } from "../eval/prompt.ts";
 import { BLOCKING_JEV_SURE, BLOCKING_LABELS, BLOCKING_MEANINGS, BLOCKING_QUESTION, BLOCKING_TEXT_CHARS, NONE_LABEL, SAMPLE_BLOCKING, blockingState, type BlockingAsk } from "../task/review/blocking-ask.ts";
 import { FINDING_CLASSES } from "../task/contract.ts";
@@ -1172,7 +1172,7 @@ const VALUES: { [K in ClaudePromptId]: (input: ClaudeInput[K]) => Record<string,
   "discord.issue-questions": ([f]) => ({ form: untrustedJson({ repo: f!.repo, title: f!.title, description: f!.description, ...(f!.kind && { kind: f!.kind }) }) }),
   "discord.issue-draft": ([f]) => ({ form: untrustedJson({ repo: f!.repo, title: f!.title, description: f!.description, ...(f!.kind && { kind: f!.kind }), answers: f!.answers }) }),
   "areas.suggest": ([s]) => ({ repo: untrustedJson({ repo: s!.repo, areas: s!.areas, items: s!.items.map((i) => ({ ...i, body: i.body.slice(0, AREA_SUGGEST_BODY) })) }) }),
-  "item.session": () => ({}),
+  "item.session": (input) => ({ toolchain: TOOLCHAIN_RULES[input[0]?.toolchain ?? "rust"] }),
   "task.review.full": ([t]) => ({ task: t!.task }), "task.review.delta": ([t]) => ({ task: t!.task }), "task.review.final": ([t]) => ({ task: t!.task }),
   "task.review.post-merge": ([t]) => ({ task: t!.task }), "task.review.issue": ([t]) => ({ task: t!.task }),
   "task.fix": ([t]) => ({ task: t!.task }), "task.ci-fix": ([t]) => ({ task: t!.task }), "task.conflict": ([t]) => ({ task: t!.task }),

@@ -274,7 +274,7 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  * `diff-unread`: neither GitHub nor git gave the PR's diff at the head DIFF_UNREAD_MAX times in a row (src/task/contract.ts), for
  * the review (its UnreadEnd) or the automatic rule's sensitive-content check.
  */
-export type CannotRule = "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "diff-unread";
+export type CannotRule = "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "diff-unread" | "package-sources";
 
 /**
  * A decision about the PR's dependency links (design 5.2). `upstream-closed`: a PR it waits on (LinkFacts.waitsOn) was closed

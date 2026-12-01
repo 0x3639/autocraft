@@ -12,7 +12,8 @@ import type { WorkspaceRow } from "../data/build/index.ts";
 import { updateSession } from "../data/task/index.ts";
 import { envSettings, listEnvs, sessionEnvProblem } from "../build/envs.ts";
 import { guardedApi, inClusterApi, type KubeApi } from "../build/kube-api.ts";
-import { FETCH_CALL_MS, fetchDependencies } from "../build/workspace-fetch.ts";
+import { DEPENDENCIES_CALL_MS, fetchDependencies } from "../build/workspace-fetch.ts";
+import { availableToolchains, isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { cargoLocksDiffer, READY_LIMIT_MS, SEED_LIMIT_MS, sourceArchive } from "../build/workspace-launch.ts";
 import {
   CALL_GRACE_MS, createWorkspace, describeHeader, endWorkspace, execWs, getWorkspace, ITEM_SESSION_WORKSPACE_OWNER, LIVE_STATES, MAX_CALL_OUTPUT, reseedWorkspace, RESUME_TRIES, resumeWorkspace,
@@ -36,7 +37,7 @@ export type WorkspaceRef = { id: string; repo: string; head: string; dependencie
 /** A file the harness writes into the pod for the session (a CI log, the PR diff). */
 export type InputFile = { path: string; text: string };
 /** The dependency fetch at seed: none needed, needed but no crate mirror, or its outcome. */
-export type DependencyFetch = { state: "unchanged" } | { state: "no-mirror" } | { state: "fetched" | "failed"; text: string };
+export type DependencyFetch = { state: "unchanged" } | { state: "no-mirror" } | { state: "fetched" | "failed"; text: string; node?: true };
 /**
  * What the workspace calls need: the cluster, a log, and a clock for the ready wait. `stop` throws once the task the workspace is
  * for no longer runs (cancelled, superseded): the ready wait and the dependency fetch call it, so a stopped task gives back its
@@ -102,8 +103,10 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
   };
 
   const cur = session.workspaceId !== null ? await getWorkspace(db, Number(session.workspaceId)) : undefined;
-  const usable = !!cur && cur.repo === repo && LIVE_STATES.includes(cur.state as WorkspaceStateName) && !(cur.state === "parked" && cur.resume_tries >= RESUME_TRIES);
-  let id = usable ? cur!.id : await make(cur ? `workspace ${cur.id} was ${cur.state}` : null);
+  // A workspace made in another toolchain than the repo's now (its image, its dependencies) is not taken again.
+  const toolchain = cur ? (await repoToolchain(db, repo, await availableToolchains(db, cur.env_id))).toolchain : null;
+  const usable = !!cur && cur.repo === repo && cur.toolchain === toolchain && LIVE_STATES.includes(cur.state as WorkspaceStateName) && !(cur.state === "parked" && cur.resume_tries >= RESUME_TRIES);
+  let id = usable ? cur!.id : await make(!cur ? null : cur.toolchain !== toolchain && cur.repo === repo ? `workspace ${cur.id} was made in ${cur.toolchain}, the repo builds in ${toolchain}` : `workspace ${cur.id} was ${cur.state}`);
   let seeded: { dependencies: DependencyFetch; upstreams?: UpstreamClones };
   for (;;) {
     const ready = await readyRow(e, id);
@@ -180,25 +183,28 @@ async function readyRow(e: WorkspaceEnv, id: number): Promise<WorkspaceRow | { l
 
 /**
  * Fetches the dependencies of a tree that changed when its Cargo.lock files differ from those of the warm version the target came
- * from (with no warm version, whenever it has any), through the environment's crate mirror. A fetch that fails does not fail the
- * task: the session is told, and the gate's lint task, which can fetch, stays the check.
+ * from (with no warm version, whenever it has any), through the environment's crate mirror. A Node workspace has no warm
+ * version: its packages are fetched into the store and installed offline at every seed (src/build/workspace-fetch.ts). A fetch
+ * that fails does not fail the task: the session is told, and the gate's checks on a build pod, which can fetch, stay the check.
  */
 export async function fetchIfNeeded(env: WorkspaceEnv, w: WorkspaceRow, at: string): Promise<DependencyFetch> {
   const db = env.db;
   const now = env.now ?? Date.now;
-  if (!await cargoLocksDiffer(w.repo, w.warm_commit, at)) return { state: "unchanged" };
-  const s = envSettings((await loadEnvs(db, { ids: [w.env_id] }))[0] ?? { settings: null });
-  if (!s.crateMirror) return { state: "no-mirror" };
+  if (!isNodeToolchain(w.toolchain)) {
+    if (!await cargoLocksDiffer(w.repo, w.warm_commit, at)) return { state: "unchanged" };
+    const s = envSettings((await loadEnvs(db, { ids: [w.env_id] }))[0] ?? { settings: null });
+    if (!s.crateMirror) return { state: "no-mirror" };
+  }
   await env.stop?.();
   const iso = () => new Date(now()).toISOString();
   const row = (await addWorkspaceCalls(db, [{
     workspace_id: w.id, n: null, tool: "seed", args: JSON.stringify({ fetch: SRC }), state: "running", result: null, created_at: iso(), started_at: iso(),
-    deadline_at: new Date(now() + FETCH_CALL_MS + CALL_GRACE_MS).toISOString(), finished_at: null, run_id: null,
+    deadline_at: new Date(now() + DEPENDENCIES_CALL_MS + CALL_GRACE_MS).toISOString(), finished_at: null, run_id: null,
   }]))[0]!;
   const r = await fetchDependencies(db, env.api, w.id, row, SRC, { now });
   await markCalls(db, [{ id: row, set: { state: r.isError ? "failed" : "done", result: JSON.stringify({ output: r.text.slice(0, MAX_CALL_OUTPUT) }), finished_at: iso() } }]);
   env.log(`workspace ${w.id}: dependencies ${r.isError ? "not fetched" : "fetched"} at ${short(at)}`);
-  return { state: r.isError ? "failed" : "fetched", text: r.text };
+  return { state: r.isError ? "failed" : "fetched", text: r.text, ...(isNodeToolchain(w.toolchain) && { node: true }) };
 }
 
 /** The pod path of the n-th CI log of a task: one file per failing check, so the session reads the whole log with its tools. */
