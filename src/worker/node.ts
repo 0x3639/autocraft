@@ -31,10 +31,25 @@ const assignments = (o: Record<string, string>): string => Object.entries(settin
 const FETCH_SETTINGS = { ignore_pnpmfile: "true", ignore_scripts: "true", pm_on_fail: "ignore", update_notifier: "false" };
 const FETCH_FLAGS = "--ignore-pnpmfile --ignore-scripts --registry=https://registry.npmjs.org/";
 
+/** The exit code of a fetch whose pnpm-lock.yaml names a package source outside ALLOWED_SOURCES. */
+export const LOCK_SOURCE_EXIT = 4;
+/**
+ * The package sources a lockfile may name: the default registry, and GitHub (repositories and their tarballs), the git host the
+ * crate mirror serves. A registry package's resolution names no URL; a tarball or git package's names it.
+ */
+const ALLOWED_SOURCES = String.raw`^(https://registry\.npmjs\.org/|https://github\.com/|git\+https://github\.com/|https://codeload\.github\.com/)`;
+/** Refuses a pnpm-lock.yaml with a `tarball:` or `repo:` source outside ALLOWED_SOURCES, naming the first few. */
+const LOCK_SOURCES_CHECK = [
+  String.raw`bad=$(grep -oE '(tarball|repo):[[:space:]]*[^,}[:space:]]+' pnpm-lock.yaml 2>/dev/null | sed -E 's/^(tarball|repo):[[:space:]]*//' | tr -d "\"'" | grep -vE '${ALLOWED_SOURCES}' | sort -u | head -5)`,
+  `if [ -n "$bad" ]; then echo "pnpm-lock.yaml names package sources outside the default registry (https://registry.npmjs.org/) and GitHub:"; echo "$bad"; exit ${LOCK_SOURCE_EXIT}; fi`,
+].join("\n");
+
 /**
  * The networked fetch in `dir`, a copy of the tree the step may change: `pnpm fetch` reads only pnpm-lock.yaml and downloads
  * every package into the store; it runs no lifecycle script. The repository's pnpmfile is removed and ignored, so no
- * repository code runs with network access, and the environment is empty apart from the paths and those settings.
+ * repository code runs with network access, and the environment is empty apart from the paths and those settings. Every
+ * .npmrc in the copy is removed, so no scoped registry redirects a package, and a lockfile that names a source outside the
+ * default registry and GitHub is refused (LOCK_SOURCES_CHECK, after a resolve, before the fetch).
  * `virtualStore`: where the fetch links its packages (else `dir`'s node_modules), so they can sit on the store's own volume.
  * `resolve`: first `pnpm install --lockfile-only` under the same hardening, so pnpm-lock.yaml takes the packages a changed
  * package.json adds; it resolves from the registry and installs nothing.
@@ -44,7 +59,9 @@ export const nodeFetchScript = (dir: string, dirs: PnpmDirs, o: { virtualStore?:
   return [
     `cd ${dir}`,
     "rm -f .pnpmfile.cjs .pnpmfile.mjs",
+    "find . -name .npmrc ! -type d -exec rm -f {} +",
     ...(o.resolve ? [`${pnpm} install --lockfile-only ${FETCH_FLAGS} ${flags(dirs)} || exit $?`] : []),
+    LOCK_SOURCES_CHECK,
     `exec ${pnpm} fetch --frozen-lockfile ${FETCH_FLAGS} ${flags(dirs)}${o.virtualStore ? ` --virtual-store-dir ${o.virtualStore}` : ""}`,
   ].join("\n");
 };
