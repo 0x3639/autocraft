@@ -2,7 +2,7 @@
 import type { Api } from "../client";
 import { mockRole } from "./mockApi";
 import { parseItemQuery, PRESETS } from "../../../../src/core/item-query.ts";
-import type { CostResponse, HomeResponse, RatesResponse, SpendTotals, ItemEntry, ItemEventsResponse, ItemResponse, ItemsResponse, ItemsRow, QuestionShape, RequestResult, RowFacts, ViewLabel } from "../v2";
+import type { CostResponse, HeadlineResponse, HomeResponse, RatesResponse, SpendTotals, ItemEntry, ItemEventsResponse, ItemResponse, ItemsResponse, ItemsRow, QuestionShape, RequestResult, RowFacts, ViewLabel } from "../v2";
 
 const wait = <T,>(v: T, ms = 60) => new Promise<T>((r) => setTimeout(() => r(structuredClone(v)), ms));
 const LABELS: ViewLabel[] = ["Not started", "Working", "Waiting for author", "Waiting", "Needs answer", "On hold", "Backlog", "Merged", "Closed"];
@@ -78,10 +78,14 @@ const PLAN: NonNullable<ItemResponse["plan"]> = {
 };
 
 const detail = (r: ItemsRow): ItemResponse => ({
-  ...r, head: r.kind === "pr" ? "3f2a1c0" : null, parts: [{ n: 1, title: "Read the trailing byte", state: "planned" }, { n: 2, title: "Add a regression test", state: "planned" }] as never, link: null, canAct: mockRole() !== "viewer",
+  ...r, head: r.kind === "pr" ? "3f2a1c0" : null, parts: [{ n: 1, title: "Read the trailing byte", state: "planned" }, { n: 2, title: "Add a regression test", state: "planned" }] as never, link: null, canAct: mockRole() !== "viewer", heldOutside: r.item.number === 12040,
   plan: r.kind === "issue" ? PLAN : null, planned: r.kind === "issue",
   // One item of each composer state: a runner of the sender's own, other users' Interactive slots all in use, and none. Viewers get none.
   talk: mockRole() === "viewer" ? null : r.item.number === 12025 ? { state: "none", changes: false } : r.item.number === 12040 ? { state: "busy", ahead: 3, changes: false } : { state: "own", changes: true },
+  duplicates: r.item.number === 12031 ? [
+    { item: { repo: "photocraft", number: 11987 }, kind: "pr", title: "PNG reader drops the last byte of a chunk", state: "open", draft: false, main: true },
+    { item: { repo: "photocraft", number: 12044 }, kind: "pr", title: "Fix off-by-one in chunk length", state: "closed", draft: false, main: false },
+  ] : [],
 });
 
 const at = (hhmm: string, day = 29) => `2026-11-${day}T${hhmm}:00Z`;
@@ -112,6 +116,10 @@ const LOG: ItemEntry[] = [
   { id: "e14", at: at("09:31"), group: "people", actor: "lee", line: "lee: @david the window is 4 KiB, so the trailing byte is always in it", cost: null, kind: "said", via: "dashboard", text: "@david the window is 4 KiB, so the trailing byte is always in it", reply: "", answers: null, key: null, waiting: false, to: ["david"] },
   { id: "t15", at: at("09:40"), group: "autocraft", actor: "mira", line: "Review (delta): running", cost: null, kind: "task", task: { ...evTask(15, "review", "delta", "mira", "replied", ""), state: "running" as never, outcome: null as never, summary: null }, runs: [{ ...run({ id: 151, runner: "mira", model: "opus", turns: 3, minutes: 0, cost: 0, outcome: "replied", from: "09:40", agentRun: 5100 }), endedAt: null, end: null, outcome: null, durationMs: null, progress: "Running cargo test -p png" }] },
   { id: "e16", at: at("09:41"), group: "people", actor: "mira", line: "mira: does the delta review cover the new fixture too?", cost: null, kind: "said", via: "dashboard", text: "does the delta review cover the new fixture too?", reply: "", answers: null, key: null, waiting: true, to: null },
+  { id: "e17", at: at("09:43"), group: "people", actor: "mira", line: "Asked: rename the reader test to chunk_reader_trailing_byte", cost: null, kind: "said", via: "dashboard", text: "do rename the reader test to chunk_reader_trailing_byte", reply: "Queued: rename the reader test to chunk_reader_trailing_byte.", answers: null, key: "request:dashboard:mock-17", waiting: false, to: null, withdrawnBy: "mira" },
+  { id: "t18", at: at("09:43"), group: "autocraft", actor: "mira", line: "The requested change (push): cancelled", cost: null, kind: "task", task: { ...evTask(18, "do", "push", "mira", "replied", ""), state: "cancelled" as never, outcome: null as never, summary: null, requestedVia: "dashboard" }, runs: [] },
+  { id: "e19", at: at("09:46"), group: "people", actor: "mira", line: "Asked: does the 4 GiB case have a fixture?", cost: null, kind: "said", via: "dashboard", text: "ask does the 4 GiB case have a fixture?", reply: "Asked: does the 4 GiB case have a fixture?", answers: null, key: "request:dashboard:mock-19", waiting: false, to: null, withdrawable: true },
+  { id: "t20", at: at("09:46"), group: "autocraft", actor: "mira", line: "The requested change (read-only): queued", cost: null, kind: "task", task: { ...evTask(20, "do", "read-only", "mira", "replied", ""), state: "queued" as never, outcome: null as never, summary: null, requestedVia: "dashboard" }, runs: [] },
 ];
 
 export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
@@ -146,7 +154,18 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
         return wait<ItemEventsResponse>({ item: { repo, number }, entries, older: !before && cut > 0 ? "older" : null, cost: all.reduce((s, e) => s + (e.cost ?? 0), 0) });
       },
       notesRead: () => wait({ read: 0 }),
+      withdraw: (_repo, _number, key) => {
+        const i = LOG.findIndex((e) => e.kind === "said" && e.key === key);
+        const e = LOG[i];
+        if (!e || e.kind !== "said" || !e.withdrawable) return Promise.reject(new Error("Nothing of this message waits for a Task Runner."));
+        const { withdrawable: _w, ...rest } = e;
+        LOG[i] = { ...rest, withdrawnBy: me.login };
+        const task = LOG[i + 1];
+        if (task?.kind === "task") LOG[i + 1] = { ...task, line: task.line.replace(/queued$/, "cancelled"), task: { ...task.task, state: "cancelled" } };
+        return wait({ line: `${me.login} withdrew their message: task 20 (do) cancelled`, item: null });
+      },
       stats: () => wait({ now: new Date().toISOString(), days: 7, kinds: [{ kind: "review", done: 12, pushed: 0, replied: 11, nothing: 1, needsDecision: 0, failed: 0, cancelled: 0, infraFailures: 1 }], queued: 1, running: 1, cost: 4.2 }),
+      statsHeadline: (days) => wait(mockHeadline(days)),
       statsCost: (days) => (mockRole() === "viewer" ? Promise.reject(new Error("operators and maintainers only")) : wait(mockCost(days))),
       statsRates: (window) => wait(mockRates(window)),
       request: (b) => {
@@ -170,6 +189,14 @@ const MOCK_MODELS = [{ model: "claude-opus-4-5", usd: 0.92, tok: 61_000 }, { mod
 const wobble = (i: number, k: number) => 0.4 + ((Math.sin(i * 1.7 + k * 2.3) + 1) / 2) * 1.2;
 const spend = (calls: number, usdPer: number, tok: number, unpriced = 0): SpendTotals =>
   ({ calls, input: Math.round(calls * tok * 0.12), output: Math.round(calls * tok * 0.05), cacheRead: Math.round(calls * tok * 0.78), cacheWrite: Math.round(calls * tok * 0.05), usd: Math.round(calls * usdPer * 100) / 100, unpriced });
+
+function mockHeadline(days: number): HeadlineResponse {
+  const DAY = 86_400_000;
+  const start = Math.floor(Date.now() / DAY) * DAY - (days - 1) * DAY;
+  const perDay = Array.from({ length: days }, (_, i) => ({ day: new Date(start + i * DAY).toISOString().slice(0, 10), ours: Math.round(18 * wobble(i, 0) + i), others: Math.round(9 * wobble(i, 3)) }));
+  const ours = perDay.reduce((a, d) => a + d.ours, 0);
+  return { now: new Date().toISOString(), days, from: new Date(start).toISOString(), perDay, merged: ours + perDay.reduce((a, d) => a + d.others, 0), mergedOurs: ours, reviewed: 14 * days, implemented: 3 * days, backlog: 25_308, backlogChange: days === 7 ? -38 : 21 };
+}
 
 function mockCost(days: number): CostResponse {
   const DAY = 86_400_000;

@@ -102,7 +102,14 @@ export type ItemResponse = ItemFacts & StateFields & {
   canAct: boolean;
   /** For a reader who may act: whether a model can read what they write here now (own, opted-in, busy, none), and whether a change can run. */
   talk: Talk | null;
+  /** The items the duplicate check found to be duplicates of this one, the one kept as the main item first; empty when veiled. */
+  duplicates: ItemDuplicate[];
+  /** The outside-author budget holds the item: its author is over the daily limit or it came in during a surge, and no operator released it. */
+  heldOutside: boolean;
 };
+
+/** A duplicate of an item; `main`: the duplicate check keeps it as the main item of the pair. */
+export type ItemDuplicate = { item: ItemKey; kind: ItemKind; title: string; state: "open" | "closed" | "merged"; draft: boolean; main: boolean };
 
 // ---- Item events and chat log -----------------------------------------------------------------------------------------------
 
@@ -145,6 +152,10 @@ export type ItemEntry = { id: string; at: string; group: EventGroup; actor: stri
     waiting: boolean;
     /** A note (`@login …`): the people it names; nothing runs. Null for commands, answers and messages. */
     to: string[] | null;
+    /** Work it asked for waits for a Task Runner, and the reader may withdraw it (the sender, or an operator). */
+    withdrawable?: true;
+    /** Who withdrew it. */
+    withdrawnBy?: string;
   }
   /** Any other history line of the core. */
   | { kind: "event"; event: EventKind; via: Via | null }
@@ -233,6 +244,12 @@ export type AgentsResponse = { queued: AgentTask[]; running: AgentTask[]; recent
 export type RequestBody = { items: ItemKey[]; text: string; head?: string; questionId?: number };
 export type RequestReply = { result: RequestResult; /** The item's view after the request, when the request named one item. */ item: ItemResponse | null };
 
+/**
+ * `POST /api/v2/items/:repo/:n/withdraw` with `{ key }`, the `said` entry's key: the sender (or an operator) withdraws a message
+ * whose work waits for a Task Runner. `line` says what was cancelled; a refusal (work already running) is a 409 with its reason.
+ */
+export type WithdrawReply = { line: string; item: ItemResponse | null };
+
 /** `GET /api/v2/enabled`: whether the new core is on (setting core_v2); the web shows the v2 pages only then. */
 export type V2Enabled = { on: boolean };
 
@@ -244,6 +261,17 @@ export type { State, Goal };
 export type StatsTaskKind = { kind: TaskKind; done: number; pushed: number; replied: number; nothing: number; needsDecision: number; failed: number; cancelled: number; infraFailures: number };
 /** `GET /api/v2/stats`: the work of the last 7 days over the repos the reader sees. The item numbers of the Stats page are in `GET /api/progress`. */
 export type StatsResponse = { now: string; days: number; kinds: StatsTaskKind[]; queued: number; running: number; /** Staff only: the reported cost of the runs; null for other readers. */ cost: number | null; /** Staff only: their turns that reported no cost (absent: none). */ costUnreported?: number };
+
+/**
+ * `GET /api/v2/stats/headline?days=7|30`: the period's UTC days from `from`, today last, over the repos the reader sees. `perDay`: PRs
+ * merged each day, by AutoCraft (a person started or approved it) and by others. `reviewed`: PRs with a review task that ended in the
+ * period; `implemented`: issues whose implement task pushed in the period; `backlog`: open items now; `backlogChange`: items created
+ * minus items closed in the period.
+ */
+export type HeadlineResponse = {
+  now: string; days: number; from: string; perDay: { day: string; ours: number; others: number }[];
+  merged: number; mergedOurs: number; reviewed: number; implemented: number; backlog: number; backlogChange: number;
+};
 
 /** Calls, tokens and reported spend in USD of a group of model calls; `unpriced` counts the calls that reported no cost. */
 export type SpendTotals = { calls: number; input: number; output: number; cacheRead: number; cacheWrite: number; usd: number; unpriced: number };

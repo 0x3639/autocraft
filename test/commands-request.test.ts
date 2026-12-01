@@ -236,12 +236,12 @@ test("on an item approved for merge, a reading that runs a fix merges after it: 
 
   // Jev chose none and Haiku reads a merge that Jev scores low: proposed, not run.
   const low = world(rowOf(), null);
-  const lowMerge = { choose: async () => ({ "none of these": 0.8 }), translate: async () => ({ plan: { kind: "skills" as const, skills: [{ skill: "merge" as const }], weight: null }, confidence: 0.9 }), score: async () => 0.85 };
+  const lowMerge = { choose: async () => ({ "none of these": 0.8 }), translate: async () => ({ plan: { kind: "skills" as const, skills: [{ skill: "merge" as const }], weight: null }, confidence: 0.9 }), score: async () => 0.75 };
   assert.equal((await send("could you get this one in for me", low, {}, { readers: lowMerge })).kind, "ambiguous");
   assert.equal(low.now().row.goal, null);
   // A high score with Jev's own choice close behind is proposed too.
   const close = world(rowOf(), null);
-  const rivalled = { choose: async () => ({ "fix as written": 0.85, "none of these": 0.1 }), translate: async () => ({ plan: { kind: "skills" as const, skills: [{ skill: "merge" as const }], weight: null }, confidence: 0.9 }), score: async () => 0.97 };
+  const rivalled = { choose: async () => ({ "fix as written": 0.7, "none of these": 0.1 }), translate: async () => ({ plan: { kind: "skills" as const, skills: [{ skill: "merge" as const }], weight: null }, confidence: 0.9 }), score: async () => 0.97 };
   assert.equal((await send("could you get this one in for me", close, {}, { readers: rivalled })).kind, "ambiguous");
   assert.equal(close.now().row.goal, null);
 });
@@ -350,4 +350,26 @@ test("autorepin off ends the autorepins people asked for, and says when there is
   const none = applyCommands(rowOf({ goal: "merge" }), off, by, { question: null, head: "h1", live: { pushing: { task: repin(6, null), claimed: true }, readOnly: [] } });
   assert.deepEqual([none.tasks.length, none.cancel], [0, []], "AutoCraft's own repin of a merged pin is not a person's to turn off");
   assert.notEqual(none.line, on.line);
+});
+
+test("steps asked for in order run as the sequence they make, keep how they were read on the event, and never in another order", async () => {
+  const text = "review it, fix what you find, leave the merge to me";
+  const readers = (skills: { skill: "review" | "fix-up" | "merge" }[], dist: Record<string, number> = { "fix-up": 0.5, "none of these": 0.3, review: 0.1 }) => ({
+    choose: async () => dist,
+    translate: async () => ({ plan: { kind: "skills" as const, skills, weight: null }, confidence: 0.9 }),
+    score: async () => 0.95,
+  });
+  // Review, then fix-up: the fix-up's full review finds what to fix, and it comes back with no merge approval.
+  const w = world(rowOf(), null);
+  await send(text, w, {}, { readers: readers([{ skill: "review" }, { skill: "fix-up" }]) });
+  assert.deepEqual([w.now().row.goal, w.now().row.afterReview, w.now().row.approved], ["review", "fix-up", null]);
+  const e = w.events.find((x) => x.kind === "command");
+  assert.ok(e?.kind === "command" && e.read?.reader === "haiku" && e.read.score! >= e.read.bar! && e.read.haikuConfidence !== undefined, "the event says Haiku read it, with its score and bar");
+  // On an item approved for merge the fix-up would merge after it, against the words about the merge: it is only proposed.
+  const approved = world(rowOf({ goal: "merge", approved: { login: "mira", at: AT, via: "github" } }), null);
+  assert.equal((await send(text, approved, {}, { readers: readers([{ skill: "review" }, { skill: "fix-up" }]) })).kind, "ambiguous");
+  // A merge before a review is no sequence the workflow has: it does not run as review and merge.
+  const reordered = world(rowOf(), null);
+  assert.equal((await send("merge it, then review it", reordered, {}, { readers: readers([{ skill: "merge" }, { skill: "review" }], { "none of these": 0.9 }) })).kind, "ambiguous");
+  assert.equal(reordered.now().row.goal, null);
 });

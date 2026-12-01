@@ -65,9 +65,16 @@ export type Reader = "parser" | "jev" | "haiku" | "skill";
  * validated reading (its commands, as typed), which becomes the item's open question; `reply` then says a yes runs it.
  */
 export type Reading =
-  | { kind: "commands"; commands: Command[]; items: ItemKey[]; reader: Reader; score?: number }
+  | { kind: "commands"; commands: Command[]; items: ItemKey[]; reader: Reader; score?: number; read?: ReadRecord }
   /** `yes`: the router's best reading was a yes to the open question, too unsure to run: it keeps a proposal open. */
-  | { kind: "ambiguous"; understood: string; rest: string; reply: string; proposal?: { commands: Command[]; command: string; reply: string }; yes?: true };
+  | { kind: "ambiguous"; understood: string; rest: string; reply: string; proposal?: { commands: Command[]; command: string; reply: string }; yes?: true; read?: ReadRecord };
+
+/**
+ * How a message was read, kept on its item event (command, answer, proposal, note) for audits; never in a reply. A model reading
+ * adds the plan it read (`candidate`, as a person would type it), the score it was checked with (Jev's, or Haiku's own confidence
+ * when Jev gave none), the bar of the plan's risk, and Haiku's confidence when Haiku wrote the plan.
+ */
+export type ReadRecord = { reader: Reader; candidate?: string; score?: number; bar?: number; haikuConfidence?: number };
 
 /** The person who sent a request, as the surface identified them. */
 export type Actor = { login: string; githubId: number | null };
