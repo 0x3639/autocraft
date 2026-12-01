@@ -326,7 +326,7 @@ The move (`autocraft migrate`, also run at the first start of 1.3.0, before the 
 
 ### Commands
 
-`autocraft help` prints the commands in the groups below; `autocraft help --all` adds the task commands; `autocraft <group> --help` prints one group.
+`autocraft help` is a short orientation for an agent that has not met AutoCraft: what it is, the find, read, act and follow loop, building in a workspace, and the rules for agents. `autocraft help <topic>` (items, commands, queue, workspaces, repos, prompts, runner, admin) lists a topic's commands; `autocraft help --all` lists everything, task commands included; `autocraft <command> --help` or `autocraft help <command>` prints one command's usage, what it does, who may use it and an example. All of it is built from one table (`CLI_COMMANDS` and the local commands in `worker/autocraft.mjs`).
 
 **Setup**
 

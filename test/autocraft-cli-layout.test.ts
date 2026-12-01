@@ -8,7 +8,7 @@ import type { AddressInfo } from "node:net";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ALL_TOOL_NAMES, PROMPT_EDIT_TOOLS, REPO_CONTROL_TOOLS, TOOLS, WORKFLOW_COMMAND_TOOLS, WORKSPACE_TOOLS } from "../src/dash/mcp/index.ts";
+import { ALL_TOOL_NAMES, WORKFLOW_READ_TOOLS, PROMPT_EDIT_TOOLS, REPO_CONTROL_TOOLS, TOOLS, WORKFLOW_COMMAND_TOOLS, WORKSPACE_TOOLS } from "../src/dash/mcp/index.ts";
 import { CLI_COMMANDS, MCP_ONLY, parseToolArgs } from "../worker/autocraft.mjs";
 
 const WORKER = new URL("../worker/autocraft.mjs", import.meta.url).pathname;
@@ -86,15 +86,59 @@ test("commands send their tool with their arguments", async () => {
     tools = [...TOOLS];
     assert.equal((await cli(url, ["queue", "nope"])).code, 2);
     assert.equal(calls.length, 7);
+    // A missing argument says what is missing, the usage, and the way back.
+    tools = [...WORKFLOW_READ_TOOLS];
+    const m = await cli(url, ["item"]);
+    assert.equal(m.code, 2);
+    assert.match(m.err, /needs <item>/);
+    assert.match(m.err, /autocraft item <item>/);
+    assert.match(m.err, /autocraft help/);
   } finally { server.close(); }
 });
 
-test("help prints the grouped overview; --all adds the task commands", async () => {
+const usageWords = (c: { path: string[] }) => `autocraft ${c.path.join(" ")}`;
+
+test("help is a short orientation that names the loop before runner setup; every command is in help --all", async () => {
   const r = await cli(null, ["help"]);
   assert.equal(r.code, 0);
-  const headings = r.out.split("\n").filter((l) => /^[A-Z][a-z]+( [a-z]+)*$/.test(l));
-  assert.deepEqual(headings, ["Setup", "Runner", "Merge queue", "Model calls", "Settings", "Prompts", "Workspaces", "Items", "Other"]);
-  assert.match(r.out, /^ {2}autocraft do <item> "<command>" /m);
-  assert.doesNotMatch(r.out, /autocraft work\b/);
-  assert.match((await cli(null, ["help", "--all"])).out, /^Task commands[^\n]*\n {2}autocraft work /m);
+  const lines = r.out.split("\n");
+  assert.ok(lines.length <= 50, `${lines.length} lines`);
+  assert.ok(lines.every((l) => l.length <= 100), "lines fit 100 columns");
+  const at = (re: RegExp) => lines.findIndex((l) => re.test(l));
+  for (const cmd of ["items", "item", "history", "do"]) assert.ok(at(new RegExp(`autocraft ${cmd}\\b`)) >= 0, `${cmd} is in the overview`);
+  assert.ok(at(/autocraft do /) < at(/^ {2}runner /), "the loop comes before the runner topic");
+  assert.doesNotMatch(r.out, /autocraft login|service install/);
+  assert.match(r.out, /untrusted/i);
+  assert.match(r.out, /--asked/);
+  for (const topic of ["items", "commands", "queue", "workspaces", "repos", "prompts", "runner", "admin"]) {
+    assert.match(r.out, new RegExp(`^ {2}${topic}\\s`, "m"), `${topic} is listed`);
+    const t = await cli(null, ["help", topic]);
+    assert.equal(t.code, 0, `${topic}: ${t.err}`);
+    assert.ok(t.out.split("\n").every((l) => l.length <= 100), `${topic} lines fit 100 columns`);
+  }
+  const all = (await cli(null, ["help", "--all"])).out;
+  for (const c of CLI_COMMANDS) assert.ok(all.includes(usageWords(c)), `help --all lists ${usageWords(c)}`);
+  assert.match(all, /^ {2}autocraft work /m);
+  assert.ok(all.indexOf("autocraft items") < all.indexOf("autocraft login"), "topics come in loop order");
+});
+
+test("<command> --help and help <command> print usage, what it does and the permission", async () => {
+  for (const c of CLI_COMMANDS) {
+    const a = await cli(null, [...c.path, "--help"]);
+    assert.equal(a.code, 0, `${c.path.join(" ")}: ${a.err}`);
+    assert.match(a.out, /^Usage: +autocraft /m);
+    assert.match(a.out, /^Does: /m);
+    assert.ok(a.out.includes(usageWords(c)));
+  }
+  const b = await cli(null, ["help", "repos", "switch"]);
+  assert.match(b.out, /^Needs: .*write access/m);
+  assert.match((await cli(null, ["login", "--help"])).out, /^Usage: +autocraft login /m);
+});
+
+test("a wrong command says what was wrong, the nearest usage and the way back", async () => {
+  const r = await cli(null, ["itme"]);
+  assert.equal(r.code, 2);
+  assert.match(r.err, /no command itme/);
+  assert.match(r.err, /autocraft item <item>/);
+  assert.match(r.err, /autocraft help/);
 });
