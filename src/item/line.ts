@@ -166,7 +166,11 @@ function waitSaid(wait: Wait): Said {
         return said(t("Rerunning merge car {batch}'s failed CI; ends when the rerun finishes.", { batch: d.batch }), t("Rerunning merge car {batch}'s failed CI", { batch: d.batch }));
       }
       const head = short(d.head);
-      const car = d.car ? t("car {index} of {of}", { index: d.car.index, of: d.car.of }) : null;
+      const car = !d.car ? null
+        : d.car.of === 1 ? t("the only car running")
+        : d.car.index === 1 ? t("next to land of {of} cars running", { of: d.car.of })
+        : d.car.index === 2 ? t("1 car lands before it")
+        : t("{ahead} cars land before it", { ahead: d.car.index - 1 });
       const subject = wait.ref.startsWith("queue:")
         ? queueSaid(d.close)
         : d.batch !== undefined
