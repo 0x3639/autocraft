@@ -50,6 +50,7 @@ import { endItemSessions, withdrawIfStopped } from "./stop.ts";
 import { REFERENCE_SERVER } from "../remote/bundle.ts";
 import { ciLogPath, PR_DIFF_PATH, REPO_DOC_NAMES, REPO_DOCS_DIR, workspaceDeps, type DependencyFetch, type InputFile, type Seed, type WorkspaceDeps, type WorkspaceRef } from "./workspace.ts";
 import type { UpstreamClones } from "./upstreams.ts";
+import { withoutBotBlocks } from "../itemtools/server/bot-text.ts";
 
 /** Turns one try sends at most, whatever they are (the task, report requests, gate follow-ups); past it the try fails. */
 export const TRY_TURNS_MAX = 8;
@@ -224,7 +225,7 @@ export const inputDeps: InputDeps = {
     const entries = row?.kind === "pr" ? liveEntries(await livePr(item.repo, item.number), w)
       : mirrorEntries(((await loadComments(db, [{ repo: item.repo, number: item.number }], { order: "created", body: true })).get(k) ?? [])
         .map((c) => ({ author: c.author, association: c.author_association, at: c.created_at, body: c.body ?? null, kind: c.kind, state: c.review_state })), w);
-    return { title: row?.title ?? "", body: row?.body ?? "", comments: fitDiscussion(entries) };
+    return { title: row?.title ?? "", body: withoutBotBlocks(row?.body), comments: fitDiscussion(entries) };
   },
   async standing(db, item) {
     const row = await loadItemRow(db, item);
