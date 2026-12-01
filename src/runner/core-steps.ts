@@ -433,10 +433,8 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
       passes.push({ pass: "merge", repo, error });
     }
   };
-  const passed = new Set<string>();
   const mergePasses = async (): Promise<void> => {
     const repos = await queueRepos(db, woken);
-    for (const r of repos) passed.add(r);
     let nextRepo = 0;
     await Promise.all(Array.from({ length: Math.min(MERGE_PASSES_AT_ONCE, repos.length) }, async () => {
       while (!stopped && nextRepo < repos.length) await passOf(repos[nextRepo++]!);
@@ -449,10 +447,14 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
   await notePasses(db, faults, passes, ran, clock()).catch((e) => log(`pass faults: ${e instanceof Error ? e.message : String(e)}`));
   // Rows the pass itself changed (a batch's members, the cars behind it) and the items it touched.
   await queueStatusEffects(db, clock(), { changedSince: now, items: [...touched.values()] }).catch((e) => log(`status comments: ${e instanceof Error ? e.message : String(e)}`));
-  // The merge checks of the repos a pass ran in (places in the queue move with every merge) and of the items touched elsewhere.
+  // The merge checks of the repos where a row changed since the last pass (a change of one row moves the places of the others in its
+  // queue; MERGE_CHECK_MARK, every candidate on the first pass) and of the items touched here. The mark moves only once the pass went through.
   if (!deps?.send) {
-    const repos = [...new Set([...passed, ...[...touched.values()].map((i) => i.repo)])];
-    await queueMergeCheckEffects(db, clock(), { repos }).catch((e) => log(`merge checks: ${e instanceof Error ? e.message : String(e)}`));
+    const since = marks.get(`mark|${MERGE_CHECK_MARK}|`)?.value || undefined;
+    const scope = since !== undefined ? { changedSince: since, items: [...touched.values()] } : {};
+    await queueMergeCheckEffects(db, clock(), scope)
+      .then(() => saveLaneState(db, [{ kind: "mark", step: MERGE_CHECK_MARK, value: now }]))
+      .catch((e) => log(`merge checks: ${e instanceof Error ? e.message : String(e)}`));
   }
   return { did: did + applied };
 }
@@ -471,6 +473,7 @@ export const MERGE_PASSES_AT_ONCE = 8;
 
 /** The lane_state mark of the effects step's status-comment pass: the `now` of the last pass. */
 const STATUS_MARK = "core_status";
+const MERGE_CHECK_MARK = "core_merge_check";
 
 /**
  * The tracked repos a merge pass is due for: those `woken`, and those with a queue or an active batch. Three reads in one wave,
@@ -523,8 +526,9 @@ export async function sweepStep(db: Db, now: string, _deps?: Partial<CoreDeps>, 
   // Status comments whose state line changed without a row change (CI counts, a runner's state): open started items, and rows
   // changed since their comment's last write that an effects pass missed.
   await queueStatusEffects(db, now, { sweep: true }).catch((e) => log(`status comments: ${e instanceof Error ? e.message : String(e)}`));
-  // Merge checks whose line changed without a pass in their repo (a step's wait, a hold, the repo's check turned off).
-  await queueMergeCheckEffects(db, now).catch((e) => log(`merge checks: ${e instanceof Error ? e.message : String(e)}`));
+  // Merge checks an effects pass missed: rows changed after their check was written, approved items with no open check, and
+  // open checks in repos whose check was turned off.
+  await queueMergeCheckEffects(db, now, { sweep: true }).catch((e) => log(`merge checks: ${e instanceof Error ? e.message : String(e)}`));
   const notices = await queueNotices(db, now).catch((e) => (log(`overdue notices: ${e instanceof Error ? e.message : String(e)}`), 0));
   const sessions = await sweepSessions(db, now).catch((e) => (log(`item sessions: ${e instanceof Error ? e.message : String(e)}`), 0));
   const lost = await answerLostMessages(db, now).catch((e) => (log(`unread messages: ${e instanceof Error ? e.message : String(e)}`), 0));

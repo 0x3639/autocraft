@@ -9,7 +9,7 @@ import { ghCheckRun, httpStatus, type Writer } from "../github/write.ts";
 import { exec as realExec, type Exec, type ExecResult } from "../github/exec.ts";
 import { rateLimited } from "../github/unsent.ts";
 import { REPO_SETTINGS, listSettings, loadTrackedRepos, saveSettings, setting, settingKey } from "../data/control/index.ts";
-import { clearMergeCheckUnseen, loadMergeCheck, mergeCheckCandidates, saveMergeCheck, saveMergeCheckDenied, type MergeCheckRow, type MergeCheckStatus } from "../data/merge/index.ts";
+import { anyOpenMergeCheck, clearMergeCheckUnseen, loadMergeCheck, mergeCheckCandidates, mergeCheckDueRepos, saveMergeCheck, touchMergeCheck, saveMergeCheckDenied, type MergeCheckRow, type MergeCheckStatus } from "../data/merge/index.ts";
 import { enqueue } from "../effects/outbox.ts";
 import { pendingEffectItems } from "../data/effects/index.ts";
 import type { Effect, EffectRow } from "../effects/contract.ts";
@@ -161,29 +161,45 @@ async function send(db: Db, w: Writer, g: Guarded<"merge"> | GuardedRepo, exec: 
 
 type MergeCheckEffect = Extract<Effect, { kind: "merge-check" }>;
 
+/**
+ * Which items a pass looks at. None given: every candidate. `repos`, `items`: the candidates in those repos, and those items.
+ * `changedSince`: with `items`, the candidates in the repos where a PR row changed since then. `sweep`: with `items`, the candidates
+ * in the repos where a row changed after its check was written, an approved item has no open check, or the repo's check went off.
+ */
+export type CheckScope = { repos?: readonly string[]; items?: readonly ItemKey[]; changedSince?: string; sweep?: boolean };
+
 /** What each candidate (src/data/merge/checks.ts mergeCheckCandidates) should show, with its check as last posted. */
-async function wantedOf(db: Db, at: string, o: { repos?: readonly string[]; items?: readonly ItemKey[] }): Promise<{ item: ItemKey; row: MergeCheckRow | null; want: WantedCheck | null }[]> {
+async function wantedOf(db: Db, at: string, o: CheckScope): Promise<{ item: ItemKey; changedAt: string; row: MergeCheckRow | null; want: WantedCheck | null }[]> {
   const { on, dry } = await checkRepos(db);
-  const cands = (await mergeCheckCandidates(db, [...on].filter((r) => !dry.has(r)), o)).filter((c) => !dry.has(c.item.repo));
+  const live = [...on].filter((r) => !dry.has(r));
+  // Nothing to post and nothing to complete: no repo's check is on and every posted check is final.
+  if (!live.length && !(await anyOpenMergeCheck(db))) return [];
+  let scope: { repos?: readonly string[]; items?: readonly ItemKey[] } = o;
+  if (o.changedSince !== undefined || o.sweep) {
+    const due = await mergeCheckDueRepos(db, live, o.sweep ? { sweep: true } : { since: o.changedSince! });
+    scope = { repos: due.filter((r) => !dry.has(r)), items: o.items ?? [] };
+  }
+  const cands = (await mergeCheckCandidates(db, live, scope)).filter((c) => !dry.has(c.item.repo));
   if (!cands.length) return [];
-  const shown = await views(db, cands.map((c) => c.item), { now: at });
-  return cands.map((c) => ({ item: c.item, row: c.row, want: wantedCheck({ on: on.has(c.item.repo), view: shown.get(itemId(c.item)) ?? null, head: c.head, row: c.row }) }));
+  // The check's line reads the item's state, step and place in the queue, never its history.
+  const shown = await views(db, cands.map((c) => c.item), { now: at, history: false });
+  return cands.map((c) => ({ item: c.item, changedAt: c.changedAt, row: c.row, want: wantedCheck({ on: on.has(c.item.repo), view: shown.get(itemId(c.item)) ?? null, head: c.head, row: c.row }) }));
 }
 
 /**
  * Queues a `merge-check` effect for each item whose check should change (wantedCheck) and has none pending; a check that only
- * becomes final is marked so without a write. `repos`, `items`: only those. The effect has no key: its writer writes what the item
- * should show when it is sent, so the same state can be queued again (after a failed write, or on a return to an earlier state).
- * Returns how many were queued.
+ * becomes final is marked so without a write, and one that stays as it is takes the row's change as seen (so a sweep does not look
+ * at it again). The effect has no key: its writer writes what the item should show when it is sent, so the same state can be
+ * queued again (after a failed write, or on a return to an earlier state). Returns how many were queued.
  */
-export async function queueMergeCheckEffects(db: Db, at: string, o: { repos?: readonly string[]; items?: readonly ItemKey[] } = {}): Promise<number> {
+export async function queueMergeCheckEffects(db: Db, at: string, o: CheckScope = {}): Promise<number> {
   const effects: Effect[] = [];
   const wanted = await wantedOf(db, at, o);
   const pending = wanted.length ? await pendingEffectItems(db, "merge-check") : new Set<string>();
-  for (const { item, row, want } of wanted) {
+  for (const { item, changedAt, row, want } of wanted) {
     if (!want) continue;
     if (same(row, want)) {
-      if (row!.final !== want.final) await saveMergeCheck(db, { ...row!, final: want.final, updatedAt: at });
+      if (row!.final !== want.final || row!.updatedAt < changedAt) await touchMergeCheck(db, item.repo, item.number, { final: want.final, updatedAt: at > changedAt ? at : changedAt });
       continue;
     }
     if (pending.has(itemId(item))) continue;
@@ -202,7 +218,7 @@ export async function writeMergeCheck(db: Db, e: MergeCheckEffect, row: EffectRo
   const at = (o.now?.() ?? new Date()).toISOString();
   const [now] = await wantedOf(db, at, { items: [e.item] });
   if (!now?.want || same(now.row, now.want)) return { posted: false, skipped: "nothing to change" };
-  const shown = (await views(db, [e.item], { now: at })).get(itemId(e.item));
+  const shown = (await views(db, [e.item], { now: at, history: false })).get(itemId(e.item));
   // An item a person started or approved needs no switch for its check: their approval is the merge's. The automatic rule is not a person.
   // A status write, like the status comment: a refusal is thrown, so the outbox retries it instead of dropping the write.
   const g = await guardRepo(db, e.item.repo, "status", "pipeline", undefined, { members: [{ ok: byPerson(shown?.people.startedBy) || byPerson(shown?.people.approvedBy) }] });

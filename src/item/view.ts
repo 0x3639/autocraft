@@ -10,7 +10,7 @@ import { loadCalls, loadQueue } from "../data/runners/index.ts";
 import { queueViewIn } from "../remote/queue-view.ts";
 import { loadView } from "../remote/view.ts";
 import { t } from "../i18n/index.ts";
-import { queueOf } from "../merge/adapter.ts";
+import { queueOf, type MergeQueue } from "../merge/adapter.ts";
 import { commandsText, delayed, headline, stateSaid } from "./line.ts";
 
 /** The task a row shows: a running one first, the pushing one before read-only ones, else the oldest queued. */
@@ -59,9 +59,12 @@ async function heldWhy(db: Db, held: ReadonlyMap<string, { item: ItemKey; call: 
   return out;
 }
 
-async function queueFor(db: Db, row: ItemRow): Promise<View["queue"]> {
+/** Options of a views() read. `history: false`: the views leave out the item's event history (and who answered last), which its readers do not show. */
+export type ViewOptions = { ciMedianMs?: number | null; now?: string; history?: boolean };
+
+async function queueFor(db: Db, row: ItemRow, queues: ReadonlyMap<string, MergeQueue>): Promise<View["queue"]> {
   if (!row.mergeQueued) return null;
-  const queue = await queueOf(db, row.item.repo);
+  const queue = queues.get(row.item.repo) ?? await queueOf(db, row.item.repo);
   const at = queue.entries.findIndex((e) => itemId(e.item) === itemId(row.item));
   if (at < 0) return null;
   const batch = row.wait?.kind === "ci" ? (row.wait.detail.batch ?? null) : null;
@@ -70,8 +73,8 @@ async function queueFor(db: Db, row: ItemRow): Promise<View["queue"]> {
 }
 
 /** One item's view inputs; `held`: its running task's queued call, whose reason heldWhy reads for the whole batch. */
-async function gather(db: Db, row: ItemRow, o: { ciMedianMs?: number | null; now?: string }): Promise<{ input: Omit<Parameters<typeof viewOf>[0], "held">; held: HeldCall | null }> {
-  const [question, tasks, history, queue] = await Promise.all([openQuestion(db, row.item), liveTasks(db, row.item), eventLines(db, row.item), queueFor(db, row)]);
+async function gather(db: Db, row: ItemRow, o: ViewOptions, queues: ReadonlyMap<string, MergeQueue>): Promise<{ input: Omit<Parameters<typeof viewOf>[0], "held">; held: HeldCall | null }> {
+  const [question, tasks, history, queue] = await Promise.all([openQuestion(db, row.item), liveTasks(db, row.item), o.history === false ? [] : eventLines(db, row.item), queueFor(db, row, queues)]);
   const task = shownTask(tasks);
   const ciMedianMs = o.ciMedianMs !== undefined ? o.ciMedianMs : row.state === "waiting" && row.wait?.kind === "ci" ? await ciMedianMsOf(db, row.item.repo) : null;
   return {
@@ -90,7 +93,7 @@ async function gather(db: Db, row: ItemRow, o: { ciMedianMs?: number | null; now
   };
 }
 
-export async function view(db: Db, item: ItemKey, o: { ciMedianMs?: number | null; now?: string } = {}): Promise<View | null> {
+export async function view(db: Db, item: ItemKey, o: ViewOptions = {}): Promise<View | null> {
   const row = await loadItemRow(db, item);
   return row ? ((await views(db, [item], o, new Map([[itemId(item), row]]))).get(itemId(item)) ?? null) : null;
 }
@@ -98,14 +101,17 @@ export async function view(db: Db, item: ItemKey, o: { ciMedianMs?: number | nul
 /** Items whose view inputs one `together` scope gathers. */
 const VIEW_CHUNK = 100;
 
-export async function views(db: Db, items: ItemKey[], o: { ciMedianMs?: number | null; now?: string } = {}, loaded?: Map<string, ItemRow>): Promise<Map<string, View>> {
+export async function views(db: Db, items: ItemKey[], o: ViewOptions = {}, loaded?: Map<string, ItemRow>): Promise<Map<string, View>> {
   const rows = loaded ?? await loadItemRows(db, items);
   const got = new Map<string, Awaited<ReturnType<typeof gather>>>();
+  // Each repo's merge queue is read once for all its queued items, not once per item.
+  const queues = new Map<string, MergeQueue>();
+  for (const repo of new Set([...rows.values()].filter((r) => r.mergeQueued).map((r) => r.item.repo))) queues.set(repo, await queueOf(db, repo));
   // A chunk's items gather side by side in one `together` scope: each read of gather is one fused round trip for the chunk.
   const list = [...rows];
   for (let i = 0; i < list.length; i += VIEW_CHUNK) {
     const part = list.slice(i, i + VIEW_CHUNK);
-    const gathered = await db.together(() => Promise.all(part.map(([, row]) => gather(db, row, o))));
+    const gathered = await db.together(() => Promise.all(part.map(([, row]) => gather(db, row, o, queues))));
     part.forEach(([id], j) => got.set(id, gathered[j]!));
   }
   const held = new Map<string, { item: ItemKey; call: HeldCall }>();

@@ -36,6 +36,12 @@ export async function saveMergeCheck(db: Db, row: MergeCheckRow): Promise<void> 
   });
 }
 
+/** Records what AutoCraft decided about a posted check without writing to GitHub: whether it is final, and when it was last looked at. */
+export async function touchMergeCheck(db: Db, repo: string, number: number, o: { final: boolean; updatedAt: string }): Promise<void> {
+  const q = queryDb(db);
+  await q.run(q.k.updateTable("merge_checks").set({ final: o.final ? 1 : 0, updated_at: o.updatedAt }).where("repo", "=", repo).where("number", "=", number));
+}
+
 /** Marks, once, when GitHub first refused a write of the check for the app's missing Checks permission (`at`). */
 export async function saveMergeCheckDenied(db: Db, at: string): Promise<void> {
   const q = queryDb(db);
@@ -73,33 +79,71 @@ export async function mergeCheckUnseen(db: Db): Promise<{ repo: string; since: s
   return rows.map((r) => ({ repo: r.repo, since: r.value ?? "" }));
 }
 
-/** An item whose check may need a write: its head on GitHub as the mirror has it, and the check as last posted. */
-export type MergeCheckCandidate = { item: ItemKey; head: string; row: MergeCheckRow | null };
+/** An item whose check may need a write: its head on GitHub as the mirror has it, its row's last change, and the check as last posted. */
+export type MergeCheckCandidate = { item: ItemKey; head: string; changedAt: string; row: MergeCheckRow | null };
+
+/** Whether any posted check is not final yet. 1 statement. */
+export async function anyOpenMergeCheck(db: Db): Promise<boolean> {
+  const q = queryDb(db);
+  return !!(await q.get(q.k.selectFrom("merge_checks").select("repo").where("final", "=", 0).limit(1)));
+}
 
 /**
- * The items whose check may need a write: open PRs approved for merge in the repos `on`, and every item with a check that is
- * not final (its repo's check may have been turned off since). `repos`, `items`: only those. 1 statement.
+ * The repos where a check may need a write. `since`: a PR row of the repo changed since then (a change of one row can move every
+ * other queued item's place). `sweep`: a candidate (mergeCheckCandidates) whose row changed after its check was last written, an
+ * approved queued item with no open check, or an open check in a repo whose check is not in `on`. 1 statement.
+ */
+export async function mergeCheckDueRepos(db: Db, on: readonly string[], o: { since: string } | { sweep: true }): Promise<string[]> {
+  const q = queryDb(db);
+  if ("since" in o) {
+    const rows = await q.all(q.k.selectFrom("main.item_state as s").select("s.repo").distinct().where("s.kind", "=", "pr").where("s.updated_at", ">=", o.since));
+    return rows.map((r) => r.repo);
+  }
+  const rows = await q.all(q.k.selectFrom("main.item_state as s")
+    .innerJoin("main.items as i", (j) => j.onRef("i.repo", "=", "s.repo").onRef("i.number", "=", "s.number"))
+    .leftJoin("main.merge_checks as c", (j) => j.onRef("c.repo", "=", "s.repo").onRef("c.number", "=", "s.number"))
+    .select("s.repo").distinct()
+    .where("s.kind", "=", "pr")
+    .where((eb) => eb.or([
+      eb.and([eb("c.repo", "is not", null), eb("c.final", "=", 0), ...(on.length ? [eb.or([eb("s.updated_at", ">", eb.ref("c.updated_at")), kx.inList(db, "s.repo", [...on], "text", true)])] : [])]),
+      ...(on.length ? [eb.and([queued(db, eb, on), eb.or([eb("c.repo", "is", null), eb("c.final", "=", 1), eb("s.updated_at", ">", eb.ref("c.updated_at"))])])] : []),
+    ])));
+  return rows.map((r) => r.repo);
+}
+
+/** Open, approved for merge, not on hold, in one of the repos `on`: an item whose check is in progress while it stays so. */
+const queued = (db: Db, eb: kx.AnyEb, on: readonly string[]) => eb.and([
+  kx.inList(db, "s.repo", [...on]), eb("s.goal", "=", "merge"), eb("s.approved_by", "is not", null), kx.inList(db, "s.state", ["merged", "closed", "parked"], "text", true),
+]);
+
+/**
+ * The items whose check may need a write: open PRs approved for merge and not on hold in the repos `on`, and every item with a check
+ * that is not final (its repo's check may have been turned off since). `repos`, `items`: only the items in those repos or those
+ * items. 1 statement.
  */
 export async function mergeCheckCandidates(db: Db, on: readonly string[], o: { repos?: readonly string[]; items?: readonly ItemKey[] } = {}): Promise<MergeCheckCandidate[]> {
-  if ((o.repos && !o.repos.length) || (o.items && !o.items.length)) return [];
+  const scoped = o.repos !== undefined || o.items !== undefined;
+  if (scoped && !o.repos?.length && !o.items?.length) return [];
   const q = queryDb(db);
   const sel = q.k.selectFrom("main.item_state as s")
     .innerJoin("main.items as i", (j) => j.onRef("i.repo", "=", "s.repo").onRef("i.number", "=", "s.number"))
     .leftJoin("main.merge_checks as c", (j) => j.onRef("c.repo", "=", "s.repo").onRef("c.number", "=", "s.number"))
-    .select(["s.repo", "s.number", "i.head_oid", "c.head", "c.check_id", "c.status", "c.text", "c.final", "c.updated_at"])
+    .select(["s.repo", "s.number", "s.updated_at as changed_at", "i.head_oid", "c.head", "c.check_id", "c.status", "c.text", "c.final", "c.updated_at"])
     .where("s.kind", "=", "pr")
     .where((eb) => eb.or([
       eb.and([eb("c.repo", "is not", null), eb("c.final", "=", 0)]),
-      ...(on.length ? [eb.and([kx.inList(db, "s.repo", [...on]), eb("s.goal", "=", "merge"), eb("s.approved_by", "is not", null), kx.inList(db, "s.state", ["merged", "closed"], "text", true)])] : []),
+      ...(on.length ? [queued(db, eb, on)] : []),
     ]))
-    .$if(!!o.repos, (s) => s.where(kx.inList(db, "s.repo", [...o.repos!])))
-    .$if(!!o.items, (s) => s.where(kx.refIn(db, "s", o.items!.map((i): [string, number] => [i.repo, i.number]))));
+    .$if(scoped, (s) => s.where((eb) => eb.or([
+      ...(o.repos?.length ? [kx.inList(db, "s.repo", [...o.repos])] : []),
+      ...(o.items?.length ? [kx.refIn(db, "s", o.items.map((i): [string, number] => [i.repo, i.number]))] : []),
+    ])));
   const rows = await q.all(sel.orderBy("s.repo").orderBy("s.number"));
   return rows.flatMap((r) => {
     const head = r.head_oid ?? r.head;
     if (!head) return [];
     const row = r.head !== null && r.status !== null && r.text !== null && r.updated_at !== null
       ? rowOf({ repo: r.repo, number: r.number, head: r.head, check_id: r.check_id, status: r.status, text: r.text, final: r.final ?? 0, updated_at: r.updated_at }) : null;
-    return [{ item: { repo: r.repo, number: Number(r.number) }, head, row }];
+    return [{ item: { repo: r.repo, number: Number(r.number) }, head, changedAt: r.changed_at, row }];
   });
 }

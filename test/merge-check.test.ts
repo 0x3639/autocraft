@@ -160,3 +160,35 @@ test("a repo whose merge queue runs dry posts and updates no check", async () =>
   assert.deepEqual(calls, [], "neither the check nor the merge is called");
   assert.equal(await queueMergeCheckEffects(w.db, T1), 0, "the queued item's in-progress check is not queued either");
 });
+
+/** PRs 2..n queued beside PR #1 in "app", as setup() queues #1. */
+async function queueMore(w: World, n: number): Promise<void> {
+  for (let i = 2; i <= n; i++) {
+    const head = `${i}`.padEnd(40, "a");
+    await w.pr(i, { head });
+    await w.db.prepare(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, accepted_head, wait_kind, wait_ref, wait_since, wait_detail, merge_head, merge_mode, merge_queued_at, updated_at)
+      VALUES ('app', ?, 'pr', 'waiting', 'merge', ?, ?, ?, 'ci', 'queue:app', ?, ?, ?, 'direct', ?, ?)`).run(i, AUTO_RULE, T0, head, T0, JSON.stringify({ head, running: 0, total: 1 }), head, T0, T0);
+  }
+}
+
+const statementsOf = async (w: World, fn: () => Promise<unknown>): Promise<number> => (await w.db.meter(fn)).stats.statements;
+
+test("a merge check pass does no work per queued PR where no repo has the check on, nor where no row changed since its mark", async () => {
+  const counts: { off: number; still: number }[] = [];
+  for (const n of [1, 6]) {
+    const w = await setup();
+    await queueMore(w, n);
+    await w.db.prepare("DELETE FROM settings WHERE key = 'merge_check:app'").run();
+    let queued = -1;
+    const off = await statementsOf(w, async () => { queued = await queueMergeCheckEffects(w.db, T1, { changedSince: T0, items: [] }); });
+    assert.equal(queued, 0);
+    await w.db.prepare("INSERT INTO settings (key, value) VALUES ('merge_check:app', 'on')").run();
+    assert.equal(await queueMergeCheckEffects(w.db, T1), n, "the first pass queues every queued PR's check");
+    const still = await statementsOf(w, async () => { queued = await queueMergeCheckEffects(w.db, T1, { changedSince: T1, items: [] }); });
+    assert.equal(queued, 0);
+    counts.push({ off, still });
+    current?.close(); current = null;
+  }
+  assert.equal(counts[1]!.off, counts[0]!.off, "with the check off everywhere, more queued PRs cost no more reads");
+  assert.equal(counts[1]!.still, counts[0]!.still, "with no row changed since the mark, more queued PRs cost no more reads");
+});
