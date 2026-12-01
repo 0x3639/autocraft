@@ -1807,6 +1807,17 @@ export interface MergeBatches {
   side: Generated<number>;
 }
 
+export interface MergeChecks {
+  repo: string;
+  number: number;
+  head: string;
+  check_id: string | null;
+  status: string;
+  text: string;
+  final: Generated<number>;
+  updated_at: string;
+}
+
 export interface MergeHolds {
   repo: string;
   number: number;
@@ -3333,6 +3344,7 @@ export interface DB {
   mcp_tokens: McpTokens;
   merge_batch_prs: MergeBatchPrs;
   merge_batches: MergeBatches;
+  merge_checks: MergeChecks;
   merge_holds: MergeHolds;
   merge_repo_state: MergeRepoState;
   merge_state: MergeState;
@@ -3580,6 +3592,7 @@ export interface DB {
   "main.mcp_tokens": McpTokens;
   "main.merge_batch_prs": MergeBatchPrs;
   "main.merge_batches": MergeBatches;
+  "main.merge_checks": MergeChecks;
   "main.merge_holds": MergeHolds;
   "main.merge_repo_state": MergeRepoState;
   "main.merge_state": MergeState;
@@ -3831,6 +3844,7 @@ export const COLUMNS = {
   mcp_tokens: ["id", "login", "token_hash", "label", "can_answer", "created_at", "last_used_at", "expires_at", "can_run", "idle_claim_at", "idle_tiers", "idle_repos", "kind", "machine", "can_agent"],
   merge_batch_prs: ["batch_id", "number", "head_oid", "position", "repo"],
   merge_batches: ["id", "repo", "branch", "state", "base_sha", "commit_sha", "parent_id", "task_id", "retries", "pr_number", "pr_url", "summary", "created_at", "updated_at", "fork", "merge_sha", "build_state", "build_tries", "ci_reruns", "ci_rerun_at", "opened_at", "topped_up", "below_id", "root_sha", "side"],
+  merge_checks: ["repo", "number", "head", "check_id", "status", "text", "final", "updated_at"],
   merge_holds: ["repo", "number", "held_by", "held_at"],
   merge_repo_state: ["repo", "batch_size", "updated_at", "train_depth", "train_note"],
   merge_state: ["repo", "number", "head", "since", "reads", "rereads", "stuck"],

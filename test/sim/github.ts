@@ -359,6 +359,9 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
         await q.run(q.k.insertInto("main.comments").values({ repo: e.item.repo, number: e.item.number, id, kind: "comment", author: as ?? SIM_APP, created_at: now(), body: "body" in e ? e.body : "" }));
         return { ok: true, result: { commentId: id } };
       }
+      case "merge-check":
+        record({ item: e.item, kind: e.kind, as, head: e.head });
+        return { ok: true, result: null };
       case "comment-edit":
         record({ item: e.item, kind: e.kind, as });
         await q.run(q.k.updateTable("main.comments").set({ body: e.body }).where("id", "=", e.commentId));

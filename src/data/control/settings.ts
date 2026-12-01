@@ -125,6 +125,8 @@ export const REPO_SETTINGS = {
   batchSize: reg("batch_size", "int", 20, { owner: "merge", scope: "repo" }, (r) => intIn(r, 1, 50, 20)),
   /** The repo's whole merge queue runs dry: direct merges and the train say what they would do and push, open and merge nothing. */
   mergeDryRun: reg("merge_dry_run", "bool", false, { owner: "merge", scope: "repo" }, (r) => r === "on"),
+  /** Whether AutoCraft posts its "AutoCraft merge" check run on the repo's PRs (src/merge/check.ts): "on" is on. */
+  mergeCheck: reg("merge_check", "bool", false, { owner: "merge", scope: "repo" }, (r) => r === "on"),
   testRepo: reg("test_repo", "bool", false, { owner: "control", scope: "repo" }, (r) => r !== undefined),
   buildFeature: reg("build_feature", "bool", false, { owner: "build", scope: "repo", shown: false }, (r) => r === "on"),
 };
@@ -173,6 +175,7 @@ function repoConfig(get: Get, repo: string): RepoConfig {
     get prBuildsScope() { return at(REPO_SETTINGS.prBuildsScope) as "all" | "outside"; },
     get batchSize() { return at(REPO_SETTINGS.batchSize) as number; },
     get mergeDryRun() { return at(REPO_SETTINGS.mergeDryRun) as boolean; },
+    get mergeCheck() { return at(REPO_SETTINGS.mergeCheck) as boolean; },
     get testRepo() { return at(REPO_SETTINGS.testRepo) as boolean; },
     buildFeature: (feature: string) => at(REPO_SETTINGS.buildFeature, `${feature}:`) as boolean,
   };

@@ -1,0 +1,115 @@
+// AutoCraft's own "AutoCraft merge" check (src/merge/check.ts): in a repo whose merge check is on, it goes up as success on the exact
+// head right before AutoCraft's merge call, a check that cannot be posted holds the merge for a later try, and GitHub's refusal for
+// our own required check is never taken for a rule only a person can satisfy.
+import assert from "node:assert/strict";
+import { afterEach, test } from "node:test";
+import { runQueue, type MergeEvent } from "../src/merge/adapter.ts";
+import type { MergeDeps } from "../src/merge/index.ts";
+import type { ExecResult } from "../src/github/exec.ts";
+import { mergeCheckDeniedSince } from "../src/data/merge/index.ts";
+import { AUTO_RULE } from "../src/item/contract.ts";
+import { installFactsDeps } from "../src/item/facts.ts";
+import { queueMergeCheckEffects, writeMergeCheck } from "../src/merge/check.ts";
+import type { EffectRow } from "../src/effects/contract.ts";
+import { T0, T1, world, type World } from "./world-db.ts";
+
+let current: World | null = null;
+afterEach(() => { current?.close(); current = null; installFactsDeps({}); });
+
+const HEAD = "c0ffee".padEnd(40, "1");
+type Call = { what: "check" | "merge"; args: string[]; body?: { name?: string; head_sha?: string; status?: string; conclusion?: string } };
+
+/** Tracked repo "app" with its merge check on and PR #1 queued for a direct merge at HEAD, the item core on. */
+async function setup(): Promise<World> {
+  const w = (current = await (await world()).repo());
+  installFactsDeps({ freshness: async () => ({ fresh: true }), sensitive: async () => [] });
+  await w.pr(1, { head: HEAD });
+  await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app' AND number = 1").run();
+  await w.db.prepare(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, accepted_head, wait_kind, wait_ref, wait_since, merge_head, merge_mode, merge_queued_at, updated_at)
+    VALUES ('app', 1, 'pr', 'waiting', 'merge', ?, ?, ?, 'ci', 'queue:app', ?, ?, 'direct', ?, ?)`).run(AUTO_RULE, T0, HEAD, T0, HEAD, T0, T0);
+  await w.db.prepare(`INSERT INTO tasks (repo, number, kind, scope, pushes, trigger, head_at_start, state, outcome, created_at, ended_at)
+    VALUES ('app', 1, 'review', 'final', 0, '{}', ?, 'done', 'replied', ?, ?)`).run(HEAD, T0, T0);
+  await w.db.prepare("UPDATE item_state SET wait_detail = ? WHERE repo = 'app' AND number = 1").run(JSON.stringify({ head: HEAD, running: 0, total: 1 }));
+  await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1'), ('merge_check:app', 'on')").run();
+  return w;
+}
+
+/** One pass: gh answers the check's writes with `check`, the merge command with `merge` (exit 1 with that text) or merges. */
+async function pass(w: World, calls: Call[], check: () => ExecResult, merge: string | null = null): Promise<Extract<MergeEvent, { kind: "refused" }>[]> {
+  const events: MergeEvent[] = [];
+  const deps: MergeDeps = {
+    ...w.gh.mergeDeps(),
+    mint: async () => "installation-token",
+    exec: async (cmd, args, opts) => {
+      assert.equal(cmd, "gh");
+      calls.push({ what: "check", args, body: JSON.parse(opts?.input ?? "{}") as Call["body"] });
+      return check();
+    },
+    run: async (_cmd, args) => {
+      calls.push({ what: "merge", args });
+      return merge === null ? { code: 0, stdout: "app#1 MERGED abc1234", stderr: "" } : { code: 1, stdout: "", stderr: merge };
+    },
+  };
+  await runQueue(w.db, "app", { id: 1, resumes: 0 }, { merge: deps, batch: w.gh.batchDeps(), log: () => {}, apply: async (e) => { events.push(e); } });
+  return events.filter((e): e is Extract<MergeEvent, { kind: "refused" }> => e.kind === "refused");
+}
+
+const created = (id: number): ExecResult => ({ code: 0, stdout: JSON.stringify({ id }), stderr: "" });
+
+test("the success check goes up on the merged head before the merge call; one GitHub refuses holds the merge and warns once", async () => {
+  const w = await setup();
+  const denied: Call[] = [];
+  const [held] = await pass(w, denied, () => ({ code: 1, stdout: "", stderr: "gh: Resource not accessible by integration (HTTP 403)" }));
+  assert.deepEqual(denied.map((c) => c.what), ["check"], "no merge call without the check");
+  assert.ok(held?.canClear && held.retryAt, "the merge is tried again later, not asked about");
+  assert.ok(await mergeCheckDeniedSince(w.db), "the missing permission is one instance-level mark");
+
+  const calls: Call[] = [];
+  const refused = await pass(w, calls, () => created(77));
+  assert.deepEqual(refused, []);
+  assert.deepEqual(calls.map((c) => c.what), ["check", "merge"], "the check is posted right before the merge call");
+  const [check, merge] = calls;
+  assert.equal(check!.body?.name, "AutoCraft merge");
+  assert.equal(check!.body?.head_sha, HEAD, "on exactly the head being merged");
+  assert.equal(check!.body?.conclusion, "success");
+  assert.equal(merge!.args[merge!.args.indexOf("--head") + 1], HEAD);
+  assert.equal(await mergeCheckDeniedSince(w.db), null, "a write that goes through clears the mark");
+});
+
+test("GitHub's refusal for our own required check is tried again, never asked; another required check still asks", async () => {
+  const w = await setup();
+  const own = `safe-merge: GraphQL: Repository rule violations found Required status check "AutoCraft merge" is expected. (mergePullRequest)`;
+  const [ours] = await pass(w, [], () => created(78), own);
+  assert.ok(ours?.canClear && ours.retryAt, "our own check: tried again at a time");
+
+  const other = `safe-merge: GraphQL: Repository rule violations found Required status check "ci / build" is expected. (mergePullRequest)`;
+  const [theirs] = await pass(w, [], () => created(79), other);
+  assert.equal(theirs?.canClear, false, "a check AutoCraft does not post is a person's to clear");
+});
+
+test("a queued item's check is in progress at its head, and an item put on hold completes it neutral", async () => {
+  const w = await setup();
+  const calls: Call[] = [];
+  const exec: MergeDeps["exec"] = async (_cmd, args, opts) => { calls.push({ what: "check", args, body: JSON.parse(opts?.input ?? "{}") as Call["body"] }); return created(80); };
+  const sendDue = async () => {
+    const rows = await w.db.prepare("SELECT id, payload FROM effects WHERE kind = 'merge-check' AND state = 'pending' ORDER BY id").all() as { id: number; payload: string }[];
+    for (const r of rows) {
+      await writeMergeCheck(w.db, JSON.parse(r.payload), { id: r.id } as EffectRow, { exec, mint: async () => "installation-token" });
+      await w.db.prepare("UPDATE effects SET state = 'done' WHERE id = ?").run(r.id);
+    }
+    return rows.length;
+  };
+  assert.equal(await queueMergeCheckEffects(w.db, T1), 1);
+  await sendDue();
+  assert.equal(calls[0]?.body?.status, "in_progress");
+  assert.equal(calls[0]?.body?.head_sha, HEAD);
+  assert.equal(await queueMergeCheckEffects(w.db, T1), 0, "nothing new to write while nothing changed");
+
+  await w.db.prepare(`UPDATE item_state SET state = 'parked', parked_kind = 'hold', parked_by = 'mira', parked_at = ?, wait_kind = NULL, wait_ref = NULL, wait_since = NULL, wait_detail = NULL,
+    merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL WHERE repo = 'app' AND number = 1`).run(T1);
+  assert.equal(await queueMergeCheckEffects(w.db, T1), 1);
+  await sendDue();
+  const held = calls[1]!;
+  assert.ok(held.args.some((a) => a.endsWith("/check-runs/80")), "the run in progress is completed, not left beside a new one");
+  assert.equal(held.body?.conclusion, "neutral", "a held item no longer shows as in the queue, and a neutral check is not a pass AutoCraft gave");
+});

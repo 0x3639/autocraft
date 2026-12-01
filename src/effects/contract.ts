@@ -6,7 +6,7 @@ import type { ItemKey, ReplyFollow, ReplyLine } from "../item/contract.ts";
 import { INFRA_BACKOFF_MS } from "../task/contract.ts";
 
 export const EFFECT_KINDS = [
-  "comment", "comment-edit", "status-comment", "reply", "approve-runs", "rerun-failed", "restart-ci", "build-check", "close", "delete-branch",
+  "comment", "comment-edit", "status-comment", "merge-check", "reply", "approve-runs", "rerun-failed", "restart-ci", "build-check", "close", "delete-branch",
   "open-issue", "open-red-main-pr", "close-red-main-pr", "ask-author", "notify", "request-merge", "assignment",
 ] as const;
 export type EffectKind = (typeof EFFECT_KINDS)[number];
@@ -22,6 +22,11 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
   | { kind: "comment-edit"; commentId: string; body: string }
   /** The one status comment per started item, edited when the state line changes. */
   | { kind: "status-comment"; line: string; body: string }
+  /**
+   * The item's "AutoCraft merge" check run (src/merge/check.ts): in progress while it is queued, neutral once it left. Its writer
+   * writes what the item should show when it is sent.
+   */
+  | { kind: "merge-check"; head: string; status: "in_progress" | "success" | "neutral"; text: string }
   /**
    * A reply on the surface that asked (a Discord interaction, an agent call), besides the item's conversation. A message's reply
    * (ReplyEvent) also carries every item's line and what a follow records: on Discord its thread follows the items that ran.

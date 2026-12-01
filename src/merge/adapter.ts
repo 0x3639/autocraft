@@ -16,7 +16,7 @@ import { ACTIVE_BATCH, BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, type BatchView } fro
 import type { ItemRow } from "../item/contract.ts";
 import { release, take } from "../runner/leases.ts";
 import { loadItems } from "../data/mirror/index.ts";
-import { mergeDirect, PERSON_REFUSAL, type MergeDeps } from "./index.ts";
+import { mergeDirect, personRefusal, type MergeDeps } from "./index.ts";
 import { directHold, runTrain, type BatchDeps, type DirectHold } from "./batch.ts";
 import { mergeDryRun } from "./dry-run.ts";
 import type { BatchCand, MemberInfo, MergePick, MergeSource, MergeVerdict } from "./source.ts";
@@ -295,7 +295,7 @@ async function onePass(db: Db, queue: MergeQueue, job: MergeJob, apply: ApplyMer
   // unless only a person can clear the refusal (a required review of the batch PR, a ruleset): then its members ask.
   for (const b of after.filter((x) => train.landing.includes(x.id))) {
     const reason = `the batch PR did not merge: ${why(b)}`;
-    for (const m of b.members) await apply({ kind: "refused", item: key(m.number), head: m.head_oid, reason, canClear: !PERSON_REFUSAL.test(reason) });
+    for (const m of b.members) await apply({ kind: "refused", item: key(m.number), head: m.head_oid, reason, canClear: !personRefusal(reason) });
   }
   // PRs whose conflict resolution no longer merges with the default branch: the core resolves the conflict again.
   for (const u of train.unresolved) {
