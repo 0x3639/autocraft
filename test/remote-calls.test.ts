@@ -560,6 +560,22 @@ describe("user-local remote calls", async () => {
     assert.equal((await ask)?.text, "after the restart");
   });
 
+  test("a call one Task Runner gives back is skipped by that runner only: another runner of the same user takes it at once", async () => {
+    const second: Caller = { ...callers.bob!, tokenId: (await createToken(db, "bob", "second", { kind: "runner" })).row.id };
+    const id = await enqueueCall(db, {
+      promptId: "dupes.compare-prs.opus", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", items: [{ repo: "photocraft", number: 1287 }], level: 0, maxAttempts: 2,
+      forLogin: "bob", boundSlot: true, bundle: { stdin: "x", timeoutSeconds: 600, mcpServers: [], hints: {}, mounts: [], keepSession: false, system: null } as never,
+    });
+    const first = (await leaseFor("bob"))!;
+    assert.equal(first.id, id);
+    assert.equal(await releaseCall(db, first.secret, { reason: "the provider refused the run for its usage limit" }), true);
+    assert.equal((await claimCall(db, callers.bob!, claim(), canWrite)).lease, null, "the runner that gave it back skips it");
+    assert.equal((await claimCall(db, second, claim(), canWrite)).lease?.id, id, "the same user's other runner takes it at once");
+    await withdrawCall(db, id, "test over");
+    await db.run(db.k.deleteFrom("remote_helpers").where("token_id", "=", second.tokenId));
+    await db.run(db.k.deleteFrom("mcp_tokens").where("id", "=", second.tokenId));
+  });
+
   test("an Opus call gets its task budget when a Task Runner whose Claude Code takes the flag leases it, and not from the queued call or for an older one", async () => {
     const REVIEW = JSON.stringify({ verdict: "take", summary: "s", why: "w", public: { summary: "ok", points: [] } });
     for (const [version, budget] of [["2.1.323", true], ["2.1", false]] as const) {

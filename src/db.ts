@@ -345,6 +345,8 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   // A give-back after a local setup failure: the short wait before the same login may take it again, and how many got it.
   ["remote_calls", "release_wait_ms", "INTEGER"],
   ["remote_calls", "setup_retries", "INTEGER NOT NULL DEFAULT 0"],
+  // The runner token of the last give-back or failed try: only that Task Runner skips the call; null on rows of before it, which skip released_by's runners.
+  ["remote_calls", "released_token", "INTEGER"],
   // A lease whose time limit is cut to the room its Task Runner's harness login had before its refresh (src/remote/calls.ts LOGIN_CUT_MIN_MS); null: the call's own timeout_ms.
   ["remote_calls", "lease_timeout_ms", "INTEGER"],
   // A run its helper stopped at its progress limits (TaskBundle.capSeconds, idleSeconds): JSON {limit, lastText}; the call failed without a retry.

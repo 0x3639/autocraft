@@ -32,7 +32,7 @@ export type CallSummary = {
 /** A queued call as claims read it: items parsed, the repos it names and its authors, plus the fields the queue view shows. */
 export type QueuedCall = {
   id: number; promptId: string; promptVersion: string; tier: Tier; step: string; parentId: number | null; stickyLogin: string | null; seenAt: number;
-  timeoutMs: number; refs: ItemRef[]; repos: string[]; authors: ReadonlySet<string>; releasedBy: string | null; releasedAt: number | null; releaseWaitMs: number | null;
+  timeoutMs: number; refs: ItemRef[]; repos: string[]; authors: ReadonlySet<string>; releasedBy: string | null; releasedToken: number | null; releasedAt: number | null; releaseWaitMs: number | null;
   forLogin: string | null; boundSlot: boolean; lane: CallLane | null; refusedToken: number | null; pickedBy: string | null; pickedAt: number | null; pickUntil: number | null;
   askedModel: string; queuedMs: number; queuedSince: number | null; error: string | null; level: number; jobId: number | null; since: number;
   /** Queue class and the call's repo: the inputs of the pure queue order. */
@@ -150,7 +150,7 @@ export type PickContext = {
 };
 /** `limit`: the user already holds `max` live picks; `taken`: another user's pick counts, or the call is no longer queued. */
 export type PickResult = "picked" | "limit" | "taken";
-export type ReadyRunner = { login: string; role: string; manual: boolean; tiers: ReadonlySet<Tier>; free: number; repos: ReadonlySet<string> | null; skip: ReadonlySet<string> };
+export type ReadyRunner = { tokenId: number; login: string; role: string; manual: boolean; tiers: ReadonlySet<Tier>; free: number; repos: ReadonlySet<string> | null; skip: ReadonlySet<string> };
 export type TakerSweepPlan = { insertRepos: string[]; deleteRepos: string[]; mark: number[]; clear: number[]; withdraw: { id: number; reason: string }[] };
 export type SweepState = { snapshot: RunnerSnapshot; queue: QueueSnapshot; pipelineRepos: string[]; noTakerRepos: Map<string, number>; marked: Map<number, number> };
 /**

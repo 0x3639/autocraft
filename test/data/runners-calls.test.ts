@@ -131,7 +131,7 @@ for (const dialect of dialects) {
       // Failure with an attempt left requeues; release requeues without using one; submit ends it.
       const l2 = await lease(ids[1]!, late);
       const live2 = (await loadLiveLease(db, l2.secret, late))!;
-      assert.equal(await failLease(db, live2, { error: "boom", skipLogin: true, usage: null, duration: 0 }, late), true);
+      assert.equal(await failLease(db, live2, { error: "boom", skipRunner: true, usage: null, duration: 0 }, late), true);
       const l3 = await lease(ids[2]!, late);
       assert.equal(await releaseLease(db, (await loadLiveLease(db, l3.secret, late))!, "released", late), true);
       const l4 = await lease(ids[3]!, late);

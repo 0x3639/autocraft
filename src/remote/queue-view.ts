@@ -1,7 +1,7 @@
 // The model call queue as the dashboard shows it (GET /api/model-queue, src/dash/api/model-queue.ts): every queued call with
 // a live caller in claim order, why it waits, and the ready Task Runners. Reads only; picks are in picks.ts.
 import type { ItemRef, ModelQueueWhyCode } from "../../web/src/api/types.ts";
-import { orderedOf, releaseSkip } from "./cands.ts";
+import { orderedOf, releaseSkip, skipsRunner, type ReleaseSkip } from "./cands.ts";
 import { t } from "../i18n/index.ts";
 import { gating } from "./claim-class.ts";
 import { pickCounts } from "./picks-rules.ts";
@@ -17,7 +17,7 @@ import { loadQueue, pickerLoginsOf, readyRunnersOf, type QueueSnapshot } from ".
 import { canWriteOf as roomCanWrite, itemFilterIn, loadView, tiersOf, type RemoteView } from "./view.ts";
 
 /** A fresh, ready Task Runner of a user who is not cooled off. `free`: slots without the fast lane its token does not use, within the user's Max calls at once. */
-export type ReadyRunner = { login: string; role: string; manual: boolean; tiers: ReadonlySet<Tier>; free: number; repos: ReadonlySet<string> | null; skip: ReadonlySet<string>; items?: ItemFilter };
+export type ReadyRunner = { tokenId: number; login: string; role: string; manual: boolean; tiers: ReadonlySet<Tier>; free: number; repos: ReadonlySet<string> | null; skip: ReadonlySet<string>; items?: ItemFilter };
 
 export async function readyRunners(db: Db, nowMs: number): Promise<ReadyRunner[]> {
   return readyIn(await loadView(db, nowMs));
@@ -33,8 +33,8 @@ export type WhyCall = { tier: Tier; promptId: string; step: string; repos: reado
   bound?: { login: string; shown: boolean } | null;
   /** The one person whose runner it waits for (waitOf); `shown` as for `bound`. */
   waits?: ({ kind: "owner-off" } & RunnerWait | { kind: "owner"; login: string } | { kind: "login"; login: string; renewsAt: number }) & { shown: boolean } | null;
-  /** The lowercase login whose runners skip it after their give-back or failed try, until when (cands.ts releaseSkip); `shown` as for `bound`. */
-  released?: { login: string; until: number; shown: boolean } | null;
+  /** The runner (`tokenId`; null: every runner of the lowercase `login`) that skips it after its give-back or failed try, until when (cands.ts releaseSkip); `shown` as for `bound`. */
+  released?: ReleaseSkip & { shown: boolean } | null;
   /** A follow-up or bound call whose only runners wait for their harness login to renew (takers.ts loginRenewalOf): whose, and when. */
   renews?: { login: string; at: number; shown: boolean } | null };
 
@@ -49,7 +49,7 @@ const skippedBy = (r: NonNullable<WhyCall["released"]>, login = r.login): string
  * every such runner Manual only; no such runner's user may take it (role rules, write permission as last confirmed, My
  * repos); none of them takes its task (my-tasks.ts); none of those takes its items (task-items.ts); every runner that may take
  * it busy; else the calls ahead of it. The skip after a give-back or failed try (WhyCall.released) is the reason while the runners
- * of the login that skip it are the only ones that would take it.
+ * that skip it are the only ones that would take it.
  */
 export function whyWaiting(c: WhyCall, runners: readonly ReadyRunner[], ahead: number, canWrite: (login: string, repo: string) => boolean): { code: ModelQueueWhyCode; text: string } {
   if (c.picked) return { code: "picked", text: c.picked.login ? `Picked by ${c.picked.login}` : "Picked by a user" };
@@ -59,19 +59,20 @@ export function whyWaiting(c: WhyCall, runners: readonly ReadyRunner[], ahead: n
     const whose = c.bound.shown ? `${c.bound.login}'s Task Runner` : "the asker's own Task Runner";
     const own = runners.filter((r) => r.login.toLowerCase() === c.bound!.login.toLowerCase() && r.tiers.has(c.tier));
     if (!own.length) return { code: "bound-off", text: `Runs only on ${whose}, which is not ready` };
-    if (c.released?.login === c.bound.login.toLowerCase()) return { code: "bound", text: skippedBy(c.released, c.bound.login) };
-    return { code: "bound", text: own.some((r) => r.free > 0) ? `Next on ${whose}` : `Waiting for ${whose}: it is busy` };
+    const open = own.filter((r) => !skipsRunner(c.released, r));
+    if (c.released && !open.length) return { code: "bound", text: skippedBy(c.released, c.bound.login) };
+    return { code: "bound", text: open.some((r) => r.free > 0) ? `Next on ${whose}` : `Waiting for ${whose}: it is busy` };
   }
   const w = c.waits;
   if (w?.kind === "owner-off") return { code: "owner-off", text: runnerWaitText(w, w.shown) };
-  if (w?.kind === "owner" && c.released?.login === w.login.toLowerCase()) return { code: "owner", text: skippedBy(c.released, w.login) };
+  if (w?.kind === "owner" && c.released?.login === w.login.toLowerCase() && runners.filter((r) => r.login.toLowerCase() === w.login.toLowerCase()).every((r) => skipsRunner(c.released, r))) return { code: "owner", text: skippedBy(c.released, w.login) };
   if (w?.kind === "owner") return { code: "owner", text: w.shown ? t("Held for {login}'s Task Runner: the work is theirs", { login: w.login }) : t("Waiting for a Task Runner") };
   if (w?.kind === "login") return { code: "login", text: runnerWaitText(w, w.shown) };
   const rel = c.released;
   if (!rel) return takerWhy(c, runners, ahead, canWrite);
-  const rest = takerWhy(c, runners.filter((r) => r.login.toLowerCase() !== rel.login), ahead, canWrite);
+  const rest = takerWhy(c, runners.filter((r) => !skipsRunner(rel, r)), ahead, canWrite);
   if (rest.code === "behind" || rest.code === "busy") return rest;
-  const theirs = runners.filter((r) => r.login.toLowerCase() === rel.login);
+  const theirs = runners.filter((r) => skipsRunner(rel, r));
   const mine = takerWhy(c, theirs, ahead, canWrite);
   return mine.code === "behind" || mine.code === "busy" ? { code: "login", text: skippedBy(rel, theirs[0]!.login) } : rest;
 }

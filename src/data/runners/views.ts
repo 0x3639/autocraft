@@ -24,7 +24,7 @@ export function readyRunnersOf(s: RunnerSnapshot, tiersOf: (models: RunnerRow["m
     const slots = (r.slots ?? 1) - ((r.slots ?? 1) >= 2 ? 1 : 0);
     const left = set?.maxCalls == null ? Infinity : Math.max(0, set.maxCalls - (s.leasedByLogin.get(login)?.leased ?? 0));
     out.push({
-      login: r.login, role: r.role, manual: set?.manualOnly ?? false, tiers: tiersOf(r.models), free: Math.min(left, Math.max(0, slots - r.leased)),
+      tokenId: r.tokenId, login: r.login, role: r.role, manual: set?.manualOnly ?? false, tiers: tiersOf(r.models), free: Math.min(left, Math.max(0, slots - r.leased)),
       repos: set?.repos.length ? new Set(set.repos) : null, skip: new Set(set?.skipTasks ?? []),
     });
   }

@@ -40,7 +40,7 @@ import { WORKSPACE_SERVER } from "../build/workspace-tools.ts";
 import { NO_TAKER_SKIP, skipItem } from "../runner/leases.ts";
 import { tierTaker } from "./takers.ts";
 import { heldForOwner, startedOf, tierTokens, type StartedCalls } from "./started.ts";
-import { orderedOf, releaseSkip, type Cand } from "./cands.ts";
+import { orderedOf, releaseSkip, skipsRunner, type Cand } from "./cands.ts";
 import { pickCounts } from "./picks-rules.ts";
 import { fastLaneFits, judges, roleFits, runnerTakes, sameLogin } from "./rules.ts";
 import { itemFilterIn, settingsOf, type RemoteView } from "./view.ts";
@@ -312,7 +312,7 @@ function claimOrderAll(q: ReturnType<typeof orderedOf>, reads: OrderReads, calle
   const { manual, skip, items, started, pickers } = reads;
   const login = caller.login.toLowerCase();
   const live = (r: Cand): boolean => r.seen_at >= nowMs - CALLER_STALE_MS;
-  const released = (r: Cand): boolean => r.refusedToken === caller.tokenId || releaseSkip(r, nowMs)?.login === login;
+  const released = (r: Cand): boolean => r.refusedToken === caller.tokenId || skipsRunner(releaseSkip(r, nowMs), caller);
   const fits = (r: Cand): boolean => live(r) && !released(r) && tiers.has(r.tier) && (!repos || r.repos.every((x) => repos.has(x)));
   const fast = (r: Cand): boolean => !fastLane || fastLaneFits(r);
   const sessions = new Set(sessionIds);
@@ -733,7 +733,7 @@ const storedTokens = (v: unknown): { input: number; output: number; cacheRead: n
 /**
  * Takes a helper's result; null when the lease is gone (the route answers 410). A repeat of an accepted reply (the first
  * answer was lost) is accepted again. A reply from another model than the claim declared for the tier, and a failed reply
- * (`ok: false`), send the call back to the queue with its next attempt, not offered to that login for a while, and count
+ * (`ok: false`), send the call back to the queue with its next attempt, not offered to that Task Runner for a while, and count
  * toward the Task Runner's cool-off; the call fails once its attempts are used up. A lease cut to its login's room (LOGIN_CUT_MIN_MS)
  * that fails at its cut goes back to the queue without any of these. A result for a call whose items all merged or closed while it
  * ran is accepted and discarded (runners.discardGoneLease): its job skips the item, and the call is neither applied nor asked again.
@@ -770,7 +770,7 @@ export async function submitCall(db: Db, secret: string | undefined, raw: unknow
     const families = modelsOf(await setting(db, REMOTE_MODELS_KEY)).accepted[l.tier];
     const family = familyOf(l.model ?? "", families);
     if (family === null || familyOf(s.model, families) !== family) {
-      await runners.failLease(db, l, { error: `the harness reported model ${s.model.slice(0, 100)}, not the ${family ?? l.model} family claimed for the tier`, skipLogin: true, usage, duration, summary: "refused" }, nowMs);
+      await runners.failLease(db, l, { error: `the harness reported model ${s.model.slice(0, 100)}, not the ${family ?? l.model} family claimed for the tier`, skipRunner: true, usage, duration, summary: "refused" }, nowMs);
       await keep("failed");
       return { accepted: false, reason: `the claim declared ${l.model} for this tier` };
     }
@@ -824,7 +824,7 @@ export async function submitCall(db: Db, secret: string | undefined, raw: unknow
   // The last attempt's tokens stay with the failed call.
   // A run that used every turn goes back with more of them (src/remote/turn-limit.ts).
   const turnLimit = s.subtype === TURN_LIMIT_SUBTYPE ? { promptBudget: taskBudgetOf(l.promptId, true) } : undefined;
-  if (await runners.failLease(db, l, { error, skipLogin: true, usage, duration, summary: "helper failed", output, ...(turnLimit && { turnLimit }) }, nowMs)) await keep("failed");
+  if (await runners.failLease(db, l, { error, skipRunner: true, usage, duration, summary: "helper failed", output, ...(turnLimit && { turnLimit }) }, nowMs)) await keep("failed");
   return { accepted: true };
 }
 
@@ -880,7 +880,7 @@ function refusalRetry(v: RemoteView, l: LiveLease): RefusalRetry {
 
 /**
  * The helper gives the lease back (it could not prepare or start the run, or it is stopping): the call returns to the queue without using an
- * attempt and is not offered to that login for RELEASE_SKIP_MS, or for SETUP_RETRY_MS after a setup failure while the call has had fewer such
+ * attempt and is not offered to that Task Runner for RELEASE_SKIP_MS, or for SETUP_RETRY_MS after a setup failure while the call has had fewer such
  * short waits than attempts. A give-back because the helper is stopping (Release.stopped) skips nobody. False when the lease is gone.
  */
 export async function releaseCall(db: Db, secret: string | undefined, raw: unknown, nowMs: number = Date.now()): Promise<boolean> {

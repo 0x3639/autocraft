@@ -13,8 +13,8 @@ export async function bury(db: Db, rows: { id: number; hash: string | null }[], 
   await q.run(q.k.insertInto("main.remote_lease_tombstones").values(v).onConflict((oc) => oc.doNothing()));
 }
 
-/** Who gave a lease back: their runners skip the call for `waitMs` (null: RELEASE_SKIP_MS); `setupRetry` counts a setup failure's short wait. */
-export type ReleasedBy = { login: string; waitMs: number | null; setupRetry?: boolean };
+/** Who gave a lease back: that runner (`tokenId`; null: every runner of `login`) skips the call for `waitMs` (null: RELEASE_SKIP_MS); `setupRetry` counts a setup failure's short wait. */
+export type ReleasedBy = { login: string; tokenId: number | null; waitMs: number | null; setupRetry?: boolean };
 
 /** Puts a leased call back in the queue without using an attempt; true when this call changed (the lease was still the one named). */
 export async function unlease(db: Db, r: { id: number; runId: number | null; hash: string | null }, why: string, now: number, releasedBy: ReleasedBy | null = null): Promise<boolean> {
@@ -22,7 +22,7 @@ export async function unlease(db: Db, r: { id: number; runId: number | null; has
     const q = queryDb(db);
     const up = await q.run(q.k.updateTable("main.remote_calls").set((eb) => ({
       state: "queued", lease_secret_hash: null, token_id: null, claim_id: null, lease_timeout_ms: null, started_at: null, queued_since: now, error: why, progress: null, picked_by: null, picked_at: null, pick_until: null,
-      ...(releasedBy !== null && { released_by: releasedBy.login, released_at: now, release_wait_ms: releasedBy.waitMs, ...(releasedBy.setupRetry && { setup_retries: eb("setup_retries", "+", 1) }) }),
+      ...(releasedBy !== null && { released_by: releasedBy.login, released_token: releasedBy.tokenId, released_at: now, release_wait_ms: releasedBy.waitMs, ...(releasedBy.setupRetry && { setup_retries: eb("setup_retries", "+", 1) }) }),
     })).where("id", "=", r.id).where("state", "=", "leased").where((eb) => (r.hash === null ? eb("lease_secret_hash", "is", null) : eb("lease_secret_hash", "=", r.hash))));
     if (Number(up.changes) !== 1) return false;
     await bury(db, [{ id: r.id, hash: r.hash }], now);
@@ -34,15 +34,15 @@ export async function unlease(db: Db, r: { id: number; runId: number | null; has
 
 /**
  * A failed lease goes back to the queue with the next attempt, or fails once its attempts are used up. Compare-and-set on the lease secret
- * and attempt read, so only that lease ends. `skipLogin` keeps the login's runners from being offered the call again for a while.
+ * and attempt read, so only that lease ends. `skip` keeps the runner (`tokenId`; null: every runner of `login`) from being offered the call again for a while.
  * Returns the new state, or null when the lease was not the one named.
  */
-export async function requeue(db: Db, l: { id: number; runId: number | null; attempt: number; maxAttempts: number; hash: string }, reason: string, now: number, opts: { skipLogin?: string; summary?: string; tokens?: RunEnd["tokens"]; output?: Uint8Array } = {}): Promise<"queued" | "failed" | null> {
+export async function requeue(db: Db, l: { id: number; runId: number | null; attempt: number; maxAttempts: number; hash: string }, reason: string, now: number, opts: { skip?: { login: string; tokenId: number | null }; summary?: string; tokens?: RunEnd["tokens"]; output?: Uint8Array } = {}): Promise<"queued" | "failed" | null> {
   const fail = l.attempt >= l.maxAttempts;
   const q = queryDb(db);
   const up = await q.run(q.k.updateTable("main.remote_calls").set((eb) => ({
     state: fail ? "failed" : "queued", attempt: eb("attempt", "+", fail ? 0 : 1), lease_secret_hash: null, token_id: null, claim_id: null, lease_timeout_ms: null, started_at: null, queued_since: fail ? null : now,
-    ended_at: fail ? now : null, error: reason, progress: null, picked_by: null, picked_at: null, pick_until: null, ...(opts.skipLogin !== undefined && { released_by: opts.skipLogin, released_at: now, release_wait_ms: null }),
+    ended_at: fail ? now : null, error: reason, progress: null, picked_by: null, picked_at: null, pick_until: null, ...(opts.skip !== undefined && { released_by: opts.skip.login, released_token: opts.skip.tokenId, released_at: now, release_wait_ms: null }),
   })).where("id", "=", l.id).where("state", "=", "leased").where("attempt", "=", l.attempt).where("lease_secret_hash", "=", l.hash));
   if (Number(up.changes) !== 1) return null;
   await bury(db, [{ id: l.id, hash: l.hash }], now);
