@@ -13,8 +13,8 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cancelTasks, loadArtifactFiles } from "../../data/build/index.ts";
-import { loadTrackedRepos } from "../../data/control/repos.ts";
-import { addCarRepin, loadCarRepin, loadFailedRepins, updateCarRepin, type CarRepin, type RepinPlan, type RepinTarget } from "../../data/merge/repins.ts";
+import { loadTrackedRepos } from "../../data/control/index.ts";
+import { addCarRepin, loadCarRepin, loadFailedRepins, updateCarRepin, type CarRepin, type RepinPlan, type RepinTarget } from "../../data/merge/index.ts";
 import type { Db } from "../../db/index.ts";
 import { highestNeeded } from "../../deps/history.ts";
 import { pinCommit } from "../../deps/on-default.ts";
@@ -131,6 +131,8 @@ export async function planRepin(git: BatchGit, car: { base: string; tip: string;
   const moved = new Set<number>();
   const uncovered = new Set<number>();
   for (const reader of movers()) {
+    // One read per car when no member touched the reader's files: a car-side merge may leave them as the base has them.
+    if (!car.carSide.size && !(await git.must(["diff", "--name-only", car.base, car.tip, "--", ...reader.files])).trim()) continue;
     const covered = new Set<string>();
     const members: { number: number; pins: DepPin[]; changes: Set<string> }[] = [];
     for (const m of car.members) {
@@ -251,7 +253,8 @@ const pendingNote = (plan: RepinPlan, taskId: number | null): string =>
 /** The car builder's repin (build.ts CarRepinHook) over `env`. */
 export function repinHook(env: RepinEnv): CarRepinHook {
   return {
-    pinOnly: (onto, head) => pinOnlyMerge(env.git, onto, head),
+    // A conflict git cannot judge here is not a pin-only one: the PR takes the conflict path, so a build never stops on it.
+    pinOnly: (onto, head) => pinOnlyMerge(env.git, onto, head).catch(() => null),
     async after(car): Promise<RepinStep> {
       const plan = await planRepin(env.git, car, env.upstreams);
       if (plan.uncovered.length) return { kind: "uncovered", numbers: plan.uncovered };
