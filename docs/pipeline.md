@@ -266,6 +266,8 @@ Each repo has one queue, ordered by a red-main PR first, then weight, then start
 - **Fresh CI merges directly.** A ready PR whose green CI is fresh merges at once and joins no batch.
 - **Stale CI runs once, for all.** When CI must run again, all ready PRs with stale CI go into one batch built on the default branch, and CI runs once on the batch. No PR gets an update or a CI run of its own for staleness.
 - **Train.** While a batch's CI runs, newly ready stale PRs form the next car, built on the car ahead, up to the repo's depth (1 to 4). A car merges when its CI is green and the car ahead has landed.
+- **Direct merges do not restart a car.** While a car is in flight, a fresh PR whose direct merge would make that car's CI stale waits for it (`item` on the batch): it joins the next car, or merges directly once the car has landed or ended. A fresh PR that leaves the car's CI fresh merges directly beside it. A red-main PR is never held.
+- **Closed cars stop their CI.** When AutoCraft closes a car (a rebuild, a split, a failure), it cancels the car's workflow runs that are still going.
 - **Red batch.** The batch is worked out without a model: the failure is traced in the log to a member, else rerun once, else split. Members that pass merge; the member that fails alone goes to `ci-fix` with its approval kept.
 
 A PR in a batch waits on `ci` with the batch as its reference, or on `item` behind the car ahead. A person who merges on GitHub moves the default branch under the queue, which can make ready PRs stale; at volume, merges should go through AutoCraft.

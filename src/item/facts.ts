@@ -1160,7 +1160,9 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const b = aloneBatches.get(batch);
     return [key, { batch, commit: b?.commit_sha ?? null, summary: b?.summary ?? null, failing: failingAlone(await eventLines(db, k, { limit: ALONE_LINES }), batch) }] as const;
   }))));
-  const belowIds = [...new Set([...batchRows.values()].flatMap((b) => (b.below_id == null ? [] : [b.below_id])))];
+  // The cars below the PRs' own, and the cars that held a PR back from merging directly (ItemRow.mergeHeld).
+  const belowIds = [...new Set([...[...batchRows.values()].flatMap((b) => (b.below_id == null ? [] : [b.below_id])),
+    ...prKeys.flatMap((k) => { const h = rowOf(k).mergeHeld; return h ? [h.batch] : []; })])];
   const batchPrs = [...batchRows.values()].flatMap((b) => (b.pr_number == null ? [] : [{ repo: b.repo, number: b.pr_number }]));
   const [below, batchChecks] = await db.together(() => Promise.all([
     belowIds.length ? loadBatches(db, belowIds) : Promise.resolve(new Map<number, never>()),
@@ -1344,6 +1346,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
 
     const membership = batches.get(key);
     const car = membership ? below.get(batchRows.get(membership.batchId)?.below_id ?? -1) : undefined;
+    const heldCar = row.mergeHeld ? below.get(row.mergeHeld.batch) : undefined;
     const as = runsAs(row);
     const tokenOk = as === null || tokens.get(as) === "ok";
     const perm = as === null ? undefined : perms.get(permKey(as, k.repo));
@@ -1361,6 +1364,8 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       } : null,
       // Only a car still being worked on is waited for: once it merged or left, the batch's own CI is what the PR waits on.
       behind: car?.pr_number != null && ACTIVE_BATCH.includes(car.state) ? { repo: k.repo, number: car.pr_number } : null,
+      held: !membership && row.mergeHeld?.head === head && heldCar && ACTIVE_BATCH.includes(heldCar.state)
+        ? { batch: heldCar.id, pr: heldCar.pr_number != null ? { repo: k.repo, number: heldCar.pr_number } : null, reason: row.mergeHeld.reason } : null,
       mergeable: mergeable === "MERGEABLE" ? "mergeable" : mergeable === "CONFLICTING" ? "conflicting" : "unknown",
       inFlight,
       refused: r ? { reason: r.reason, canClear: r.canClear, at: r.at, missingToken: r.missingToken, ...(r.retryAt ? { retryAt: r.retryAt } : {}), ...(r.stale ? { stale: true } : {}), ...(r.main !== undefined ? { main: r.main } : {}), ...(r.required?.length ? { required: r.required } : {}), ...(r.conflict ? { conflict: r.conflict } : {}) } : null,

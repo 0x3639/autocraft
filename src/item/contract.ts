@@ -167,7 +167,7 @@ export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId
 export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "upstream" | "deps"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; item?: ItemKey; branch?: string; head?: string }>;
 export type AuthorWait = WaitBase<"author", { what: "push" | "reply" | "ready"; asked?: string; askedBy?: string }>;
 /** `hidden`: the item is in a repo the waiting item's viewers may not see; it is shown without its name. */
-export type ItemWait = WaitBase<"item", { item?: ItemKey; batch?: number; why: "implementation-pr" | "car-ahead" | "blocker" | "upstream-pr" | "update-line"; hidden?: true }>;
+export type ItemWait = WaitBase<"item", { item?: ItemKey; batch?: number; why: "implementation-pr" | "car-ahead" | "car-landing" | "blocker" | "upstream-pr" | "update-line"; hidden?: true }>;
 export type AccessWait = WaitBase<"access", { login: string; write: "merge" | "close" | "comment" }>;
 /** `until` only for a limit, and always there (design I7): a switch, breaker or surge pause carries no time. */
 export type PausedWait =
@@ -347,6 +347,11 @@ export type MergeStarted = { head: string; at: string; call: MergeCall };
  * default branch at `main`.
  */
 export type MergeRefused = { head: string; at: string; reason: string; canClear: boolean; missingToken: boolean; retryAt?: string; stale?: boolean; main?: string; required?: string[]; conflict?: ResolutionConflict };
+/**
+ * A fresh PR the merge pass kept from merging directly at `head` while car `batch` lands (MergeEvent `held`): its merge would make that
+ * car's CI stale. It counts while that car is in flight.
+ */
+export type MergeHeld = { head: string; at: string; batch: number; reason: string };
 /** A conflict resolution a batch judged: its commit (null: the head as it was) and the default branch head it no longer merges with. */
 export type ResolutionConflict = { main: string; commit: string | null };
 
@@ -380,6 +385,8 @@ export type ItemRow = {
   mergeStarted: MergeStarted | null;
   /** From MergeEvent `refused` until the head moves, a later merge starts, or a mirror event that can clear it (design 6.2). */
   mergeRefused: MergeRefused | null;
+  /** From MergeEvent `held` until the head moves or a merge starts; it counts only while its car is in flight (MergeFacts.held). */
+  mergeHeld: MergeHeld | null;
   /** The retry counts' reset point (design 3.5): a head move, an answer or a person's command. Null: count every task at the head. */
   triesSince: string | null;
   /** Set exactly in state waiting (I3). */
@@ -578,6 +585,11 @@ export type MergeFacts = {
   batch: { id: number; ref: string; rerun?: boolean; ci?: { running: number; total: number } } | null;
   /** From the same tables: the item ahead whose car this one waits behind. */
   behind: ItemKey | null;
+  /**
+   * `ItemRow.mergeHeld` at the current head while its car is in flight and the PR is in no car: the car that lands next, which a direct
+   * merge would make stale. `pr`: the car's batch PR, once opened.
+   */
+  held: { batch: number; pr: ItemKey | null; reason: string } | null;
   /** From the mirror: GitHub says it can be merged now. */
   mergeable: "mergeable" | "conflicting" | "unknown";
   /**

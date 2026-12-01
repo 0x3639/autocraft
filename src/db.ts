@@ -550,6 +550,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["item_state", "ignored", "TEXT NOT NULL DEFAULT '[]'"],
   // What follows the item's next review without asking: 'fix-up' or 'implement' (src/item/contract.ts ItemRow.afterReview).
   ["item_state", "after_review", "TEXT"],
+  // JSON MergeHeld: a fresh PR kept from merging directly while a car lands (src/item/contract.ts ItemRow.mergeHeld).
+  ["item_state", "merge_held", "TEXT"],
   // Whose fault a run's failure was: 'own' for AutoCraft's own (FaultEnd, FailedEnd.own), null otherwise.
   ["task_runs", "fault", "TEXT"],
   // The lane a call runs on: 'interactive' on its user's Interactive slots (CallLane), null in the ordinary slots.

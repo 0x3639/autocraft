@@ -128,14 +128,14 @@ test("an unknown mergeable state is requested once after a run of reads, then th
 
 const NOW = "2026-11-29T10:00:00.000Z";
 const MIRA = { login: "mira", at: "2026-11-29T09:00:00.000Z", via: "github" as const };
-const MERGE: PrFacts["merge"] = { batch: null, behind: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null };
+const MERGE: PrFacts["merge"] = { batch: null, behind: null, held: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null };
 
 /** An approved PR with green, fresh CI and a done final review: next() merges it unless `over` says otherwise. */
 function facts(over: Partial<PrFacts> = {}): PrFacts {
   const row: ItemRow = {
     item: { repo: "acme/widget", number: 7 }, kind: "pr", state: "waiting", goal: "merge", fullReview: false, started: MIRA, approved: MIRA,
     acceptedHead: "aaa1111", seenHead: null, weight: 5, parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null,
-    mergeRefused: null, triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, ignored: [], afterReview: null, version: 1, updatedAt: NOW,
+    mergeRefused: null, mergeHeld: null, triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, ignored: [], afterReview: null, version: 1, updatedAt: NOW,
   };
   const ready = { first: "mira", ready: true };
   return {

@@ -285,6 +285,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
     case "head-moved": {
       row.triesSince = event.at;
       if (row.mergeRefused && row.mergeRefused.head !== event.head) row.mergeRefused = null;
+      if (row.mergeHeld && row.mergeHeld.head !== event.head) row.mergeHeld = null;
       if (row.mergeStarted && row.mergeStarted.head !== event.head) row.mergeStarted = null;
       if (!event.own) {
         if (row.authorAsk && event.pusher !== null && event.pusher === author && event.at > row.authorAsk.at) row.authorAsk = null;
@@ -335,7 +336,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       row.triesSince = event.at;
       break;
     case "reopened":
-      Object.assign(row, { goal: null, fullReview: false, afterReview: null, started: null, approved: null, authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, parked: null, triesSince: event.at });
+      Object.assign(row, { goal: null, fullReview: false, afterReview: null, started: null, approved: null, authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, mergeHeld: null, parked: null, triesSince: event.at });
       it.cancel = "all";
       break;
     case "auto-eligible": {
@@ -397,11 +398,13 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
         case "merge-started":
           row.mergeStarted = { head: m.head, at: event.at, call: m.call };
           row.mergeRefused = null;
+          row.mergeHeld = null;
           break;
         case "merged":
           row.mergeStarted = null;
           row.mergeQueued = null;
           row.mergeRefused = null;
+          row.mergeHeld = null;
           row.requests = [];
           it.merged = m.sha;
           break;
@@ -415,6 +418,9 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
           break;
         case "left-batch": case "failed-alone":
           if (row.mergeStarted?.call.by === "batch" && row.mergeStarted.call.batch === m.batch) row.mergeStarted = null;
+          break;
+        case "held":
+          row.mergeHeld = { head: m.head, at: event.at, batch: m.batch, reason: m.reason };
           break;
         case "joined-batch": case "behind-car":
           break;

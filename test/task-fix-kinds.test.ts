@@ -27,7 +27,7 @@ const PARTS: Part[] = [
 function world(kind: Task["kind"], trigger: TaskTrigger) {
   const row: ItemRow = {
     item, kind: "pr", state: "working", goal: "merge", fullReview: false, started: null, approved: null, acceptedHead: HEAD, seenHead: null, weight: 5,
-    parts: structuredClone(PARTS), authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, triesSince: null,
+    parts: structuredClone(PARTS), authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, mergeHeld: null, triesSince: null,
     wait: null, parked: null, prNumber: null, redMain: null, ignored: [], afterReview: null, version: 0, updatedAt: T0,
   };
   const s = { row, tasks: new Map<number, Task>(), runs: new Map<number, TaskRun>(), lines: [] as string[], asked: [] as Question[] };
@@ -75,7 +75,7 @@ function world(kind: Task["kind"], trigger: TaskTrigger) {
         github: { state: "open", draft: false, head: HEAD, base: "main", defaultBranch: "main", author: "alice", authorActiveAt: null, fork: false, maintainerCanModify: true },
         landing: { to: "branch", why: null, resolution: null },
         redMain: null,
-        merge: { batch: null, behind: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null },
+        merge: { batch: null, behind: null, held: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null },
       } as unknown as Facts;
     },
     next,
