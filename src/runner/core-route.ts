@@ -76,7 +76,8 @@ export function tiersFor(kind: TaskKind, scope: TaskScope | null): Tier[] {
   return [...tiers];
 }
 
-type LoginState = { ok: true; room: number } | { ok: false; why: RunnerWhy; offlineSince?: string };
+/** `room`: the slots a task may take now; `idle`: of them, those free now rather than held by a background call it goes past. */
+type LoginState = { ok: true; room: number; idle: number } | { ok: false; why: RunnerWhy; offlineSince?: string };
 
 /** Where a login's runners take the task: their slots (or own lane), or their user's Interactive slots. */
 type Lane = "slots" | "interactive";
@@ -87,9 +88,11 @@ type Lane = "slots" | "interactive";
  * login about to refresh, or reporting but not claiming), no claude runner with a model of each needed tier (a turn is a
  * workspace session, which only the claude harness leases: src/remote/calls.ts leaseOne), or every slot taken. On the
  * `interactive` lane only runners that run an interactive lane (HelperStatus.interactiveLane) count, and the room is the user's
- * Interactive slots, less their interactive leases and the questions bound to them without one. Pure.
+ * Interactive slots, less their interactive leases and the questions bound to them without one. `person`: the task is a person's
+ * work (asked for, started or approved), which goes past the background calls a slot runs (freeSlotsOf `past`): its bound call
+ * takes that slot next. Automatic work waits for a free slot. Pure.
  */
-function loginState(v: RouteView, login: string, repo: string, tiers: readonly Tier[], lane: Lane = "slots"): LoginState {
+function loginState(v: RouteView, login: string, repo: string, tiers: readonly Tier[], lane: Lane = "slots", person = false): LoginState {
   const s = v.snapshot, key = lower(login), now = v.now;
   const mine = s.runners.filter((r) => lower(r.login) === key && takesCalls(r));
   const fresh = mine.filter((r) => r.reportedAt !== null && r.reportedAt >= now - STATUS_FRESH_MS);
@@ -118,11 +121,12 @@ function loginState(v: RouteView, login: string, repo: string, tiers: readonly T
     const slots = settingsOf(s, login).interactiveSlots ?? 0;
     if (slots <= 0 || !takers.some((r) => r.interactiveLane === true)) return { ok: false, why: "not-opted-in" };
     const used = (s.leasedByLogin.get(key)?.interactive ?? 0) + (v.interactivePending.get(key) ?? 0);
-    return slots - used > 0 ? { ok: true, room: slots - used } : { ok: false, why: "busy" };
+    return slots - used > 0 ? { ok: true, room: slots - used, idle: slots - used } : { ok: false, why: "busy" };
   }
-  const free = takers.reduce((n, r) => n + freeSlotsOf(r), 0);
-  const room = Math.min(free, callsLeftOf(s, login)) - (v.pending.get(key) ?? 0);
-  return room > 0 ? { ok: true, room } : { ok: false, why: "busy" };
+  const left = callsLeftOf(s, login), pending = v.pending.get(key) ?? 0;
+  const roomOf = (past: boolean) => Math.min(takers.reduce((n, r) => n + freeSlotsOf(r, { past }), 0), left) - pending;
+  const room = roomOf(person);
+  return room > 0 ? { ok: true, room, idle: roomOf(false) } : { ok: false, why: "busy" };
 }
 
 /**
@@ -171,12 +175,15 @@ const asksElsewhere = (kind: TaskKind, scope: TaskScope | null, quiet: boolean):
 
 // ---- what an item waits for (the facts) -------------------------------------------------------------------------------------
 
-/** The login among `logins` whose runners have the most room for a task needing `tiers` on the repo now; null when none has room. */
-function mostRoom(v: RouteView, logins: readonly string[], repo: string, tiers: readonly Tier[]): string | null {
-  let best: { login: string; room: number } | null = null;
+/**
+ * The login among `logins` whose runners have the most room for a task needing `tiers` on the repo now, free slots before those a
+ * person's task goes past (loginState `person`); null when none has room.
+ */
+function mostRoom(v: RouteView, logins: readonly string[], repo: string, tiers: readonly Tier[], person = false): string | null {
+  let best: { login: string; room: number; idle: number } | null = null;
   for (const login of logins) {
-    const st = loginState(v, login, repo, tiers);
-    if (st.ok && (!best || st.room > best.room)) best = { login, room: st.room };
+    const st = loginState(v, login, repo, tiers, "slots", person);
+    if (st.ok && (!best || st.idle > best.idle || (st.idle === best.idle && st.room > best.room))) best = { login, room: st.room, idle: st.idle };
   }
   return best?.login ?? null;
 }
@@ -194,13 +201,13 @@ const doPool = (v: RouteView, asker: string, repo: string, row: ItemRow | null):
  */
 export function ownRunner(v: RouteView, login: string, repo: string, kind: TaskKind, scope: TaskScope | null = null, o: { quiet?: boolean; row?: ItemRow | null } = {}): RunnerFacts {
   const tiers = tiersFor(kind, scope);
-  const st = loginState(v, login, repo, tiers);
-  if (kind !== "do") return slotsOf(v, login, repo, tiers);
+  const st = loginState(v, login, repo, tiers, "slots", true);
+  if (kind !== "do") return slotsOf(v, login, repo, tiers, true);
   let busy = false;
   if (pushesOf(kind, scope)) {
     const pool = doPool(v, login, repo, o.row ?? null);
-    if (mostRoom(v, pool, repo, tiers)) return { first: login, ready: true };
-    busy = pool.some((l) => { const x = loginState(v, l, repo, tiers); return !x.ok && x.why === "busy"; });
+    if (mostRoom(v, pool, repo, tiers, true)) return { first: login, ready: true };
+    busy = pool.some((l) => { const x = loginState(v, l, repo, tiers, "slots", true); return !x.ok && x.why === "busy"; });
   } else if (asksElsewhere(kind, scope, o.quiet ?? false)) {
     const other = interactiveRoute(v, login, repo, tiers, o.row ?? null);
     if (other && other !== "busy") return { first: login, ready: true };
@@ -222,7 +229,7 @@ export function talkOf(v: RouteView, login: string, repo: string, o: { quiet: bo
   const tiers = tiersFor("do", "read-only");
   const other = o.quiet ? null : interactiveRoute(v, login, repo, tiers, row);
   if (other && other !== "busy") return { state: "opted-in", changes };
-  const st = loginState(v, login, repo, tiers);
+  const st = loginState(v, login, repo, tiers, "slots", true);
   if (st.ok || st.why === "busy") return { state: "own", changes };
   if (other === "busy") return { state: "busy", ahead: o.ahead, changes };
   return { state: "none", changes };
@@ -277,10 +284,11 @@ export function runnerRoute(v: RouteView, o: { row: ItemRow | null; repo: string
   const first = o.row ? firstLogin(o.row) : null;
   const as = o.routeAs ? { kind: o.routeAs, scope: null } : { kind: o.kind, scope };
   const takers = loginsOf(v.snapshot).filter((l) => takesUnasked(settingsOf(v.snapshot, l), l, { repo: o.repo, ...as, row: o.row, redMain: o.redMain }));
-  const states = takers.map((l) => loginState(v, l, o.repo, tiers));
+  // A person's item goes past background calls (loginState `person`), as routeTasks binds its tasks.
+  const states = takers.map((l) => loginState(v, l, o.repo, tiers, "slots", first !== null));
   if (states.some((x) => x.ok)) return { first: null, ready: true };
   const busy = states.some((x) => !x.ok && x.why === "busy");
-  const own = first ? slotsOf(v, first, o.repo, tiers) : null;
+  const own = first ? slotsOf(v, first, o.repo, tiers, true) : null;
   if (own?.ready) return own;
   if (own) return busy ? { ...own, shared: true } : own;
   if (busy) return { first: null, ready: false, why: "busy" };
@@ -288,9 +296,9 @@ export function runnerRoute(v: RouteView, o: { row: ItemRow | null; repo: string
   return { first: null, ready: false, why: manual ? "manual-only" : "not-opted-in" };
 }
 
-/** Whether one login's runners have room for a task needing `tiers` now, as RunnerFacts naming them. */
-function slotsOf(v: RouteView, login: string, repo: string, tiers: readonly Tier[]): RunnerFacts {
-  const st = loginState(v, login, repo, tiers);
+/** Whether one login's runners have room for a task needing `tiers` now (a person's task: `person`), as RunnerFacts naming them. */
+function slotsOf(v: RouteView, login: string, repo: string, tiers: readonly Tier[], person = false): RunnerFacts {
+  const st = loginState(v, login, repo, tiers, "slots", person);
   return st.ok ? { first: login, ready: true } : { first: login, ready: false, why: st.why, ...(st.offlineSince && { offlineSince: st.offlineSince }) };
 }
 
@@ -316,7 +324,7 @@ const takeInteractive = (v: RouteView, login: string): Route => {
 function ownRoute(v: RouteView, task: Task, row: ItemRow, tiers: readonly Tier[] = tiersFor(task.kind, task.scope)): Route | null {
   const repo = task.item.repo;
   const asked = person(task.requestedBy?.login) ? task.requestedBy!.login : null;
-  for (const login of [asked, firstLogin(row)]) if (login && loginState(v, login, repo, tiers).ok) return take(v, login, false);
+  for (const login of [asked, firstLogin(row)]) if (login && loginState(v, login, repo, tiers, "slots", true).ok) return take(v, login, false);
   return null;
 }
 
@@ -331,13 +339,13 @@ function doRoute(v: RouteView, task: Task, row: ItemRow, quiet: boolean): Route 
   if (!asked || task.kind !== "do") return null;
   const repo = task.item.repo, tiers = tiersFor(task.kind, task.scope);
   if (pushesOf(task.kind, task.scope)) {
-    const shared = mostRoom(v, doPool(v, asked, repo, row), repo, tiers);
+    const shared = mostRoom(v, doPool(v, asked, repo, row), repo, tiers, true);
     if (shared) return take(v, shared, lower(shared) === lower(asked));
   } else if (asksElsewhere(task.kind, task.scope, quiet)) {
     const other = interactiveRoute(v, asked, repo, tiers, row);
     if (other && other !== "busy") return takeInteractive(v, other.login);
   }
-  const st = loginState(v, asked, repo, tiers);
+  const st = loginState(v, asked, repo, tiers, "slots", true);
   return st.ok || st.why === "busy" ? take(v, asked, true) : "none";
 }
 
@@ -366,15 +374,16 @@ function routeAsOf(task: Task): Exclude<TaskKind, "do"> | undefined {
 }
 
 /**
- * An opted-in runner for the task: the login with the most room first, so the work spreads. A person's `do` goes by doRoute; a task next() started with a `routeAs` kind (the automatic autorepin) goes to runners
- * opted in to that kind. Counts the claim in `v`.
+ * An opted-in runner for the task: the login with the most room first, so the work spreads; a person's task (personsTask) goes
+ * past background calls (loginState `person`). A person's `do` goes by doRoute; a task next() started with a `routeAs` kind (the
+ * automatic autorepin) goes to runners opted in to that kind. Counts the claim in `v`.
  */
 function optedInRoute(v: RouteView, task: Task, row: ItemRow, tiers: readonly Tier[] = tiersFor(task.kind, task.scope)): Route | null {
   const routeAs = routeAsOf(task);
   if (task.kind === "do" && !routeAs) return null;
   const repo = task.item.repo;
   const as = routeAs ? { kind: routeAs, scope: null } : { kind: task.kind, scope: task.scope };
-  const best = mostRoom(v, loginsOf(v.snapshot).filter((l) => takesUnasked(settingsOf(v.snapshot, l), l, { repo, ...as, row })), repo, tiers);
+  const best = mostRoom(v, loginsOf(v.snapshot).filter((l) => takesUnasked(settingsOf(v.snapshot, l), l, { repo, ...as, row })), repo, tiers, personsTask(task, row));
   return best ? take(v, best, false) : null;
 }
 

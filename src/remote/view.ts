@@ -62,10 +62,14 @@ export const takesCalls = (r: RunnerRow): boolean => r.role === "maintainer" || 
 export const isActive = (r: RunnerRow, now: number): boolean =>
   (r.beatAt ?? -Infinity) >= now - LIVE_LEASE_MS || (r.idleClaimAt ?? -Infinity) >= now - IDLE_FRESH_MS;
 
-/** A runner's slots that are free now: its slots less the fast lane (with two or more slots) less its leases outside the own lane. */
-export const freeSlotsOf = (r: RunnerRow): number => {
+/**
+ * A runner's slots that are free now: its slots less the fast lane (with two or more slots) less its leases outside the own lane.
+ * `past`: for a person's core task, less only the leases that are not background calls (RunnerRow.yielding): the task's bound
+ * call takes the next slot that frees, ahead of the background queue.
+ */
+export const freeSlotsOf = (r: RunnerRow, o: { past?: boolean } = {}): number => {
   const all = r.slots ?? 1;
-  return Math.max(0, all - (all >= 2 ? 1 : 0) - r.leased);
+  return Math.max(0, all - (all >= 2 ? 1 : 0) - r.leased + (o.past ? r.yielding : 0));
 };
 
 /** The calls the login may still start under its Max calls at once. */
