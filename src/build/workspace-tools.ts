@@ -49,10 +49,10 @@ const NO_OUTPUT = "999999999999";
 /** The call that clones a workspace's upstream repositories (src/task/upstreams.ts). */
 export const UPSTREAM_CLONE_TOOL = "upstream-clone";
 /**
- * The launcher's, the operator's and a job's own calls (execWs), and an agent workspace's patch setup and diff
+ * The launcher's, the operator's and a job's own calls (execWs), and an agent workspace's patch setup, diff and build
  * (src/build/agent-workspaces.ts); every other row is a session tool call that counts.
  */
-export const OWN_CALLS = ["seed", UPSTREAM_CLONE_TOOL, "checkpoint", "cli", "report", "agent-setup", "agent-diff"];
+export const OWN_CALLS = ["seed", UPSTREAM_CLONE_TOOL, "checkpoint", "cli", "report", "agent-setup", "agent-diff", "agent-build"];
 /** A killed command's process group gets this long after SIGTERM. */
 const KILL_GRACE_MS = 5_000;
 /** app_start's exec: the helper waits 30 s for the window, after up to 15 s for a display that had to start again. */

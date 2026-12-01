@@ -389,11 +389,13 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["build_sizes", "warm_target", "TEXT NOT NULL DEFAULT 'auto'"],
   // Whether a repository's memory row is an operator's size, an OOM floor, or unused (src/build/sizing.ts).
   ["build_sizes", "memory_source", "TEXT NOT NULL DEFAULT 'operator'"],
-  // Who started a build through the MCP build tools (src/build/mcp-builds.ts); null for the pipeline's own tasks.
-  ["build_tasks", "started_by", "TEXT"],
   // Who queued a workspace call through the MCP Connector's workspace tools (src/build/agent-workspaces.ts); the runner's agent server runs only these.
   ["workspace_calls", "agent_login", "TEXT"],
-  // The login's workspaces permission, which an operator grants (`access workspaces`): the MCP Connector's build and workspace tools need it.
+  // A build call on an agent workspace: each line's state as the runner moves through them (JSON BuildProgress), and on the
+  // shell rows the build runs, the build's own row (src/build/agent-workspaces.ts).
+  ["workspace_calls", "progress", "TEXT"],
+  ["workspace_calls", "parent_id", "INTEGER"],
+  // The login's workspaces permission, which an operator grants (`access workspaces`): the MCP Connector's workspace tools need it.
   ["access", "workspaces", "INTEGER NOT NULL DEFAULT 0"],
   // The login whose own Task Runners run a try session's model call (src/build/workspace-session.ts).
   ["workspace_sessions", "for_login", "TEXT COLLATE NOCASE"],
@@ -642,6 +644,8 @@ export const DROPPED_COLUMNS: [table: string, column: string][] = [
   ["item_event_inbox", "linked_head"], ["item_event_inbox", "linked_body"], ["item_event_inbox", "linked_at"],
   // An autorepin's upstream is its task's trigger (TaskTrigger.upstream), not a link row.
   ["item_links", "task_id"],
+  // Builds from agents run on their workspaces (src/build/agent-workspaces.ts), not as build tasks.
+  ["build_tasks", "started_by"],
 ];
 
 /** Appends the stored review rows that the history does not hold yet. */

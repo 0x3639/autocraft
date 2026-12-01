@@ -305,7 +305,6 @@ export interface BuildTasks {
   warm_image: string | null;
   warm_version: string | null;
   warm_rev: number | null;
-  started_by: string | null;
 }
 
 export interface ChangeSeq {
@@ -3231,6 +3230,8 @@ export interface WorkspaceCalls {
   finished_at: string | null;
   run_id: number | null;
   agent_login: string | null;
+  progress: string | null;
+  parent_id: number | null;
 }
 
 export interface WorkspaceSessions {
@@ -3835,7 +3836,7 @@ export const COLUMNS = {
   build_sizes: ["repo", "memory_request_bytes", "memory_limit_bytes", "updated_at", "reason", "warm_target", "memory_source"],
   build_state: ["key", "value", "updated_at"],
   build_task_logs: ["task_id", "seq", "step", "chunk"],
-  build_tasks: ["id", "job_id", "step", "repo", "number", "head_sha", "base_sha", "requires", "priority", "plan", "state", "env_id", "attempts", "queued_at", "claimed_at", "started_at", "ended_at", "heartbeat_at", "cancel_requested_at", "results", "summary", "log_bytes", "artifact_bytes", "patch", "warm_key", "warm_role", "sandbox_env", "warm_image", "warm_version", "warm_rev", "started_by"],
+  build_tasks: ["id", "job_id", "step", "repo", "number", "head_sha", "base_sha", "requires", "priority", "plan", "state", "env_id", "attempts", "queued_at", "claimed_at", "started_at", "ended_at", "heartbeat_at", "cancel_requested_at", "results", "summary", "log_bytes", "artifact_bytes", "patch", "warm_key", "warm_role", "sandbox_env", "warm_image", "warm_version", "warm_rev"],
   change_seq: ["topic", "seq", "at"],
   chat_conversations: ["id", "repo", "number", "is_main", "title", "created_at", "created_by"],
   chat_messages: ["id", "conversation_id", "author", "via", "kind", "body", "payload", "workflow_event_id", "turn_id", "workflow_id", "github_comment_id", "at"],
@@ -4062,7 +4063,7 @@ export const COLUMNS = {
   work_leases: ["key", "job_id", "step", "taken_at"],
   workflow_actions: ["id", "workflow_id", "repo", "number", "kind", "by", "head", "state", "reason", "comment_url", "attempts", "created_at", "updated_at", "done_at", "close_as"],
   workflow_events: ["id", "workflow_id", "repo", "number", "login", "via", "kind", "parsed", "line", "at", "seen_at"],
-  workspace_calls: ["id", "workspace_id", "n", "tool", "args", "state", "result", "created_at", "started_at", "deadline_at", "finished_at", "run_id", "agent_login"],
+  workspace_calls: ["id", "workspace_id", "n", "tool", "args", "state", "result", "created_at", "started_at", "deadline_at", "finished_at", "run_id", "agent_login", "progress", "parent_id"],
   workspace_sessions: ["id", "kind", "repo", "base_sha", "item", "prompt", "env_id", "keep", "deadline_sec", "state", "outcome", "workspace_id", "remote_call_id", "job_id", "requested_by", "for_login", "created_at", "updated_at", "ended_at"],
   workspaces: ["id", "repo", "base_sha", "base_commit", "app", "env_id", "state", "state_at", "pod", "pod_created_at", "create_tries", "pvc", "node", "limits", "checkpoint", "checkpoint_at", "last_call_at", "next_call", "error", "owner", "created_at", "updated_at", "ended_at", "remote_call_id", "volume_fresh", "resume_tries", "checkpoint_error", "restored", "restored_at", "layout", "prepared", "warm", "warm_commit", "fail_kind", "toolchain"],
   write_pace: ["at", "identity", "owner"],

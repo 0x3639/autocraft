@@ -150,18 +150,18 @@ describe("over HTTP", async () => {
     const commands = (await createToken(db, "maint", "patcher", { canAnswer: true })).token;
     const large = (token: string) => post("/mcp", { jsonrpc: "2.0", id: 1, method: "ping", params: { pad: "x".repeat(100 * 1024) } }, token);
     assert.equal((await large(commands)).status, 413, "no permission yet");
-    assert.ok(!(await toolNames(commands)).includes("start_build"));
+    const open = async () => await post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "workspace_open", arguments: { repo: "app", patch: "+".repeat(900 * 1024) } } }, commands);
     assert.equal(await setWorkspaces(db, "cli", "maint", true), true);
-    assert.ok((await toolNames(commands)).includes("start_build"), "the grant counts for a credential made before it");
-    // The tool refuses the arguments; the point is that the body reaches it instead of a 413.
-    const r = await post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "start_build", arguments: { repo: "app", base: "x", steps: ["true"], patch: "+".repeat(900 * 1024) } } }, commands);
+    // The tool refuses the arguments; the point is that the body reaches it instead of a 413, for a credential made before the grant.
+    const r = await open();
     assert.equal(r.status, 200, JSON.stringify(r.body).slice(0, 300));
     assert.equal((r.body.result as { isError?: boolean }).isError, true);
+    assert.doesNotMatch(JSON.stringify(r.body).slice(0, 2000), /workspaces permission/);
     // A read-only credential is offered no tool that takes a patch, so its messages keep the usual cap.
     const readOnly = (await createToken(db, "maint", "reader")).token;
     assert.equal((await large(readOnly)).status, 413);
     await setWorkspaces(db, "cli", "maint", false);
-    assert.ok(!(await toolNames(commands)).includes("start_build"), "taking it back counts at the next request");
+    assert.equal((await large(commands)).status, 413, "taking it back counts at the next request");
   });
 
   test("a runner's scopes: agent access opens /mcp, answering adds the command tool, and the owner changes both", async () => {

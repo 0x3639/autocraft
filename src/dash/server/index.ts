@@ -184,9 +184,9 @@ async function readBody(req: IncomingMessage): Promise<URLSearchParams> {
 }
 
 /**
- * The body cap of an MCP message from a credential offered start_build and workspace_open (one that sends commands, of an
- * operator or a maintainer with the workspaces permission), which take a patch of up to 1 MiB that JSON escaping can grow;
- * any other keeps BODY_LIMIT.
+ * The body cap of an MCP message from a credential offered the workspace tools (one that sends commands, of an operator or
+ * a maintainer with the workspaces permission): workspace_open takes a patch of up to 1 MiB and workspace_write a file, which
+ * JSON escaping can grow; any other keeps BODY_LIMIT.
  */
 const MCP_BODY_LIMIT = 4 * 1024 * 1024;
 

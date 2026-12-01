@@ -149,7 +149,7 @@ async function trackedRepo(db: Db, repo: string): Promise<string> {
 }
 
 /** An artifact's bytes: from the artifact directory when it is on this disk, otherwise from the runner, which stored them. */
-export async function artifactBytes(db: Db, taskId: number, name: string, login: string): Promise<Buffer> {
+async function artifactBytes(db: Db, taskId: number, name: string, login: string): Promise<Buffer> {
   const c = runnerClient();
   if (c) {
     try {

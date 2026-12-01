@@ -6,6 +6,8 @@ import { AccessRefused } from "./data/access/index.ts";
 import type { AccessRow } from "./data/access/index.ts";
 import type { Db } from "./db/index.ts";
 import { openDb } from "./db/open.ts";
+import { closeLoginWorkspaces } from "./build/agent-workspaces.ts";
+import { audit } from "./dash/audit.ts";
 
 export type { AccessRow };
 
@@ -46,18 +48,32 @@ export async function addLogin(db: Db, by: string, login: string, role: Role, no
 
 export type AccessWriteOptions = { keepOperator?: boolean };
 
+/** Ends the login's workspaces once it may no longer use them, so nothing it started keeps running; audited when there were any. */
+async function closeWorkspaces(db: Db, by: string, login: string): Promise<void> {
+  const closed = await closeLoginWorkspaces(db, login);
+  if (closed.length) await audit(db, by, "access-workspaces-closed", login, { workspaces: closed });
+}
+
 export async function removeLogin(db: Db, by: string, login: string, opts: AccessWriteOptions = {}): Promise<void> {
   await refusing(() => access.removeLogin(db, by, login, opts));
+  await closeWorkspaces(db, by, login);
 }
 
 export async function setRole(db: Db, by: string, login: string, role: Role, opts: AccessWriteOptions = {}): Promise<boolean> {
   if (!isRole(role)) throw new AccessError(`role must be ${ROLES.join(", ")}`);
-  return await refusing(() => access.setRole(db, by, login, role, opts));
+  const changed = await refusing(() => access.setRole(db, by, login, role, opts));
+  if (changed && role === "viewer") await closeWorkspaces(db, by, login);
+  return changed;
 }
 
-/** Grants or takes back the login's workspaces permission (the MCP Connector's build and workspace tools); false when it already was so. */
+/**
+ * Grants or takes back the login's workspaces permission (the MCP Connector's workspace tools); false when it already was so.
+ * Taking it back closes the login's workspaces: their queued calls are refused and their running builds and commands stop.
+ */
 export async function setWorkspaces(db: Db, by: string, login: string, on: boolean): Promise<boolean> {
-  return await refusing(() => access.setWorkspaces(db, by, login, on));
+  const changed = await refusing(() => access.setWorkspaces(db, by, login, on));
+  if (!on) await closeWorkspaces(db, by, login);
+  return changed;
 }
 
 export const operatorCount = access.countOperators;
@@ -107,7 +123,7 @@ async function run(args: string[]): Promise<void> {
         const on = rest[0];
         if (!login || rest.length !== 1 || (on !== "on" && on !== "off")) break;
         const changed = await setWorkspaces(db, "cli", login, on === "on");
-        console.log(`${login} ${changed ? "now" : "already"} ${on === "on" ? "has" : "lacks"} the workspaces permission`);
+        console.log(`${login} ${changed ? "now" : "already"} ${on === "on" ? "has" : "lacks"} the workspaces permission${on === "off" ? "; their workspaces are closed" : ""}`);
         return;
       }
     }

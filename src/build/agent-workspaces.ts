@@ -1,6 +1,8 @@
 // Workspaces an operator's or maintainer's own agent opens through the MCP Connector (workspace_open and the workspace_*
 // tools): a workspace pod with a checkout of a default-branch commit, the caller's patch applied, a virtual display and
-// the session tools (shell, read, write, edit, glob, grep, app_start, screenshot, app_stop, fetch_dependencies).
+// the session tools (shell, read, write, edit, glob, grep, app_start, screenshot, app_stop, fetch_dependencies). A build
+// (workspace_build) is one call that runs command lines one after another in the workspace and returns each line's exit
+// code, the end of its log and the files it names; the workspace stays, so the next build after a fix is incremental.
 //
 // The dashboard queues each tool call as a workspace_calls row marked with the caller's login (agent_login) and waits for
 // its result; the runner's AgentWorkspaceServer, which has the cluster's API, claims those rows and runs them on a
@@ -9,19 +11,20 @@
 import type { Db } from "../db/index.ts";
 import { audit } from "../dash/audit.ts";
 import {
-  addWorkspaceCalls, loadAgentCalls, loadCallResult, loadCallsOfTool, loadEnvs, loadOwnedWorkspaceIds, loadQueuedAgentCalls, loadRunningAgentCalls, loadToolCalls, loadWorkspaces,
+  addWorkspaceCalls, loadAgentCall, loadAgentCalls, loadCallResult, loadCallsOfTool, loadEnvs, loadOwnedWorkspaceIds, loadQueuedAgentCalls, loadRunningAgentCalls, loadToolCalls, loadWorkspaces,
   markCalls, refuseAgentCalls,
 } from "../data/build/index.ts";
+import { loadMainCiAt } from "../data/mirror/index.ts";
+import { mainCiRepos } from "../mainci/index.ts";
 import { patchProblem } from "../worker/patch.ts";
 import { workspaceDiff } from "../task/diff.ts";
 import { BuildError, envSettings } from "./envs.ts";
 import { guardedApi, inClusterApi, type KubeApi } from "./kube-api.ts";
-import { currentBase, knownBase } from "./mcp-builds.ts";
 import { MAX_PATCH_BYTES } from "./tasks.ts";
 import { IDLE_PARK_MS } from "./workspace-launch.ts";
 import { CALL_CHANNEL, parseResult, REPLY_CHANNEL, settleImages } from "./workspace-relay.ts";
 import { isToolName, SESSION_IMAGES, TOOL_DEFINITIONS, TOOL_NAMES } from "./workspace-tool-specs.ts";
-import { SESSION_LIMITS, WorkspaceSession, type WorkspaceToolResult } from "./workspace-tools.ts";
+import { SESSION_LIMITS, WorkspaceSession, type ToolImage, type WorkspaceToolResult } from "./workspace-tools.ts";
 import { capJson, createWorkspace, endWorkspace, getWorkspace, LIVE_STATES, type WorkspaceRow } from "./workspaces.ts";
 
 export const OWNER_PREFIX = "agent:";
@@ -32,6 +35,8 @@ export const agentOf = (w: { owner: string | null }): string | null => (w.owner?
 /** The runner's own rows on an agent workspace: applying the caller's patch, and reading the diff. */
 export const SETUP_TOOL = "agent-setup";
 export const DIFF_TOOL = "agent-diff";
+/** A build: its row holds the lines and their progress; each line runs as shell rows marked with the build's id (parent_id). */
+export const BUILD_TOOL = "agent-build";
 /** A workspace's session limits over its life, as a model session's (src/build/workspace-tools.ts SESSION_LIMITS, SESSION_IMAGES). */
 export const LIMITS_NOTE = `${SESSION_LIMITS.calls} tool calls, ${SESSION_LIMITS.shellMs / 3600_000} h of shell time and ${SESSION_IMAGES} images per workspace`;
 /** Live agent workspaces one login may hold. */
@@ -44,6 +49,19 @@ export const WAIT_SEC = { max: 900, default: 660 } as const;
 const POLL_MS = 1000;
 const SHA = /^[0-9a-f]{40}$/;
 const iso = (): string => new Date().toISOString();
+
+export type Base = { sha: string; branch: string; state: string };
+
+/** The current default-branch head of a tracked repo, as the Main CI page shows it. */
+export async function currentBase(db: Db, repo: string): Promise<Base | null> {
+  const r = (await mainCiRepos(db)).find((x) => x.repo === repo);
+  return r ? { sha: r.headSha, branch: r.branch, state: r.state } : null;
+}
+
+/** Whether `sha` is a default-branch commit of `repo` that AutoCraft recorded (main_ci keeps the recent heads). */
+async function knownBase(db: Db, repo: string, sha: string): Promise<boolean> {
+  return (await loadMainCiAt(db, [{ repo, sha }])).size > 0;
+}
 
 /** Kubernetes environments that take workspaces (enabled, not a warm writer, with workspace slots), with their slot counts. */
 async function workspaceSlots(db: Db): Promise<Map<string, number>> {
@@ -154,7 +172,7 @@ export async function awaitCall(db: Db, workspaceId: number, id: number, o: { wa
   }
 }
 
-export type CallSummary = { id: number; tool: string; state: string; createdAt: string; finishedAt: string | null; summary: string };
+export type CallSummary = { id: number; tool: string; state: string; createdAt: string; finishedAt: string | null; summary: string; build?: BuildProgress };
 export type WorkspaceView = {
   id: number; repo: string; base: string; environment: string; state: string; owner: string;
   createdAt: string; lastCallAt: string | null; endsBy: string; error: string | null;
@@ -195,8 +213,102 @@ export async function viewOf(db: Db, w: WorkspaceRow & { login: string }): Promi
     id: w.id, repo: w.repo, base: w.base_sha, environment: w.env_id, state: w.state, owner: w.login,
     createdAt: w.created_at, lastCallAt: w.last_call_at, endsBy: new Date(Date.parse(w.created_at) + deadlineSec * 1000).toISOString(), error: w.error,
     patch, restored: w.restored, restoredAt: w.restored_at, parksAfterIdleMin: IDLE_PARK_MS / 60_000,
-    recentCalls: calls.map((c) => ({ id: c.id, tool: c.tool, state: c.state, createdAt: c.created_at, finishedAt: c.finished_at, summary: firstLine(c.result) })),
+    recentCalls: calls.map((c) => {
+      const build = c.tool === BUILD_TOOL ? progressOf(c.progress) : null;
+      const tool = c.tool === BUILD_TOOL ? "build" : c.tool === DIFF_TOOL ? "diff" : c.tool === SETUP_TOOL ? "patch" : c.tool;
+      const summary = build && (c.state === "running" || c.state === "queued") ? buildSummary(build) : firstLine(c.result);
+      return { id: c.id, tool, state: c.state, createdAt: c.created_at, finishedAt: c.finished_at, summary, ...(build && { build }) };
+    }),
   };
+}
+
+// ---- builds ------------------------------------------------------------------------
+
+/** Command lines one build runs. */
+export const MAX_LINES = 20;
+const MAX_LINE = 4000;
+export const STEP_MIN = { min: 1, max: 120, default: 60 } as const;
+export const MAX_FILE_GLOBS = 20;
+/** Images one build returns (read as workspace_read returns them); other files and further images are listed. */
+export const MAX_BUILD_IMAGES = 8;
+export const LOG_LINES = { min: 0, max: 400, default: 40 } as const;
+/** Where a build writes each line's whole log: `<dir>/<build call>/line-<n>.log`. */
+export const BUILD_LOG_DIR = "/work/.ws/builds";
+const GLOB_RE = /^[A-Za-z0-9._*?/{},-]{1,200}$/;
+const IMAGE_FILE = /\.(png|jpe?g|gif|webp)$/i;
+
+export type BuildInput = { steps: string[]; stepMinutes: number; files: string[]; logLines: number };
+
+/** workspace_build's arguments past `workspace` and `wait_sec`, or a BuildError(400). */
+export function parseBuild(raw: Record<string, unknown>): BuildInput {
+  for (const k of Object.keys(raw)) if (!["steps", "step_minutes", "files", "log_lines"].includes(k)) throw new BuildError(400, `unknown argument "${k}"`);
+  const steps = raw.steps;
+  if (!Array.isArray(steps) || steps.length < 1 || steps.length > MAX_LINES) throw new BuildError(400, `steps must list 1 to ${MAX_LINES} command lines`);
+  for (const l of steps) {
+    if (typeof l !== "string" || !l.trim() || l.length > MAX_LINE || /[\0\n\r]/.test(l)) throw new BuildError(400, `each step must be one non-empty command line of at most ${MAX_LINE} characters`);
+  }
+  const stepMinutes = raw.step_minutes ?? STEP_MIN.default;
+  if (!Number.isInteger(stepMinutes) || (stepMinutes as number) < STEP_MIN.min || (stepMinutes as number) > STEP_MIN.max) throw new BuildError(400, `step_minutes must be a whole number from ${STEP_MIN.min} to ${STEP_MIN.max}`);
+  const logLines = raw.log_lines ?? LOG_LINES.default;
+  if (!Number.isInteger(logLines) || (logLines as number) < LOG_LINES.min || (logLines as number) > LOG_LINES.max) throw new BuildError(400, `log_lines must be a whole number from ${LOG_LINES.min} to ${LOG_LINES.max}`);
+  const files = raw.files ?? [];
+  if (!Array.isArray(files) || files.length > MAX_FILE_GLOBS) throw new BuildError(400, `files must list up to ${MAX_FILE_GLOBS} globs`);
+  for (const g of files) {
+    if (typeof g !== "string" || !GLOB_RE.test(g) || g.split("/").includes("..") || (g.startsWith("/") && !g.startsWith("/work/"))) {
+      throw new BuildError(400, "each file must be a glob relative to the checkout or below /work, such as \"shots/*.png\" or \"/work/target/report.json\"");
+    }
+  }
+  return { steps: steps as string[], stepMinutes: stepMinutes as number, files: files as string[], logLines: logLines as number };
+}
+
+/** `ok`: exit code 0. `killed`: ended by workspace_shell_kill. `not run`: the workspace ended before the line. */
+export type BuildLineState = "waiting" | "running" | "ok" | "failed" | "timed out" | "killed" | "not run";
+/** One line of a build; `call` is the shell call that runs it (workspace_shell_kill stops it), `log` its whole log in the workspace. */
+export type BuildLine = { line: number; command: string; state: BuildLineState; exitCode: number | null; seconds: number | null; call: number | null; log: string };
+/** What a build has done so far, kept on its row by the runner as it goes: the live status needs no log. */
+export type BuildProgress = { startedAt: string; phase: "lines" | "files" | "ended"; lines: BuildLine[] };
+
+export function progressOf(text: string | null): BuildProgress | null {
+  if (!text) return null;
+  try {
+    const p = JSON.parse(text) as BuildProgress;
+    return Array.isArray(p?.lines) ? p : null;
+  } catch {
+    return null;
+  }
+}
+
+const lineText = (l: BuildLine): string =>
+  `  ${l.line}. ${l.state}${l.exitCode !== null && l.state !== "ok" ? ` (exit ${l.exitCode})` : ""}${l.seconds !== null ? `, ${l.seconds} s` : ""}${l.call !== null && l.state === "running" ? `, shell call ${l.call}` : ""}: ${l.command}`;
+
+/** One line on where a build is. */
+export function buildSummary(p: BuildProgress, nowMs: number = Date.now()): string {
+  const passed = p.lines.filter((l) => l.state === "ok").length;
+  if (p.phase === "ended") return `${passed} of ${p.lines.length} lines passed`;
+  const elapsed = Math.max(0, Math.round((nowMs - Date.parse(p.startedAt)) / 1000));
+  if (p.phase === "files") return `collecting files, ${elapsed} s so far`;
+  const running = p.lines.find((l) => l.state === "running");
+  return `${running ? `running line ${running.line} of ${p.lines.length}` : "starting"}, ${elapsed} s so far`;
+}
+
+/** A build's state with each line, as workspace_build and workspace_result answer while it runs. */
+export function progressText(workspaceId: number, call: number, p: BuildProgress): string {
+  return [`Build call ${call} in workspace ${workspaceId}: ${buildSummary(p)}.`, ...p.lines.map(lineText)].join("\n");
+}
+
+/** Queues a build on the workspace; returns its call id. The queued row and its audit row are one write. */
+export async function queueBuild(db: Db, w: { id: number; repo: string }, input: BuildInput, login: string): Promise<number> {
+  return await db.write(async () => {
+    const id = await queueCall(db, w.id, BUILD_TOOL, { steps: input.steps, step_minutes: input.stepMinutes, files: input.files, log_lines: input.logLines }, login);
+    await audit(db, login, "mcp-workspace-build", w.repo, { workspace: w.id, call: id, steps: input.steps.length, via: "mcp" });
+    return id;
+  });
+}
+
+/** A call's progress while it is a running build; null for any other call or once it ended. */
+export async function runningBuild(db: Db, workspaceId: number, call: number): Promise<BuildProgress | null> {
+  const c = await loadAgentCall(db, workspaceId, call);
+  return c?.tool === BUILD_TOOL && (c.state === "queued" || c.state === "running") ? progressOf(c.progress) : null;
 }
 
 /** Agent workspaces in `repos`, newest first: the live ones, or all; one login's with `login`. */
@@ -205,6 +317,13 @@ export async function listWorkspaces(db: Db, f: { repos: string[]; all: boolean;
   const out: WorkspaceView[] = [];
   for (const id of ids) out.push(await viewOf(db, await agentWorkspace(db, id)));
   return out;
+}
+
+/** Closes every live workspace of `login` (an operator took the workspaces permission back): their pods end, their queued calls are refused and their running builds stop. */
+export async function closeLoginWorkspaces(db: Db, login: string): Promise<number[]> {
+  const ids = await loadOwnedWorkspaceIds(db, { ownerPrefix: OWNER_PREFIX, owner: ownerOf(login), live: true });
+  for (const id of ids) await closeWorkspace(db, id);
+  return ids;
 }
 
 export async function closeWorkspace(db: Db, id: number): Promise<boolean> {
@@ -241,7 +360,11 @@ export { TOOL_NAMES };
 // ---- the runner's side ------------------------------------------------------------
 
 type Session = Pick<WorkspaceSession, "call" | "whenReady">;
-type Row = { id: number; workspace_id: number; tool: string; args: string; n?: number | null };
+type Row = { id: number; workspace_id: number; tool: string; args: string; n?: number | null; agent_login?: string | null; progress?: string | null };
+/** A single-quoted shell word. */
+const shellWord = (s: string): string => `'${s.replace(/'/g, "'\\''")}'`;
+/** The end of a build line's log: what a shell call printed after its status line. */
+const outputOf = (r: WorkspaceToolResult): string => r.text.slice(r.text.indexOf("\n") + 1).replace(/^\(no output\)$/, "");
 
 const parseArgs = (text: string): unknown => { try { return JSON.parse(text); } catch { return null; } };
 const refusal = (why: string): WorkspaceToolResult => ({ text: `refused: ${why}`, isError: true });
@@ -274,7 +397,11 @@ export class AgentWorkspaceServer {
   async recover(): Promise<void> {
     const left = await loadRunningAgentCalls(this.db);
     for (const r of left) {
-      if (r.n !== null && isToolName(r.tool)) this.#run(r);
+      if (r.tool === BUILD_TOOL) {
+        const running = progressOf(r.progress)?.lines.find((l) => l.state === "running" && l.call !== null);
+        const why = `failed: the runner restarted during the build${running ? `, at line ${running.line}; its command may still run (workspace_shell_kill {"id": ${running.call}} stops it)` : ""}; run the build again`;
+        if (await this.#settle(r.id, "failed", { text: why, isError: true })) await this.db.notify(REPLY_CHANNEL, String(r.id));
+      } else if (r.n !== null && isToolName(r.tool)) this.#run(r);
       else if (await this.#settle(r.id, "failed", { text: "failed: the runner restarted while this call ran, so its outcome is unknown; check the workspace and call it again", isError: true })) await this.db.notify(REPLY_CHANNEL, String(r.id));
     }
   }
@@ -327,6 +454,13 @@ export class AgentWorkspaceServer {
           if (typeof patch !== "string") await this.#settle(r.id, "failed", refusal("the setup has no patch"));
           // The shell result says whether git applied it. A WorkspaceSession has settled the row already; the conditional settle keeps its result.
           else await this.#settle(r.id, "done", await this.sessionOf(r.workspace_id).call("shell", { command: "git apply --whitespace=nowarn -", stdin: patch, timeout_sec: 300 }, r.id));
+        } else if (r.tool === BUILD_TOOL) {
+          let input: BuildInput | null = null;
+          try { input = parseBuild((args ?? {}) as Record<string, unknown>); } catch (e) { await this.#settle(r.id, "failed", refusal((e as Error).message)); }
+          if (input) {
+            const out = await this.#build(r, input);
+            await this.#settle(r.id, out.isError ? "failed" : "done", out);
+          }
         } else if (r.tool === DIFF_TOOL) {
           // A parked workspace is resumed first, as a tool call resumes it.
           await this.sessionOf(r.workspace_id).whenReady();
@@ -340,6 +474,109 @@ export class AgentWorkspaceServer {
       }
       await this.db.notify(REPLY_CHANNEL, String(r.id));
     })().catch(() => { /* the database is closed: the process is ending */ }).finally(() => this.#running.delete(r.id));
+  }
+
+  /** Runs one session tool for build `r` on a row of its own, marked with the build's id; the session settles the row. */
+  async #sub(r: Row, tool: string, args: Record<string, unknown>): Promise<{ id: number; out: WorkspaceToolResult }> {
+    const at = iso();
+    const [id] = await addWorkspaceCalls(this.db, [{
+      workspace_id: r.workspace_id, n: null, run_id: null, tool, args: JSON.stringify(args), state: "running", result: null, created_at: at, started_at: at, deadline_at: null, finished_at: null,
+      agent_login: r.agent_login ?? null, parent_id: r.id,
+    }]);
+    return { id: id!, out: await this.sessionOf(r.workspace_id).call(tool, args, id!) };
+  }
+
+  /**
+   * Runs a build's lines one after another, each in the background with its output in a log file, polling its state, so a
+   * line may run longer than one shell call and a lost exec stream does not stop it. Every line runs, also after one fails;
+   * a line past its time limit is killed. Then it lists the files the globs match and reads the images among them.
+   */
+  async #build(r: Row, input: BuildInput): Promise<WorkspaceToolResult> {
+    const p: BuildProgress = {
+      startedAt: iso(), phase: "lines",
+      lines: input.steps.map((command, i) => ({ line: i + 1, command, state: "waiting", exitCode: null, seconds: null, call: null, log: `${BUILD_LOG_DIR}/${r.id}/line-${i + 1}.log` })),
+    };
+    const save = async (): Promise<void> => { await markCalls(this.db, [{ id: r.id, set: { progress: JSON.stringify(p) } }]); };
+    await save();
+    const tails = new Map<number, string>();
+    let gone: string | null = null;
+    for (const l of p.lines) {
+      const w = (await loadWorkspaces(this.db, { ids: [r.workspace_id] })).get(r.workspace_id);
+      if (!w || !(LIVE_STATES as string[]).includes(w.state)) gone ??= `the workspace is ${w?.state ?? "gone"}`;
+      if (gone) {
+        l.state = "not run";
+        continue;
+      }
+      l.state = "running";
+      await save();
+      const from = Date.now();
+      const end = await this.#line(r, l, input.stepMinutes * 60_000, save);
+      l.state = end.state;
+      l.exitCode = end.exitCode;
+      l.seconds = Math.round((Date.now() - from) / 1000);
+      if (end.error) tails.set(l.line, end.error);
+      else if (input.logLines > 0 && l.call !== null) {
+        const tail = await this.#sub(r, "shell", { command: `tail -n ${input.logLines} ${shellWord(l.log)}`, timeout_sec: 60 });
+        if (!tail.out.isError) tails.set(l.line, outputOf(tail.out));
+      }
+      await save();
+    }
+    const images: ToolImage[] = [];
+    const files: string[] = [];
+    if (input.files.length && !gone) {
+      p.phase = "files";
+      await save();
+      // The globs are checked (letters, digits and . _ * ? / { } , -), so they expand here as written.
+      const list = await this.#sub(r, "shell", {
+        command: `shopt -s globstar nullglob dotglob; for f in ${input.files.join(" ")}; do [ -f "$f" ] && stat -c '%s %n' -- "$f"; done | head -n 100`, timeout_sec: 60,
+      });
+      if (list.out.isError) files.push(`  (the files could not be listed: ${list.out.text.split("\n", 1)[0]})`);
+      for (const row of list.out.isError ? [] : outputOf(list.out).split("\n").filter(Boolean)) {
+        const [bytes, ...name] = row.split(" ");
+        const path = name.join(" ");
+        if (IMAGE_FILE.test(path) && images.length < MAX_BUILD_IMAGES) {
+          const read = await this.#sub(r, "read", { path });
+          if (read.out.images?.length) {
+            images.push(...read.out.images);
+            files.push(`  ${path} (${bytes} bytes): image ${images.length} below`);
+            continue;
+          }
+          files.push(`  ${path} (${bytes} bytes): ${read.out.text.split("\n", 1)[0]}`);
+          continue;
+        }
+        files.push(`  ${path} (${bytes} bytes)`);
+      }
+      if (!files.length) files.push("  (no file matches)");
+    }
+    p.phase = "ended";
+    await save();
+    const logs = [...tails].map(([n, t]) => `--- line ${n}, end of its log (all of it: ${p.lines[n - 1]!.log}) ---\n${t.trim() || "(no output)"}`);
+    const text = [progressText(r.workspace_id, r.id, p), ...(gone ? [`The lines after the last that ran did not run: ${gone}.`] : []), ...(files.length ? ["Files:", ...files] : []), "", ...logs].join("\n");
+    return { text: text.length > 100_000 ? `${text.slice(0, 100_000)}\n[cut: ${text.length - 100_000} more characters]` : text, ...(gone && p.lines[0]!.state === "not run" && { isError: true }), ...(images.length && { images }) };
+  }
+
+  /** Runs one build line to its end or its time limit. */
+  async #line(r: Row, l: BuildLine, limitMs: number, save: () => Promise<void>): Promise<{ state: BuildLineState; exitCode: number | null; error?: string }> {
+    const dir = l.log.slice(0, l.log.lastIndexOf("/"));
+    const start = await this.#sub(r, "shell", { command: `mkdir -p ${shellWord(dir)} && bash -c ${shellWord(l.command)} > ${shellWord(l.log)} 2>&1`, background: true });
+    if (start.out.isError) return { state: "failed", exitCode: null, error: start.out.text };
+    l.call = start.id;
+    await save();
+    const until = Date.now() + limitMs;
+    for (;;) {
+      const wait = Math.max(0, Math.min(300, Math.ceil((until - Date.now()) / 1000)));
+      const st = await this.#sub(r, "shell_status", { id: start.id, wait_sec: wait });
+      if (st.out.isError) return { state: "failed", exitCode: null, error: st.out.text };
+      const head = st.out.text.split("\n", 1)[0]!;
+      const exited = /^exited (\d+) after/.exec(head);
+      if (exited) return { state: exited[1] === "0" ? "ok" : "failed", exitCode: Number(exited[1]) };
+      if (head.startsWith("timed out")) return { state: "timed out", exitCode: null };
+      if (head.startsWith("killed")) return { state: "killed", exitCode: null };
+      if (Date.now() >= until) {
+        await this.#sub(r, "shell_kill", { id: start.id });
+        return { state: "timed out", exitCode: null };
+      }
+    }
   }
 
   async #settle(id: number, state: "done" | "failed", res: WorkspaceToolResult): Promise<boolean> {

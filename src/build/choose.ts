@@ -1,7 +1,7 @@
 // Which queued tasks an environment takes: the rules of the claim over what `loadClaimInputs` read. No statements run here.
 import type { Capabilities, Requires, TaskStep } from "../../web/src/api/types.ts";
 import type { ClaimInputs, ClaimPick, TaskRecord } from "../data/build/index.ts";
-import { AUTOCRAFT_CI_STEP, MCP_BUILD_STEP, PRIVATE_STEPS, WARM_STEP } from "../data/build/index.ts";
+import { AUTOCRAFT_CI_STEP, PRIVATE_STEPS, WARM_STEP } from "../data/build/index.ts";
 import type { Config } from "../data/control/index.ts";
 import { envSettings } from "./envs.ts";
 import { taskInScope } from "../core/scope.ts";
@@ -36,8 +36,8 @@ const SWITCHED = [["pr-build", "pr-builds"], ["nightly", "nightly"]] as const;
 export const claimConfigKeys = (inputs: Pick<ClaimInputs, "candidates">): string[] =>
   inputs.candidates.flatMap((t) => SWITCHED.filter(([step]) => step === t.step).map(([, feature]) => `build_feature:${feature}:${t.repo}`));
 
-/** The task builds code from a PR (its head, or an integration branch of PRs) or a build an operator or maintainer started from their agent, which may be a PR's code too. */
-const runsPrCode = (t: Pick<TaskRecord, "step" | "number">): boolean => t.step === "pr-build" || t.step === "merge-batch" || t.step === MCP_BUILD_STEP || t.number !== null;
+/** The task builds code from a PR: its head, or an integration branch of PRs. */
+const runsPrCode = (t: Pick<TaskRecord, "step" | "number">): boolean => t.step === "pr-build" || t.step === "merge-batch" || t.number !== null;
 
 /** The refs of the items a task builds: its PR, or the members of its batch. */
 function refsOf(t: TaskRecord, inputs: ClaimInputs): string[] {
@@ -78,9 +78,9 @@ export async function chooseTasks(inputs: ClaimInputs, o: ChooseOptions): Promis
     // Untrusted-code builds run only while their feature's switch is on for the repo.
     const feature = SWITCHED.find(([step]) => step === t.step)?.[1];
     if (feature && !o.config.repo(t.repo).buildFeature(feature)) continue;
-    // Operator smoke tests, builds operators and maintainers start from their agents, the security fix's builds and a repo's CI
-    // (src/autoci, on by the repo's own setting) run anywhere; pipeline builds only where taskInScope says so.
-    if (t.step !== "smoke-test" && t.step !== "fix-check" && t.step !== AUTOCRAFT_CI_STEP && t.step !== MCP_BUILD_STEP && !taskInScope(inputs.tracked.get(t.repo), refsOf(t, inputs), inputs.startedRefs)) continue;
+    // Operator smoke tests, the security fix's builds and a repo's CI (src/autoci, on by the repo's own setting) run anywhere;
+    // pipeline builds only where taskInScope says so.
+    if (t.step !== "smoke-test" && t.step !== "fix-check" && t.step !== AUTOCRAFT_CI_STEP && !taskInScope(inputs.tracked.get(t.repo), refsOf(t, inputs), inputs.startedRefs)) continue;
     // A warm build waits for its repo's interval and takes the newest default-branch head, with the plan this environment runs.
     let head = t.headSha, base = t.baseSha;
     if (t.step === WARM_STEP) {

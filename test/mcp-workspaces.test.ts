@@ -1,8 +1,10 @@
 // Workspaces through the MCP server: offered only where a kubernetes environment takes workspaces, opened on a recorded
-// default-branch commit, used only by their owner (or an operator), the patch applied before any other call, results
-// (images too) returned through the runner's agent server, and a call that outlives its wait read later.
+// default-branch commit, seen only by their owner (an operator's override is audited), the patch applied before any other
+// call, results (images too) returned through the runner's agent server, a call that outlives its wait read later, builds
+// that run their lines one after another with a live state, and a revoked permission that closes the login's workspaces.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
+import { addLogin, setWorkspaces } from "../src/access.ts";
 import { AgentWorkspaceServer, SETUP_TOOL } from "../src/build/agent-workspaces.ts";
 import { createEnv } from "../src/build/envs.ts";
 import type { KubeApi } from "../src/build/kube-api.ts";
@@ -71,14 +73,14 @@ test("the workspace tools are offered to operators and maintainers only where a 
   const w = await fresh();
   for (const role of ["operator", "maintainer"] as const) {
     const list = await names(envOf(w, role));
-    for (const n of ["workspace_open", "workspace_shell", "workspace_screenshot", "workspace_diff", "workspace_close"]) assert.ok(list.includes(n), `${role}: ${n}`);
+    for (const n of ["workspace_base", "workspace_open", "workspace_build", "workspace_shell", "workspace_screenshot", "workspace_diff", "workspace_close"]) assert.ok(list.includes(n), `${role}: ${n}`);
   }
   assert.equal((await names(envOf(w, "viewer"))).includes("workspace_open"), false);
   // A credential made without commands, and a login without the workspaces permission (an operator's too), are offered none of
   // them, and a call refuses, the workspace tools included.
   for (const [env, why] of [[envOf(w, "operator", OPERATOR, true, false), /cannot send commands/], [envOf(w, "operator", OPERATOR, true, true, false), /does not have the workspaces permission/]] as const) {
     assert.deepEqual((await names(env)).filter((n) => n.includes("workspace")), []);
-    for (const [name, args] of [["workspace_open", { repo: "app" }], ["list_workspaces", {}], ["workspace_shell", { workspace: 1, command: "ls" }], ["workspace_read", { workspace: 1, path: "x" }]] as const) {
+    for (const [name, args] of [["workspace_open", { repo: "app" }], ["list_workspaces", {}], ["workspace_build", { workspace: 1, steps: ["true"] }], ["workspace_shell", { workspace: 1, command: "ls" }], ["workspace_read", { workspace: 1, path: "x" }]] as const) {
       const r = await call(env, name, args);
       assert.equal(r.isError, true, name);
       assert.match(r.text, why, name);
@@ -104,16 +106,24 @@ test("a workspace opens on the current head by default, never on an unrecorded c
   assert.equal((await call(envOf(w, "maintainer", "maint", false), "workspace_open", { repo: "app" })).isError, true, "a maintainer needs write access");
 });
 
-test("only the owner or an operator uses a workspace, and the tools reach no other workspace", async () => {
+test("a workspace is seen only by who opened it; an operator's use of another's is audited, and the tools reach no other workspace", async () => {
   const w = await fresh();
   const ws = (await json(envOf(w, "maintainer"), "workspace_open", { repo: "app" })).id;
   const other = envOf(w, "maintainer", "someone-else");
-  for (const [name, args] of [["workspace_status", { workspace: ws }], ["workspace_shell", { workspace: ws, command: "ls", wait_sec: 0 }], ["workspace_close", { workspace: ws }]] as const) {
+  for (const [name, args] of [["workspace_status", { workspace: ws }], ["workspace_shell", { workspace: ws, command: "ls", wait_sec: 0 }], ["workspace_build", { workspace: ws, steps: ["true"], wait_sec: 0 }], ["workspace_close", { workspace: ws }]] as const) {
     const r = await call(other, name, args);
     assert.equal(r.isError, true, name);
-    assert.match(r.text, /belongs to maint/, name);
+    assert.match(r.text, /no workspace \d+ of yours/, name);
   }
-  assert.equal((await call(envOf(w, "operator"), "workspace_status", { workspace: ws })).isError, false);
+  assert.deepEqual((await json(other, "list_workspaces", {})).workspaces, []);
+  assert.equal((await call(other, "list_workspaces", { all_users: true })).isError, true, "only operators list everyone's");
+  const op = envOf(w, "operator");
+  const overrides = async () => (await w.db.prepare("SELECT COUNT(*) AS n FROM audit WHERE action = 'mcp-workspace-override'").get() as { n: number }).n;
+  assert.deepEqual((await json(op, "list_workspaces", {})).workspaces, [], "an operator's own list holds only theirs");
+  assert.equal(await overrides(), 0);
+  assert.deepEqual((await json(op, "list_workspaces", { all_users: true })).workspaces.map((x: { id: number }) => x.id), [ws]);
+  assert.equal((await call(op, "workspace_status", { workspace: ws })).isError, false);
+  assert.equal(await overrides(), 2);
   const { createWorkspace } = await import("../src/build/workspaces.ts");
   const cli = await createWorkspace(w.db, { repo: "app", baseSha: MAIN, envId: "pods", owner: "cli" });
   assert.equal((await call(envOf(w, "operator"), "workspace_shell", { workspace: cli, command: "ls", wait_sec: 0 })).isError, true);
@@ -206,7 +216,7 @@ test("agents' workspaces take at most half of an environment's workspace slots o
   const all = await Promise.all(["ann", "bea", "cal", "dee"].map(open));
   assert.equal(all.filter((r) => !r.isError).length, 2);
   assert.match(all.find((r) => r.isError)!.text, /at their limit/);
-  const first = (await json(envOf(w, "operator"), "list_workspaces", {})).workspaces[0].id;
+  const first = (await json(envOf(w, "operator"), "list_workspaces", { all_users: true })).workspaces[0].id;
   await call(envOf(w, "operator"), "workspace_close", { workspace: first });
   assert.equal((await open("eve")).isError, false, "a closed workspace gives its place back");
 });
@@ -269,4 +279,77 @@ test("the runner drops the session of a workspace that is no longer live", async
   await call(maint, "workspace_close", { workspace: ws });
   await server.serve();
   assert.notEqual(server.sessionOf(ws), first);
+});
+
+test("a build runs its lines one after another, every line also after one fails, shows each line's state while it runs, and returns exit codes, log ends and images", async () => {
+  const w = await fresh();
+  const maint = envOf(w, "maintainer");
+  const ws = (await json(maint, "workspace_open", { repo: "app" })).id;
+  const png = "iVBORw0KGgo=";
+  const exits: Record<string, number> = { "cargo build": 0, "cargo test": 101, "cargo run --bin shot": 0 };
+  const lines = new Map<number, string>();
+  let release!: () => void;
+  const held = new Promise<void>((r) => { release = r; });
+  const ran: string[] = [];
+  const server = new AgentWorkspaceServer(w.db, null, () => {}, () => ({
+    whenReady: async () => {},
+    call: async (tool: string, args: any, row: number) => {
+      let res: WorkspaceToolResult;
+      if (tool === "shell" && args.background) {
+        const line = Object.keys(exits).find((c) => args.command.includes(`'${c}'`))!;
+        lines.set(row, line);
+        ran.push(line);
+        res = { text: JSON.stringify({ id: row }) };
+      } else if (tool === "shell_status") {
+        const line = lines.get(args.id)!;
+        if (line === "cargo test") await held;
+        res = { text: `exited ${exits[line]} after 2.0 s, 10 bytes of output in all\n(no new output)` };
+      } else if (tool === "shell" && args.command.startsWith("tail")) res = { text: `exited 0 after 0.1 s\nend of ${args.command.includes("line-2") ? "the tests" : "a line"}` };
+      else if (tool === "shell") res = { text: "exited 0 after 0.1 s\n2048 shots/main.png\n12 out/report.txt" };
+      else if (tool === "read") res = { text: "shots/main.png: image/png", images: [{ data: png, mimeType: "image/png" }] };
+      else throw new Error(`unexpected ${tool}`);
+      await w.db.run(w.db.k.updateTable("workspace_calls").set({ state: "done", result: JSON.stringify(res), finished_at: new Date().toISOString() }).where("id", "=", row));
+      return res;
+    },
+  }));
+  const queued = await call(maint, "workspace_build", { workspace: ws, steps: ["cargo build", "cargo test", "cargo run --bin shot"], files: ["shots/*.png", "out/*"], wait_sec: 0 });
+  const build = Number(/call (\d+)/.exec(queued.text)![1]);
+  await server.serve();
+  for (let i = 0; i < 100 && ran.length < 2; i++) await new Promise((r) => setTimeout(r, 5));
+  // While line 2 runs, the state comes from the runner's progress, not a log.
+  const live = (await call(maint, "workspace_result", { workspace: ws, call: build, wait_sec: 0 })).text;
+  assert.match(live, /running line 2 of 3/);
+  assert.match(live, /1\. ok, \d+ s: cargo build/);
+  assert.match(live, /3\. waiting: cargo run --bin shot/);
+  assert.match((await call(maint, "workspace_status", { workspace: ws })).text, /build running: running line 2 of 3/);
+  release();
+  await settle(server);
+  const done = await call(maint, "workspace_result", { workspace: ws, call: build, wait_sec: 5 });
+  assert.equal(done.isError, false, done.text);
+  assert.deepEqual(ran, ["cargo build", "cargo test", "cargo run --bin shot"]);
+  assert.match(done.text, /2 of 3 lines passed/);
+  assert.match(done.text, /2\. failed \(exit 101\)/);
+  assert.match(done.text, /line 2, end of its log[^\n]*\nend of the tests/);
+  assert.match(done.text, /out\/report\.txt \(12 bytes\)/);
+  assert.equal(done.content.find((c: { type: string }) => c.type === "image")?.data, png);
+  // The rows a build runs for its lines stay out of the workspace's recent calls.
+  assert.deepEqual((await json(maint, "workspace_status", { workspace: ws })).recentCalls.map((c: { tool: string }) => c.tool), ["build"]);
+});
+
+test("taking the workspaces permission back closes the login's workspaces and refuses their queued calls", async () => {
+  const w = await fresh();
+  await addLogin(w.db, OPERATOR, "maint", "maintainer", null);
+  assert.equal((await w.db.prepare("SELECT workspaces FROM access WHERE login = 'maint'").get() as { workspaces: number }).workspaces, 0, "off by default");
+  await setWorkspaces(w.db, OPERATOR, "maint", true);
+  const maint = envOf(w, "maintainer");
+  const ws = (await json(maint, "workspace_open", { repo: "app" })).id;
+  const mine = (await json(envOf(w, "operator"), "workspace_open", { repo: "app" })).id;
+  const queued = call(maint, "workspace_build", { workspace: ws, steps: ["cargo build"], wait_sec: 5 });
+  await new Promise((r) => setTimeout(r, 20));
+  await setWorkspaces(w.db, OPERATOR, "maint", false);
+  const r = await queued;
+  assert.equal(r.isError, true);
+  assert.match(r.text, /closed/);
+  assert.equal((await getWorkspace(w.db, ws))!.state, "ended");
+  assert.notEqual((await getWorkspace(w.db, mine))!.state, "ended", "another login's workspace stays");
 });
