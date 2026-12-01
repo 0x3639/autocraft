@@ -29,7 +29,7 @@ const WEIGHT_SAYS: Record<WeightWord, string> = {
   high: "People say: high priority, prioritize this, bump it up, do this one first.",
   low: "People say: low priority, no rush, whenever there is time, not important.",
 };
-/** The bare fix-up as a choice: the review's findings and nothing the message adds ("fix-up as written" carries the message's words). */
+/** The bare fix-up as a choice: the review's findings and nothing the message adds (a change of its own is "fix as written"). */
 const FIXUP_AS_IS = "Fix what the review found, as it stands (every finding nobody dropped), then come back; the message asks for the fix-up and describes no change of its own. People say: fix it, fix-up, address the findings. A message that describes a change of its own is not this choice.";
 
 /** An item of the message as the choices see it. */
@@ -99,7 +99,6 @@ export function candidatesFor(items: readonly ChoiceItem[], message: string, o: 
       : "then it comes back with one recommendation; no merge yet.";
     add("fix as written", `Make only the change the message describes, in its own words (a change no other choice names, or a part of the plan named in other words), and fix nothing else the review found; ${then}`, { kind: "request", text });
     add("fix as written and merge", "Make only the change the message describes, in its own words, then merge.", skills(["fix", { instructions: text }], "merge"));
-    add("fix-up as written", `The message asks for the fix-up and adds a change of its own: fix what the review found and also make the change the message describes, in its own words; ${then}`, skills(["fix-up", { instructions: text }]));
   }
   if (text && one?.planned) {
     add("change the plan", "Write the issue's plan again with the changes the message asks for, in its own words, and come back with it; nothing is implemented yet.", skills(["plan", { instructions: text }]));
