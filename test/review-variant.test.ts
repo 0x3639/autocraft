@@ -1,11 +1,11 @@
 // A review variant merges its specialists' candidates per defect (two defects on one line stay apart) and applies the
-// integrator's verdicts: a rejected candidate's finding is dropped, an unsure one never blocks, and a candidate nobody covered
-// is kept without blocking.
+// integrator's verdicts: a rejected candidate's finding is dropped, an unsure one never blocks, a judged candidate nobody covered
+// is kept without blocking, and one the integrator never judged is not posted.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { findingsOf } from "../src/task/kinds/review.ts";
-import { applyVerdicts, mergeCandidates, PLAN_LENSES, runSpecOf, variantOf, type Candidate, type Variant } from "../src/task/review/variant.ts";
-import { AREA_LINES, PASSES_MAX, reviewPlan } from "../src/task/review/plan.ts";
+import { applyVerdicts, mergeCandidates, PLAN_LENSES, runSpecOf, uncoveredByArea, variantOf, type Candidate, type Variant } from "../src/task/review/variant.ts";
+import { AREA_LINES, LENSES_MIN, PASSES_MAX, reviewPlan } from "../src/task/review/plan.ts";
 
 const wakeup: Candidate = { title: "Lost wakeup: stop() notifies without holding the mutex", detail: "short", file: "src/render.rs", line: 120, class: "regression" };
 const wakeupAgain: Candidate = { title: "stop() notifies the condvar without the mutex held, so the wakeup can be lost", detail: "a longer account of the same race", file: "src/render.rs", line: 122 };
@@ -43,8 +43,10 @@ test("candidates merge per defect and the integrator's verdicts decide what is k
   assert.equal(by("Disabled mask applied"), undefined, "a rejected candidate's finding is dropped");
   assert.equal(by("Mask errors dropped")?.blocking, false, "an unsure candidate never blocks");
   assert.equal(by("Own finding")?.n, 4, "a dropped finding keeps the numbers after it");
-  assert.equal(by(naming.title)?.blocking, false, "a candidate no finding covered is kept, not blocking");
-  assert.ok(a.rejected === 1 && a.unsure > 1, "verdicts are counted, a missing one as unsure");
+  assert.equal(by(naming.title), undefined, "a candidate the integrator neither judged nor covered is not posted");
+  assert.deepEqual(a.unjudged.map((c) => c.title), [naming.title], "it is kept for staff");
+  const judged = applyVerdicts({ ...report, verdicts: [...report.verdicts, { candidate: id(naming), verdict: "unsure", reason: "r" }] }, merged, true);
+  assert.equal(findingsOf(judged.report.findings, 1).find((f) => f.title === naming.title)?.blocking, false, "a judged candidate no finding covered is kept, not blocking");
   assert.equal(findingsOf(applyVerdicts(report, merged, false).report.findings, 1).find((f) => f.title === "Own finding"), undefined, "without the own pass the integrator adds nothing of its own");
 });
 
@@ -90,9 +92,23 @@ test("the auto plan picks its tier by size, trims lenses with nothing to read, a
     assert.ok(a.files.every((f) => text.includes(`+++ b/${f}`)) && !files.filter((f) => !a.files.includes(f)).some((f) => text.includes(`+++ b/${f}`)), "an area's diff holds its files and no others");
   }
 
-  const huge = Array.from({ length: 12 }, (_, i) => hunk(`crates/c${String(i).padStart(2, "0")}/src/lib.rs`, 1400)).join("");
-  const capped = reviewPlan(huge, "", PLAN_LENSES);
+  const crates = (n: number) => Array.from({ length: n }, (_, i) => hunk(`crates/c${String(i).padStart(2, "0")}/src/lib.rs`, 1000)).join("");
+  const capped = reviewPlan(crates(12), "", PLAN_LENSES);
   assert.ok(lensesOf(capped).length <= PASSES_MAX, "the passes stay within the cap");
-  assert.ok(capped.areas.length > 1 && capped.areas.length < 12, "the cap merges areas rather than dropping them");
-  assert.equal(capped.areas.flatMap((a) => a.files).length, 12, "merged areas keep every file");
+  assert.ok(capped.areas.every((a) => a.lines <= AREA_LINES), "the cap cuts lenses before it grows areas");
+  assert.ok(capped.areas.every((a) => a.lenses.includes("correctness") && a.lenses.length >= LENSES_MIN), "each area keeps correctness and at least the minimum of lenses");
+  assert.equal(capped.capped, "lenses");
+  const grown = reviewPlan(crates(20), "", PLAN_LENSES);
+  assert.ok(lensesOf(grown).length <= PASSES_MAX && grown.areas.some((a) => a.lines > AREA_LINES), "past the minimum of lenses, areas grow");
+  assert.equal(grown.capped, "areas", "the plan says the cap overrode the area size");
+  assert.equal(grown.areas.flatMap((a) => a.files).length, 20, "merged areas keep every file");
+});
+
+test("an area none of whose passes reported is wholly uncovered; elsewhere a file is uncovered only when every pass missed it", () => {
+  const areas = [
+    { files: ["a/x.rs", "a/y.rs"], unread: [["a/y.rs"], ["a/y.rs", "b/z.rs"]] },
+    { files: ["b/z.rs", "b/w.rs"], unread: [] },
+  ];
+  assert.deepEqual(new Set(uncoveredByArea(areas, null)), new Set(["a/y.rs", "b/z.rs", "b/w.rs"]));
+  assert.deepEqual(uncoveredByArea([{ files: ["a/x.rs"], unread: [["a/x.rs"]] }], []), [], "the integrator's own pass covers what it read");
 });

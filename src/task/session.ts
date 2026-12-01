@@ -24,7 +24,7 @@ import { queueWorkspaceCall, type WorkspaceCallRequest } from "../build/workspac
 import { isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { finishCallRun } from "../agents/runs.ts";
 import { GivenBackError, NoTakerError, StoppedError, WaitLimitError } from "../agents/call.ts";
-import { giveBackCheck, routePass, runLane } from "../runner/core-route.ts";
+import { giveBackCheck, loadPassRouter, runLane } from "../runner/core-route.ts";
 import { readFailure } from "./ci-logs.ts";
 import { buildTestLog } from "./build-check.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";
@@ -543,36 +543,59 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     return withNotes(kind.prompt(input), at);
   };
   // A pass turn: fresh unless it continues an earlier pass call, counted on the run and the session, never noted as the run's call.
-  // A sibling pass goes to the runner passRoute picks (else the run's own), its follow-up to the runner of the call it continues;
-  // one given back because that runner went away is routed again.
-  let passTurns = 0;
-  const passContext = (at: WorkspaceRef, s: ItemSession, input: SessionInput, docs: InputFile[]): PassContext => {
-    const logins = new Map<string, string>();
-    const own = run.runner?.login;
-    const routed = async (as: TurnAs): Promise<string | undefined> => (await routePass(db, task, tierOfModel(as.model))) ?? own;
+  // Sibling passes are routed over one view (loadPassRouter), so they spread over the runners with room; a follow-up goes to
+  // the runner and model of the call it continues. One given back because its runner went away is routed again over a fresh
+  // view that counts the passes still placed.
+  let passTurns = 0, restored = false;
+  const passContext = (at: WorkspaceRef, s: ItemSession, input: SessionInput, files: InputFile[], base: string): PassContext => {
+    const docs = files.filter(isDocFile), placedFiles: InputFile[] = [];
+    const calls = new Map<string, { login: string; model: string }>();
+    const placed = new Map<string, number>();
+    const own = run.runner?.login ?? null;
+    let router: ReturnType<typeof loadPassRouter> | null = null;
+    const routed = async (as: TurnAs, fresh: boolean): Promise<{ login: string; as: TurnAs } | null> => {
+      if (fresh || !router) router = loadPassRouter(db, task, own, placed);
+      const p = (await router)(tierOfModel(as.model));
+      return p && { login: p.login, as: p.tier === tierOfModel(as.model) ? as : { ...as, model: TIER_MODEL[p.tier] } };
+    };
+    const count = (login: string, n: number) => placed.set(login, (placed.get(login) ?? 0) + n);
     return {
       task, input,
-      place: async (files) => await w.placeInputs(db, at, input, files),
+      place: async (more) => {
+        placedFiles.push(...more);
+        await w.placeInputs(db, at, input, more);
+      },
+      restore: async () => {
+        const changed = (await w.restoreTree?.(db, at, base)) ?? false;
+        await w.placeInputs(db, at, input, [...files, ...placedFiles]);
+        restored = true;
+        return changed;
+      },
       turn: async (text, as, resume = null, o = {}) => {
         await stopIfEnded();
         // Sequential passes run the item's code between turns, which could rewrite the maintainers' documents; siblings get them once, before the integrator.
         if (passTurns++ > 0 && docs.length && !o.sibling) await w.placeInputs(db, at, input, docs);
         const started = Date.now();
-        let login = o.sibling ? (resume !== null ? logins.get(resume) ?? own : await routed(as)) : undefined;
+        const earlier = resume !== null ? calls.get(resume) : undefined;
+        let to = !o.sibling ? null : earlier ? { login: earlier.login, as: { ...as, model: earlier.model } } : resume !== null ? (own ? { login: own, as } : null) : await routed(as, false);
         let r: TurnReply;
         for (let reroutes = 0; ; reroutes++) {
+          const where = to;
+          if (where) count(where.login, 1);
           try {
             r = await deps.turn({
-              db, session: s, task, run, workspace: at, prompt: resume === null ? withNotes(text, at) : text, resume, readOnly: !task.pushes, as,
-              ...(input.reference && { reference: true }), ...(login && { sibling: { login } }),
+              db, session: s, task, run, workspace: at, prompt: resume === null ? withNotes(text, at) : text, resume, readOnly: !task.pushes, as: where?.as ?? as,
+              ...(input.reference && { reference: true }), ...(where && { sibling: { login: where.login } }),
             });
             break;
           } catch (e) {
-            if (!login || resume !== null || reroutes >= PASS_REROUTES || !(e instanceof InfraError && e.cause instanceof GivenBackError)) throw e;
-            login = await routed(as);
+            if (!where || resume !== null || reroutes >= PASS_REROUTES || !(e instanceof InfraError && e.cause instanceof GivenBackError)) throw e;
+          } finally {
+            if (where) count(where.login, -1);
           }
+          to = await routed(as, true);
         }
-        if (login) logins.set(r.callId, login);
+        if (to) calls.set(r.callId, { login: to.login, model: to.as.model });
         await updateSession(db, s.id, { addTurns: 1, addCost: r.cost ?? 0 });
         await noteRun(db, run.id, { addTurns: 1, addCost: r.cost ?? 0, ...(r.cost === null && { addCostUnreported: 1 }) });
         return { ...r, ms: Date.now() - started };
@@ -620,9 +643,9 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     const prompt = await taskPrompt(input, ws);
     const docs = files.filter(isDocFile);
     // Only a fresh try runs passes: a try a restart cut off, or one going on from a stop, goes on with the kind's own prompt.
-    const plan = kind.passes ? await kind.passes(db, passContext(ws, session, input, docs)) : null;
+    const plan = kind.passes ? await kind.passes(db, passContext(ws, session, input, files, seed.ref)) : null;
     if (plan && "end" in plan) return (ended = plan.end);
-    if (passTurns > 0 && docs.length) await w.placeInputs(db, ws, input, docs);
+    if (passTurns > 0 && !restored && docs.length) await w.placeInputs(db, ws, input, docs);
     const first = plan ? withNotes(plan.prompt, ws) : prompt;
     const end = await go({ task, run, kind: plan?.kind ?? kind, session, ws: ws!, seed, prompt: first, taskPrompt: first, quiet, deps: plan ? { ...deps, turn: planTurn(deps, plan) } : deps, w, gateOf, record, now, stopIfEnded, input, docs });
     return plan?.finish ? (ended = plan.finish(end)) : end;
@@ -649,12 +672,14 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
 
 /** The times a sibling pass whose runner went away is routed again before its review fails as infra. */
 const PASS_REROUTES = 3;
+/** The model a pass runs on when it falls back to a tier other than its own (passRouter). */
+const TIER_MODEL: Record<Tier, string> = { top: "opus", mid: "sonnet", small: "haiku" };
 
 /** The turn of a passes plan's loop: with the plan's prompt, told to the plan with its time. */
 function planTurn(deps: SessionDeps, plan: Extract<PassPlan, { prompt: string }>): SessionDeps["turn"] {
   return async (o) => {
     const started = Date.now();
-    const r = await deps.turn({ ...o, as: plan.as });
+    const r = await deps.turn({ ...o, ...(plan.as && { as: plan.as }) });
     plan.onTurn?.(r, Date.now() - started);
     return r;
   };

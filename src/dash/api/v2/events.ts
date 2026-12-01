@@ -57,6 +57,7 @@ function planWords(task: Task): string | null {
   const passes = p.calls.filter((c) => c.step === "specialist").length;
   if (p.plan.tier === "small") return t("small change, one review");
   if (p.plan.tier === "normal") return t("{passes} passes", { passes });
+  if (p.plan.capped === "areas") return t("large: {areas} areas past the area size for the pass cap, {passes} passes", { areas: p.plan.areas.length, passes });
   return t("large: {areas} areas, {passes} passes", { areas: p.plan.areas.length, passes });
 }
 
