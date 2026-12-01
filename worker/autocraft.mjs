@@ -5,7 +5,7 @@
 // sandbox confined to the task directory, sends heartbeats and submits the reply. Planner, gates, GitHub writes and builds
 // stay on the server.
 //
-// One file, only `node:` imports, Node 22 or later. The dashboard serves it at /worker/autocraft.mjs.
+// One file, only `node:` imports, Node 22 or later. The dashboard serves it at /mcp/autocraft.mjs and /worker/autocraft.mjs.
 // The harness runs inside bubblewrap on Linux and WSL, inside sandbox-exec on macOS.
 //
 //   autocraft login <server-url> [--label X] [--no-wait] [--answer] [--no-agent]  makes a credential and has it approved on the dashboard
@@ -42,7 +42,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.7.0";
+export const HELPER_VERSION = "1.7.1";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -69,6 +69,7 @@ export const ROUTES = {
   mcp: "/mcp/task",
   loginStart: "/api/remote/login/start",
   loginPoll: "/api/remote/login/poll",
+  helperMcp: "/mcp/autocraft.mjs",
   helper: "/worker/autocraft.mjs",
   legacyHelper: "/worker/autocraft-task.mjs",
 };
@@ -4397,8 +4398,9 @@ async function cmdDoctor() {
   check(!!cfg.server && !!token, cfg.server ? `server ${cfg.server}${token ? ", credential stored" : ", no credential: run `autocraft login <server-url>`"}` : "not logged in: run `autocraft login <server-url>`");
   if (cfg.server) {
     try {
-      const res = await fetch(`${cfg.server}${ROUTES.helper}`, { method: "HEAD", signal: AbortSignal.timeout(15_000) });
-      check(res.ok, res.ok ? "server reachable" : `server answered HTTP ${res.status}`);
+      let res = await fetch(`${cfg.server}${ROUTES.helperMcp}`, { method: "HEAD", signal: AbortSignal.timeout(15_000) });
+      if (!res.ok || isHtml(res)) res = await fetch(`${cfg.server}${ROUTES.helper}`, { method: "HEAD", signal: AbortSignal.timeout(15_000) });
+      check(res.ok && !isHtml(res), res.ok && !isHtml(res) ? "server reachable" : isHtml(res) ? ACCESS_PROXY_MESSAGE : `server answered HTTP ${res.status}`);
     } catch (e) { check(false, `server unreachable: ${msg(e)}`); }
   }
   const tiers = Object.entries({ ...adapter.defaultTiers, ...cfg.tiers });
@@ -5708,12 +5710,28 @@ function groupHelp(group) {
 /** The command that replaces this runner; version refusals print it. */
 const UPDATE_COMMAND = `node ${realpathSync(fileURLToPath(import.meta.url))} update`;
 
-/** Downloads the server's current runner. A server from before the rename serves it only at its earlier path. @param {string} server */
+const ACCESS_PROXY_MESSAGE = "the server answered with a web page (a login page), not the Task Runner: the access proxy in front of the dashboard blocks this path; use <server>/mcp/autocraft.mjs";
+
+/** Whether a response is an HTML page, which is what an access proxy's login answers with. @param {Response} res */
+const isHtml = (res) => /html/i.test(res.headers.get("content-type") ?? "");
+
+/** Downloads the server's current runner from /mcp/autocraft.mjs (the path an access proxy lets through), then the earlier paths. @param {string} server */
 async function downloadHelper(server) {
-  let res = await fetch(`${server}${ROUTES.helper}`, { signal: AbortSignal.timeout(60_000) });
-  if (res.status === 404) res = await fetch(`${server}${ROUTES.legacyHelper}`, { signal: AbortSignal.timeout(60_000) });
+  let res = null;
+  let html = false;
+  for (const path of [ROUTES.helperMcp, ROUTES.helper, ROUTES.legacyHelper]) {
+    let r;
+    try { r = await fetch(`${server}${path}`, { signal: AbortSignal.timeout(60_000) }); } catch (e) { if (res) continue; throw e; }
+    if (r.ok && isHtml(r)) { html = true; continue; }
+    if (r.ok) { res = r; break; }
+    res ??= r;
+    if (r.status !== 404 && r.status !== 401 && r.status !== 403 && r.status < 500) break;
+  }
+  if (html && !res?.ok) throw new Error(ACCESS_PROXY_MESSAGE);
+  if (!res) throw new Error(`${server}: no download`);
   if (!res.ok) throw new Error(`${res.url}: HTTP ${res.status}`);
   const text = await res.text();
+  if (/^\s*<(!doctype|html)/i.test(text)) throw new Error(ACCESS_PROXY_MESSAGE);
   const version = /export const HELPER_VERSION = "([^"]+)"/.exec(text)?.[1];
   if (!version) throw new Error("the download is not an AutoCraft Task Runner");
   return { text, version };

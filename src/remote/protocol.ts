@@ -43,7 +43,9 @@ export const ROUTES = {
   loginStart: "/api/remote/login/start",
   /** `Authorization: Bearer <the pending credential>`. Body `{}`, reply `LoginPollReply`, or 429 with `Retry-After` when polled too often. */
   loginPoll: "/api/remote/login/poll",
-  /** The helper itself, a single file. */
+  /** The helper itself, a single file, at the path an access proxy in front of the dashboard lets through. */
+  helperMcp: "/mcp/autocraft.mjs",
+  /** The helper at its path before `helperMcp`. */
   helper: "/worker/autocraft.mjs",
   /** The helper's earlier path, which helpers up to 1.2.0 download in `update`. */
   legacyHelper: "/worker/autocraft-task.mjs",
