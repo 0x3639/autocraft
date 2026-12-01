@@ -38,7 +38,8 @@ export type SimCore = {
 };
 
 /** The real entry points. */
-export const realCore: SimCore = { emit, request, checks: emitChecks };
+/** A request's facts are read and its events stamped at the time the sim sent it (`at`), not the wall clock. */
+export const realCore: SimCore = { emit, request: (db, req) => request(db, req, req.at ? { now: () => req.at! } : {}), checks: emitChecks };
 
 /** Entry points that only record what reached them, for running a scenario before the core is built. */
 export function recordingCore(): SimCore & { events: Event[]; requests: Request[] } {

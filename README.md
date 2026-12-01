@@ -162,7 +162,7 @@ Sign in at the base URL. Further users are added on the Access page or with `aut
 
 ### Contributors' agents
 
-Maintainers (and operators) can work from their own agent: from the user menu (top right, **Connect**) they make an MCP Connector token and get the command that adds the AutoCraft MCP server to Claude Code (`claude mcp add --transport http autocraft <base URL>/mcp --header "Authorization: Bearer <token>"`). Then they ask things like "is there anything open in photocraft I can help with?" or "give me 5 PRs that need a fix-up". The agent lists the items waiting for an answer and held fix-ups, works one through with them locally, and sends their command. See [MCP Connector](docs/operations.md#mcp-connector).
+Maintainers (and operators) can work from their own agent: from the user menu (top right, **Connect**) they make an MCP Connector token and get the command that adds the AutoCraft MCP server to Claude Code for all their projects (`claude mcp add --scope user --transport http autocraft <base URL>/mcp --header "Authorization: Bearer <token>"`). Then they ask things like "is there anything open in photocraft I can help with?" or "give me 5 PRs that need a fix-up". The agent lists the items waiting for an answer and held fix-ups, works one through with them locally, and sends their command. See [MCP Connector](docs/operations.md#mcp-connector).
 
 ### Discord mentions (optional)
 

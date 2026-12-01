@@ -218,7 +218,7 @@ export const TOOLS = [
   },
   {
     name: "list_merge_queue",
-    description: "The merge queue as on the dashboard's Queue page: each queued PR in merge order per repo, with its place, state and state line (why it does not merge yet), weight, its car in the merge train (car n of m), who approved it (staff only) and the reason a merge was refused, if any; and each repo's cars bottom first, with their integration PR, members and about how many minutes of CI they have left.",
+    description: "The merge queue as on the dashboard's Queue page: each queued PR in merge order per repo, with its place, state and state line (why it does not merge yet), weight, its car in the merge train (car n of m), who approved it (staff only) and the reason a merge was refused, if any; and each repo's cars bottom first, with their integration PR, members, about how many minutes of CI they have left, what each waits on now, its checks (name, state, required or optional, link) and its timeline.",
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
@@ -1151,7 +1151,9 @@ async function listMergeQueue(env: McpEnv, raw: unknown): Promise<ToolResult> {
     item: `${e.item.repo}#${e.item.number}`, title: e.title, author: e.author, state: e.label, line: e.line, place: e.place, weight: e.weight,
     car: e.car ? `${e.car.index} of ${e.car.of}` : null, approvedBy: staff ? e.approver : null, refused: e.refused, link: link(env, itemPath(e.item.repo, e.item.number)),
   }));
-  const cars = queue.repos.flatMap((r) => r.cars.map((c) => ({ repo: r.repo, car: `${c.index} of ${c.of}`, state: c.state, pr: c.pr, members: c.members.map((n) => `${r.repo}#${n}`), minutesLeft: c.minutesLeft })));
+  const cars = queue.repos.flatMap((r) => r.cars.map((c) => ({ repo: r.repo, car: `${c.index} of ${c.of}`, state: c.state, pr: c.pr, members: c.members.map((n) => `${r.repo}#${n}`), minutesLeft: c.minutesLeft,
+    waitsOn: c.waitText, checks: c.checks.map((k) => ({ name: k.name, state: k.state, role: k.role, url: k.url })), openedAt: c.openedAt, ciStartedAt: c.ciStartedAt, ciEndsAt: c.ciEndsAt,
+    feed: c.feed.map((f) => ({ at: f.at, event: f.kind, pr: f.number, detail: f.text })) })));
   const header = `${all.length} PR${all.length === 1 ? "" : "s"} in the merge queue; showing ${prs.length}.${next !== null ? ` More: call again with cursor "${next}".` : ""}`;
   return show(header, "merge queue", { total: all.length, prs, next, cars });
 }

@@ -1855,6 +1855,18 @@ export interface MergeBatches {
   split_of: number | null;
 }
 
+export interface MergeCarChecks {
+  repo: string;
+  batch_id: number;
+  name: string;
+  role: string;
+  status: string;
+  conclusion: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  url: string | null;
+}
+
 export interface MergeCarRuns {
   repo: string;
   batch_id: number;
@@ -2718,6 +2730,8 @@ export interface ReviewGates {
   by_login: string | null;
   read_at: string | null;
   failures: Generated<number>;
+  reviews: string | null;
+  failed_at: string | null;
 }
 
 export interface ReviewPosts {
@@ -3443,6 +3457,7 @@ export interface DB {
   mcp_tokens: McpTokens;
   merge_batch_prs: MergeBatchPrs;
   merge_batches: MergeBatches;
+  merge_car_checks: MergeCarChecks;
   merge_car_runs: MergeCarRuns;
   merge_checks: MergeChecks;
   merge_ejections: MergeEjections;
@@ -3697,6 +3712,7 @@ export interface DB {
   "main.mcp_tokens": McpTokens;
   "main.merge_batch_prs": MergeBatchPrs;
   "main.merge_batches": MergeBatches;
+  "main.merge_car_checks": MergeCarChecks;
   "main.merge_car_runs": MergeCarRuns;
   "main.merge_checks": MergeChecks;
   "main.merge_ejections": MergeEjections;
@@ -3955,6 +3971,7 @@ export const COLUMNS = {
   mcp_tokens: ["id", "login", "token_hash", "label", "can_answer", "created_at", "last_used_at", "expires_at", "can_run", "idle_claim_at", "idle_tiers", "idle_repos", "kind", "machine", "can_agent", "parent_id"],
   merge_batch_prs: ["batch_id", "number", "head_oid", "position", "repo", "resolved"],
   merge_batches: ["id", "repo", "branch", "state", "base_sha", "commit_sha", "parent_id", "task_id", "retries", "pr_number", "pr_url", "summary", "created_at", "updated_at", "fork", "merge_sha", "build_state", "build_tries", "ci_reruns", "ci_rerun_at", "opened_at", "topped_up", "below_id", "root_sha", "side", "culprit_call", "branch_gone", "pr_at", "silent_rebuilt", "first_failed_at", "failed_job", "run_ids", "burst_id", "split_of"],
+  merge_car_checks: ["repo", "batch_id", "name", "role", "status", "conclusion", "started_at", "completed_at", "url"],
   merge_car_runs: ["repo", "batch_id", "run_id", "workflow", "created_at", "started_at", "completed_at", "conclusion", "cancelled"],
   merge_checks: ["repo", "number", "head", "check_id", "status", "text", "final", "updated_at"],
   merge_ejections: ["id", "repo", "number", "head", "batch_id", "at", "source", "reason", "outcome"],
@@ -4025,7 +4042,7 @@ export const COLUMNS = {
   resolutions: ["id", "repo", "number", "head", "base", "commit_sha", "remote", "branch", "task_id", "at"],
   review_blockers: ["b_repo", "b_number", "repo", "number", "head_oid"],
   review_followups: ["repo", "number", "head_oid", "issue_number", "url", "state", "at", "note"],
-  review_gates: ["repo", "number", "blocked", "by_login", "read_at", "failures"],
+  review_gates: ["repo", "number", "blocked", "by_login", "read_at", "failures", "reviews", "failed_at"],
   review_posts: ["repo", "number", "review_id", "head_oid", "posted_at", "edited_at", "posted_as", "opus_at"],
   review_state: ["repo", "number", "stale_at", "rerun_day", "rerun_count", "fail_head", "fail_count", "fail_at", "lost_count", "lost_at"],
   runner_logins: ["id", "user_code", "secret_hash", "label", "machine", "ip", "helper_version", "created_at", "expires_at", "state", "login", "token_id", "want_agent", "want_answer"],

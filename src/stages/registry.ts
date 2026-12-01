@@ -233,6 +233,8 @@ export const CAR_PUBLISH_BACKOFF_MIN: readonly number[] = [30, 60, 120, 240];
 export const CAR_BUILD_MAX_MS = 3 * 3600_000;
 /** The waits before a car's tip build is queued again after a build-environment error, from the second retry on (the first is at once). */
 export const CAR_BUILD_RETRY_MIN: readonly number[] = [5, 10, 20, 30];
+/** The period at which the planner checks again a PR whose reviews could not be read at the landing (src/merge/changes-requested.ts); it stays held until a read succeeds. */
+export const REVIEW_READ_RETRY_MS = 10 * 60_000;
 
 export type CoreTimer = { name: string; why: string; everyMs: number | readonly number[]; showsAs: string };
 export const CORE_TIMERS: CoreTimer[] = [
@@ -248,6 +250,7 @@ export const CORE_TIMERS: CoreTimer[] = [
   { name: "Red-main tip run", why: "A new failure no PR of a car explains, or the same new failure in two cars with different PRs, reruns CI once on the default branch's tip and waits for that run, under the CI report bound; a run that fails the same way adds the failure to the baseline and starts Fix red main. Merging goes on meanwhile", everyMs: 60_000, showsAs: "The car's summary" },
   { name: "Car publish retry", why: "A car whose branch push or PR creation failed is tried again after each period in turn; the fifth failure ends the car, and its PRs go back to the queue", everyMs: CAR_PUBLISH_RETRY_MIN.map((m) => m * 60_000), showsAs: "The car's summary (the publish error); the item's `ci` wait on the car" },
   { name: "Car publish backoff", why: "After cars in a row of a repo failed to publish (a GitHub outage, a refused push), its next car starts only after each period in turn, counted from the last failure of the last 24 hours. Its PRs wait in the queue meanwhile; a car whose PR opens ends the series", everyMs: CAR_PUBLISH_BACKOFF_MIN.map((m) => m * 60_000), showsAs: "Job log of the merge queue (the next car starts after …)" },
+  { name: "Review read retry", why: "A landing reads each PR's reviews live first and skips the pass when a read fails; after three failed reads in a row the PR leaves its car, so the rest lands, and stays out of new cars until a read of its reviews succeeds (the mirror's sync or the next landing read, which ends the wait at once); the planner checks again after each period", everyMs: REVIEW_READ_RETRY_MS, showsAs: "The item's `backoff` wait" },
   { name: "Car tip build wait", why: "In a repo with no CI, AutoCraft's build and test of a car's tip is its check: a build not finished this long after it was queued counts as lost. A build lost to a build-environment error is queued again at once, then after each further period in turn, up to three tries", everyMs: [CAR_BUILD_MAX_MS, ...CAR_BUILD_RETRY_MIN.map((m) => m * 60_000)], showsAs: "The car's summary; the item's `ci` wait on the car" },
   { name: "Sweep", why: "The sweep re-reads every non-terminal item against GitHub and the mirror, and sends the overdue notices", everyMs: 10 * 60_000, showsAs: "Health check `core`" },
   { name: "Runner stale check", why: "A Task Runner that stops reporting sends nothing: each minute the runner maintenance finds the runners whose last status went stale since its last pass and re-checks the items waiting on their login", everyMs: 60_000, showsAs: "The item's `runner` wait (offline since …)" },

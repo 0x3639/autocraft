@@ -8,6 +8,7 @@ import type { Db } from "../db/index.ts";
 import { queueOf } from "./adapter.ts";
 import { mergeDryRun, setMergeDryRun } from "./dry-run.ts";
 import { MERGE_CHECK_NAME, mergeCheckOn } from "./check.ts";
+import { checksSummary, waitText } from "./car-feed.ts";
 import { carLines, closeWaitNow, closeWaitText } from "./queue-view.ts";
 import { loadMergeReport, reportText } from "./report.ts";
 import { mergeSettingsOf, mergeSettingsText, saveMergeSettings, type MergeSettingsPatch } from "./settings.ts";
@@ -97,7 +98,8 @@ async function queueText(db: Db, repo: string, now: Date): Promise<string> {
   });
   for (const c of cars) {
     const ci = c.pr === null ? "no PR yet" : `PR #${c.pr}${c.minutesLeft === null ? "" : `, about ${c.minutesLeft} min of CI left`}`;
-    lines.push(`  car ${c.index} of ${c.of}: ${c.branch} (${c.state}, ${ci}): ${c.members.map((n) => `#${n}`).join(", ")}${c.summary ? `; ${c.summary}` : ""}`);
+    lines.push(`  car ${c.index} of ${c.of}: ${c.branch} (${c.state}, ${ci}): ${c.members.map((n) => `#${n}`).join(", ")}`);
+    lines.push(`    waits on: ${waitText(c.wait)}; checks: ${checksSummary(c.checks)}`);
   }
   return lines.join("\n");
 }

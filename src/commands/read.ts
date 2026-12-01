@@ -32,7 +32,7 @@ import { interactiveTaker, ownTaker } from "../remote/takers.ts";
 import { hedged, instructionsInDoubt, namesTheMerge, withoutAccepted } from "./doubt.ts";
 import type { ReadRecord } from "./contract.ts";
 import type { ItemRef } from "./parsed.ts";
-import { approvesMerge, describePlan, onlyHolds, planFromReply, planRisk, validatePlan, type RunPlan } from "./plan.ts";
+import { approvesMerge, describePlan, dropsWords, onlyHolds, planFromReply, planRisk, validatePlan, type RunPlan } from "./plan.ts";
 import { jevScore, NONE_CHOICE, READ_BARS, READ_MARGIN, READ_SECOND_SCORE, READ_TEXT_CHARS, readState, scoreState, workflowOf, type ReadAsk, type ScoreAsk } from "./read-ask.ts";
 import { candidatesFor, choiceCriteria, groupChoice, jevChoice, planOdds, sameSteps, type Candidate, type ChoiceItem, type Distribution } from "./read-choice.ts";
 import type { Risk } from "../skills/registry.ts";
@@ -301,6 +301,7 @@ const workflowOfPlan = (p: RunPlan): string[] => workflowOf({ merges: approvesMe
  */
 export const readingRuns = (r: Reading, read: Pick<ReadText, "text" | "approved">): boolean => {
   if (r.fit !== "own" || (r.lead !== undefined && r.lead < READ_MARGIN)) return false;
+  if (dropsWords(r.plan, read.text)) return false;
   if (onlyHolds(r.plan)) return r.score >= READ_BARS.low;
   // On an item approved for merge the work merges after it, so words about the merge beside a plan that does not ask for it ("fix
   // what you find, leave the merge to me") may say not to: the plan is proposed. The merge of the default branch into the pull

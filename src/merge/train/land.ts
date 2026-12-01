@@ -1,6 +1,7 @@
 // Landing: the default branch moves only by fast-forward to a car tip whose own run is green (or has no new failures against its
 // base), with a compare-and-swap on the expected head; every car below lands with it. A lone PR whose green head already descends
-// from main's tip, with the train empty, lands with no new run.
+// from main's tip, with the train empty, lands with no new run. A PR a writer's changes-requested review holds, read live right
+// before the push, does not land.
 import { ACTIVE_BATCH } from "../../data/merge/types.ts";
 import { openBurst, recordCarLanded, saveMainMark, updateCars } from "../../data/merge/index.ts";
 import { branchOf } from "../../github/fork.ts";
@@ -8,6 +9,7 @@ import { guardLand, liveOf } from "../../github/guard.ts";
 import { ghFastForward, type Writer } from "../../github/write.ts";
 import { ownerOf } from "../../owners.ts";
 import { leaseItem } from "../../runner/leases.ts";
+import { liveGateChecked, REVIEW_READ_FAILURES } from "../changes-requested.ts";
 import { freeMergeRoom, holdMergeRoom } from "../day-limit.ts";
 import { rebuildFrom, stackOf } from "./outside.ts";
 import type { Car, CarMember, LandPlan, MainMark, PassCtx, Train } from "./types.ts";
@@ -133,6 +135,25 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
       return train;
     }
     const topCar = landing[landing.length - 1]!;
+    // A writer's changes-requested review keeps a PR out, read live as late as possible. A read that fails leaves the landing for
+    // the next pass, until it failed REVIEW_READ_FAILURES times in a row; then that PR leaves, so the rest lands. A PR that leaves
+    // does so as an ejected one does: the cars from its own are rebuilt without it, and a car of one ends.
+    const reviews = await reviewBlocks(ctx, members);
+    if (reviews.unread.length || reviews.out.size) {
+      const out = [...reviews.out];
+      ctx.log(`  ${repo}: not landed: ${[...out.map(([n, why]) => `#${n} ${why}`), ...reviews.unread.map((n) => `#${n} its reviews could not be read`)].join("; ")}`);
+      if (plan.kind === "single") {
+        // A read that failed fewer than REVIEW_READ_FAILURES times skips the pass and leaves the car as it is.
+        if (!out.length) return train;
+        const why = out[0]![1];
+        await updateCars(ctx.db, [{ id: topCar.id, at, set: { state: "superseded", summary: `not landed: ${why}`.slice(0, 400) }, onlyIf: ACTIVE_BATCH }]);
+        await ctx.emit({ kind: "left-car", item: { repo, number: plan.item.number }, car: topCar.id, reason: why });
+        return train;
+      }
+      if (reviews.unread.length) return train;
+      const from = Math.min(...out.map(([n]) => cars.findIndex((c) => c.members.some((m) => m.number === n))));
+      return await rebuildFrom(ctx, train, from, cars[from]!.base, out.map(([n, why]) => `${repo}#${n} left the train: ${why}`).join("; "), { drop: new Set(reviews.out.keys()) });
+    }
     for (const m of members) await ctx.emit({ kind: "merge-started", item: { repo, number: m.number }, head: m.head, call: { by: "batch", batch: topCar.id } });
     const w: Writer = { db: ctx.db, login: ACTOR, ...ctx.deps.writer };
     const r = await ghFastForward(w, g, ctx.git, { repo, branch: await branchOf(ctx.db, repo), expected: plan.expected, tip }, { car: topCar.branch, carried: landing.slice(0, -1).map((c) => c.branch) });
@@ -152,6 +173,24 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
   } finally {
     await release();
   }
+}
+
+/**
+ * Each member's live review read (src/merge/changes-requested.ts liveGateChecked), with the reviewer's own later instructions on
+ * the item from the queue. `out`: the members that leave and why: a writer's review holds them, or their reads failed
+ * REVIEW_READ_FAILURES times in a row. `unread`: members whose read failed fewer times; the landing waits for the next pass.
+ */
+async function reviewBlocks(ctx: PassCtx, members: readonly CarMember[]): Promise<{ out: Map<number, string>; unread: number[] }> {
+  const instructed = new Map(ctx.queue.map((w) => [w.item.number, w.instructed]));
+  const out = new Map<number, string>(), unread: number[] = [];
+  for (const m of members) {
+    const r = await liveGateChecked(ctx.db, ctx.deps.querier, ctx.repo, m.number, ctx.log, { instructed: instructed.get(m.number), at: ctx.now.toISOString() });
+    if ("failures" in r) {
+      if (r.failures >= REVIEW_READ_FAILURES) out.set(m.number, `its reviews could not be read from GitHub ${r.failures} times in a row`);
+      else unread.push(m.number);
+    } else if (r.blocked) out.set(m.number, r.blocked);
+  }
+  return { out, unread };
 }
 
 /**

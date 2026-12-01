@@ -32,6 +32,7 @@ import type { Writer } from "../../github/write.ts";
 import type { FailingTest, ItemKey } from "../../item/contract.ts";
 import type { Querier } from "../../mirror.ts";
 import type { BatchGit } from "../batch-git.ts";
+import type { Instructions } from "../changes-requested.ts";
 import type { QueueRank } from "../rank.ts";
 import type { MergeEvent } from "./events.ts";
 
@@ -55,6 +56,11 @@ export type Waiting = {
   redMain: FailingTest[] | null;
   /** AutoCraft's conflict resolution for the head (resolutions), or null; a resolved PR goes into the last layer. */
   resolution: Resolution | null;
+  /**
+   * Each person's latest instruction on the item, by lower-case login (src/merge/changes-requested.ts instructionsOf): the landing's
+   * live review read lets a reviewer's own later instruction overrule their changes-requested review. Absent: none.
+   */
+  instructed?: Instructions;
 };
 
 // ---- cars -----------------------------------------------------------------------
@@ -221,6 +227,15 @@ export type BuiltCar = {
 };
 
 // ---- CI -------------------------------------------------------------------------
+
+/**
+ * A check or commit status on a car's tip as its last CI read saw it (a merge_car_checks row). `role`: whether the repo's rules
+ * require it, the repo marks it optional, or neither. `status`: queued, in_progress or completed; `conclusion`: GitHub's, null while it runs.
+ */
+export type CarCheck = {
+  name: string; role: "required" | "optional" | "other"; status: string; conclusion: string | null;
+  startedAt: string | null; completedAt: string | null; url: string | null;
+};
 
 /** One workflow run on a car's tip (a merge_car_runs row). */
 export type CarRun = {

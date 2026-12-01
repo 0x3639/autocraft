@@ -107,7 +107,10 @@ export type Request = {
   questionId?: number;
   /** The pull request's head the person saw: the head the comment was written at, or the head of the dashboard's view. */
   head?: string;
-  /** When the person sent the text (a comment's created_at, a Discord interaction); request() stamps its events with it, else the wall clock. */
+  /**
+   * When the person sent the text (a comment's created_at, a Discord interaction): the time of their By, which a changes-requested
+   * review is compared with (src/merge/changes-requested.ts). Else the wall clock. The facts are read and the events stamped now.
+   */
   at?: string;
 };
 

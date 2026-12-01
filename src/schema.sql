@@ -724,13 +724,15 @@ CREATE TABLE IF NOT EXISTS sync_repo_errors (
   at TEXT NOT NULL                    -- latest failure
 );
 
--- What the last live read of a PR's formal reviews found (changes-requested.ts); sync never touches it.
+-- The newest reading of a PR's writer reviews (src/merge/changes-requested.ts): the mirror's sync or the landing's live read.
 CREATE TABLE IF NOT EXISTS review_gates (
   repo TEXT NOT NULL, number INTEGER NOT NULL,
   blocked INTEGER,                    -- 1 when a reviewer with write access has changes requested; NULL before any read
   by_login TEXT,                      -- those reviewers, comma separated
   read_at TEXT,                       -- ISO time of the last successful read
-  failures INTEGER NOT NULL DEFAULT 0, -- reads that failed since the last success
+  failures INTEGER NOT NULL DEFAULT 0, -- live reads that failed since the last success
+  reviews TEXT,                       -- JSON: each writer's latest APPROVED or CHANGES_REQUESTED review ({login, state, at})
+  failed_at TEXT,                     -- ISO time of the last failed live read
   PRIMARY KEY (repo, number)
 );
 
@@ -1703,6 +1705,20 @@ CREATE TABLE IF NOT EXISTS merge_car_runs (
   PRIMARY KEY (batch_id, run_id)
 );
 CREATE INDEX IF NOT EXISTS merge_car_runs_repo ON merge_car_runs(repo, created_at);
+-- The checks and commit statuses on a merge train car's tip as the car's last CI read saw them (src/merge/train/ci.ts), for the
+-- queue page's per-check list. A read replaces the car's rows; a row is written only when something about it changed.
+CREATE TABLE IF NOT EXISTS merge_car_checks (
+  repo TEXT NOT NULL,
+  batch_id INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  role TEXT NOT NULL,                 -- required | optional | other
+  status TEXT NOT NULL,               -- queued | in_progress | completed (a status: pending | completed)
+  conclusion TEXT,                    -- GitHub's conclusion, or the status state; null while it runs
+  started_at TEXT,
+  completed_at TEXT,
+  url TEXT,                           -- its log or details
+  PRIMARY KEY (batch_id, name)
+);
 -- PRs the merge train ejected from a red car as its culprit (src/merge/train/failure.ts), for the repo's ejection share (the layer
 -- target) and the culprit sources' accuracy. outcome: null until the car rebuilt without it reports | held (the failure left with the
 -- PR: it went to its CI fix) | wrong (the failure stayed: the PR went back to the queue).

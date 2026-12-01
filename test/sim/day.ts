@@ -163,8 +163,8 @@ export async function runDay(db: Db, o: DayRunOptions = {}): Promise<DayResult> 
       for (const e of events) watch(e);
       await measure(d, emits, () => emit(d, ...events));
     },
-    // A person's request happens at the simulated time, not the wall clock.
-    request: async (d, req) => await measure(d, requests, () => request(d, { ...req, at: req.at ?? simNow() })),
+    // A person's request happens, and its facts are read and its events stamped, at the simulated time, not the wall clock.
+    request: async (d, req) => await measure(d, requests, () => request(d, { ...req, at: req.at ?? simNow() }, { now: () => req.at ?? simNow() })),
     checks: async (d, rows) => {
       for (const r of rows) watch({ item: { repo: r.repo, number: r.number }, at: simNow(), kind: "checks-changed", head: r.head_oid });
       await measure(d, emits, () => emitChecks(d, rows));
