@@ -22,7 +22,7 @@ import { cachedQueue } from "../../core/plan-read.ts";
 import { addFastTrack, fastPositions, FastTrackError, parseItemRef, removeFastTrack, setFastTrackWeight, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN, type FastRef } from "../../fasttrack.ts";
 import { callStatus, claimableCalls } from "../../remote/calls.ts";
 import { BuildError } from "../../build/envs.ts";
-import { cancelBuild, currentBase, DEFAULT_STEP_MIN, isExitArtifact, listBuilds, logEnd, MAX_ARTIFACT_GLOBS, MAX_LINES, MAX_LIST, MAX_LOG_LINES, MAX_OPEN, ownBuild, parseStart, startBuild, viewOf, type BuildView } from "../../build/mcp-builds.ts";
+import { cancelBuild, currentBase, DEFAULT_STEP_MIN, isExitArtifact, listBuilds, logEnd, MAX_ARTIFACT_GLOBS, MAX_LINES, MAX_LIST, MAX_LOG_LINES, MAX_OPEN, ownBuild, parseStart, startBuild, viewOf, type BuildView, type ReadArtifact } from "../../build/mcp-builds.ts";
 import { IMAGE_MAX_BYTES } from "../../build/workspace-tool-specs.ts";
 import * as aw from "../../build/agent-workspaces.ts";
 import { LIVE_STATES } from "../../build/workspaces.ts";
@@ -425,7 +425,7 @@ const WS_ID = { type: "integer", description: "The workspace id workspace_open g
 export const WORKSPACE_TOOLS = [
   {
     name: "workspace_open",
-    description: `Requests a workspace as your user, an operator or a maintainer with write access to the repo: a pod with a checkout of the default-branch commit \`base\` (default: the current head) plus \`patch\`, a virtual display and the workspace_* tools, for up to \`hours\` (default ${aw.HOURS.default}). Returns its id at once; it starts when a slot is free. At most ${aw.MAX_PER_LOGIN} live workspaces per user; ${aw.LIMITS_NOTE}.`,
+    description: `Requests a workspace as your user, an operator or a maintainer with write access to the repo: a pod with a checkout of the default-branch commit \`base\` (default: the current head) plus \`patch\`, a virtual display and the workspace_* tools, for up to \`hours\` (default ${aw.HOURS.default}). Returns its id at once; it starts when a slot is free. At most ${aw.MAX_PER_LOGIN} live workspaces per user, and over all users at most half of an environment's workspace slots; ${aw.LIMITS_NOTE}.`,
     inputSchema: {
       type: "object", additionalProperties: false, required: ["repo"],
       properties: {
@@ -456,7 +456,7 @@ export const WORKSPACE_TOOLS = [
   },
   {
     name: "workspace_status",
-    description: "One workspace: its state (requested, starting, seeding, ready, parked, ended, failed), environment, when it ends, whether the patch applied, and its last calls.",
+    description: "One workspace: its state (requested, starting, seeding, ready, parked, ended, failed), environment, when it ends, whether the patch applied, what its last resume kept (changes may be lost), and its last calls.",
     inputSchema: { type: "object", additionalProperties: false, required: ["workspace"], properties: { workspace: WS_ID, format: FORMAT } },
     annotations: { readOnlyHint: true },
   },
@@ -699,6 +699,16 @@ const formatOf = (o: Record<string, unknown>): "text" | "json" => {
 };
 const asJson = (data: unknown): ToolResult => ({ text: JSON.stringify(data) });
 
+/** A build's exit-code files, read as build_artifact reads a file (from the runner when this disk lacks them); one that is gone is null. */
+const exitReader = (env: McpEnv, login: string): ReadArtifact => async (taskId, name) => {
+  try {
+    return (await artifactBytes(env.db, taskId, name, login)).toString("utf8");
+  } catch (e) {
+    if (e instanceof HttpError && e.status === 404) return null;
+    throw e;
+  }
+};
+
 /** One build in a few lines: what it builds, where it is, and each line. */
 function buildText(v: BuildView): string {
   const where = v.state === "queued" ? `queued${v.queuePosition !== null ? `, number ${v.queuePosition} in the build queue` : ""}`
@@ -733,7 +743,7 @@ async function startBuildTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
   await requireBuilder(user, repo);
   const input = await asHttp(async () => parseStart(repo, o));
   const id = await asHttp(async () => await startBuild(env.db, input, user.login));
-  if (format === "json") return asJson(await viewOf(env.db, (await getTask(env.db, id))!));
+  if (format === "json") return asJson(await viewOf(env.db, (await getTask(env.db, id))!, exitReader(env, user.login)));
   return { text: `Queued build ${id} of ${repo} at ${input.base}${input.patch ? " with your patch" : ""}. build_status {"id": ${id}} follows it.` };
 }
 
@@ -750,7 +760,7 @@ async function listBuildsTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const may = await Promise.all(candidates.map((r) => mayRunRepo(user, r)));
   const repos = candidates.filter((_, i) => may[i]);
   if (only && !repos.length) throw NOT_BUILDER(user);
-  const builds = await listBuilds(env.db, { repos, open: o.all !== true, ...(o.mine === true && { startedBy: user.login }), limit: (o.limit as number | undefined) ?? 20 });
+  const builds = await listBuilds(env.db, { repos, open: o.all !== true, ...(o.mine === true && { startedBy: user.login }), limit: (o.limit as number | undefined) ?? 20 }, exitReader(env, user.login));
   if (format === "json") return asJson({ builds });
   if (!builds.length) return { text: o.all === true ? "No builds yet." : "No build is queued or running." };
   return { text: builds.map(buildText).join("\n\n") };
@@ -765,7 +775,7 @@ async function buildStatusTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const t = await asHttp(async () => await ownBuild(env.db, o.id));
   await needVisible(env.db, reqOf(user), t.repo);
   await requireBuilder(user, t.repo);
-  const v = await viewOf(env.db, t);
+  const v = await viewOf(env.db, t, exitReader(env, user.login));
   const want = (o.log_lines as number | undefined) ?? 120;
   const log = want > 0 ? await logEnd(env.db, t.id, want) : { text: "", truncated: false };
   if (format === "json") return asJson({ ...v, log: log.text, logTruncated: log.truncated });
@@ -806,12 +816,19 @@ async function workspaceFor(env: McpEnv, user: User, id: unknown): Promise<Await
   return w;
 }
 
+/** What a resume kept of the workspace's tree (WorkspaceView.restored). */
+const resumeNote = (restored: string): string =>
+  restored === "kept" ? "on its volume, which keeps its changes; the commands it was running were stopped"
+    : restored.startsWith("checkpoint ") ? `rebuilt from the base commit and the checkpoint of ${restored.slice("checkpoint ".length)}: changes made after that checkpoint were lost`
+    : "rebuilt from the base commit with no checkpoint: the changes made before this resume were lost, an applied patch included";
+
 function workspaceText(v: aw.WorkspaceView): string {
   const calls = v.recentCalls.map((c) => `  call ${c.id} ${c.tool} ${c.state}${c.summary ? `: ${c.summary}` : ""}`);
   return [
     `Workspace ${v.id} of ${v.repo} at ${v.base} on ${v.environment}, owned by ${v.owner}: ${v.state}${v.error ? ` (${v.error})` : ""}.`,
     `  created ${v.createdAt}${v.lastCallAt ? `, last call ${v.lastCallAt}` : ""}, ends by ${v.endsBy}; parks after ${v.parksAfterIdleMin} min without a call`,
     `  patch: ${v.patch}`,
+    ...(v.restored === null ? [] : [`  resumed ${v.restoredAt}: ${resumeNote(v.restored)}`]),
     ...calls,
   ].join("\n");
 }

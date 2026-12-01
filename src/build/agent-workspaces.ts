@@ -7,6 +7,7 @@
 // WorkspaceSession, the same code a model session's calls run through. The launcher creates, parks, resumes and ends the
 // pod as for any workspace: an idle one parks after IDLE_PARK_MS and the next call resumes it.
 import type { Db } from "../db/index.ts";
+import { literal } from "../db/kx.ts";
 import { audit } from "../dash/audit.ts";
 import { patchProblem } from "../worker/patch.ts";
 import { workspaceDiff } from "../implement/diff.ts";
@@ -33,6 +34,8 @@ export const DIFF_TOOL = "agent-diff";
 export const LIMITS_NOTE = `${SESSION_LIMITS.calls} tool calls, ${SESSION_LIMITS.shellMs / 3600_000} h of shell time and ${SESSION_IMAGES} images per workspace`;
 /** Live agent workspaces one login may hold. */
 export const MAX_PER_LOGIN = 3;
+/** Live agent workspaces an environment takes over all logins: half its workspace slots (at least one), so the pipeline's own sessions keep the rest. */
+const agentShare = (workspaceSlots: number): number => Math.max(1, Math.floor(workspaceSlots / 2));
 export const HOURS = { min: 1, max: 24, default: 8 } as const;
 /** Longest the dashboard waits for one call before answering that it still runs (workspace_result fetches it later). */
 export const WAIT_SEC = { max: 900, default: 660 } as const;
@@ -40,11 +43,13 @@ const POLL_MS = 1000;
 const SHA = /^[0-9a-f]{40}$/;
 const iso = (): string => new Date().toISOString();
 
-/** Kubernetes environments that take workspaces: enabled, not a warm writer, with workspace slots. */
-export async function workspaceEnvs(db: Db): Promise<string[]> {
+/** Kubernetes environments that take workspaces (enabled, not a warm writer, with workspace slots), with their slot counts. */
+async function workspaceSlots(db: Db): Promise<Map<string, number>> {
   const rows = await db.all(db.k.selectFrom("build_envs").select(["id", "settings"]).where("kind", "=", "kubernetes").where("enabled", "=", 1).orderBy("id"));
-  return rows.filter((r) => { const s = settingsOf(r.settings); return !s.warmWriter && s.workspaceSlots > 0; }).map((r) => r.id);
+  return new Map(rows.map((r) => ({ id: r.id, s: settingsOf(r.settings) })).filter((r) => !r.s.warmWriter && r.s.workspaceSlots > 0).map((r) => [r.id, r.s.workspaceSlots]));
 }
+
+export const workspaceEnvs = async (db: Db): Promise<string[]> => [...(await workspaceSlots(db)).keys()];
 
 export type OpenInput = { repo: string; base: string | null; patch?: string; envId?: string; hours: number; by: string };
 
@@ -55,10 +60,11 @@ export function parseOpen(repo: string, raw: Record<string, unknown>, by: string
   let patch: string | undefined;
   if (raw.patch !== undefined && raw.patch !== null && raw.patch !== "") {
     if (typeof raw.patch !== "string" || raw.patch.includes("\0")) throw new BuildError(400, "patch must be the text of a unified diff");
-    if (Buffer.byteLength(raw.patch) > MAX_PATCH_BYTES) throw new BuildError(400, "patch is larger than 1 MiB; open a workspace on a default-branch commit closer to your tree");
+    patch = raw.patch.endsWith("\n") ? raw.patch : `${raw.patch}\n`;
+    // Measured with the final newline: the setup passes the patch on the shell tool's stdin, which has the same cap.
+    if (Buffer.byteLength(patch) > MAX_PATCH_BYTES) throw new BuildError(400, "patch is larger than 1 MiB; open a workspace on a default-branch commit closer to your tree");
     const problem = patchProblem(raw.patch);
     if (problem) throw new BuildError(400, `${problem} (binary files, symlinks and paths outside the tree cannot be sent; write them in the workspace instead)`);
-    patch = raw.patch.endsWith("\n") ? raw.patch : `${raw.patch}\n`;
   }
   if (raw.env !== undefined && raw.env !== null && (typeof raw.env !== "string" || !/^[a-z][a-z0-9-]{2,31}$/.test(raw.env))) throw new BuildError(400, "env must be a build environment id");
   const hours = raw.hours ?? HOURS.default;
@@ -72,14 +78,19 @@ export async function openWorkspace(db: Db, i: OpenInput): Promise<number> {
   if (!head) throw new BuildError(409, `AutoCraft has recorded no default-branch commit of ${i.repo} yet`);
   const base = i.base ?? head.sha;
   if (base !== head.sha && !await knownBase(db, i.repo, base)) throw new BuildError(400, `base must be a default-branch commit AutoCraft has seen; the current one is ${head.sha} (${head.branch})`);
-  const envs = await workspaceEnvs(db);
+  const slots = await workspaceSlots(db);
+  const envs = [...slots.keys()];
   if (!envs.length) throw new BuildError(409, "no kubernetes build environment takes workspaces here (one needs workspace slots and must be enabled)");
   if (i.envId && !envs.includes(i.envId)) throw new BuildError(400, `${i.envId} takes no workspaces; these do: ${envs.join(", ")}`);
   if (!i.envId && envs.length > 1) throw new BuildError(400, `give env: ${envs.join(", ")} take workspaces`);
   const envId = i.envId ?? envs[0]!;
+  const share = agentShare(slots.get(envId)!);
+  // Both counts and the insert are one write, so the caps hold under parallel calls.
   return await db.write(async () => {
     const mine = await db.all(db.k.selectFrom("workspaces").select("id").where("owner", "=", ownerOf(i.by)).where("state", "in", LIVE_STATES));
     if (mine.length >= MAX_PER_LOGIN) throw new BuildError(429, `${i.by} already has ${mine.length} live workspaces (${mine.map((m) => m.id).join(", ")}); close one with workspace_close`);
+    const all = await db.all(db.k.selectFrom("workspaces").select("id").where("env_id", "=", envId).where("owner", "like", `${OWNER_PREFIX}%`).where("state", "in", LIVE_STATES));
+    if (all.length >= share) throw new BuildError(429, `agents' workspaces on ${envId} are at their limit (${all.length} live, at most ${share} of its ${slots.get(envId)} workspace slots over all users); wait for one to close`);
     const id = await createWorkspace(db, { repo: i.repo, baseSha: base, envId, limits: { deadlineSec: i.hours * 3600 }, owner: ownerOf(i.by) });
     if (i.patch) await queueCall(db, id, SETUP_TOOL, { patch: i.patch }, i.by);
     await audit(db, i.by, "mcp-workspace-open", i.repo, { workspace: id, base, patchBytes: i.patch ? Buffer.byteLength(i.patch) : 0, hours: i.hours, via: "mcp" });
@@ -142,6 +153,12 @@ export type WorkspaceView = {
   createdAt: string; lastCallAt: string | null; endsBy: string; error: string | null;
   /** The caller's patch: none, queued, applied, or failed with git's message. */
   patch: "none" | "queued" | "applied" | `failed: ${string}`;
+  /**
+   * How the last resume brought the tree back, and when; both null before any. `kept`: on its volume. `checkpoint <time>`:
+   * rebuilt from the base and that checkpoint, so later changes are lost. `empty`: rebuilt from the base alone, so every
+   * earlier change is lost, an applied patch's too (`patch` still says what the setup did).
+   */
+  restored: string | null; restoredAt: string | null;
   /** A ready workspace without a call for this long parks; the next call resumes it. */
   parksAfterIdleMin: number;
   recentCalls: CallSummary[];
@@ -171,7 +188,7 @@ export async function viewOf(db: Db, w: WorkspaceRow & { login: string }): Promi
   return {
     id: w.id, repo: w.repo, base: w.base_sha, environment: w.env_id, state: w.state, owner: w.login,
     createdAt: w.created_at, lastCallAt: w.last_call_at, endsBy: new Date(Date.parse(w.created_at) + deadlineSec * 1000).toISOString(), error: w.error,
-    patch, parksAfterIdleMin: IDLE_PARK_MS / 60_000,
+    patch, restored: w.restored, restoredAt: w.restored_at, parksAfterIdleMin: IDLE_PARK_MS / 60_000,
     recentCalls: calls.map((c) => ({ id: c.id, tool: c.tool, state: c.state, createdAt: c.created_at, finishedAt: c.finished_at, summary: firstLine(c.result) })),
   };
 }
@@ -221,7 +238,7 @@ export { TOOL_NAMES };
 
 // ---- the runner's side ------------------------------------------------------------
 
-type Session = Pick<WorkspaceSession, "call">;
+type Session = Pick<WorkspaceSession, "call" | "whenReady">;
 type Row = { id: number; workspace_id: number; tool: string; args: string; n?: number | null };
 
 const parseArgs = (text: string): unknown => { try { return JSON.parse(text); } catch { return null; } };
@@ -246,7 +263,7 @@ export class AgentWorkspaceServer {
     this.log = log;
     this.sessionOf = sessionOf ?? ((id) => {
       let s = this.#sessions.get(id);
-      if (!s) this.#sessions.set(id, s = api ? new WorkspaceSession(db, api, id) : { call: async () => refusal("the runner is not in the cluster, so it cannot reach the workspace") });
+      if (!s) this.#sessions.set(id, s = api ? new WorkspaceSession(db, api, id) : { call: async () => refusal("the runner is not in the cluster, so it cannot reach the workspace"), whenReady: async () => {} });
       return s;
     });
   }
@@ -260,11 +277,21 @@ export class AgentWorkspaceServer {
     }
   }
 
+  /** Drops the sessions of workspaces that are no longer live; a call still running on one keeps its own reference. */
+  async #prune(): Promise<void> {
+    const held = [...this.#sessions.keys()];
+    if (!held.length) return;
+    const live = new Set((await this.db.all(this.db.k.selectFrom("workspaces").select("id").where("id", "in", held).where("state", "in", LIVE_STATES))).map((w) => w.id));
+    for (const id of held) if (!live.has(id)) this.#sessions.delete(id);
+  }
+
   /** Claims and starts the queued calls; returns how many started. */
   async serve(): Promise<number> {
     const { db } = this;
+    await this.#prune();
     const rows = await db.all(db.k.selectFrom("workspace_calls as c").innerJoin("workspaces as w", "w.id", "c.workspace_id")
-      .select(["c.id", "c.workspace_id", "c.tool", "c.args"]).where("c.state", "=", "queued").where("c.agent_login", "is not", null)
+      // The state is a literal, not a parameter, so every plan can use the partial index of queued agent calls (src/db.ts).
+      .select(["c.id", "c.workspace_id", "c.tool", "c.args"]).where("c.state", "=", literal("queued")).where("c.agent_login", "is not", null)
       .where("w.owner", "like", `${OWNER_PREFIX}%`).orderBy("c.id"));
     if (!rows.length) return 0;
     // Each workspace's newest setup: its other calls wait while it runs, and are refused when the patch did not apply, so
@@ -301,6 +328,8 @@ export class AgentWorkspaceServer {
           // The shell result says whether git applied it. A WorkspaceSession has settled the row already; the conditional settle keeps its result.
           else await this.#settle(r.id, "done", await this.sessionOf(r.workspace_id).call("shell", { command: "git apply --whitespace=nowarn -", stdin: patch, timeout_sec: 300 }, r.id));
         } else if (r.tool === DIFF_TOOL) {
+          // A parked workspace is resumed first, as a tool call resumes it.
+          await this.sessionOf(r.workspace_id).whenReady();
           const d = this.api ? await workspaceDiff(this.db, this.api, r.workspace_id) : { ok: false as const, reason: "the runner is not in the cluster, so it cannot reach the workspace" };
           await this.#settle(r.id, d.ok ? "done" : "failed", d.ok ? { text: d.diff } : { text: `failed: ${d.reason}`, isError: true });
         } else {

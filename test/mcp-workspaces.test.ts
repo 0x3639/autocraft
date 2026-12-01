@@ -5,7 +5,9 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { AgentWorkspaceServer, SETUP_TOOL } from "../src/build/agent-workspaces.ts";
 import { createEnv } from "../src/build/envs.ts";
-import { getWorkspace } from "../src/build/workspaces.ts";
+import type { KubeApi } from "../src/build/kube-api.ts";
+import { MAX_PATCH_BYTES } from "../src/build/tasks.ts";
+import { getWorkspace, moveWorkspace } from "../src/build/workspaces.ts";
 import type { WorkspaceToolResult } from "../src/build/workspace-tools.ts";
 import { handleMcp, type McpEnv } from "../src/dash/mcp/index.ts";
 import { RateLimiter } from "../src/dash/server/util.ts";
@@ -46,6 +48,7 @@ const names = async (env: McpEnv): Promise<string[]> => (await rpc(env, "tools/l
 function fakeServer(w: World, answer: (tool: string, args: any) => WorkspaceToolResult = () => ({ text: "exited 0 after 0.1 s\nok" })) {
   const ran: { tool: string; args: any }[] = [];
   const server = new AgentWorkspaceServer(w.db, null, () => {}, () => ({
+    whenReady: async () => {},
     call: async (tool: string, args: unknown, row: number) => {
       ran.push({ tool, args });
       const res = answer(tool, args);
@@ -185,4 +188,76 @@ test("rows the server does not own are left alone, a closed workspace refuses it
   assert.equal((await getWorkspace(w.db, ws))!.state, "ended");
   assert.equal((await call(maint, "workspace_shell", { workspace: ws, command: "ls" })).isError, true);
   assert.equal((await w.db.prepare("SELECT COUNT(*) AS n FROM workspace_calls WHERE tool = ?").get(SETUP_TOOL) as { n: number }).n, 0);
+});
+
+test("agents' workspaces take at most half of an environment's workspace slots over all users, also for calls made at once", async () => {
+  const w = await fresh(false);
+  await createEnv(w.db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 2, settings: { workspaceSlots: 4 } }, OPERATOR);
+  const open = (login: string) => call(envOf(w, "maintainer", login), "workspace_open", { repo: "app" });
+  const all = await Promise.all(["ann", "bea", "cal", "dee"].map(open));
+  assert.equal(all.filter((r) => !r.isError).length, 2);
+  assert.match(all.find((r) => r.isError)!.text, /at their limit/);
+  const first = (await json(envOf(w, "operator"), "list_workspaces", {})).workspaces[0].id;
+  await call(envOf(w, "operator"), "workspace_close", { workspace: first });
+  assert.equal((await open("eve")).isError, false, "a closed workspace gives its place back");
+});
+
+test("a patch that is over 1 MiB once its final newline is added is refused at once", async () => {
+  const w = await fresh();
+  const maint = envOf(w, "maintainer");
+  const head = "diff --git a/x b/x\n";
+  const full = head + " ".repeat(MAX_PATCH_BYTES - head.length);
+  const r = await call(maint, "workspace_open", { repo: "app", patch: full });
+  assert.equal(r.isError, true);
+  assert.match(r.text, /larger than 1 MiB/);
+  assert.equal((await call(maint, "workspace_open", { repo: "app", patch: full.slice(0, -1) })).isError, false);
+});
+
+test("workspace_status says when a resume rebuilt the workspace and lost changes", async () => {
+  const w = await fresh();
+  const maint = envOf(w, "maintainer");
+  const ws = (await json(maint, "workspace_open", { repo: "app" })).id;
+  assert.equal((await json(maint, "workspace_status", { workspace: ws })).restored, null);
+  const checkpoint = "checkpoint 2026-01-02T23:00:00.000Z";
+  const at = "2026-01-03T00:00:00.000Z";
+  await moveWorkspace(w.db, ws, ["requested"], "ready", { restored: checkpoint, restored_at: at });
+  const v = await json(maint, "workspace_status", { workspace: ws });
+  assert.equal(v.restored, checkpoint);
+  assert.equal(v.restoredAt, at);
+  assert.match((await call(maint, "workspace_status", { workspace: ws })).text, /resumed .*checkpoint of 2026-01-02T23:00.*were lost/);
+});
+
+test("workspace_diff resumes a parked workspace and then reads its changes", async () => {
+  const w = await fresh();
+  const maint = envOf(w, "maintainer");
+  const ws = (await json(maint, "workspace_open", { repo: "app" })).id;
+  await moveWorkspace(w.db, ws, ["requested"], "parked", { base_commit: MAIN });
+  const diff = "diff --git a/x b/x\n";
+  const api = {
+    listPods: async () => [{ metadata: { name: "pod", labels: { "craft.build/workspace": String(ws) } }, status: { phase: "Running" } }],
+    exec: async (_ns: string, _pod: string, _container: string, argv: string[]) => ({ exitCode: 0, stdout: Buffer.from(argv[0] === "head" ? diff : "WS exited 0 1 0\n"), stderr: Buffer.alloc(0), truncated: false }),
+  } as unknown as KubeApi;
+  const server = new AgentWorkspaceServer(w.db, api, () => {});
+  const asked = call(maint, "workspace_diff", { workspace: ws, format: "json" });
+  await new Promise((r) => setTimeout(r, 20));
+  await server.serve();
+  // The launcher's part: once the row asks for a pod again, bring it up.
+  for (let i = 0; i < 200 && (await getWorkspace(w.db, ws))!.state === "parked"; i++) await new Promise((r) => setTimeout(r, 5));
+  await moveWorkspace(w.db, ws, ["requested"], "ready", { pod: "pod" });
+  const r = await asked;
+  assert.equal(r.isError, false, r.text);
+  assert.equal(JSON.parse(r.text).diff, diff);
+});
+
+test("the runner drops the session of a workspace that is no longer live", async () => {
+  const w = await fresh();
+  const maint = envOf(w, "maintainer");
+  const ws = (await json(maint, "workspace_open", { repo: "app" })).id;
+  const server = new AgentWorkspaceServer(w.db, null, () => {});
+  const first = server.sessionOf(ws);
+  await server.serve();
+  assert.equal(server.sessionOf(ws), first, "a live workspace keeps its session");
+  await call(maint, "workspace_close", { workspace: ws });
+  await server.serve();
+  assert.notEqual(server.sessionOf(ws), first);
 });

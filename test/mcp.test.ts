@@ -215,6 +215,8 @@ describe("transport", () => {
     const r = await rpc(t, "tools/call", { name: "start_build", arguments: { repo: "app", base: "x", steps: ["true"], patch: "+".repeat(900 * 1024) } });
     assert.equal(r.status, 200, JSON.stringify(r.body).slice(0, 300));
     assert.equal(r.body.result.isError, true);
+    // A viewer is offered no tool that takes a patch, so its messages keep the usual cap.
+    assert.equal((await rpc(await viewerToken(), "ping", { pad: "x".repeat(100 * 1024) })).status, 413);
   });
 
   test("no token, a wrong token, or a session cookie alone is refused with 401", async () => {

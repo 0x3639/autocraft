@@ -160,7 +160,7 @@ export class WorkspaceSession {
       try {
         if (!isToolName(name)) throw new Refused(`there is no workspace tool ${JSON.stringify(name.slice(0, 64))}`);
         const checked = checkArgs(name, args);
-        await (this.ready ??= this.untilReady().finally(() => { this.ready = null; }));
+        await this.whenReady();
         out = await this.run(name, checked, row);
       } catch (e) {
         if (e instanceof Refused || e instanceof ArgError) out = { text: `refused: ${e.message}`, isError: true };
@@ -177,6 +177,11 @@ export class WorkspaceSession {
       .where("id", "=", row).where("workspace_id", "=", this.workspaceId));
     await this.touch();
     return result;
+  }
+
+  /** Returns once the workspace is ready, resuming a parked one; throws when it cannot come back. Calls that wait at once share one wait. */
+  async whenReady(): Promise<void> {
+    await (this.ready ??= this.untilReady().finally(() => { this.ready = null; }));
   }
 
   /** Call counts, shell time and background commands from the workspace's rows. */

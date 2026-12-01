@@ -4,7 +4,6 @@
 // plus an optional patch that turns it into the caller's working tree. The task counts as untrusted code: no confidential
 // environment and no warm-snapshot signer takes it, and it only reads the repo's warm build cache.
 import type { BuildTask, TaskResult, TaskStep } from "../../web/src/api/types.ts";
-import { artifactText } from "../prepush/index.ts";
 import { patchProblem } from "../worker/patch.ts";
 import { FETCH_SCRIPT } from "../worker/rust.ts";
 import { BuildError } from "./envs.ts";
@@ -151,8 +150,14 @@ export type BuildView = {
   summary: string | null;
 };
 
-const exitOf = async (db: Db, id: number, i: number): Promise<number | null> => {
-  const text = (await artifactText(db, id, exitName(i)))?.trim();
+/** Reads one of a build's artifacts as text, wherever the artifact files are kept; null when the file is gone. */
+export type ReadArtifact = (taskId: number, name: string) => Promise<string | null>;
+
+/** Whether the build has returned line `i`'s exit code. */
+const hasExit = (t: BuildTask, i: number): boolean => t.artifacts.some((a) => a.name === exitName(i));
+
+const exitOf = async (read: ReadArtifact, t: BuildTask, i: number): Promise<number | null> => {
+  const text = hasExit(t, i) ? (await read(t.id, exitName(i)))?.trim() : undefined;
   return text !== undefined && /^\d{1,3}$/.test(text) ? Number(text) : null;
 };
 
@@ -164,17 +169,21 @@ async function loggingStep(db: Db, id: number): Promise<string | null> {
 
 /**
  * Each line's state. Results come with the task's end; a line's exit code comes earlier, as its artifact, from a worker
- * that uploads artifacts after each step (a build pod uploads them at the end). Until then the line the newest log
- * output belongs to is running, the lines before it ended and the lines after it wait.
+ * that uploads artifacts after each step (a build pod uploads them at the end). Until then the running line is the one
+ * the newest log output belongs to, or the one after the newest exit code when that is later, since the log stops
+ * growing at its size cap; the lines before it ended and the lines after it wait. A build pod has only the log until
+ * its end, so past the cap its running line stays the last one logged.
  */
-async function linesOf(db: Db, t: BuildTask, done: boolean, current: string | null): Promise<LineResult[]> {
+async function linesOf(read: ReadArtifact, t: BuildTask, done: boolean, current: string | null): Promise<LineResult[]> {
   const results = new Map<string, TaskResult>(t.results.map((r) => [r.step, r]));
   const steps = t.plan.slice(1);
-  const at = steps.findIndex((s) => s.name === current);
+  const logged = steps.findIndex((s) => s.name === current);
+  const exited = steps.findLastIndex((_, i) => hasExit(t, i));
+  const at = exited < 0 ? logged : Math.max(logged, exited + 1);
   const out: LineResult[] = [];
   for (const [i, step] of steps.entries()) {
     const r = results.get(step.name);
-    const exitCode = await exitOf(db, t.id, i);
+    const exitCode = await exitOf(read, t, i);
     const seconds = r ? Math.round(r.durationMs / 1000) : null;
     let state: LineState;
     if (r?.timedOut) state = "timed out";
@@ -193,14 +202,14 @@ async function queuePosition(db: Db, t: BuildTask): Promise<number | null> {
 }
 
 /** The view of one build. */
-export async function viewOf(db: Db, t: BuildTask, nowMs: number = Date.now()): Promise<BuildView> {
+export async function viewOf(db: Db, t: BuildTask, read: ReadArtifact, nowMs: number = Date.now()): Promise<BuildView> {
   const done = TERMINAL.includes(t.state);
   const current = done ? null : await loggingStep(db, t.id);
-  const lines = await linesOf(db, t, done, current);
+  const lines = await linesOf(read, t, done, current);
   const fetch = t.results.find((r) => r.step === FETCH);
   const running = lines.find((l) => l.state === "running");
   const phase = done ? t.state : t.state === "queued" ? "queued" : t.state === "claimed" ? "starting"
-    : running ? `line ${running.line}` : current === FETCH ? FETCH : lines.some((l) => l.state !== "waiting") ? "finishing" : "source";
+    : running ? `line ${running.line}` : lines.some((l) => l.state !== "waiting") ? "finishing" : current === FETCH ? FETCH : "source";
   const started = t.startedAt ?? t.claimedAt;
   const end = t.endedAt ? Date.parse(t.endedAt) : nowMs;
   const row = await db.prepare("SELECT started_by FROM build_tasks WHERE id = ?").get(t.id) as { started_by: string | null } | undefined;
@@ -228,7 +237,7 @@ export async function logEnd(db: Db, id: number, n: number = LOG_LINES.default):
 export type ListFilter = { repos: string[]; open: boolean; startedBy?: string; limit: number };
 
 /** Builds from these tools in `repos`, newest first: the open ones, or all. */
-export async function listBuilds(db: Db, f: ListFilter): Promise<BuildView[]> {
+export async function listBuilds(db: Db, f: ListFilter, read: ReadArtifact): Promise<BuildView[]> {
   if (!f.repos.length) return [];
   const where = [`step = ?`, `repo IN (${f.repos.map(() => "?").join(", ")})`];
   const params: (string | number)[] = [MCP_BUILD_STEP, ...f.repos];
@@ -238,7 +247,7 @@ export async function listBuilds(db: Db, f: ListFilter): Promise<BuildView[]> {
   const out: BuildView[] = [];
   for (const { id } of ids) {
     const t = await getTask(db, id);
-    if (t) out.push(await viewOf(db, t));
+    if (t) out.push(await viewOf(db, t, read));
   }
   return out;
 }

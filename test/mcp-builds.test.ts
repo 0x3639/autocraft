@@ -2,15 +2,18 @@
 // commit AutoCraft recorded, no confidential or signing environment takes one, and the status reads each line's own exit code.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { storeArtifact, tempPath } from "../src/build/artifacts.ts";
 import { createEnv, hello } from "../src/build/envs.ts";
-import { appendLog, claim, createTask, finishTask, getTask, startTask } from "../src/build/tasks.ts";
+import { appendLog, claim, createTask, finishTask, getTask, MAX_LOG_BYTES, startTask } from "../src/build/tasks.ts";
 import { handleMcp, type McpEnv } from "../src/dash/mcp/index.ts";
 import { RateLimiter } from "../src/dash/server/util.ts";
 import type { Role } from "../src/dash/types.ts";
+import { useRunnerClient } from "../src/remote/runner-client.ts";
 import { SCRATCH } from "./scratch.ts";
 import { OPERATOR, world, type World } from "./world-db.ts";
 
@@ -149,6 +152,54 @@ test("on a build pod, which reports exit codes only at the end, a line that prin
   const live = await json(op, "build_status", { id });
   assert.equal(live.phase, "line 2");
   assert.deepEqual(live.lines.map((l: { state: string }) => l.state), ["ended", "running", "waiting"]);
+});
+
+test("once the log is at its cap and stores no more, the running line still follows the newest exit code", async () => {
+  const w = await fresh();
+  const op = envOf(w, "operator");
+  await createEnv(w.db, { id: "plain", label: "plain", kind: "local-sandbox", slots: 2 }, OPERATOR);
+  await hello(w.db, "plain", { version: "1", capabilities: CAPS, slots: 2 });
+  const id = (await json(op, "start_build", { repo: "app", base: MAIN, steps: ["yes", "true", "sleep 60"] })).id;
+  await claim(w.db, "plain", 2);
+  await startTask(w.db, "plain", id);
+  await appendLog(w.db, "plain", id, "step 1", "### line 1\n");
+  await w.db.prepare("UPDATE build_tasks SET log_bytes = ? WHERE id = ?").run(MAX_LOG_BYTES, id);
+  await exitArtifact(w, id, 1, 0);
+  await exitArtifact(w, id, 2, 0);
+  assert.equal((await appendLog(w.db, "plain", id, "step 3", "### line 3\n")).truncated, true);
+  const live = await json(op, "build_status", { id });
+  assert.equal(live.phase, "line 3");
+  assert.deepEqual(live.lines.map((l: { state: string }) => l.state), ["ok", "ok", "running"]);
+});
+
+test("a dashboard without the runner's disk reads exit codes from the runner, and a file that is gone counts as no exit code", async () => {
+  const w = await fresh();
+  const op = envOf(w, "operator");
+  await createEnv(w.db, { id: "plain", label: "plain", kind: "local-sandbox", slots: 2 }, OPERATOR);
+  await hello(w.db, "plain", { version: "1", capabilities: CAPS, slots: 2 });
+  const id = (await json(op, "start_build", { repo: "app", base: MAIN, steps: ["false", "true"] })).id;
+  await claim(w.db, "plain", 2);
+  await startTask(w.db, "plain", id);
+  await exitArtifact(w, id, 1, 7);
+  // The artifact's file is not on this disk.
+  rmSync(join(SCRATCH, "artifacts", String(id)), { recursive: true, force: true });
+  const gone = await json(op, "build_status", { id });
+  assert.deepEqual(gone.lines.map((l: { exitCode: number | null }) => l.exitCode), [null, null]);
+  const runner = createServer((req, res) => {
+    const found = req.url === `/internal/artifacts/${id}/step-1.exit`;
+    res.writeHead(found ? 200 : 404).end(found ? "7\n" : JSON.stringify({ error: "no such artifact" }));
+  });
+  await new Promise<void>((r) => runner.listen(0, "127.0.0.1", r));
+  useRunnerClient({ url: `http://127.0.0.1:${(runner.address() as AddressInfo).port}`, sessionKey: "test-session-key" });
+  try {
+    const view = await json(op, "build_status", { id });
+    assert.deepEqual(view.lines.map((l: { exitCode: number | null }) => l.exitCode), [7, null]);
+    assert.equal((await json(op, "list_builds", {})).builds[0].lines[0].exitCode, 7);
+  } finally {
+    useRunnerClient(null);
+    runner.closeAllConnections();
+    runner.close();
+  }
 });
 
 test("list_builds shows open builds by default, ended ones with all, one user's with mine, and only repos the user may build", async () => {
