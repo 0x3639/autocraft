@@ -89,6 +89,11 @@ test("approved work binds to a shared runner first and to the approver's runner 
   // Both busy: the wait names the approver's runner and says the shared ones are busy too.
   const both = runnerRoute(v({ slots: 2, leased: 1 }, { slots: 2, leased: 1 }), { row: review.row, repo: "app", kind: "review" });
   assert.deepEqual([both.ready, both.first, both.shared], [false, "mira", true]);
+  // A review never goes to a runner of the item's author, shared or the approver's.
+  assert.deepEqual(routed(v(), review), { 1: "lee" });
+  assert.deepEqual(Object.fromEntries([...routeTasks(v(), [{ ...review, authors: new Set(["lee"]) }])].map(([id, r]) => [id, r.login])), { 1: "mira" });
+  assert.deepEqual(Object.fromEntries([...routeTasks(v(), [{ ...review, authors: new Set(["lee", "mira"]) }])].map(([id, r]) => [id, r.login])), {});
+  assert.equal(runnerRoute(v(), { row: review.row, repo: "app", kind: "review", authors: new Set(["lee", "mira"]) }).ready, false);
   // A task a person asked for goes to the shared runner first as well.
   assert.deepEqual(routed(v(), { task: task(2, "fix", { requestedBy: by("mira") }), row: row(2, auto) }), { 2: "lee" });
 });
@@ -110,13 +115,17 @@ test("opted-in runners go by My tasks per kind, the item choice and Manual only;
   assert.deepEqual(routed(view(lee, fixer), auto3("review")), {});
 });
 
-test("a question the sender's runner cannot take goes to another user's Interactive slots; a change, a quiet item or no opt-in never does", () => {
+test("a person's do goes to shared runners first: a question to another user's free Interactive slot, a change to a runner that takes anything, in its own lane", () => {
   const ask = (scope: "read-only" | "push", quiet = false) => ({ task: task(1, "do", { scope, pushes: scope === "push", requestedBy: by("mira") }), row: row(1), quiet });
   const offline = runner("mira", { reportedAt: NOW - 60 * 60_000 });
   const v = () => view([offline, runner("lee"), runner("ola")], { lee: { interactiveSlots: 1 } });
   const r = routeTasks(v(), [ask("read-only")]).get(1);
   assert.deepEqual([r?.login, r?.interactive], ["lee", true]);
-  assert.equal(routeTasks(v(), [ask("push")]).get(1), undefined);
+  assert.deepEqual(routeTasks(v(), [ask("push")]).get(1), { login: "lee", ownLane: true });
+  // Ready or not, the sender's own runner comes second.
+  const ready = routeTasks(view([runner("mira"), runner("lee")], { lee: { interactiveSlots: 1 } }), [ask("read-only")]).get(1);
+  assert.deepEqual([ready?.login, ready?.interactive], ["lee", true]);
+  assert.deepEqual(routeTasks(view([runner("mira"), runner("lee")], { lee: { manualOnly: true } }), [ask("push")]).get(1), { login: "mira", ownLane: true });
   assert.equal(routeTasks(v(), [ask("read-only", true)]).get(1), undefined);
   assert.equal(routeTasks(view([offline, runner("ola")]), [ask("read-only")]).get(1), undefined);
   assert.equal(routeTasks(view([offline, runner("ola", { role: "operator" })]), [ask("read-only")]).get(1), undefined, "an operator's default slot serves Discord calls only");
@@ -125,6 +134,6 @@ test("a question the sender's runner cannot take goes to another user's Interact
   assert.equal(talkOf(view([offline, runner("ola")]), "mira", "app", { quiet: false, ahead: 0 }).state, "none");
   const full = v();
   full.interactivePending.set("lee", 1);
-  assert.deepEqual(talkOf(full, "mira", "app", { quiet: false, ahead: 2 }), { state: "busy", ahead: 2, changes: false });
+  assert.deepEqual(talkOf(full, "mira", "app", { quiet: false, ahead: 2 }), { state: "busy", ahead: 2, changes: true });
   assert.equal(routeTasks(full, [ask("read-only")]).get(1), undefined);
 });

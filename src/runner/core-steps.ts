@@ -14,6 +14,9 @@ import { KINDS } from "../task/kinds/index.ts";
 import { HARNESS_KINDS, type InfraLayer, type KindModule, type RunEnd, type Task, type TaskKind, type TaskRun } from "../task/contract.ts";
 import { itemId, refs, type Facts, type ItemKey, type ItemRow, type ItemEvent, type RecheckEvent, type RecheckKey } from "../item/contract.ts";
 import { loadQuiet } from "../data/security/index.ts";
+import { loadItemAuthors } from "../data/mirror/index.ts";
+import { judges } from "../data/runners/index.ts";
+import { taskPromptId } from "../task/kinds/prompt-text.ts";
 import { drainInbox, emit } from "../item/events.ts";
 import { inboxDue, releaseFailedInbox, unrepliedMessages } from "../data/item/index.ts";
 import { t } from "../i18n/index.ts";
@@ -151,7 +154,7 @@ const executing = new Set<number>();
 
 /**
  * Every queued model task a Task Runner may take now with the login it is bound to, in claim order (core-route.ts routeTasks:
- * heaviest item first, each person's own work on their runner before work nobody asked them for): a read-only task whatever
+ * heaviest item first, shared runners first, people's work before work nobody asked for): a read-only task whatever
  * its item waits on, a pushing one of an item that works or waits for a runner, none in its backoff. The schedule and every
  * task job read the same order over all queued tasks, so a job claims only what this order gives its task.
  */
@@ -167,7 +170,10 @@ async function routedTasks(db: Db, now: string): Promise<Map<number, { task: Tas
   // A question on a quiet pull request runs only on its sender's own runner (core-route.ts asksElsewhere).
   const asks = [...new Set(cands.flatMap(({ task, row }) => (task.kind === "do" && !task.pushes && row.kind === "pr" ? [itemId(task.item)] : [])))];
   const quiet = asks.length ? await loadQuiet(db, asks) : new Set<string>();
-  const routes = routeTasks(await loadRouteView(db, Date.parse(now)), cands.map((c) => ({ ...c, quiet: quiet.has(itemId(c.task.item)) })));
+  // The authors of items with a judging task, whose runners never take it (core-route.ts mayJudge).
+  const judged = [...new Map(cands.filter(({ task }) => { const id = taskPromptId(task); return !!id && judges(id); }).map(({ task }) => [itemId(task.item), task.item])).values()];
+  const authors = judged.length ? await loadItemAuthors(db, judged) : new Map<string, string[]>();
+  const routes = routeTasks(await loadRouteView(db, Date.parse(now)), cands.map((c) => ({ ...c, quiet: quiet.has(itemId(c.task.item)), authors: new Set(authors.get(itemId(c.task.item)) ?? []) })));
   return new Map(cands.flatMap(({ task }) => { const r = routes.get(task.id); return r ? [[task.id, { task, login: r.login }] as const] : []; }));
 }
 

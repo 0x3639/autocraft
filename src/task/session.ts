@@ -23,7 +23,7 @@ import { awaitCall, withdrawCall, type Outcome as CallOutcome } from "../remote/
 import { queueWorkspaceCall } from "../build/workspace-call.ts";
 import { finishCallRun } from "../agents/runs.ts";
 import { GivenBackError, NoTakerError, StoppedError, WaitLimitError } from "../agents/call.ts";
-import { giveBackCheck } from "../runner/core-route.ts";
+import { giveBackCheck, runLane } from "../runner/core-route.ts";
 import { readFailure } from "./ci-logs.ts";
 import { buildTestLog } from "./build-check.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";
@@ -825,16 +825,16 @@ export async function itemSessionPrompt(db: Db, task: Task): Promise<SessionProm
 }
 
 /**
- * The real runner seam: one call in the session's workspace on the run's Task Runner (bound to its login; a person's own do task
- * runs in their own lane, outside the runner's limit; their question bound to another user runs on that user's Interactive
- * slots, on the interactive lane, src/runner/core-route.ts), continuing `resume` when given. A follow-up whose harness session its
+ * The real runner seam: one call in the session's workspace on the run's Task Runner (bound to its login; a person's do task
+ * runs in the runner's own lane, outside its limit; their question bound to another user runs on that user's Interactive
+ * slots, on the interactive lane: src/runner/core-route.ts runLane), continuing `resume` when given. A follow-up whose harness session its
  * helper no longer holds is sent once as a fresh call. A runner that takes no call, or a call that fails, is infra.
  */
 async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnReply> {
   const login = o.run.runner?.login;
   if (!login) throw new InfraError("runner", `run ${o.run.id} has no Task Runner`);
-  const own = o.task.kind === "do" && o.task.requestedBy?.login.toLowerCase() === login.toLowerCase();
-  const interactive = o.task.kind === "do" && !o.task.pushes && !own;
+  const lane = runLane(o.task, login);
+  const own = lane === "own", interactive = lane === "interactive";
   const tier: Tier = tierOfModel(p.model);
   const cfg = await readConfig(db, [SETTINGS.sessionIdleMinutes.name, SETTINGS.sessionCapMinutes.name]);
   const limits = { capSeconds: cfg.sessionCapMinutes * 60, idleSeconds: cfg.sessionIdleMinutes * 60 };
@@ -857,7 +857,7 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
   };
   let id: number, out: CallOutcome;
   // A turn whose runner can no longer take it goes back, so the task is bound again to a runner that can (core-route.ts).
-  const wait = { log: () => {}, maxWaitMs: TURN_QUEUE_WAIT_MS, giveBack: giveBackCheck(db, login, o.task.item.repo, tier, interactive ? "interactive" : "slots") };
+  const wait = { log: () => {}, maxWaitMs: TURN_QUEUE_WAIT_MS, giveBack: giveBackCheck(db, login, o.task.item.repo, tier, lane) };
   try {
     if (o.adopt !== undefined) {
       id = Number(o.adopt);
