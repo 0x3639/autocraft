@@ -1,8 +1,7 @@
 // Reading a message the command parser could not read as one Jev choice: the code lists the commands the message's items can take
-// now (the open recommendation as written, its plan parts dropped or fixed, the fixed commands their state allows, a fix with the
-// message as its instruction, ask, and "none of these"), and Jev gives each a probability (command.read.jev, question `command`).
+// now (the open recommendation as written, its plan parts dropped or fixed, the fixed commands their state allows, a fix or an
+// implementation with the message as its instructions, ask, and "none of these"), and Jev gives each a probability (command.read.jev, question `command`).
 // The server side is read.ts. Pure; no Node imports.
-import { describe } from "./parse.ts";
 import { NONE_CHOICE } from "./read-ask.ts";
 import { WEIGHT_WORDS, type CommandPart, type Parsed, type WeightWord } from "./parsed.ts";
 /** The label of the choice that the message is only a question. */
@@ -13,6 +12,8 @@ export const CHOICE_PARTS_MAX = 4;
 const TITLE_CHARS = 120;
 /** The longest recommendation a choice's meaning quotes. */
 const REC_CHARS = 400;
+/** The longest message a fix or implement choice's command quotes; a longer one is proposed as the usage. */
+const PROPOSED_CHARS = 200;
 
 /** An item of the message as the choices see it. `rec`: the open recommendation (its text left out on a quiet item). */
 export type ChoiceItem = {
@@ -55,10 +56,17 @@ export function candidatesFor(items: readonly ChoiceItem[], message: string, o: 
     }
   }
   const prs = all((i) => i.kind === "pr"), issues = all((i) => i.kind === "issue");
+  // The message is the instructions as written, line breaks included; a proposal quotes it whole only when it is short.
+  const text = message.trim();
+  const words = said.length <= PROPOSED_CHARS ? said : "<instructions>";
   if (prs && said) {
-    const fix = (merge: boolean): CommandPart[] => [{ word: "fix", part: said, text: said }, ...(merge ? [{ word: "merge" } as const] : [])];
-    add("fix as written", "Make the change the message describes, in its own words (a fix the plan does not list, or a part of it named in other words), then review again; no merge yet.", commands(fix(false)), describe(fix(false)));
-    add("fix as written and merge", "Make the change the message describes, in its own words, then merge.", commands(fix(true)), describe(fix(true)));
+    const fix = (merge: boolean): CommandPart[] => [{ word: "fix", part: said, text }, ...(merge ? [{ word: "merge" } as const] : [])];
+    // A fix keeps the merge approval an item has: an approved item merges on green CI after it.
+    const then = all((i) => i.approved) ? "then AutoCraft merges it on green CI, as it is approved for merge already."
+      : items.some((i) => i.approved) ? "then the items approved for merge already merge on green CI, and the others are reviewed again, with no merge yet."
+      : "then review again; no merge yet.";
+    add("fix as written", `Make the change the message describes, in its own words (a fix the plan does not list, or a part of it named in other words), ${then}`, commands(fix(false)), `fix: ${words}`);
+    add("fix as written and merge", "Make the change the message describes, in its own words, then merge.", commands(fix(true)), `merge, fix: ${words}`);
   }
   if (!all((i) => i.live && i.approved && !i.rec) && !issues) add("merge", one?.rec ? "Approve the merge: do what AutoCraft recommends, then merge, with no further question." : "Approve the merge, with no full review: AutoCraft makes any outstanding fixes and merges on green CI.", commands([{ word: "merge" }]));
   add("review", "Review it (again), and come back with one recommendation; no merge yet.", commands([{ word: "review" }]));
@@ -71,6 +79,11 @@ export function candidatesFor(items: readonly ChoiceItem[], message: string, o: 
   if (issues && all((i) => !i.live)) {
     add("implement", "Write the change in a new pull request, then review and fix it; no merge yet.", commands([{ word: "implement" }]));
     add("implement and merge", "Write the change in a new pull request, review and fix it, then merge.", commands([{ word: "implement" }, { word: "merge" }]), "implement, merge");
+    if (said) {
+      const impl = (merge: boolean): CommandPart[] => [{ word: "implement" }, ...(merge ? [{ word: "merge" } as const] : []), { word: "fix", part: said, text }];
+      add("implement as written", "Write the change the message describes, following its words, in a new pull request, then review and fix it; it does not merge, whatever approval the issue had: the pull request comes back with one recommendation.", commands(impl(false)), `implement: ${words}`);
+      add("implement as written and merge", "Write the change the message describes, following its words, in a new pull request, review and fix it, then merge.", commands(impl(true)), `implement and merge: ${words}`);
+    }
   }
   add("backlog", "Keep it open with no work planned, for later.", commands([{ word: "backlog" }]));
   add("close", "Close it.", commands([{ word: "close" }]));
@@ -103,6 +116,22 @@ export function jevChoice(answers: unknown, cands: readonly Candidate[]): Distri
     out[choice] = a.confidence;
   }
   return out;
+}
+
+/**
+ * The most probable effect in Jev's distribution other than "none of these" and those `same` matches: what a reading from elsewhere (a
+ * translation) must lead by READ_MARGIN, as a choice must lead the next one. 0 when there is none.
+ */
+export function rivalScore(dist: Distribution, cands: readonly Candidate[], same: (c: Candidate) => boolean, effects: ReadonlyMap<string, string> = new Map()): number {
+  const groups = new Map<string, { score: number; out: boolean }>();
+  for (const c of cands) {
+    const key = effects.get(c.label) ?? `label:${c.label}`;
+    const g = groups.get(key) ?? { score: 0, out: false };
+    g.score += dist[c.label] ?? 0;
+    g.out ||= c.label === NONE_CHOICE || same(c);
+    groups.set(key, g);
+  }
+  return Math.min(1, Math.max(0, ...[...groups.values()].filter((g) => !g.out).map((g) => g.score)));
 }
 
 /** The likeliest effect: its clearest label and the summed probability of its labels, and the next effect the same way. */
