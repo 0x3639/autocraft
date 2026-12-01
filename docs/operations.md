@@ -1190,6 +1190,31 @@ What follows from the toolchain:
 
 Build the Node image with `deploy/container/build-push.sh --toolchain node-24` (or the publish workflow's `node-24` choice) and register it with `envs set <env> --toolchain-image node-24=<ref>`.
 
+### AutoCraft CI
+
+AutoCraft can be a repo's CI: it runs the repo's build and test in its build pods and reports the result as a GitHub check run named `AutoCraft CI`, so the repo needs no GitHub Actions workflow (`src/autoci`). It is per repo and off by default:
+
+```
+autocraft-server ci [--repo R]        # which repos AutoCraft runs CI for
+autocraft-server ci R autocraft       # switch it on (setting ci:<repo>, audited as ci-setting); `off` switches it off
+```
+
+What runs:
+
+- Every new head of every open PR into the default branch, fork PRs included, and every new default-branch head. The runner's pass, every 15 s, finds them in the mirror (PR heads from the sync, the default branch's head from the main-CI poll).
+- One build task per head (step `autocraft-ci`): the repo's gate build in its toolchain (see Repository toolchains), the same plan as AutoCraft's own build and test. A build pod has no credentials and no network after its fetch step. The CI gate and the Node scripts are read at the default branch's head, never at the PR's commits. The source is the head itself, not its merge with the default branch.
+- A repo has at most 20 tasks queued or running at once; other runs wait, the default branch's first, then oldest first. A task whose pod was lost runs once more.
+- A newer head of a PR supersedes its older run: the task is cancelled and the check completes as cancelled. On the default branch the oldest older run is kept while no default-branch run has completed since it was queued; every other older run is superseded. So the branch always gets a completed result, also when it moves faster than a run lasts, and a newer head never waits for an older run.
+- The pass runs whether the pipeline is on or off and whatever the repo's switch says: it is the repo's CI, not automatic work.
+
+The check is written through the write wrapper with the app's installation token (audit actions `ci-check`, `ci-check-update`): in progress while the run waits or runs, with the running step and the log's tail at most every 15 s; then success, failure or cancelled, with a summary of each step, the failed step's log tail and annotations for `tsc` errors, failed node tests and rustc errors. A write that fails is sent again by a later pass; a repo whose write failed waits 2 minutes first. The app needs the Checks: write permission.
+
+Logs: the check's Details link for a public repo is `<dashboard>/ci/<run id>/log`, the run's whole log as plain text, readable without sign-in (60 requests a minute per address). For a private repo that page answers 404 and the link goes to the PR's item page, which needs sign-in. The log is the build task's log, also on the task's page.
+
+AutoCraft's readers of CI (the merge rule, the merge queue, items' CI state, main CI and "no new failures") count `AutoCraft CI` as a check like any other and leave out AutoCraft's merge check. A failed `AutoCraft CI` check has no workflow run: a CI fix reads the failed step's tail from the check's own output. A repo whose CI AutoCraft runs never counts as a repo with no CI.
+
+Not covered: a test suite that needs a service the pod does not have, such as a Postgres server for AutoCraft's own `test:pg:suite`, runs only the scripts `check`, `lint`, `build` and `test` define.
+
 ### Workspace tools
 
 A session's `work` tools (shell, shell_status, shell_kill, read, write, edit, glob, grep, app_start, app_stop, screenshot, and fetch_dependencies below) run in its workspace pod through the helper `ws`; the job checks the arguments and the per-session limits (2,000 calls, 3 h of shell time by the job's clock and 300 images for each model run, so a run that goes on in a stopped run's workspace has its own; 4 execs at once and 4 background commands for the workspace). A call that no job takes within 5 minutes is refused, and the shell commands of a run that ended without its reply are killed before the next run's calls start, each kill recorded with the time charged. The call files under `/work/.ws` are writable by the session, so what they say about a command only informs those limits: the hard bounds are the pod's own (`activeDeadlineSeconds`, CPU and memory limits, the pid limit). In a workspace at the CI paths the session's commands run with the gate's step env but `CARGO_INCREMENTAL=1`, so a rebuild after an edit reuses the crate's earlier compilation; cargo turns incremental off for non-local packages, so the warm dependencies stay fresh, and the dev profile stays the gate's for the same reason. Seeding writes a cargo config into the workspace's CARGO_HOME that builds the repository's own crates (its workspace members, read with `cargo metadata --no-deps`) at opt-level 0 through a named profile override each, so every other package keeps its settings and its warm build; a CARGO_HOME that already has a config of its own keeps it. The gate's checks before a push run on a fresh build pod with the CI env unchanged. `autocraft-server workspace tool <id> <tool> '<json args>'`, in the runner container, makes one call as a session would and prints its result; `--out FILE` writes the result's image (a screenshot, or `read` of an image) to FILE, and `--out -` writes it to stdout with the text on stderr, so `kubectl exec` can carry it whole (`... --out - > shot.png`). Output read back through `workspace run` is text cut to 30 KiB in the middle, so it cannot carry an image.

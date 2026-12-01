@@ -14,7 +14,7 @@ const PACE_PER_MINUTE = 60;
 const PACE_PER_HOUR = 400;
 /** Bulk actions (labels, status comments) may use this share of the budget. */
 const BULK_SHARE = 0.5;
-const BULK_ACTIONS = new Set(["labels-apply", "pr-status-comment", "pr-status-comment-edit", "merge-check-update"]);
+const BULK_ACTIONS = new Set(["labels-apply", "pr-status-comment", "pr-status-comment-edit", "merge-check-update", "ci-check-update"]);
 /** How long a key pauses after GitHub answered a write with its secondary rate limit. */
 export const SECONDARY_PAUSE_MS = 60_000;
 /** GitHub's answer when a write hit its secondary rate limit: it says nothing about the write, which may be made again after the pause. */

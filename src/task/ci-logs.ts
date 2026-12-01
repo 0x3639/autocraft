@@ -32,11 +32,13 @@ const ANSI = /(?:\u001b|\^\[)\[[0-9;?]*[A-Za-z]/g;
 const STAMP = /^\d{4}-\d\d-\d\dT[\d:.]+Z ?/;
 const GATE = /gate/i;
 
-type CheckRuns = { check_runs?: { id?: number; name?: string; status?: string; conclusion?: string | null; details_url?: string | null; started_at?: string | null; completed_at?: string | null }[] };
+type CheckRuns = { check_runs?: { id?: number; name?: string; status?: string; conclusion?: string | null; details_url?: string | null; started_at?: string | null; completed_at?: string | null; output?: CheckOutput | null }[] };
+/** A check run's own output: what a check that no workflow runs (AutoCraft CI, src/autoci) says about its failure. */
+type CheckOutput = { title?: string | null; summary?: string | null; text?: string | null };
 type CheckRunRow = NonNullable<CheckRuns["check_runs"]>[number];
 const runIdOf = (c: CheckRunRow): number | null => Number(/\/actions\/runs\/(\d+)/.exec(c.details_url ?? "")?.[1]) || null;
 /** `checkId`: the check run's id, which for a GitHub Actions check is its job's id. */
-type Run = { name: string; conclusion: string; runId: number | null; checkId: number | null; startedAt: string | null; completedAt: string | null };
+type Run = { name: string; conclusion: string; runId: number | null; checkId: number | null; startedAt: string | null; completedAt: string | null; output?: CheckOutput | null };
 
 /**
  * The failed check runs of a head. The repos' CI calls the suite's gate workflow, so its checks carry "gate" in their
@@ -50,7 +52,7 @@ type Run = { name: string; conclusion: string; runId: number | null; checkId: nu
 export function failedRuns(reply: CheckRuns, optional: string[] = [], every = false): { runs: Run[]; gates: "passed" | "running" | "none" } {
   const all = reply.check_runs ?? [];
   const failed = all.filter((c) => c.status === "completed" && FAILED.has(c.conclusion ?? "") && !optional.includes(c.name ?? "?"))
-    .map((c) => ({ name: c.name ?? "?", conclusion: c.conclusion ?? "failure", runId: runIdOf(c), checkId: c.id ?? null, startedAt: c.started_at ?? null, completedAt: c.completed_at ?? null }));
+    .map((c) => ({ name: c.name ?? "?", conclusion: c.conclusion ?? "failure", runId: runIdOf(c), checkId: c.id ?? null, startedAt: c.started_at ?? null, completedAt: c.completed_at ?? null, output: c.output ?? null }));
   if (every) return { runs: failed, gates: "none" };
   const gate = failed.filter((c) => GATE.test(c.name));
   const gateChecks = all.filter((c) => GATE.test(c.name ?? ""));
@@ -258,6 +260,12 @@ async function oneRunPerName(gh: Gh, repo: string, reply: CheckRuns, failed: Run
   return { runs: failed.filter(read), passed, running: [...running] };
 }
 
+/** The end of a check output's text, without the code fence it is posted in. */
+const outputTail = (text: string, cap: number): string => {
+  const body = text.replace(/^```[^\n]*\n/, "").replace(/\n```\s*$/, "").replace(ANSI, "");
+  return body.length > cap ? body.slice(-cap) : body;
+};
+
 /**
  * Reads the failed checks of `head` and the failed steps' log tails. A head with no failed check run (a commit status
  * or an action_required run failed it), or whose gate checks all passed, is skipped: there is nothing here to fix.
@@ -316,6 +324,8 @@ export async function readFailure(gh: Gh, repo: string, head: string, optional: 
         else if (!steps.length) unread ??= `the log of run ${r.runId} has no failed step of ${r.name} yet`;
       }
     }
+    // A check that no workflow runs has no job log: its own output's text is the failed step's log, its title names the step.
+    if (r.runId === null && r.output?.text?.trim()) steps = [{ job: r.name, step: (r.output.title ?? "").trim() || UNKNOWN_STEP, tail: outputTail(r.output.text, cap) }];
     if (compare) {
       const size = steps.reduce((n, x) => n + x.tail.length, 0);
       checks.push({ name: r.name, conclusion: r.conclusion, runId: r.runId, startedAt: r.startedAt, completedAt: r.completedAt, steps, ...(size >= compare.cap ? { cut: true } : {}) });

@@ -37,6 +37,7 @@ import { saveUserTokens } from "./user-tokens.ts";
 import { FakeProvider, WRITE_PERMISSIONS, GitHubProvider, oauthProviderFor, providerFor, type GithubUser, type Provider, type Tokens } from "./provider.ts";
 import { appPermission } from "../../remote/permission.ts";
 import { cachedWrite, createSession, deleteSession, KnownSessions, loadSession, loadSessionPermissions, makeUser, type CachedPermissions, PERM_READ_TTL, pruneExpired, SESSION_TTL, userForLogin, type Session } from "./sessions.ts";
+import { CI_LOG_PATH, ciLogPage } from "../../autoci/log-page.ts";
 import { loadVisibilityInputs } from "../../data/views/visibility.ts";
 import { readSettingsSnapshot, withSettingsSnapshot, type SettingsSnapshot } from "../../data/control/index.ts";
 import * as sessions from "../../data/access/index.ts";
@@ -269,6 +270,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   // page requests and up to seven status polls.
   const verifyLimit = new RateLimiter(share(60), 10 * 60_000);
   const verifyStatusLimit = new RateLimiter(share(120), 10 * 60_000);
+  const ciLogLimit = new RateLimiter(share(60), 60_000);
   const verifyStarts = new TokenBucket(share(30), shareRate(0.5));
   const verifyDeps: VerifyDeps = { db, baseUrl: config.baseUrl, discord: () => discordOAuthFromEnv(), github: appProviderNow, keys: discordKeys, check: mergedCheck() };
   const writeLimitSession = new RateLimiter(share(60), 60_000);
@@ -719,6 +721,13 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
         if (out) return send(res, nonce, out.r, out.cookies);
       }
       if (method === "GET" && url.pathname === DISCORD_TERMS_PATH) return send(res, nonce, { html: discordTermsPage(nonce, await contactOf(db)) });
+      // Public: an AutoCraft CI run's full log, for a public repo only (src/autoci/log-page.ts), the "AutoCraft CI" check's link.
+      if ((method === "GET" || method === "HEAD") && CI_LOG_PATH.test(url.pathname)) {
+        const plain = { "content-type": "text/plain; charset=utf-8", "content-security-policy": "sandbox; default-src 'none'" };
+        if (!ciLogLimit.allow(clientIp(req))) return send(res, nonce, { status: 429, body: Buffer.from("Too many requests; wait a minute.\n"), headers: { ...plain, "retry-after": "60" } });
+        const page = await ciLogPage(db, url.pathname);
+        return send(res, nonce, { status: page.status, body: method === "HEAD" ? Buffer.alloc(0) : Buffer.from(page.text), headers: plain });
+      }
       // Public: the favicon and the preview image, which sign-in pages and link-preview crawlers load without a session.
       if (method === "GET" && PUBLIC_FILES.has(url.pathname)) return await sendWeb(res, nonce, url.pathname);
       const cookieId = cookies.get(SESSION_COOKIE);

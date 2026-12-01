@@ -142,7 +142,7 @@ async function laneQuery(w: Writer, g: Guarded | Grant, q: Querier, kind: WriteK
 // identities) are exempt.
 export const PACE_PER_MINUTE = 60;
 /** Bulk writes (the label writes of the labels-apply step, the PR status comments) start only while the key has used less than a share of each limit, so they leave room for the writes that move PRs. */
-const BULK_ACTIONS = new Set(["labels-apply", "pr-status-comment", "pr-status-comment-edit", "merge-check-update"]);
+const BULK_ACTIONS = new Set(["labels-apply", "pr-status-comment", "pr-status-comment-edit", "merge-check-update", "ci-check-update"]);
 /** The longest a write waits for the budget; past it the write is refused as paced and the caller retries later. */
 export const PACE_MAX_WAIT_MS = 15_000;
 
@@ -915,11 +915,16 @@ export async function ghRestartRuns(w: Writer, exec: Exec, g: Guarded<"cifix">, 
 /** One check run of the app at a PR's commit, as written. */
 export type CheckRunWrite = {
   repo: string; number: number; head: string; name: string;
-  status: "in_progress" | "completed"; conclusion?: "success" | "neutral";
+  status: "in_progress" | "completed"; conclusion?: "success" | "neutral" | "failure" | "cancelled";
   title: string; summary: string; detailsUrl: string | null;
+  /** The output's details (GitHub keeps at most 65,535 characters) and its annotations (at most 50 per write). */
+  text?: string; annotations?: CheckAnnotation[];
   /** The run to update; absent or null: a new run is created at `head`. */
   checkRunId?: string | null;
 };
+
+/** One annotation of a check run's output: a line of a file at the checked commit. */
+export type CheckAnnotation = { path: string; line: number; level: "failure" | "warning" | "notice"; message: string; title?: string };
 
 const checkRunIdOf = (r: ExecResult): string | null => {
   try { const id = (JSON.parse(r.stdout) as { id?: unknown }).id; return typeof id === "number" || typeof id === "string" ? String(id) : null; } catch { return null; }
@@ -935,7 +940,8 @@ export async function ghCheckRun(w: Writer, g: Guarded<"merge"> | GuardedRepo, e
   const update = !!o.checkRunId && /^\d+$/.test(o.checkRunId);
   const body = {
     ...(update ? {} : { name: o.name, head_sha: o.head }), status: o.status, ...(o.status === "completed" ? { conclusion: o.conclusion ?? "neutral" } : {}),
-    ...(o.detailsUrl ? { details_url: o.detailsUrl } : {}), external_id: refOf(o.repo, o.number), output: { title: o.title, summary: o.summary },
+    ...(o.detailsUrl ? { details_url: o.detailsUrl } : {}), external_id: refOf(o.repo, o.number),
+    output: { title: o.title, summary: o.summary, ...(o.text ? { text: o.text } : {}), ...(o.annotations?.length ? { annotations: o.annotations.slice(0, 50).map((a) => ({ path: a.path, start_line: a.line, end_line: a.line, annotation_level: a.level, message: a.message, ...(a.title ? { title: a.title } : {}) })) } : {}) },
   };
   const path = `repos/${slugOf(o.repo)}/check-runs${update ? `/${o.checkRunId}` : ""}`;
   // The grant's identity for a write that is not a person's merge or close: the app, also while other writes use the box account,

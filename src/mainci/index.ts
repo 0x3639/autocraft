@@ -2,7 +2,7 @@
 // main_ci keeps one row per head seen, and the dashboard shows the state of each repo and when it turned red.
 // Read-only: nothing is written to GitHub.
 import type { Querier } from "../mirror.ts";
-import { contextState, type CheckState } from "../github/pr-checks.ts";
+import { contextState, ownMergeCheck, type CheckState } from "../github/pr-checks.ts";
 import { trackedNames } from "../repos.ts";
 import { optionalChecks, optionalChecksOf } from "../optional-checks.ts";
 import { autocraftTexts } from "./fix-status.ts";
@@ -73,7 +73,7 @@ export function mainCiQuery(repos: string[]): string {
         oid committedDate messageHeadline
         statusCheckRollup { state contexts(first: 100) { nodes {
           __typename
-          ... on CheckRun { name conclusion status detailsUrl }
+          ... on CheckRun { name conclusion status detailsUrl checkSuite { workflowRun { databaseId } } }
           ... on StatusContext { context state targetUrl }
         } } }
       } } }
@@ -83,7 +83,7 @@ export function mainCiQuery(repos: string[]): string {
 }`;
 }
 
-type Ctx = { __typename?: string; name?: string; status?: string; conclusion?: string | null; detailsUrl?: string | null; context?: string; state?: string; targetUrl?: string | null };
+type Ctx = { __typename?: string; name?: string; status?: string; conclusion?: string | null; detailsUrl?: string | null; context?: string; state?: string; targetUrl?: string | null; checkSuite?: { workflowRun?: { databaseId?: number | null } | null } | null };
 type RepoNode = {
   defaultBranchRef?: { name: string; target?: { oid?: string; committedDate?: string; messageHeadline?: string; statusCheckRollup?: { contexts?: { nodes?: (Ctx | null)[] } } | null } | null } | null;
 } | null;
@@ -97,7 +97,8 @@ export function parseHeads(repos: string[], data: Record<string, RepoNode | unde
     const ref = data[`r${i}`]?.defaultBranchRef;
     const t = ref?.target;
     if (!ref || !t?.oid) return;
-    const checks = (t.statusCheckRollup?.contexts?.nodes ?? []).filter((c): c is Ctx => !!c).map((c) => ({
+    // AutoCraft's own merge check says where a PR is in the merge queue, never what CI found; "AutoCraft CI" (src/autoci) is CI like any other.
+    const checks = (t.statusCheckRollup?.contexts?.nodes ?? []).filter((c): c is Ctx => !!c && !ownMergeCheck(c)).map((c) => ({
       name: c.name ?? c.context ?? "?", state: contextState(c) as CheckState, url: c.detailsUrl ?? c.targetUrl ?? null,
     }));
     out.push({ repo, branch: ref.name, sha: t.oid, committedAt: t.committedDate ?? null, headline: t.messageHeadline ?? null, checks });

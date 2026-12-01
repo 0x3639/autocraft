@@ -1,0 +1,126 @@
+// AutoCraft CI runs (`ci_runs`): one run of a repo's CI on one head (a PR's, or the default branch's as number 0), its build
+// task and the check run posted for it (src/autoci). Also the full log of a task, which the run's public log page serves.
+import type { Db } from "../../db/index.ts";
+import * as kx from "../../db/kx.ts";
+import { queryDb } from "../../db/query-db.ts";
+
+export type CiConclusion = "success" | "failure" | "cancelled";
+export type CiPosted = "in_progress" | "completed" | "skipped";
+export type CiRunRow = {
+  id: number; repo: string; number: number; head: string; taskId: number | null; attempts: number; state: "active" | "ended";
+  conclusion: CiConclusion | null; summary: string | null; superseded: boolean; checkId: string | null; posted: CiPosted | null; postedBytes: number; postedAt: string | null;
+  createdAt: string; endedAt: string | null;
+};
+
+const COLS = ["id", "repo", "number", "head", "task_id", "attempts", "state", "conclusion", "summary", "superseded", "check_id", "posted", "posted_bytes", "posted_at", "created_at", "ended_at"] as const;
+type Raw = { id: number; repo: string; number: number; head: string; task_id: number | null; attempts: number; state: string; conclusion: string | null; summary: string | null; superseded: number; check_id: string | null; posted: string | null; posted_bytes: number; posted_at: string | null; created_at: string; ended_at: string | null };
+const rowOf = (r: Raw): CiRunRow => ({
+  id: Number(r.id), repo: r.repo, number: Number(r.number), head: r.head, taskId: r.task_id === null ? null : Number(r.task_id), attempts: Number(r.attempts),
+  state: r.state as CiRunRow["state"], conclusion: r.conclusion as CiConclusion | null, summary: r.summary, superseded: Number(r.superseded) === 1, checkId: r.check_id, posted: r.posted as CiPosted | null,
+  postedBytes: Number(r.posted_bytes), postedAt: r.posted_at, createdAt: r.created_at, endedAt: r.ended_at,
+});
+
+/** The runs AutoCraft still has to act on: active ones, and ended ones whose end GitHub has not been shown yet. 1 statement. */
+export async function loadOpenCiRuns(db: Db): Promise<CiRunRow[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("ci_runs").select([...COLS])
+    .where((eb) => eb.or([eb("state", "=", "active"), eb("posted", "is", null), eb("posted", "=", "in_progress")])).orderBy("id"), { label: "build.loadOpenCiRuns" });
+  return rows.map((r) => rowOf(r as Raw));
+}
+
+/** The runs at the given heads (repo, number, head), keyed `repo#number@head`. 1 statement per 10,000 heads. */
+export async function loadCiRunsAt(db: Db, heads: readonly { repo: string; number: number; head: string }[]): Promise<Map<string, CiRunRow>> {
+  const out = new Map<string, CiRunRow>();
+  if (!heads.length) return out;
+  const q = queryDb(db);
+  for (const part of kx.chunks(heads)) {
+    const want = kx.valuesTable(db, part.map((h) => ({ repo: h.repo, number: h.number, head: h.head })), { repo: "text", number: "bigint", head: "text" }, "w");
+    const rows = await q.all(q.k.selectFrom("ci_runs as c").innerJoin(want, (j) => j.onRef("w.repo", "=", "c.repo").onRef("w.number", "=", "c.number").onRef("w.head", "=", "c.head"))
+      .select(COLS.map((c) => `c.${c}` as const)), { label: "build.loadCiRunsAt" });
+    for (const r of rows) { const row = rowOf(r as Raw); out.set(ciRunKey(row), row); }
+  }
+  return out;
+}
+
+export const ciRunKey = (r: { repo: string; number: number; head: string }): string => `${r.repo}#${r.number}@${r.head}`;
+
+/** One run by id, or null. 1 statement. */
+export async function loadCiRun(db: Db, id: number): Promise<CiRunRow | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("ci_runs").select([...COLS]).where("id", "=", id));
+  return r ? rowOf(r as Raw) : null;
+}
+
+/** The latest run of each of the repo's PRs and of its default branch (number 0), newest first. 1 statement. */
+export async function loadLatestCiRuns(db: Db, repo: string, numbers: readonly number[]): Promise<Map<number, CiRunRow>> {
+  const out = new Map<number, CiRunRow>();
+  if (!numbers.length) return out;
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("ci_runs").select([...COLS]).where("repo", "=", repo).where(kx.inList(db, "number", [...numbers], "bigint")).orderBy("id", "desc"));
+  for (const r of rows) { const row = rowOf(r as Raw); if (!out.has(row.number)) out.set(row.number, row); }
+  return out;
+}
+
+/** When the repo's default branch last had a run that completed (success or failure), or null. 1 statement. */
+export async function lastCompletedMainRun(db: Db, repos: readonly string[]): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  if (!repos.length) return out;
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("ci_runs").select(["repo", (eb) => eb.fn.max<string>("ended_at").as("at")])
+    .where(kx.inList(db, "repo", [...repos])).where("number", "=", 0).where("conclusion", "in", ["success", "failure"]).groupBy("repo"));
+  for (const r of rows) if (r.at) out.set(r.repo, r.at);
+  return out;
+}
+
+/** Inserts a run, active and with nothing posted; returns its id. A run already at that head is left as it is (null). 1 statement. */
+export async function insertCiRun(db: Db, r: { repo: string; number: number; head: string; taskId: number | null; at: string }): Promise<number | null> {
+  const q = queryDb(db);
+  const out = await q.all(q.k.insertInto("ci_runs").values({
+    repo: r.repo, number: r.number, head: r.head, task_id: r.taskId, attempts: r.taskId === null ? 0 : 1, state: "active", created_at: r.at, posted_bytes: 0,
+  }).onConflict((oc) => oc.columns(["repo", "number", "head"]).doNothing()).returning("id"));
+  return out[0] ? Number(out[0].id) : null;
+}
+
+export type CiRunPatch = Partial<Pick<CiRunRow, "taskId" | "attempts" | "state" | "conclusion" | "summary" | "superseded" | "checkId" | "posted" | "postedBytes" | "postedAt" | "endedAt">>;
+
+/** Changes one run. 1 statement. */
+export async function updateCiRun(db: Db, id: number, p: CiRunPatch): Promise<void> {
+  const set: Record<string, unknown> = {};
+  if (p.taskId !== undefined) set.task_id = p.taskId;
+  if (p.attempts !== undefined) set.attempts = p.attempts;
+  if (p.state !== undefined) set.state = p.state;
+  if (p.conclusion !== undefined) set.conclusion = p.conclusion;
+  if (p.summary !== undefined) set.summary = p.summary;
+  if (p.superseded !== undefined) set.superseded = p.superseded ? 1 : 0;
+  if (p.checkId !== undefined) set.check_id = p.checkId;
+  if (p.posted !== undefined) set.posted = p.posted;
+  if (p.postedBytes !== undefined) set.posted_bytes = p.postedBytes;
+  if (p.postedAt !== undefined) set.posted_at = p.postedAt;
+  if (p.endedAt !== undefined) set.ended_at = p.endedAt;
+  if (!Object.keys(set).length) return;
+  const q = queryDb(db);
+  await q.run(q.k.updateTable("ci_runs").set(set).where("id", "=", id));
+}
+
+/** A run that ended at a head and is run again there (the head came back): a fresh start with no task and nothing posted. 1 statement. */
+export async function restartCiRun(db: Db, id: number, at: string): Promise<void> {
+  const q = queryDb(db);
+  await q.run(q.k.updateTable("ci_runs").set({
+    task_id: null, attempts: 0, state: "active", conclusion: null, summary: null, superseded: 0, check_id: null, posted: null, posted_bytes: 0, posted_at: null, created_at: at, ended_at: null,
+  }).where("id", "=", id));
+}
+
+/** A task's whole log in order, each step's part under a header line, at most `maxBytes` from its end. 1 statement. */
+export async function loadTaskLog(db: Db, taskId: number, maxBytes: number): Promise<{ text: string; truncated: boolean }> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("build_task_logs").select(["step", "chunk"]).where("task_id", "=", taskId).orderBy("seq"), { label: "build.loadTaskLog" });
+  const parts: string[] = [];
+  let step: string | null = null;
+  for (const r of rows) {
+    if (r.step !== step) { step = r.step; parts.push(`${parts.length ? "\n" : ""}==> ${step || "log"}\n`); }
+    parts.push(r.chunk);
+  }
+  const all = parts.join("");
+  const size = Buffer.byteLength(all);
+  return size > maxBytes ? { text: Buffer.from(all).subarray(-maxBytes).toString("utf8"), truncated: true } : { text: all, truncated: false };
+}
