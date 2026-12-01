@@ -175,3 +175,24 @@ export async function pruneCiRuns(db: Db, nowMs: number): Promise<number> {
   const before = new Date(nowMs - CI_RUN_SUPERSEDED_KEEP_MS).toISOString();
   return (await q.run(q.k.deleteFrom("ci_runs").where("superseded", "=", 1).where("state", "=", "ended").where("ended_at", "<", before))).changes;
 }
+
+const DENIED = { kind: "mark", step: "ci-check-denied" } as const;
+
+/** Marks, once per repo, when GitHub first refused a write of the repo's AutoCraft CI check for the app's missing Checks permission. 1 statement. */
+export async function saveCiCheckDenied(db: Db, repo: string, at: string): Promise<void> {
+  const q = queryDb(db);
+  await q.run(q.k.insertInto("lane_state").values({ ...DENIED, repo, value: at, job_id: null, at }).onConflict((oc) => oc.columns(["kind", "step", "repo"]).doNothing()));
+}
+
+/** Clears the repo's mark: a write of its check went through. 1 statement. */
+export async function clearCiCheckDenied(db: Db, repo: string): Promise<void> {
+  const q = queryDb(db);
+  await q.run(q.k.deleteFrom("lane_state").where("kind", "=", DENIED.kind).where("step", "=", DENIED.step).where("repo", "=", repo));
+}
+
+/** The repos where GitHub refuses the AutoCraft CI check's writes for the app's missing Checks permission, with since when, oldest first. 1 statement. */
+export async function ciCheckDenied(db: Db): Promise<{ repo: string; since: string }[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("lane_state").select(["repo", "value"]).where("kind", "=", DENIED.kind).where("step", "=", DENIED.step).orderBy("value"));
+  return rows.map((r) => ({ repo: r.repo, since: r.value ?? "" }));
+}

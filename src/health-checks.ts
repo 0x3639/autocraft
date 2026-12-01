@@ -603,7 +603,22 @@ async function mergeCheckCheck({ db }: CheckCtx): Promise<Check[]> {
   return [ok("merge-check", "/pipeline")];
 }
 
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, freshnessCheck, mergeCheckCheck];
+/**
+ * GitHub refuses the app's writes of the "AutoCraft CI" check in a repo whose CI AutoCraft runs (no Checks: write permission, or no
+ * installation there): its PRs never see their CI result (src/autoci). Ok again once a write of the check goes through there.
+ */
+async function ciCheckCheck({ db }: CheckCtx): Promise<Check[]> {
+  const [{ ciCheckDenied }, { CI_CHECK_NAME }] = await Promise.all([import("./data/build/index.ts"), import("./autoci/report.ts")]);
+  const denied = await ciCheckDenied(db);
+  if (!denied.length) return [ok("ci-check", "/pipeline")];
+  return [{
+    id: "ci-check", state: "warn", since: denied[0]!.since, to: "/pipeline",
+    text: `GitHub refuses the "${CI_CHECK_NAME}" check in ${denied.map((d) => d.repo).join(", ")}: the GitHub App needs the Checks: write permission (and an installation on the repository) to report the CI AutoCraft runs`,
+    brief: "AutoCraft CI waits for a GitHub App permission",
+  }];
+}
+
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, freshnessCheck, mergeCheckCheck, ciCheckCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({

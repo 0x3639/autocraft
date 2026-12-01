@@ -11,10 +11,11 @@
 import type { Db } from "../db/index.ts";
 import { guardRepo } from "../github/guard.ts";
 import { ghCheckRun, WritePacedError, type CheckAnnotation, type Writer } from "../github/write.ts";
+import { appDenied } from "../merge/check.ts";
 import { exec as realExec, type Exec } from "../github/exec.ts";
-import { REPO_SETTINGS, addAudit, listSettings, loadTrackedRepos, saveSettings } from "../data/control/index.ts";
+import { REPO_SETTINGS, addAudit, listAudit, listSettings, loadTrackedRepos, saveSettings } from "../data/control/index.ts";
 import {
-  AUTOCRAFT_CI_STEP, cancelTasks, ciRunKey, insertCiRun, lastCompletedMainRun, loadCiRunsAt, loadLogTails, loadOpenCiRuns, loadTasks, restartCiRun, TERMINAL, updateCiRun,
+  AUTOCRAFT_CI_STEP, cancelTasks, ciRunKey, clearCiCheckDenied, insertCiRun, saveCiCheckDenied, lastCompletedMainRun, loadCiRunsAt, loadLogTails, loadOpenCiRuns, loadTasks, restartCiRun, TERMINAL, updateCiRun,
   type CiConclusion, type CiRunPatch, type CiRunRow, type TaskRecord,
 } from "../data/build/index.ts";
 import { listItems, loadItems, loadLatestMainHeads, loadRepos } from "../data/mirror/index.ts";
@@ -34,9 +35,19 @@ export const LIVE_PER_OWNER = 10;
 export const ACTIVE_MAX = 20;
 /** Tasks a run gets in all: a task whose pod was lost is run once more. */
 export const MAX_ATTEMPTS = 2;
-/** A repo whose check write failed (other than by pacing) is not written to again for this long, so a missing permission is not retried every pass. */
+/**
+ * A run whose check write failed (other than by pacing) is not written again for WRITE_BACKOFF_MS × 2^(n−1), n its failed writes,
+ * at most WRITE_BACKOFF_MAX_MS, so a missing permission or a refused output is not retried every pass.
+ */
 export const WRITE_BACKOFF_MS = 2 * 60_000;
-const backoff = new Map<string, number>();
+export const WRITE_BACKOFF_MAX_MS = 30 * 60_000;
+/**
+ * Failed writes of one run's check after which a running run's check is left alone until the run ends, and an ended run's
+ * completion goes out with a short output: its title and summary only, no log text or annotations.
+ */
+export const WRITE_TRIES = 5;
+const failures = new Map<number, { n: number; until: number }>();
+const SHORT_SUMMARY = 1000;
 const LIVE_TAIL_BYTES = 60_000;
 const FAILED_TAIL_BYTES = 60_000;
 const ACTOR = "autocraft-ci";
@@ -242,13 +253,28 @@ const ENDED_TITLE: Record<CiConclusion, string> = { success: "All steps passed",
 type PostCtx = { isPublic: ReadonlySet<string>; finals: ReadonlyMap<number, FinalOutput>; deps: CiDeps; iso: () => string; nowMs: () => number; log: (line: string) => void };
 
 /**
+ * The check run a write of run `r` already made at its head that the run did not record (its answer was lost, or the run changed
+ * while it was written): from the audit rows of the run's creation and completion writes since it started. Null when none.
+ */
+async function postedCheckId(db: Db, r: CiRunRow): Promise<string | null> {
+  const rows = await listAudit(db, { targets: [`${r.repo}#${r.number}`], actions: ["ci-check", "ci-check-update", "ci-check-end"], since: r.createdAt, order: "desc", limit: 20 });
+  for (const a of rows) if (a.details?.run === `ci:${r.id}` && a.details.head === r.head && typeof a.details.checkRun === "string" && /^\d+$/.test(a.details.checkRun)) return a.details.checkRun;
+  return null;
+}
+
+/**
  * Writes each run's check where GitHub's differs from what the run says: its end (first, so a live update never delays it), a new
  * run in progress, or a live update when the running step changed, or at most every LIVE_EVERY_MS while the log grows, and at most
- * LIVE_PER_OWNER per owner in a pass. An ended run never posted that was superseded is not posted at all. A repo whose write GitHub
- * refused is left for the next pass. Returns the writes that went through.
+ * LIVE_PER_OWNER per owner in a pass. An ended run never posted that was superseded is not posted at all. A check run a lost answer
+ * made is found in the audit and updated, so a head never gets two. A failed write backs off per run (`failures`); GitHub's
+ * refusal of the app (no Checks permission) marks the repo (health check `ci-check`) and leaves the repo's other runs for the next
+ * pass. Returns the writes that went through.
  */
 async function postChecks(db: Db, runs: CiRunRow[], c: PostCtx): Promise<number> {
+  const open = new Set(runs.map((r) => r.id));
+  for (const id of failures.keys()) if (!open.has(id)) failures.delete(id);
   const due = runs.filter((r) => (r.state === "ended" ? r.posted !== "completed" && r.posted !== "skipped" : r.posted === null || r.posted === "in_progress"))
+    .filter((r) => (failures.get(r.id)?.until ?? 0) <= c.nowMs() && !(r.state === "active" && (failures.get(r.id)?.n ?? 0) >= WRITE_TRIES))
     .sort((a, b) => (a.state === "ended" ? 0 : 1) - (b.state === "ended" ? 0 : 1) || a.id - b.id);
   const livePosts = new Map<string, number>();
   if (!due.length) return 0;
@@ -258,8 +284,14 @@ async function postChecks(db: Db, runs: CiRunRow[], c: PostCtx): Promise<number>
   const tails = await loadLogTails(db, live.filter((r) => fresh.get(r.taskId!)?.state === "running").map((r) => ({ id: r.taskId! })), { maxBytes: LIVE_TAIL_BYTES });
   const w: Writer = { db, login: ACTOR, ...(c.deps.mint ? { mint: c.deps.mint } : {}), ...(c.deps.now ? { now: c.deps.now } : {}) };
   const exec = c.deps.exec ?? realExec;
-  const refused = new Set<string>([...backoff].filter(([, until]) => until > c.nowMs()).map(([repo]) => repo));
-  const fail = (repo: string): void => { refused.add(repo); backoff.set(repo, c.nowMs() + WRITE_BACKOFF_MS); };
+  // Repos left for the next pass: paced, refused by the guard, or GitHub refused the app there.
+  const refused = new Set<string>();
+  const fail = (r: CiRunRow, why: string): void => {
+    const n = (failures.get(r.id)?.n ?? 0) + 1;
+    failures.set(r.id, { n, until: c.nowMs() + Math.min(WRITE_BACKOFF_MS * 2 ** (n - 1), WRITE_BACKOFF_MAX_MS) });
+    const next = r.state === "active" && n >= WRITE_TRIES ? `; its check is left alone until the run ends` : r.state === "ended" && n >= WRITE_TRIES ? "; its end goes out with a short output" : "";
+    c.log(`autocraft ci: ${r.repo}#${r.number} at ${short(r.head)}: the check was not written (${n} failed writes${next}): ${why}`);
+  };
   let posted = 0;
   for (const r of due) {
     if (refused.has(r.repo)) continue;
@@ -274,6 +306,8 @@ async function postChecks(db: Db, runs: CiRunRow[], c: PostCtx): Promise<number>
       // The task's own output (its failed step's tail and annotations) when the run ended with it; else the run's summary.
       const ended = r.conclusion !== "cancelled" && r.conclusion !== "neutral" && r.taskId !== null ? (await loadTasks(db, [r.taskId])).get(r.taskId) : undefined;
       out = c.finals.get(r.id) ?? (ended ? await finalOf(db, ended) : { title: ENDED_TITLE[conclusion], summary: r.summary ?? "" });
+      // GitHub refused this run's writes WRITE_TRIES times: the end goes out without the parts it may have refused.
+      if ((failures.get(r.id)?.n ?? 0) >= WRITE_TRIES) out = { title: out.title, summary: clip(out.summary, SHORT_SUMMARY) };
     } else {
       status = "in_progress";
       // -1: posted while no step ran yet.
@@ -289,28 +323,28 @@ async function postChecks(db: Db, runs: CiRunRow[], c: PostCtx): Promise<number>
     }
     const g = await guardRepo(db, r.repo, "status", "pipeline", undefined, { members: [{ ok: true }] });
     if ("refused" in g) { refused.add(r.repo); continue; }
-    const update = r.checkId !== null && r.posted === "in_progress" ? r.checkId : null;
     try {
+      const update = r.checkId ?? (await postedCheckId(db, r));
       // The end is its own action, outside the bulk share: it moves the PR on.
       const res = await ghCheckRun(w, g, exec, status === "completed" ? "ci-check-end" : update ? "ci-check-update" : "ci-check", {
         repo: r.repo, number: r.number, head: r.head, name: CI_CHECK_NAME, status, ...(conclusion ? { conclusion } : {}),
         title: out.title, summary: out.summary, ...(out.text ? { text: out.text } : {}), ...(out.annotations ? { annotations: out.annotations } : {}),
-        detailsUrl: ciDetailsUrl(r, c.isPublic.has(r.repo)), checkRunId: update, live: status === "in_progress",
+        detailsUrl: ciDetailsUrl(r, c.isPublic.has(r.repo)), checkRunId: update, live: status === "in_progress" && r.posted === "in_progress",
       }, { run: `ci:${r.id}` });
       if (res.code !== 0) {
-        c.log(`autocraft ci: ${r.repo}#${r.number} at ${short(r.head)}: the check was not written: ${clip(res.stderr || res.stdout || `exit code ${res.code}`)}`);
-        fail(r.repo);
+        fail(r, clip(res.stderr || res.stdout || `exit code ${res.code}`));
+        if (appDenied(res)) { refused.add(r.repo); await saveCiCheckDenied(db, r.repo, c.iso()); }
         continue;
       }
-      backoff.delete(r.repo);
+      failures.delete(r.id);
+      await clearCiCheckDenied(db, r.repo);
       // A run restarted meanwhile (a rerun) keeps its fresh state: the next pass writes its check.
-      await updateCiRun(db, r.id, { checkId: res.checkRunId ?? r.checkId, posted: status, postedBytes: bytes, postedTitle: out.title, postedAt: c.iso() }, r);
+      await updateCiRun(db, r.id, { checkId: res.checkRunId ?? update, posted: status, postedBytes: bytes, postedTitle: out.title, postedAt: c.iso() }, r);
       posted++;
     } catch (e) {
-      // A paced write waits for the next pass; so does any other failure of this one.
+      // A paced write waits for the next pass.
       if (e instanceof WritePacedError) { refused.add(r.repo); continue; }
-      c.log(`autocraft ci: ${r.repo}#${r.number} at ${short(r.head)}: ${clip(String((e as Error).message ?? e))}`);
-      fail(r.repo);
+      fail(r, clip(String((e as Error).message ?? e)));
     }
   }
   return posted;
