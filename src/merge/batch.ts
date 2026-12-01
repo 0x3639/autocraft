@@ -27,7 +27,7 @@ import { rustPlan } from "../worker/rust.ts";
 import { CLI_BY, type By } from "../github/guard.ts";
 import { guardRepo, liveOf, type GuardedRepo } from "../github/guard.ts";
 import { claimForWork } from "../github/claim.ts";
-import { ghClosePr, ghOpenPr, ghRerunMainFailed, mergeViaCommand, pushOwnBranch, type Writer } from "../github/write.ts";
+import { ghCancelOwnRuns, ghClosePr, ghOpenPr, ghRerunMainFailed, mergeViaCommand, pushOwnBranch, type Writer } from "../github/write.ts";
 import { readFailure, type CiFailure } from "../task/ci-logs.ts";
 import { MAX_LOCATIONS, MAX_SUSPECTS, suspects } from "./batch-blame.ts";
 import { failureLocations } from "../core/failure-locations.ts";
@@ -371,7 +371,11 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
     if ("refused" in g) { log(`  ${g.refused}`); return null; }
     return g;
   };
-  // Closing the batch's own PR is cleanup: it passes whatever the switches say (close-own).
+  // Closing the batch's own PR, and cancelling its CI runs still going, is cleanup: it passes whatever the switches say (close-own).
+    const c = await ghCancelOwnRuns(w, g, d.exec, { repo, head: b.commit_sha }, { run: runId, batch: b.branch });
+    if ("off" in c) log(`  ${b.branch}: could not cancel its CI runs: ${oneLine(c.off.stderr || c.off.stdout)}`);
+    else if (c.cancelled.length) log(`  ${b.branch}: cancelled ${c.cancelled.length} CI run${c.cancelled.length === 1 ? "" : "s"} still going`);
+  // GitHub keeps running a closed PR's runs, which hold runners the next car needs.
   const closePr = async (b: BatchView, why: string) => {
     if (b.pr_number === null) return;
     const g = await guardRepo(db, repo, "close-own", by);
