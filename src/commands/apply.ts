@@ -1,7 +1,7 @@
 // Commands to intent (design 7.1): a command sets intent on the item row, queues a task, or both. An answer is the same
 // commands, applied against the open question: a yes runs its recommendation (design 6.3). Pure; the reducer writes the result.
 import { t } from "../i18n/index.ts";
-import { parsePrRef, repinTarget, trackedDep } from "../task/kinds/repin-manifest.ts";
+import { parsePinRef, parsePrRef, repinTarget, trackedDep } from "../task/kinds/repin-manifest.ts";
 import { AUTO_RULE, itemId, proposalOf, WEIGHT_MAX, WEIGHT_MIN, type By, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type OffDefaultPin, type Part, type Question, type Recommendation } from "../item/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import { pushesOf, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
@@ -170,10 +170,10 @@ const refText = (row: ItemRow): string => `${row.item.repo}#${row.item.number}`;
 /** A link the item waits on: the other item, and the head a pin was read at (null: a text link). */
 export type Linked = { item: ItemKey; head: string | null };
 
-/** The pins among `pins` a target `<repo>@<commit>` names (the commit's first 7 or more characters). */
+/** The pins among `pins` a target `[owner/]<repo>@<commit>` names, by the repo's name (parsePinRef). */
 function pinsNamed(pins: readonly OffDefaultPin[], target: string): OffDefaultPin[] {
-  const m = /^([A-Za-z0-9._-]+)@([0-9a-f]{7,40})$/i.exec(target);
-  return m ? pins.filter((p) => p.upstream.toLowerCase() === m[1]!.toLowerCase() && p.commit.startsWith(m[2]!.toLowerCase())) : [];
+  const m = parsePinRef(target);
+  return m ? pins.filter((p) => p.upstream.toLowerCase() === m.name.toLowerCase() && p.commit.startsWith(m.commit)) : [];
 }
 
 /** The links among `linked` to the pull request a target as written names. */

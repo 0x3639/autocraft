@@ -1,7 +1,7 @@
 // next(facts): the one pure, total decision for an item (design 2.7 for a PR, 2.8 for an issue). Every path returns one of
 // the five Next variants (I6); nothing here reads a clock other than `facts.now` or writes anything.
 import {
-  AUTO_RULE, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, INFRA_RECHECK_MS, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, runsAs, startedByPerson, triesKey,
+  AUTO_RULE, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, INFRA_RECHECK_MS, OFF_DEFAULT_MOVES, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, runsAs, startedByPerson, triesKey,
   type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type LinkRule, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type OffDefaultPin, type WaitLink, type Part, type Pause, type RepinFacts,
   type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type Wait, type WaitKind,
 } from "./contract.ts";
@@ -846,10 +846,11 @@ function otherName(f: Facts, k: ItemKey): string {
  * their links; an open item is waited on until it merges or closes; a merged PR the current head pins a commit or branch of
  * is repinned to its merge commit by an autorepin (design 7.1), once per upstream: after it, the head no longer pins that PR
  * (the link goes at the next read), or the pin stays as it is and the normal flow goes on. An item the mirror does not have
- * holds nothing. Then every pin on a tracked repo must be on that repo's default branch (LinkFacts.offDefault) before the PR
- * goes to the merge queue: a pin still off it after the autorepin of its merged PR asks the maintainers (only a person can say
- * which commit to pin); any other waits for the commit to reach the default branch, which the sync checks again when that
- * branch moves. Null when nothing applies.
+ * holds nothing. Then every pin the head changes on a tracked repo must be on that repo's default branch (LinkFacts.offDefault)
+ * before the PR goes to the merge queue: a pin still off it after the autorepin of its merged PR, or after that branch moved
+ * OFF_DEFAULT_MOVES times, asks the maintainers (only a person can say which commit to pin); any other waits for the commit to
+ * reach the default branch, which the sync checks again when that branch moves, or for GitHub's answer, which the sync asks
+ * again on the infra retry series (no answer through it is held as off). Null when nothing applies.
  */
 function linkNext(f: PrFacts): Next | null {
   const links = f.links?.waitsOn ?? [];
@@ -892,22 +893,40 @@ function linkNext(f: PrFacts): Next | null {
     return startSpec(f, spec, `${itemId(repin.item)} merged: repin to its merge commit`);
   }
   const off = f.links?.offDefault ?? [];
+  // The merged upstream PR whose repin ran on this pin: its link names the pin's commit, or the branch the pin follows.
   const repinned = (p: OffDefaultPin): WaitLink | undefined =>
-    links.find((l) => l.source === "manifest" && l.atHead && l.state === "merged" && l.repinRan && l.item.repo === p.upstream && (l.pin === p.commit || !/^[0-9a-f]{40}$/.test(l.pin ?? "")));
-  const stuck = off.find(repinned);
+    links.find((l) => l.source === "manifest" && l.atHead && l.state === "merged" && l.repinRan && l.item.repo === p.upstream && l.pin !== null && (l.pin === p.commit || p.refs.includes(l.pin)));
+  const held = off.filter((p) => p.check !== "checking");
+  const stuck = held.find(repinned);
   if (stuck) {
     const name = pinRepoName(f, stuck.upstream);
-    const text = `This PR pins ${name} at ${short(stuck.commit)}, which is not on its default branch, and the repin after ${otherName(f, repinned(stuck)!.item)} merged left it as it was. Repin it to a commit on the default branch, or say how to go on.`;
-    const ask = linkAsk(f, "pin-off-default", text, [{ word: "ask-author" }], `${stuck.upstream}@${stuck.commit}`);
-    return { type: "ask", ask: { ...ask, options: [{ label: "Ask the author", commands: [{ word: "ask-author" }] }, { label: "Go on with the pin as it is", commands: [{ word: "ignore", target: `${stuck.upstream}@${stuck.commit}` }] }, { label: "Hold", commands: [{ word: "hold" }] }] }, why: `${short(stuck.commit)} of ${name} is still not on its default branch after the repin` };
+    return pinAsk(f, stuck, `This PR pins ${name} at ${short(stuck.commit)}, which is not on its default branch, and the repin after ${otherName(f, repinned(stuck)!.item)} merged left it as it was. Repin it to a commit on the default branch, or say how to go on.`, `${short(stuck.commit)} of ${name} is still not on its default branch after the repin`);
   }
-  const waits = off[0];
+  const stale = held.find((p) => p.check === "off" && p.moves >= OFF_DEFAULT_MOVES);
+  if (stale) {
+    const name = pinRepoName(f, stale.upstream);
+    return pinAsk(f, stale, `This PR pins ${name} at ${short(stale.commit)}, which is not on its default branch, and that branch has moved ${stale.moves} times without it. Repin it to a commit on the default branch, or say how to go on.`, `${short(stale.commit)} of ${name} is still not on its default branch after ${stale.moves} moves of it`);
+  }
+  const waits = held[0] ?? off[0];
   if (waits) {
     const name = pinRepoName(f, waits.upstream);
+    const pin = { repo: waits.upstream, commit: waits.commit };
     const hidden = f.links?.hidden?.includes(waits.upstream) ? { hidden: true as const } : {};
-    return githubWait(f, { what: "dep-default", pin: { repo: waits.upstream, commit: waits.commit }, ...hidden, reason: `${short(waits.commit)} is not on ${name}'s default branch yet` }, `The head pins ${short(waits.commit)} of ${name}, which is not on its default branch`);
+    if (waits.check === "checking") {
+      return githubWait(f, { what: "dep-check", pin, ...hidden, reason: `Checking whether ${short(waits.commit)} is on ${name}'s default branch` }, `GitHub has not said yet whether ${short(waits.commit)} of ${name} is on its default branch`);
+    }
+    const unchecked = waits.check === "failed" ? { unchecked: true as const } : {};
+    const reason = waits.check === "failed" ? `Whether ${short(waits.commit)} is on ${name}'s default branch could not be checked` : `${short(waits.commit)} is not on ${name}'s default branch yet`;
+    return githubWait(f, { what: "dep-default", pin, ...hidden, ...unchecked, reason }, `The head pins ${short(waits.commit)} of ${name}, which is not known to be on its default branch`);
   }
   return null;
+}
+
+/** The maintainers' question on a pin that stays off its repo's default branch (rule `pin-off-default`). */
+function pinAsk(f: PrFacts, p: OffDefaultPin, text: string, why: string): Next {
+  const target = `${p.upstream}@${p.commit}`;
+  const ask = linkAsk(f, "pin-off-default", text, [{ word: "ask-author" }], target);
+  return { type: "ask", ask: { ...ask, options: [{ label: "Ask the author", commands: [{ word: "ask-author" }] }, { label: "Go on with the pin as it is", commands: [{ word: "ignore", target }] }, { label: "Hold", commands: [{ word: "hold" }] }] }, why };
 }
 
 /** A tracked repo as a question or wait names it: "a private repository" outside it when it is not public (LinkFacts.hidden). */

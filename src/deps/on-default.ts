@@ -4,7 +4,32 @@
 import type { Field } from "../github/aliased.ts";
 import { perAlias } from "../github/aliased.ts";
 import type { Querier } from "../mirror.ts";
-import type { DepPin } from "./reader.ts";
+import { DEPS_GIVE_UP_FAILS, depsBackoffMs } from "./policy.ts";
+import type { DepPin, OnDefault } from "./reader.ts";
+
+/**
+ * A checked pin as the merge sees it: on the default branch, off it, no answer yet (`checking`, tried again on the infra retry
+ * series), or no answer after that series (`failed`, held like `off`).
+ */
+export type PinCheck = "on" | "off" | "checking" | "failed";
+export const pinCheck = (d: OnDefault): PinCheck =>
+  d.on === true ? "on" : d.on === false ? "off" : (d.fails ?? 0) >= DEPS_GIVE_UP_FAILS ? "failed" : "checking";
+
+export { OFF_DEFAULT_MOVES } from "../item/contract.ts";
+
+/** Whether a try that got no answer (`fails` on record) may go again: its infra backoff ran out. */
+export const tryDue = (d: OnDefault, nowMs: number): boolean => !d.fails || !d.at || nowMs - Date.parse(d.at) >= depsBackoffMs(d.fails);
+
+/**
+ * Whether the head changes pin `p` compared with its repo's default branch (`base`: that branch's stored pins, repo_deps): no
+ * pin there of the same repo builds the same commit. Only such pins must be on their upstream's default branch: a pin the PR
+ * leaves as the default branch has it changes nothing the merge brings.
+ */
+export function changedFrom(base: readonly DepPin[], p: DepPin): boolean {
+  const commit = pinCommit(p);
+  const repo = p.repo.toLowerCase();
+  return !base.some((b) => b.repo.toLowerCase() === repo && pinCommit(b) === commit);
+}
 
 /** GitHub's answer for one commit: the default branch head it compared with, and whether that branch holds the commit. */
 export type Reading = { main: string; on: boolean };

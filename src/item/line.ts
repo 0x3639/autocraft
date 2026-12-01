@@ -241,7 +241,13 @@ function waitSaid(wait: Wait): Said {
           const commit = d.pin?.commit.slice(0, 7) ?? "";
           if (d.hidden || !d.pin) return said(t("Waiting for the pinned commit {commit} to reach the default branch of a private repository; ends when it does (checked each time that branch moves).", { commit }), t("Waiting for {commit} to reach the default branch of a private repository", { commit }));
           const repo = d.pin.repo;
+          if (d.unchecked) return said(t("Waiting for the pinned commit {commit} to reach the default branch of {repo}: GitHub could not say whether it is there, so it is held as not there; ends when a later check finds it there, or with ignore {repo}@{commit}.", { commit, repo }), t("Waiting for {commit} to reach the default branch of {repo} (could not be checked)", { commit, repo }));
           return said(t("Waiting for the pinned commit {commit} to reach the default branch of {repo}; ends when it does (checked each time that branch moves), or with ignore {repo}@{commit}.", { commit, repo }), t("Waiting for {commit} to reach the default branch of {repo}", { commit, repo }));
+        }
+        case "dep-check": {
+          const commit = d.pin?.commit.slice(0, 7) ?? "";
+          const repo = d.hidden || !d.pin ? t("a private repository") : d.pin.repo;
+          return said(t("Checking whether the pinned commit {commit} is on the default branch of {repo}; ends when GitHub answers, or after {n} failed tries, when it waits as if the commit were not there.", { commit, repo, n: DEPS_GIVE_UP_FAILS }), t("Checking whether {commit} is on {repo}'s default branch", { commit, repo }));
         }
         case "upstream": {
           const other = d.item ? itemName(d.item) : refTail(wait.ref);

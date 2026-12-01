@@ -49,7 +49,7 @@ import type { RepinTarget } from "../task/kinds/repin-manifest.ts";
 import { repinPin, type RepinPin } from "../task/kinds/autorepin.ts";
 import { findCycle, linkIgnored, loadLinks, loadPrDeps, loadRepoDeps, loadWaitGraph, type ItemLink, type WaitEdge } from "../data/deps/index.ts";
 import { depsReadState, readsDeps, slugsOf, touchesManifests } from "../deps/policy.ts";
-import { pinCommit } from "../deps/on-default.ts";
+import { changedFrom, pinCheck, pinCommit } from "../deps/on-default.ts";
 import type { DepPin } from "../deps/reader.ts";
 import { layerHealthy } from "../effects/infra.ts";
 import { loadCoreHealth } from "../runner/core-health.ts";
@@ -1063,24 +1063,33 @@ const maxIso = (...xs: (string | null | undefined)[]): string | null => xs.reduc
 const dayStartOf = (now: string): string => `${now.slice(0, 10)}T00:00:00.000Z`;
 const nextDayOf = (now: string): string => new Date(Date.parse(dayStartOf(now)) + 86_400_000).toISOString();
 /**
- * The pins read at `head` whose commit is not on its tracked repo's default branch (OnDefault), one per repo and commit, without
- * those a person ignored: a pin `ignore` at this head, or the ignored manifest link (of this head) that names the same commit
- * or branch.
+ * The pins read at `head` whose commit is not known to be on its tracked repo's default branch (OnDefault), one per repo and
+ * commit: only those the head changes compared with the default branch's own pins (`base`, changedFrom), so a pin the default
+ * branch has too holds nothing, and without those a person ignored: a pin `ignore` at this head, or the ignored manifest link
+ * (of this head) that names the same commit or branch.
  */
-export function offDefaultPins(pins: readonly DepPin[], head: string, ignored: readonly Ignored[], found: readonly ItemLink[]): OffDefaultPin[] {
+export function offDefaultPins(pins: readonly DepPin[], head: string, ignored: readonly Ignored[], found: readonly ItemLink[], base: readonly DepPin[] = []): OffDefaultPin[] {
   const out = new Map<string, OffDefaultPin>();
+  const rank = { checking: 0, failed: 1, off: 2 } as const;
   for (const p of pins) {
     const d = p.onDefault;
     const commit = pinCommit(p);
-    if (!d || d.on || !commit) continue;
+    if (!d || !commit) continue;
+    const check = pinCheck(d);
+    if (check === "on" || !changedFrom(base, p)) continue;
     if (ignored.some((x) => x.pin?.repo === d.upstream && x.pin?.commit === commit && x.head === head)) continue;
     const linkIgnoredHere = found.some((l) => l.source === "manifest" && l.head === head && l.on.repo === d.upstream
       && (l.pin === commit || (p.how === "branch" && l.pin === p.ref)) && linkIgnored(ignored, l));
     if (linkIgnoredHere) continue;
     const k = `${d.upstream}@${commit}`;
+    const refs = p.ref && p.how !== "rev" ? [p.ref] : [];
     const had = out.get(k);
-    if (had) had.crates = [...new Set([...had.crates, ...p.crates])].sort();
-    else out.set(k, { upstream: d.upstream, commit, crates: [...p.crates], head });
+    if (had) {
+      had.crates = [...new Set([...had.crates, ...p.crates])].sort();
+      had.refs = [...new Set([...had.refs, ...refs])].sort();
+      if (rank[check] > rank[had.check]) had.check = check;
+      had.moves = Math.max(had.moves, d.moves ?? 0);
+    } else out.set(k, { upstream: d.upstream, commit, crates: [...p.crates], head, refs, check, moves: d.moves ?? 0 });
   }
   return [...out.values()];
 }
@@ -1160,6 +1169,8 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     loadLinks(db, uniq), loadRepoDeps(db, { repos: repoNames }),
   ]));
   const depRepos = new Set(repoDeps.map((d) => d.repo));
+  const basePins = new Map<string, DepPin[]>();
+  for (const d of repoDeps) basePins.set(d.repo, [...(basePins.get(d.repo) ?? []), ...d.pins]);
   const depSlugs = await slugsOf(uniq.map((k) => k.repo));
   const present = uniq.filter((k) => rows.has(keyOf(k)) && tracked.has(k.repo));
   if (!present.length) return out;
@@ -1351,7 +1362,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const reads = itemHead !== null && row.kind === "pr" && readsDeps(k.repo, depRepos.has(k.repo), depSlugs, changes);
     const stored = prDeps.get(key);
     const readState = reads ? depsReadState(stored, itemHead!, nowMs) : "read";
-    const offDefault = itemHead !== null && stored?.head === itemHead ? offDefaultPins(stored.pins, itemHead, row.ignored, links.from.get(key) ?? []) : [];
+    const offDefault = itemHead !== null && stored?.head === itemHead ? offDefaultPins(stored.pins, itemHead, row.ignored, links.from.get(key) ?? [], basePins.get(k.repo) ?? []) : [];
     const chain = row.kind === "pr" && row.goal === "merge" && waitsOn.length ? findCycle(waitGraph, k) : null;
     const cycle = chain ? { chain, asks: chain.every((x) => x.repo > k.repo || (x.repo === k.repo && x.number >= k.number)) } : null;
     const named = [...waitsOn.map((l) => l.item), ...neededBy.values(), ...(chain ?? []), ...offDefault.map((p) => ({ repo: p.upstream, number: 0 }))];

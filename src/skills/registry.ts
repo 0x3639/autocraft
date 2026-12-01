@@ -249,7 +249,7 @@ export const SKILLS: readonly SkillDef[] = [
     applies: { kinds: PR }, takes: ["item"], steps: [{ task: "repin" }], approvesMerge: false, risk: "medium", who: STAFF, available: true,
   },
   {
-    kind: "skill", id: "ignore", word: "ignore", name: "ignore", usage: "ignore <pull request> | <repo>@<commit>", aliases: [], entry: null, more: true,
+    kind: "skill", id: "ignore", word: "ignore", name: "ignore", usage: "ignore <pull request> | [owner/]<repo>@<commit>", aliases: [], entry: null, more: true,
     summary: tk("Go on without waiting for a pull request the description names, or for a pinned commit to reach its default branch."),
     does: tk("This pull request stops waiting for the named pull request of another repository: for good when its description says it depends on it, and while the head stays as it is when Cargo.toml pins it. With <repo>@<commit>, it stops waiting for that pinned commit to reach the repository's default branch, while the head stays as it is. A new push that still pins it waits again."),
     back: tk("As the plan said before."),
