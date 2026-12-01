@@ -702,7 +702,10 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
   const ref = first ? refs.login(first) : refs.repo(f.item.repo);
   return {
     kind: "runner", ref, since: since(f, "runner", ref),
-    detail: { task: task.kind, taskId: id, login: first ?? undefined, offlineSince: route?.offlineSince, why: route ? route.why : own ? "offline" : "not-opted-in", ...(route?.shared && { shared: true as const }) },
+    detail: {
+      task: task.kind, taskId: id, login: first ?? undefined, offlineSince: route?.offlineSince, why: route ? route.why : own ? "offline" : "not-opted-in",
+      ...(route?.shared && { shared: true as const, ...(route.sharedAtLimit && { sharedAtLimit: true as const }) }),
+    },
   };
 }
 
@@ -720,7 +723,7 @@ export function taskRoute(task: Pick<Task, "kind" | "requestedBy">, f: Pick<Fact
   if (!own) return { own, route: item, first: item?.first ?? null };
   // The item's route is ready on a shared runner (first null) or on the approver's or starter's, which comes after the asker's.
   if (item?.ready && (item.first === null || !mine?.ready)) return { own, route: item, first: item.first };
-  return { own, route: mine && !mine.ready && item?.shared ? { ...mine, shared: true } : mine, first: own };
+  return { own, route: mine && !mine.ready && item?.shared ? { ...mine, shared: true, ...(item.sharedAtLimit && { sharedAtLimit: true as const }) } : mine, first: own };
 }
 
 function repinUpstream(task: Task | TaskSpec, f: Facts): RepinFacts | undefined {

@@ -187,18 +187,35 @@ function waitSaid(wait: Wait): Said {
       const login = d.login ?? (wait.ref.startsWith("login:") ? refTail(wait.ref) : null);
       const ends = t("ends when a runner claims the {task} task.", { task: d.task });
       const theirs = login ? t("Waiting for {login}'s Task Runner", { login }) : "";
-      if (d.shared && login) return said(t("Waiting for a shared Task Runner (all slots busy) or {login}'s Task Runner; {ends}", { login, ends }), t("Waiting for a shared Task Runner"));
+      const repo = wait.ref.startsWith("repo:") ? refTail(wait.ref) : null;
+      // No why: a runner that may take the task has room, and the task waits for its claim.
+      if (d.why === undefined) {
+        if (login && d.shared) {
+          const held = d.sharedAtLimit ? t("Queued for {login}'s Task Runner, as the shared Task Runners are at their Max calls at once; {ends}", { login, ends }) : t("Queued for {login}'s Task Runner, as the shared Task Runners have no free slot; {ends}", { login, ends });
+          return said(held, t("Queued for {login}'s Task Runner", { login }));
+        }
+        if (login) return said(t("Queued for {login}'s Task Runner; {ends}", { login, ends }), t("Queued for {login}'s Task Runner", { login }));
+        return repo
+          ? said(t("Queued for a Task Runner opted in for {repo}; {ends}", { repo, ends }), t("Queued for a Task Runner opted in for {repo}", { repo }))
+          : said(t("Queued for a Task Runner that has opted in; {ends}", { ends }), t("Queued for a Task Runner that has opted in"));
+      }
+      if (d.shared && login) {
+        return said(d.sharedAtLimit
+          ? t("Waiting for a shared Task Runner (Max calls at once reached) or {login}'s Task Runner; {ends}", { login, ends })
+          : t("Waiting for a shared Task Runner (all slots busy) or {login}'s Task Runner; {ends}", { login, ends }), t("Waiting for a shared Task Runner"));
+      }
       if (d.why === "offline" && login)
         return said(t("Waiting for {login}'s Task Runner (offline{since}); {ends}", { login, since: d.offlineSince ? t(" since {at}", { at: when(d.offlineSince) }) : "", ends }), theirs);
       if (d.why === "quota-held" && login) return said(t("Waiting for {login}'s Task Runner (holding back for its usage reserve); {ends}", { login, ends }), theirs);
       if (d.why === "login-refresh" && login) return said(t("Waiting for {login}'s Task Runner (waiting for its login to refresh); {ends}", { login, ends }), theirs);
       if (d.why === "not-ready" && login) return said(t("Waiting for {login}'s Task Runner (not ready to take work); {ends}", { login, ends }), theirs);
       if (d.why === "busy" && login) return said(t("Waiting for {login}'s Task Runner (all slots busy); {ends}", { login, ends }), theirs);
+      if (d.why === "at-limit" && login) return said(t("Waiting for {login}'s Task Runner (Max calls at once reached); {ends}", { login, ends }), theirs);
       if (d.why === "no-model" && login) return said(t("Waiting for {login}'s Task Runner (it offers no model this task needs); {ends}", { login, ends }), theirs);
       if (d.why === "manual-only" && login) return said(t("Waiting for {login}'s Task Runner (set to manual only); it ends when they allow this task or another runner claims it.", { login }), theirs);
       if (d.why === "not-opted-in" || !login) {
-        const repo = wait.ref.startsWith("repo:") ? refTail(wait.ref) : null;
         if (d.why === "busy" && repo) return said(t("Waiting for a Task Runner opted in for {repo} (all slots busy); {ends}", { repo, ends }), t("Waiting for a Task Runner opted in for {repo}", { repo }));
+        if (d.why === "at-limit" && repo) return said(t("Waiting for a Task Runner opted in for {repo} (Max calls at once reached); {ends}", { repo, ends }), t("Waiting for a Task Runner opted in for {repo}", { repo }));
         return repo
           ? said(t("Waiting for a Task Runner opted in for {repo}; {ends}", { repo, ends }), t("Waiting for a Task Runner opted in for {repo}", { repo }))
           : said(t("Waiting for a Task Runner that has opted in; {ends}", { ends }), t("Waiting for a Task Runner that has opted in"));

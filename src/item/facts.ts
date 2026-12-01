@@ -875,7 +875,7 @@ const WRITE = new Set(["write", "maintain", "admin"]);
  * Work the automatic rule took up and no person started or approved: the only work a switch or the surge breaker pauses
  * (owner, 11-28). A person's start, approval or `take` (which moves the rule's approval to the taker) makes it theirs.
  */
-const automatic = (row: ItemRow): boolean => {
+export const automatic = (row: ItemRow): boolean => {
   const by = [row.started, row.approved].filter((b) => b !== null);
   return by.length > 0 && by.every((b) => b.login === AUTO_RULE);
 };
