@@ -94,7 +94,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
 
   const build = o.build ?? buildCar;
   const who = o.who ?? await pipelineActor(ctx.db, repo, ctx.deps.exec, ctx.deps.bot);
-  const resolution = resolutionLookup(ctx.db, repo);
+  const resolution = resolutionLookup(ctx.db, repo, ctx.git);
   const below = kept.length ? kept[kept.length - 1]! : null;
   const root = kept.length ? kept[0]!.root : base;
   const cars: NewCar[] = [];
