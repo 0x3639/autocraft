@@ -30,8 +30,10 @@ async function pass(w: World, calls: Call[]): Promise<void> {
 const mainHead = (w: World, head: string, at: string) => w.db.prepare("INSERT INTO main_ci (repo, head_sha, branch, state, failing, checks, first_seen_at, state_changed_at, updated_at) VALUES ('app', ?, 'main', 'running', '[]', '[]', ?, ?, ?)").run(head, at, at, at);
 const tasks = (w: World) => w.rows("SELECT id, number, head_sha AS head, state FROM build_tasks WHERE step = 'autocraft-ci' ORDER BY id");
 
-test("a new head runs and posts its check; a newer head supersedes the PR's run; the default branch keeps its oldest run", async () => {
+test("a new head runs and posts its check; a newer head supersedes the PR's run; the default branch keeps its oldest run", async (t) => {
   const w = (current = await (await world()).repo());
+  const baseUrl = process.env.AUTOCRAFT_BASE_URL;
+  t.after(() => { if (baseUrl === undefined) delete process.env.AUTOCRAFT_BASE_URL; else process.env.AUTOCRAFT_BASE_URL = baseUrl; });
   process.env.AUTOCRAFT_BASE_URL = "https://dash.invalid";
   await w.pr(1, { head: sha("a") });
   await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app' AND number = 1").run();
