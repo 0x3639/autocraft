@@ -1,7 +1,7 @@
 // next(facts): the one pure, total decision for an item (design 2.7 for a PR, 2.8 for an issue). Every path returns one of
 // the five Next variants (I6); nothing here reads a clock other than `facts.now` or writes anything.
 import {
-  AUTO_RULE, autoRepinText, BUILD_CHECK_LOSSES, ciReportBoundMs, INFRA_RECHECK_MS, itemId, redMainCloseKey, refs, runsAs, triesKey,
+  AUTO_RULE, autoRepinText, BUILD_CHECK_LOSSES, ciReportBoundMs, INFRA_RECHECK_MS, itemId, proposalOf, redMainCloseKey, refs, runsAs, triesKey,
   type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type LinkRule, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type Part, type Pause, type RepinFacts,
   type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type Wait, type WaitKind,
 } from "./contract.ts";
@@ -38,7 +38,8 @@ function pacedHold(f: Facts, n: Next): Next {
 
 function common(f: Facts): Next | null {
   if (f.row.parked) return { type: "done", state: "parked", why: `Parked (${f.row.parked.kind}) by ${f.row.parked.by}` };
-  if (f.question && f.question.state === "open" && causeHolds(f.question, f)) {
+  // A proposal (the router's reading of an unclear message) is an offer beside the workflow: it holds nothing.
+  if (f.question && f.question.state === "open" && !proposalOf(f.question) && causeHolds(f.question, f)) {
     return { type: "done", state: "asking", why: `Question ${f.question.id} (${f.question.kind}) is open and its cause holds` };
   }
   // Our push the mirror has not seen yet: every later check would read the head under it (a delta review of our own push

@@ -405,13 +405,15 @@ One function opens every question. An item has at most one open question, with o
 
 | Kind | Opened when |
 |---|---|
-| `recommendation` | A goal `review` is done, or an issue review is done: "Fix 1 and 2, then merge?". After `review and plan`, the plan is written: "Implement it as planned?". Also the one question of a PR nobody started: PRs on their way to a merge wait on it, "Review and merge it?". Also a maintainer's message on one item that the chat router could only read as a proposal, beside no other open question: "I read this as `review`. Nothing runs: reply yes or send `review` to run it.", with what a yes runs and where it comes back; it goes to the sender's inbox, a yes runs exactly the proposed commands, and a newer message from the sender, a new head, a hold or the item ending withdraws it. |
+| `recommendation` | A goal `review` is done, or an issue review is done: "Fix 1 and 2, then merge?". After `review and plan`, the plan is written: "Implement it as planned?". Also the one question of a PR nobody started: PRs on their way to a merge wait on it, "Review and merge it?". Also a proposal (see below). |
 | `decision` | A task names a decision about scope, policy or architecture; a PR the item waits on closed without a merge; PRs with goal merge wait on each other in a cycle (see Items that need other items). |
 | `author-work` | A delta review judges new commits unrelated or malicious. |
 | `failed-twice` | A task failed twice at one head. A fix of only non-blocking parts that the review recommended asks nothing: the parts are listed again as follow-ups. |
 | `cannot` | Only a person can do it: a required human review, a protected file the fix needs, the approver lost access, the base is not the default branch. |
 
 Every question has a cause that is re-checked. When the cause goes (the reviewer approved, the conflict vanished, a new head arrived) the question is withdrawn with a line in the item's history and the item goes on. A question about an item approved for merge never asks "merge?" again. No push and no merge happens while a question is open.
+
+A proposal is the one open question that holds nothing. When the chat router can only propose its reading of a maintainer's message on one item, and the item has no other open question, the reading is offered as a `recommendation`: "I read this as `review`. Nothing runs: reply yes or send `review` to run it.", with what a yes runs and where it comes back. It goes to the sender's inbox, and a yes from any maintainer with write access runs exactly the proposed commands, with the same checks as typing them. The item's work goes on beside it, in whatever state it is in: an approved PR still fixes, waits for CI and merges. A newer message from the sender, a new head, a hold or backlog, or the item merging or closing withdraws it; a question the item core asks replaces it.
 
 ### History and status
 

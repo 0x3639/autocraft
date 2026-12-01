@@ -13,7 +13,7 @@ import { loadTrackedRepos } from "../data/control/index.ts";
 import { releaseFailedBatch } from "../data/merge/index.ts";
 import { resolutionBranches } from "../data/landing/index.ts";
 import { droppedPushes, fetchFreshness, headAccepted, loadFacts, prefetchFreshness, prefetchReads, prefetchSensitive, readPins, type FreshWant } from "./facts.ts";
-import { failedTwiceAsk, next } from "./next.ts";
+import { causeHolds, failedTwiceAsk, next } from "./next.ts";
 import { answersQuestion, applyCommands, recommendedImplement, reviewedOf, withInstructions } from "../commands/apply.ts";
 import { answer, ask, goneWhy, withdraw } from "./questions.ts";
 import { resetTries, retryRule } from "../task/retry.ts";
@@ -1011,7 +1011,9 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
         break;
     }
     const { state, wait } = stateOf(n, { ...row2, wait: original.wait });
-    if (facts.question && facts.question.state === "open" && n.type !== "ask" && state !== "asking") {
+    // A proposal stays open beside the workflow while its cause holds.
+    const offered = !!proposalOf(facts.question) && causeHolds(facts.question!, facts);
+    if (facts.question && facts.question.state === "open" && n.type !== "ask" && state !== "asking" && !offered) {
       // New code released its own faults after the question was asked (Facts.released): the tries it named no longer count.
       const q = facts.question;
       const why = q.kind === "failed-twice" && facts.released !== undefined && facts.released > q.askedAt ? `new AutoCraft code tries again what failed for its own fault (${n.why})`

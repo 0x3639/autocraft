@@ -188,7 +188,9 @@ export async function runHistory(seed: number): Promise<HistoryResult> {
       const byId = new Map(rows.map((r) => [`${r.repo}#${r.number}`, r]));
       const live = rdb.prepare("SELECT id, repo, number, pushes FROM tasks WHERE state IN ('queued', 'running')").all() as { id: number; repo: string; number: number; pushes: number }[];
       const claimed = new Set((rdb.prepare("SELECT task_id FROM task_runs WHERE ended_at IS NULL").all() as { task_id: number }[]).map((r) => r.task_id));
-      const open = rdb.prepare("SELECT repo, number FROM questions WHERE state = 'open'").all() as { repo: string; number: number }[];
+      // A proposal is an offer beside the workflow: I4 and I5 count only the questions that hold the item.
+      const open = (rdb.prepare("SELECT repo, number, cause FROM questions WHERE state = 'open'").all() as { repo: string; number: number; cause: string }[])
+        .filter((x) => !(JSON.parse(x.cause) as { proposal?: unknown }).proposal);
       const per = <T extends { repo: string; number: number }>(xs: T[], p: (x: T) => boolean = () => true) => {
         const m = new Map<string, number>();
         for (const x of xs) if (p(x)) m.set(`${x.repo}#${x.number}`, (m.get(`${x.repo}#${x.number}`) ?? 0) + 1);

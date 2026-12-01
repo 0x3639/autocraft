@@ -47,7 +47,9 @@ export async function report(state: SimState, o: { maxStepMs: number }): Promise
   const live = repos.length ? await q.all(q.k.selectFrom("main.tasks").select(["repo", "number", "pushes", "state", "id"]).where("repo", "in", repos).where("state", "in", ["queued", "running"])) : [];
   const runs = live.length ? await q.all(q.k.selectFrom("main.task_runs").select(["task_id"]).where("ended_at", "is", null).where("task_id", "in", live.map((t) => t.id))) : [];
   const running = new Set(runs.map((r) => r.task_id));
-  const open = repos.length ? await q.all(q.k.selectFrom("main.questions").select(["repo", "number"]).where("repo", "in", repos).where("state", "=", "open")) : [];
+  // A proposal is an offer beside the workflow: I4 and I5 count only the questions that hold the item.
+  const open = (repos.length ? await q.all(q.k.selectFrom("main.questions").select(["repo", "number", "cause"]).where("repo", "in", repos).where("state", "=", "open")) : [])
+    .filter((x) => !(JSON.parse(String(x.cause)) as { proposal?: unknown }).proposal);
   const lines = repos.length ? await q.all(q.k.selectFrom("main.item_events").select(["repo", "number", "line", "id", "kind", "state_before", "state_after"]).where("repo", "in", repos).orderBy("id")) : [];
   const count = <T extends { repo: string; number: number }>(xs: T[], pred: (x: T) => boolean = () => true) => {
     const m = new Map<ItemId, number>();
