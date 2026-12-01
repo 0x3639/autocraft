@@ -1,12 +1,12 @@
 // next(facts): the one pure, total decision for an item (design 2.7 for a PR, 2.8 for an issue). Every path returns one of
 // the five Next variants (I6); nothing here reads a clock other than `facts.now` or writes anything.
 import {
-  AUTO_RULE, autoRepinText, BUILD_CHECK_LOSSES, ciReportBoundMs, INFRA_RECHECK_MS, itemId, redMainCloseKey, refs, runsAs, triesKey,
+  AUTO_RULE, autoRepinText, BUILD_CHECK_LOSSES, ciReportBoundMs, INFRA_RECHECK_MS, itemId, OWN_CI_BACKOFF_MS, redMainCloseKey, refs, runsAs, triesKey,
   type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type LinkRule, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type Part, type Pause, type RepinFacts,
   type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type Wait, type WaitKind,
 } from "./contract.ts";
 import {
-  HARNESS_KINDS, INFRA_BACKOFF_MS, INFRA_FAILURES_MAX, WORK_TRIES_MAX, pushesOf,
+  HARNESS_KINDS, INFRA_FAILURES_MAX, WORK_TRIES_MAX, pushesOf,
   type HealthLayer, type InfraLayer, type Task, type TaskKind, type TaskScope, type TaskSpec, type TaskTrigger,
 } from "../task/contract.ts";
 import type { Command } from "../commands/contract.ts";
@@ -363,9 +363,6 @@ function ownCi(f: PrFacts, ownSide: boolean): Next | null {
   }
   return null;
 }
-
-/** AutoCraft CI that could not run at a head past its two reruns there runs again this long after its last end, by its tries since: the failure backoff, then hourly. */
-const OWN_CI_BACKOFF_MS: readonly number[] = [...INFRA_BACKOFF_MS, INFRA_RECHECK_MS];
 
 /**
  * Check 17 for AutoCraft CI that ended without a verdict on the code (timed_out): it never starts a CI fix. It is rerun twice at the

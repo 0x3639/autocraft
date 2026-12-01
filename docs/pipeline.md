@@ -469,7 +469,7 @@ Each write of automatic work (on items nobody started) needs the repo to be On (
 | Type labels and flags | Label | Repo On, or the item started by a person |
 | Push a fix, CI fix, conflict resolution or base update | A task, through the gate | The item's goal was set by a person or the automatic rule; the head is accepted |
 | Approve a contributor's held CI runs | Item work (effect) | A person started or approved the item, at an accepted head |
-| Rerun failed jobs | Item work (effect) | Red CI with a transient signature, up to two reruns at a head |
+| Rerun failed jobs | Item work (effect) | Red CI with a transient signature, up to two reruns at a head; an `AutoCraft CI` check that could not run, also after each backoff past those two |
 | Open a PR that implements an issue | `implement` task | The person's `implement` command |
 | Open a PR for a red default branch | Item work | The repo's Fix red main approval (off by default) |
 | Merge, directly or through a batch | The merge queue | An approved goal merge, or the automatic rule in a repo that is On |
@@ -596,6 +596,7 @@ An item waits only for one of the ten kinds below, and its state line names the 
 | Merge retry | A merge refused for a reason no event on the item clears is tried again after a period: GitHub's state not computed yet, a failed read or no room in the day's limit (the first), a refusal that says nothing yet (the second series, growing at each one in a row; past it the item waits `github` on the refusal), a failure of GitHub or the network, AutoCraft's own merge check that could not be posted or that GitHub did not see yet (the third series, growing at each one in a row) | 1 min, 10 min, 30 min, 1 h, 2 min, 10 min, 30 min, 1 h | The item's `backoff` wait |
 | GitHub limit retry | A write GitHub's write budget held back is sent again when the budget frees (the time GitHub's pacing names); one its rate limit refused, after each period. Neither counts as a failed try; the item waits `github` on the limit until a held write goes through | 1 min | The item's `github` wait (rate limit or budget) |
 | Event inbox | An event a write transaction stored and its commit did not apply (a crash, a failed reduce) is applied by the item step after this period, then on the effect retry series; past the series it waits for new code | 5 min | Job log of the item step |
+| AutoCraft CI retry | AutoCraft CI that could not run at a PR's head (a lost pod, no room, a timeout, out of memory) never starts a CI fix: after its two reruns there it runs again after each period from its last end, the last period repeating; a new head ends the wait | 1 min, 5 min, 15 min, 1 h | The item's `backoff` wait |
 | Effect retry series | A write that failed is retried after each period in turn; the next failure after the last is final and health lists it | 1 min, 5 min, 15 min | History line; health check `core` |
 <!-- stages:end waits -->
 

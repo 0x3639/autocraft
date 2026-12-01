@@ -2,7 +2,7 @@
 // derives the next step from the facts; the reducer applies one event at a time. Types only, plus the constant tables
 // the design fixes. Every track codes against these shapes; a change goes through core-v2/contract-requests.md.
 import type { Command } from "../commands/contract.ts";
-import type { FindingClass, HealthLayer, InfraLayer, Placement, ReviewScope, Task, TaskKind, TaskSpec } from "../task/contract.ts";
+import { INFRA_BACKOFF_MS, type FindingClass, type HealthLayer, type InfraLayer, type Placement, type ReviewScope, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import type { BatchChange, MergeCall, MergeEvent } from "../merge/adapter.ts";
 
@@ -246,6 +246,12 @@ export const MERGE_CHECK_NAME = "AutoCraft merge";
 
 /** The one recheck interval of an infra wait (design 3.5). */
 export const INFRA_RECHECK_MS = 60 * 60_000;
+
+/**
+ * When AutoCraft CI that could not run at a head runs again past its two reruns there (next.ts check 17): this long after its last
+ * end, by its tries since, the last period repeating. The effect retry series (src/task/contract.ts INFRA_BACKOFF_MS), then hourly.
+ */
+export const OWN_CI_BACKOFF_MS: readonly number[] = [...INFRA_BACKOFF_MS, INFRA_RECHECK_MS];
 /** How long an event a write transaction stored is left to that commit before the item step applies it (src/item/events.ts). */
 export const INBOX_LEASE_MS = 5 * 60_000;
 
