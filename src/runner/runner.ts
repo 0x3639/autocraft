@@ -35,7 +35,7 @@ import { JOB_DEADLINE_ENV, RUNNER_FAILING_MS, stepDeadlineMin, stepNoProgressMin
 import { envVar } from "../env.ts";
 import { REMOTE_WAIT_CAP_MS } from "../remote/calls.ts";
 import { CALLER_STALE_MS, jobRoom, roomState, type JobCalls, type RoomState } from "../remote/room.ts";
-import { CAPACITY_EVERY_MS, capacityText, readJobCapacity, type JobCapacity } from "./capacity.ts";
+import { CAPACITY_EVERY_MS, capacityText, JOBS_OTHER, readJobCapacity, type JobCapacity } from "./capacity.ts";
 import { claimJob, failQueued, loadLiveJobs, loadRunnerTick, markDeadlineStops, saveLaneState, setPids, type LogCursor, type QueuedJob, type RunningState } from "../data/jobs/index.ts";
 import { loadSyncState, hasSyncRequests } from "../data/mirror/index.ts";
 import { exclusive } from "../async-seq.ts";
@@ -66,11 +66,6 @@ const CLI = fileURLToPath(new URL("../cli.ts", import.meta.url));
  * of src/db/postgres.ts. A job that calls Claude also waits for room in the model queue (see startJobs).
  */
 export const DEFAULT_MAX_JOBS = 32;
-/**
- * Job processes `task` jobs leave free: a task job holds its process for the whole run (pod waits and builds included), so
- * readings, commands and the core's other short jobs always find one.
- */
-export const JOBS_OTHER = 4;
 /** How often the runner looks for the item core's due jobs. */
 export const CORE_EVERY_MS = 5_000;
 /** The job capacity mark: the cap startJobs keeps and where it comes from (JSON JobCapacity). */
@@ -633,6 +628,8 @@ export class Runner {
       for (const q of queued) {
         if (draining || (q.requested_by === AUTOPILOT_USER && !on)) continue;
         if (this.running.size >= maxJobs) return;
+        // A task job holds its process for its whole run (pod waits and builds included): the capacity's other-work share stays
+        // free for readings, commands and the core's other short jobs.
         if (q.step === "task" && this.running.size >= Math.max(1, maxJobs - JOBS_OTHER)) continue;
         const step = steps.get(q.step);
         if (!step) {
