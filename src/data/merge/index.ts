@@ -8,3 +8,6 @@ export * from "./pr-builds.ts";
 export * from "./run-approvals.ts";
 export * from "./types.ts";
 export * from "./report.ts";
+export * from "./flakes.ts";
+export * from "./train.ts";
+export * from "./metrics.ts";

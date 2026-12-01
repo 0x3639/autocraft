@@ -7,7 +7,7 @@
  */
 export type Topic =
   | "repos" | "sync" | "items" | "jobs" | "usage" | "agents" | "envs" | "tasks" | "workspaces" | "access"
-  | "settings" | "outside" | "mainci" | "limits" | "discord" | "discord-links" | "downloads" | "build-features" | "remote-helpers" | "prompts" | "core" | "github" | "trace" | "remote-calls" | "live-transcripts";
+  | "settings" | "outside" | "mainci" | "limits" | "discord" | "discord-links" | "downloads" | "build-features" | "remote-helpers" | "prompts" | "core" | "queue" | "github" | "trace" | "remote-calls" | "live-transcripts";
 
 const RULES: [prefix: string, topics: Topic[]][] = [
   ["downloads", ["downloads", "items"]],
@@ -15,6 +15,8 @@ const RULES: [prefix: string, topics: Topic[]][] = [
   // The Stats page's spend and model-call rates come from agent_runs.
   ["v2:stats-", ["agents"]],
   ["v2:", ["core", "items"]],
+  // The merge queue also follows its train: cars, their members and merges (the `queue` topic).
+  ["v2:queue", ["core", "items", "queue"]],
   // An item's log also lists AutoCraft's GitHub writes (audit rows), the mirror's comments and its timeline events (trace). While a try
   // of the item runs, the item page also follows `remote-calls` for its progress line (ItemBody).
   ["v2:events:", ["core", "items", "github", "trace"]],

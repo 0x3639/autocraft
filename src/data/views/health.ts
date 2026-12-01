@@ -53,12 +53,7 @@ export type HealthFacts = {
   surge: { trip: TripRow | undefined; held: number };
   runner: RunnerHealth | null;
   takers: TakerRow[] | null;
-  /** The merge step's reads of whether a PR's CI still holds on the default branch, over the last day (audit merge-freshness). */
-  freshness: { target: string | null; details: string | null; at: string }[];
 };
-
-/** How far back the freshness check reads the merge step's freshness reads. */
-export const FRESHNESS_WINDOW_MS = 24 * 3_600_000;
 
 export type HealthOptions = {
   thresholds: HealthThresholds; leaderStaleMs: number; taskQueuedMs: number; foreignWarnMs: number;
@@ -86,7 +81,7 @@ export async function loadHealthFacts(db: Db, nowMs: number, o: HealthOptions): 
   const cutoff = new Date(nowMs - o.taskQueuedMs).toISOString();
   const from = new Date(nowMs - o.foreignWarnMs).toISOString();
   const [lanes, endpoint, envs, queuedAll, queuedPublic, confidentialReadyAt, privateQueued, envWaits, syncRuns, syncState, tracked, repoErrors, deadlines, stepRuns,
-    userTokens, ack, removalRows, trip, held, runner, takers, leaders, coreCfg, coreWaits, freshness] = await db.together(() => Promise.all([
+    userTokens, ack, removalRows, trip, held, runner, takers, leaders, coreCfg, coreWaits] = await db.together(() => Promise.all([
     jobs.loadLaneState(db, ["mark"]),
     build.loadEndpointStatus(db),
     q.all(q.k.selectFrom("build_envs").select(["id", "label", "kind", "last_seen_at", "created_at", "health", "health_at"]).where("enabled", "=", 1).orderBy("id")),
@@ -114,7 +109,6 @@ export async function loadHealthFacts(db: Db, nowMs: number, o: HealthOptions): 
     control.readConfig(db, [control.SETTINGS.coreV2.name]),
     q.all(q.k.selectFrom("item_state").select(["repo", "number", "wait_kind as kind", "wait_ref as ref", "wait_since as since", "wait_until as until", "wait_detail as detail"])
       .where("state", "=", "waiting").where("wait_kind", "is not", null).orderBy("wait_since")),
-    q.all(q.k.selectFrom("audit").select(["target", "details", "at"]).where("action", "=", "merge-freshness").where("at", ">=", new Date(nowMs - FRESHNESS_WINDOW_MS).toISOString())),
   ]));
   // Reading the unbound logins costs a scan, so it waits for an error that could make it matter.
   const unbound = syncState.author_ids_error ? new Set((await mirror.loadUnboundLoginPrs(db)).map((r) => r.login)).size : 0;
@@ -125,6 +119,6 @@ export async function loadHealthFacts(db: Db, nowMs: number, o: HealthOptions): 
     queued: { all: queuedAll, withoutPrivate: queuedPublic }, confidentialReadyAt, privateQueued, envWaits,
     syncRuns, syncState, tracked, repoErrors, deadlines, stepRuns,
     core: { on: coreCfg.coreV2, sweep: jobs.sweepMarkOf(lanes.get(`mark|${jobs.CORE_SWEEP_MARK}|`)?.value), waits: coreWaits.map((w) => ({ ...w, number: Number(w.number) }) as CoreWait) },
-    userTokens, removals: { ack: ackAt, rows: removalRows }, unboundLogins: unbound, surge: { trip, held: held.surge }, runner, takers, freshness,
+    userTokens, removals: { ack: ackAt, rows: removalRows }, unboundLogins: unbound, surge: { trip, held: held.surge }, runner, takers,
   };
 }

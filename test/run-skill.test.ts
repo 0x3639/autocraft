@@ -16,7 +16,7 @@ const USER = { login: "mira", role: "maintainer", canWrite: async () => true } a
 function world() {
   let row: ItemRow = {
     item: ITEM, kind: "pr", state: "idle", goal: null, fullReview: false, started: null, approved: null, acceptedHead: null, seenHead: null, weight: 5,
-    parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, mergeHeld: null, triesSince: null, wait: null,
+    parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, triesSince: null, wait: null,
     parked: null, prNumber: null, redMain: null, ignored: [], carry: null, afterReview: null, version: 1, updatedAt: AT,
   };
   const events: ItemEvent[] = [];

@@ -5221,7 +5221,8 @@ const pickWhy = (has) => (has.has("list_model_calls") ? "only maintainers and op
  */
 /** @type {readonly CliCommand[]} */
 export const CLI_COMMANDS = [
-  { path: ["queue"], tool: "list_merge_queue", usage: "[--repo R] [--limit N] [--cursor C]", summary: "each PR's state, weight and what it waits for" },
+  { path: ["queue"], tool: "list_merge_queue", usage: "[--repo R] [--limit N] [--cursor C]", summary: "each PR's state, weight, car and what it waits for, and each repository's cars with their CI minutes left" },
+  { path: ["queue", "report"], tool: "get_merge_report", args: ["repo"], usage: "<repo> [--days N]", summary: "a repository's merge report: merges, latency, cars, CI minutes, ejections, culprit accuracy, known flakes", why: () => "only maintainers and operators read the merge report" },
   { path: ["calls"], tool: "list_model_calls", usage: "", summary: "model calls waiting for a Task Runner, and why each waits", why: () => LOCAL_WHY },
   { path: ["calls", "pick"], tool: "pick_model_call", args: ["id"], usage: "<id>", summary: "reserve a call for your own Task Runners", why: pickWhy },
   { path: ["calls", "unpick"], tool: "unpick_model_call", args: ["id"], usage: "<id>", summary: "end a pick", why: pickWhy },
@@ -5241,6 +5242,9 @@ export const CLI_COMMANDS = [
   { path: ["repos", "fix-red-main"], tool: "set_fix_red_main", args: ["repo", "on"], usage: "<repo> on|off", summary: "approve or revoke Fix red main for a repository", why: repoWhy },
   { path: ["repos", "optional-check"], tool: "set_optional_check", args: ["repo", "check", "optional"], usage: "<repo> <check> on|off", summary: "add or remove a check whose failure does not stop a merge", why: repoWhy },
   { path: ["repos", "build-feature"], tool: "set_build_feature", args: ["repo", "feature", "on"], usage: "<repo> <feature> on|off", summary: "switch a build feature for a repository", why: repoWhy },
+  { path: ["repos", "merge-settings"], tool: "set_merge_settings", args: ["repo"], flags: { quiet: "quiet_minutes", hold: "hold_minutes", "hold-auto": "hold_auto" }, usage: "<repo> [--quiet M] [--hold M | --hold-auto] [--runs K] [--beta B]", summary: "set a repository's merge train settings: quiet time, hold limit, runs in flight, beta", why: repoWhy },
+  { path: ["repos", "merge-dry-run"], tool: "set_merge_dry_run", args: ["repo", "on"], usage: "<repo> on|off", summary: "run a repository's merge queue dry (nothing pushed, opened or merged) or live", why: repoWhy },
+  { path: ["repos", "merge-check"], tool: "set_merge_check", args: ["repo", "on"], usage: "<repo> on|off", summary: "post AutoCraft's merge check on a repository's pull requests, or stop", why: repoWhy },
   { path: ["repos", "resume-breaker"], tool: "resume_breaker", args: ["breaker"], usage: "merge:<repo>|outside-surge", summary: "resume a tripped circuit breaker (outside-surge: operators only)", why: repoWhy },
   { path: ["stats"], tool: "stats", usage: "", summary: "items per state and repository, tasks running now, and the last 7 days of tasks" },
   { path: ["tokens"], tool: "list_tokens", usage: "", summary: "your MCP Connector tokens" },

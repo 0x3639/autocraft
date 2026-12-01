@@ -5,14 +5,14 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import {
   INFRA_RECHECK_MS, UPSTREAM_POLL_MS, type AfterReview, type By, type Carry, type CarriedFrom, type Cause, type EventKind, type EventLine, type FailingTest, type Ignored, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
-  type MergeHeld, type MergeRefused, type MergeStarted, type Parked, type Part, type UpdateFirst, type Question, type QuestionKind, type QuestionOption, type RecheckKey,
+  type MergeRefused, type MergeStarted, type Parked, type Part, type UpdateFirst, type Question, type QuestionKind, type QuestionOption, type RecheckKey,
   type State, type Via, type Wait,
 } from "../../item/contract.ts";
 import type { Effect, EffectRow } from "../../effects/contract.ts";
 import type { Command } from "../../commands/contract.ts";
 import type { TaskSpec } from "../../task/contract.ts";
 
-export { ciMedianMsOf } from "./ci-duration.ts";
+export { ciMedianMsOf, medianMs } from "./ci-duration.ts";
 export { ciReadRows, type CiReadRow } from "./ci-read.ts";
 export { addInbox, claimDueInbox, countFailedInbox, inboxDue, releaseFailedInbox, removeInbox, retryInbox, type InboxRow } from "./inbox.ts";
 export { addNotes, forgetReplyAuthor, loadMessage, markNotesRead, noteAudience, noteParticipants, unreadNotes, unrepliedMessages, withWriteAccess, type NoteRow } from "./notes.ts";
@@ -48,7 +48,7 @@ const by = (login: string | null, at: string | null, via: string | null, head?: 
   login === null || at === null ? null : { login, at, via: (via ?? "github") as Via, ...(head ? { head } : {}) };
 
 function itemRowOf(r: StateDbRow): ItemRow {
-  const queued: MergeQueued | null = r.merge_head === null ? null : { head: r.merge_head, mode: r.merge_mode as MergeQueued["mode"], at: r.merge_queued_at as string };
+  const queued: MergeQueued | null = r.merge_head === null ? null : { head: r.merge_head, at: r.merge_queued_at as string };
   const started: MergeStarted | null = r.merge_started_head === null ? null
     : { head: r.merge_started_head, at: r.merge_started_at as string, call: parse(r.merge_started_call, null as never) };
   const wait = r.wait_kind === null ? null : ({
@@ -74,7 +74,6 @@ function itemRowOf(r: StateDbRow): ItemRow {
     mergeQueued: queued,
     mergeStarted: started,
     mergeRefused: parse<MergeRefused | null>(r.merge_refused, null),
-    mergeHeld: parse<MergeHeld | null>(r.merge_held, null),
     updateFirst: parse<UpdateFirst | null>(r.update_first, null),
     triesSince: r.tries_since,
     wait,
@@ -100,11 +99,12 @@ function stateCols(row: ItemRow) {
     author_ask_by: row.authorAsk?.by.login ?? null, author_ask_at: row.authorAsk?.at ?? null, author_ask_via: row.authorAsk?.by.via ?? null,
     author_ask_text: row.authorAsk?.text ?? null,
     requests: json(row.requests),
-    merge_head: row.mergeQueued?.head ?? null, merge_mode: row.mergeQueued?.mode ?? null, merge_queued_at: row.mergeQueued?.at ?? null,
+    // merge_mode and merge_held stay until their columns are dropped: every queued merge goes through the train.
+    merge_head: row.mergeQueued?.head ?? null, merge_mode: row.mergeQueued ? "batch" : null, merge_queued_at: row.mergeQueued?.at ?? null,
     merge_started_head: row.mergeStarted?.head ?? null, merge_started_at: row.mergeStarted?.at ?? null,
     merge_started_call: row.mergeStarted ? json(row.mergeStarted.call) : null,
     merge_refused: jsonOrNull(row.mergeRefused),
-    merge_held: jsonOrNull(row.mergeHeld),
+    merge_held: null,
     update_first: jsonOrNull(row.updateFirst ?? null),
     tries_since: row.triesSince,
     wait_kind: w?.kind ?? null, wait_ref: w?.ref ?? null, wait_since: w?.since ?? null, wait_until: w?.until ?? null,
@@ -273,7 +273,8 @@ export async function rowsOffMirror(db: Db, limit = 500): Promise<{ item: ItemKe
     .select(["s.repo", "s.number", "s.state", "i.state as github", "i.merged_by", "i.updated_at"])
     .where((eb) => eb.or([
       eb.and([kx.inList(db, "s.state", ["idle", "working", "waiting", "asking", "parked"]), kx.inList(db, "i.state", ["CLOSED", "MERGED"])]),
-      eb.and([eb("s.state", "=", "closed"), eb("i.state", "=", "OPEN")]),
+      // A merge the core recorded that GitHub does not show (a push to the PR raced the landing) revives the item too.
+      eb.and([kx.inList(db, "s.state", ["closed", "merged"]), eb("i.state", "=", "OPEN")]),
     ])).orderBy("s.repo").orderBy("s.number").limit(limit));
   return rows.map((r) => ({ item: { repo: r.repo, number: Number(r.number) }, state: r.state as State, github: r.github as "OPEN" | "CLOSED" | "MERGED", mergedBy: r.merged_by ?? null, updatedAt: r.updated_at ?? null }));
 }

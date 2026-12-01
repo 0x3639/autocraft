@@ -358,6 +358,16 @@ export interface CiFixes {
   session_turn: number | null;
 }
 
+export interface CiFlakes {
+  repo: string;
+  entry: string;
+  check_name: string | null;
+  flakes: number;
+  last_head: string;
+  first_seen_at: string;
+  last_seen_at: string;
+}
+
 export interface CiRunApprovals {
   repo: string;
   number: number;
@@ -1803,6 +1813,7 @@ export interface MergeBatchPrs {
   head_oid: string;
   position: number;
   repo: string | null;
+  resolved: Generated<number>;
 }
 
 export interface MergeBatches {
@@ -1831,6 +1842,27 @@ export interface MergeBatches {
   below_id: number | null;
   root_sha: string | null;
   side: Generated<number>;
+  culprit_call: number | null;
+  branch_gone: Generated<number>;
+  pr_at: string | null;
+  silent_rebuilt: Generated<number>;
+  first_failed_at: string | null;
+  failed_job: string | null;
+  run_ids: string | null;
+  burst_id: number | null;
+  split_of: number | null;
+}
+
+export interface MergeCarRuns {
+  repo: string;
+  batch_id: number;
+  run_id: number;
+  workflow: string;
+  created_at: string;
+  started_at: string | null;
+  completed_at: string | null;
+  conclusion: string | null;
+  cancelled: Generated<number>;
 }
 
 export interface MergeChecks {
@@ -1842,6 +1874,18 @@ export interface MergeChecks {
   text: string;
   final: Generated<number>;
   updated_at: string;
+}
+
+export interface MergeEjections {
+  id: Generated<number>;
+  repo: string;
+  number: number;
+  head: string;
+  batch_id: number | null;
+  at: string;
+  source: string;
+  reason: string | null;
+  outcome: string | null;
 }
 
 export interface MergeHolds {
@@ -1857,6 +1901,9 @@ export interface MergeRepoState {
   updated_at: string;
   train_depth: number | null;
   train_note: string | null;
+  main_sha: string | null;
+  main_by: string | null;
+  main_at: string | null;
 }
 
 export interface MergeState {
@@ -3278,6 +3325,7 @@ export interface DB {
   chat_conversations: ChatConversations;
   chat_messages: ChatMessages;
   ci_fixes: CiFixes;
+  ci_flakes: CiFlakes;
   ci_run_approvals: CiRunApprovals;
   ci_runs: CiRuns;
   ci_vs_main: CiVsMain;
@@ -3390,7 +3438,9 @@ export interface DB {
   mcp_tokens: McpTokens;
   merge_batch_prs: MergeBatchPrs;
   merge_batches: MergeBatches;
+  merge_car_runs: MergeCarRuns;
   merge_checks: MergeChecks;
+  merge_ejections: MergeEjections;
   merge_holds: MergeHolds;
   merge_repo_state: MergeRepoState;
   merge_state: MergeState;
@@ -3529,6 +3579,7 @@ export interface DB {
   "main.chat_conversations": ChatConversations;
   "main.chat_messages": ChatMessages;
   "main.ci_fixes": CiFixes;
+  "main.ci_flakes": CiFlakes;
   "main.ci_run_approvals": CiRunApprovals;
   "main.ci_runs": CiRuns;
   "main.ci_vs_main": CiVsMain;
@@ -3641,7 +3692,9 @@ export interface DB {
   "main.mcp_tokens": McpTokens;
   "main.merge_batch_prs": MergeBatchPrs;
   "main.merge_batches": MergeBatches;
+  "main.merge_car_runs": MergeCarRuns;
   "main.merge_checks": MergeChecks;
+  "main.merge_ejections": MergeEjections;
   "main.merge_holds": MergeHolds;
   "main.merge_repo_state": MergeRepoState;
   "main.merge_state": MergeState;
@@ -3784,6 +3837,7 @@ export const COLUMNS = {
   chat_conversations: ["id", "repo", "number", "is_main", "title", "created_at", "created_by"],
   chat_messages: ["id", "conversation_id", "author", "via", "kind", "body", "payload", "workflow_event_id", "turn_id", "workflow_id", "github_comment_id", "at"],
   ci_fixes: ["repo", "number", "head", "to_head", "kind", "state", "reason", "files", "attempt", "task_id", "runs", "created_at", "session", "patch", "lint_task", "lint_round", "lint_state", "session_turn"],
+  ci_flakes: ["repo", "entry", "check_name", "flakes", "last_head", "first_seen_at", "last_seen_at"],
   ci_run_approvals: ["repo", "number", "head_oid", "cross_repo", "runs", "approved", "reread", "failed", "checked_at", "approved_at"],
   ci_runs: ["id", "repo", "number", "head", "task_id", "attempts", "state", "conclusion", "summary", "superseded", "check_id", "posted", "posted_bytes", "posted_title", "posted_at", "created_at", "ended_at"],
   ci_vs_main: ["repo", "number", "head", "main_head", "state", "checks", "failing", "reason", "reads", "first_at", "read_at"],
@@ -3894,11 +3948,13 @@ export const COLUMNS = {
   main_ci_failures: ["repo", "head_sha", "state", "keys", "reason", "read_at"],
   main_fixes: ["repo", "head_sha", "check", "verdict", "state", "reason", "run_id", "run_url", "excerpt", "decision_id", "issue_number", "pr_number", "pr_url", "created_at", "updated_at", "session", "patch", "files", "lint_task", "lint_round", "lint_state", "tries", "session_turn"],
   mcp_tokens: ["id", "login", "token_hash", "label", "can_answer", "created_at", "last_used_at", "expires_at", "can_run", "idle_claim_at", "idle_tiers", "idle_repos", "kind", "machine", "can_agent", "parent_id"],
-  merge_batch_prs: ["batch_id", "number", "head_oid", "position", "repo"],
-  merge_batches: ["id", "repo", "branch", "state", "base_sha", "commit_sha", "parent_id", "task_id", "retries", "pr_number", "pr_url", "summary", "created_at", "updated_at", "fork", "merge_sha", "build_state", "build_tries", "ci_reruns", "ci_rerun_at", "opened_at", "topped_up", "below_id", "root_sha", "side"],
+  merge_batch_prs: ["batch_id", "number", "head_oid", "position", "repo", "resolved"],
+  merge_batches: ["id", "repo", "branch", "state", "base_sha", "commit_sha", "parent_id", "task_id", "retries", "pr_number", "pr_url", "summary", "created_at", "updated_at", "fork", "merge_sha", "build_state", "build_tries", "ci_reruns", "ci_rerun_at", "opened_at", "topped_up", "below_id", "root_sha", "side", "culprit_call", "branch_gone", "pr_at", "silent_rebuilt", "first_failed_at", "failed_job", "run_ids", "burst_id", "split_of"],
+  merge_car_runs: ["repo", "batch_id", "run_id", "workflow", "created_at", "started_at", "completed_at", "conclusion", "cancelled"],
   merge_checks: ["repo", "number", "head", "check_id", "status", "text", "final", "updated_at"],
+  merge_ejections: ["id", "repo", "number", "head", "batch_id", "at", "source", "reason", "outcome"],
   merge_holds: ["repo", "number", "held_by", "held_at"],
-  merge_repo_state: ["repo", "batch_size", "updated_at", "train_depth", "train_note"],
+  merge_repo_state: ["repo", "batch_size", "updated_at", "train_depth", "train_note", "main_sha", "main_by", "main_at"],
   merge_state: ["repo", "number", "head", "since", "reads", "rereads", "stuck"],
   merges: ["repo", "number", "head_oid", "run_id", "at", "path", "method", "outcome", "reason", "ci", "mergeable"],
   model_checks: ["id", "run_id", "step", "repo", "number", "head", "command", "crate", "test_name", "task_id", "outcome", "started_at", "ended_at"],

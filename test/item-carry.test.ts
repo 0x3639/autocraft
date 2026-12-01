@@ -25,7 +25,7 @@ const miraAt = { ...mira, head: HEAD };
 function rowOf(n: number, patch: Partial<ItemRow> = {}): ItemRow {
   return {
     item: key(n), kind: "pr", state: "working", goal: null, fullReview: false, started: null, approved: null, acceptedHead: HEAD, seenHead: HEAD, weight: 5,
-    parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, mergeHeld: null, triesSince: null, wait: null,
+    parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, triesSince: null, wait: null,
     parked: null, prNumber: null, redMain: null, ignored: [], carry: null, afterReview: null, version: 0, updatedAt: T0, ...patch,
   };
 }
@@ -44,7 +44,7 @@ function factsOf(row: ItemRow, task: Task | null, o: { app?: boolean; maintainer
     landing: { to: "branch", why: null, resolution: null },
     redMain: null,
     review: reviewFacts(row, HEAD, live, ownEdges([], live)),
-    merge: { batch: null, behind: null, held: null, mergeable: "conflicting", inFlight: null, refused: null, approverCanWrite: true, approverToken: true, humanRule: null, failedAlone: null },
+    merge: { batch: null, place: null, mergeable: "conflicting", inFlight: null, refused: null, approverCanWrite: true, humanRule: null, ejected: null },
   } as unknown as Facts;
 }
 

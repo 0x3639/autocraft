@@ -27,7 +27,7 @@ import { DEFAULT_OPTIONAL_CHECKS } from "./core/rules.ts";
 import { widenTaskKinds } from "./db/task-kinds.ts";
 import { backfillRefusalsSqlite } from "./db/refused-runs.ts";
 import { backfillRunTokensSqlite } from "./db/run-tokens.ts";
-import { builtAfterCopy, copyStateSqlite } from "./db/state-copy.ts";
+import { builtAfterCopy, copyStateSqlite, FAILED_ALONE_EJECTIONS, RETIRED_BATCH_SIZE_DELETE, RETIRED_BATCH_SIZE_ROWS } from "./db/state-copy.ts";
 
 export const DEFAULT_DB = join(homedir(), ".local/share/autocraft/mirror.db");
 
@@ -179,6 +179,20 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   // Merge train depth of a repo (null: 1), and why it runs one car at a time.
   ["merge_repo_state", "train_depth", "INTEGER"],
   ["merge_repo_state", "train_note", "TEXT"],
+  // Bounded merge train (src/merge/train): the car's culprit call, branch deletion, CI start and silent rebuild, its first failed job
+  // and runs, the layered batch it was built in and the red car it splits; the default branch head the train last accepted.
+  ["merge_batches", "culprit_call", "INTEGER"],
+  ["merge_batches", "branch_gone", "INTEGER NOT NULL DEFAULT 0"],
+  ["merge_batches", "pr_at", "TEXT"],
+  ["merge_batches", "silent_rebuilt", "INTEGER NOT NULL DEFAULT 0"],
+  ["merge_batches", "first_failed_at", "TEXT"],
+  ["merge_batches", "failed_job", "TEXT"],
+  ["merge_batches", "run_ids", "TEXT"],
+  ["merge_batches", "burst_id", "INTEGER"],
+  ["merge_batches", "split_of", "INTEGER"],
+  ["merge_repo_state", "main_sha", "TEXT"],
+  ["merge_repo_state", "main_by", "TEXT"],
+  ["merge_repo_state", "main_at", "TEXT"],
   ["fixups", "source", "TEXT"],
   // A model patch waiting for its lint task: the patch, the task, the lint round and the lint state (pending, requeued).
   ["fixups", "patch", "TEXT"],
@@ -504,6 +518,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["dupe_group_items", "group_id", "TEXT"],
   // The repo of a batch member, from its batch.
   ["merge_batch_prs", "repo", "TEXT"],
+  // 1: the member entered its merge train car through AutoCraft's conflict resolution (resolutions), not its head alone.
+  ["merge_batch_prs", "resolved", "INTEGER NOT NULL DEFAULT 0"],
   // The lowest (repo, number) of a model call's items.
   ["agent_runs", "first_repo", "TEXT"],
   ["agent_runs", "first_number", "INTEGER"],
@@ -626,7 +642,7 @@ export const HISTORY_COPY_SQL = `INSERT INTO main.opus_review_history (repo, num
   WHERE NOT EXISTS (SELECT 1 FROM main.opus_review_history h WHERE h.repo = o.repo AND h.number = o.number AND h.head_oid = o.head_oid AND h.at = o.at)`;
 
 // Bump when migrateValues() or backfill() change what they do.
-const MIGRATION_VERSION = 32;
+const MIGRATION_VERSION = 34;
 
 // Rows written before their column existed.
 function backfill(db: DatabaseSync): void {
@@ -802,6 +818,11 @@ function migrateValues(db: DatabaseSync): void {
   if (db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'review_crosschecks'").get()) db.exec("DROP TABLE main.review_crosschecks");
   if (db.prepare("SELECT 1 FROM main.settings WHERE key LIKE 'review\\_batch\\_size:%' ESCAPE '\\' LIMIT 1").get()) db.exec("DELETE FROM main.settings WHERE key LIKE 'review\\_batch\\_size:%' ESCAPE '\\'");
   if (db.prepare("SELECT 1 FROM main.stage_limits WHERE step = 'review-batch'").get()) db.exec("DELETE FROM main.stage_limits WHERE step = 'review-batch'");
+  // The retired batch_size repo setting: the merge train sizes its layers from the repo's ejection share. Rows from before the state
+  // copy (src/db/state-copy.ts) are its input, so they go only once it ran.
+  if (db.prepare(RETIRED_BATCH_SIZE_ROWS("main.")).get()) db.exec(RETIRED_BATCH_SIZE_DELETE("main."));
+  // Failed-alone holds of the merge queue before the train become ejections, keeping their CI fixes.
+  db.exec(FAILED_ALONE_EJECTIONS("main."));
   // The owner directions and their proposals, replaced by owner statements.
   db.exec("DROP TABLE IF EXISTS main.repo_directions; DROP TABLE IF EXISTS main.direction_proposals");
   db.prepare("DELETE FROM main.settings WHERE key = 'direction_proposals_since'").run();

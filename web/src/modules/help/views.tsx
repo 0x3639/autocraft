@@ -298,7 +298,7 @@ function After() {
       <Part title={t("Following progress")}>
         <p>{t("Each item page starts with its state line: what AutoCraft does now, or what it waits for and what ends the wait. Below it is the chat with AutoCraft: what people said on every surface and AutoCraft's replies, one row per task it ran, and the open question last, with its numbered findings and what a yes runs. The message box under the chat takes commands, answers, questions and notes. The GitHub tab shows the item's text and conversation; Events lists everything that happened, with each task's tries and cost.")}</p>
         <p>{t("Home lists the questions for you, notes people wrote to you, the items that wait longer than expected, the repos and what runs now. The Home entry in the sidebar counts your questions and unread notes.")}</p>
-        <p>{t("The Work queue shows the tasks running and waiting, and each repo's merge queue in order, with whether a pull request merges directly or in a batch.")}</p>
+        <p>{t("The Work queue shows the tasks running and waiting, and each repo's merge queue in order, with the car of the merge train each pull request is in.")}</p>
       </Part>
       <Part title={t("When AutoCraft asks you")}>
         <p>{t("AutoCraft asks one question with one recommendation, with the findings numbered, on the item's page and in its status comment on GitHub. The question reaches whoever started the item, whoever approved its merge and the people who wrote in its chat; anyone with write access to the repo may answer.")}</p>
@@ -327,9 +327,9 @@ function After() {
             <Code>merge</Code> {t("asks AutoCraft to get the item merged, alone or with a start command. So does a yes to a recommendation that ends in a merge.")}{" "}
             <Code>merge</Code> {t("alone skips the full review: a final check of the code runs while CI runs.")} <Code>review and merge</Code> {t("reviews it in full first.")}
           </li>
-          <li>{t("An approved item merges in the approver's name when no step is left, CI is green or adds no new failures, and GitHub can merge it.")}</li>
+          <li>{t("An approved item enters the merge queue when no step is left, CI is green or adds no new failures, and GitHub can merge it.")}</li>
           <li>{t("AutoCraft makes every fix the merge needs: the review's blocking findings, red CI with new failures, and conflicts. Small findings within the pull request's purpose that the full review recommends fixing are fixed before the merge too. Other findings go to follow-up issues and never hold the merge.")}</li>
-          <li>{t("A pull request whose green CI is fresh merges at once. Pull requests whose CI is stale go into one batch on top of the default branch, and CI runs once for the batch.")}</li>
+          <li>{t("The merge queue lands pull requests in cars: each car stacks the waiting pull requests on the default branch or on the car before it, and CI runs once for the car. A car lands only when CI passed on that exact commit, and every pull request keeps its own commits.")}</li>
           <li>{t("A red default branch stops no merge: a pull request merges when its CI adds no failing test of its own.")}</li>
           <li>{t("The approval stays through AutoCraft's own fixes and through a hold. It ends with backlog or close, and when the approver loses write access.")}</li>
           <li>{t("An approved item comes back only where AutoCraft cannot get to the merge:")}</li>
@@ -356,7 +356,7 @@ function After() {
       <Part title={t("Holding and resuming")}>
         <ul className="flex list-disc flex-col gap-1 pl-5">
           <li>
-            <Code>hold</Code> {t("ends all work on the item at once, its place in a batch included. AutoCraft keeps off it and shows who holds it. It works on any open item, started or not.")}
+            <Code>hold</Code> {t("ends all work on the item at once, its place in a car included. AutoCraft keeps off it and shows who holds it. It works on any open item, started or not.")}
           </li>
           <li>
             {t("On their own,")} <Code>stop</Code>, <Code>pause</Code>, <Code>wait</Code>, <Code>hold on</Code>, <Code>not yet</Code> {t("mean the same. In a longer message that asks for something else they run nothing.")}
@@ -409,7 +409,7 @@ function flows(): { title: string; note?: string; rows: FlowRow[] }[] {
     {
       title: t(ENTRY_LABEL.merge),
       note: t("No full review; the approval is the command itself."),
-      rows: [{ text: "merge", kind: "you" }, { text: t("Final check of the code while CI runs") }, { text: t("Fix conflicts and red CI") }, { text: t("Merge in your name: at once when CI is fresh, else in one batch with the other stale pull requests"), kind: "done" }],
+      rows: [{ text: "merge", kind: "you" }, { text: t("Final check of the code while CI runs") }, { text: t("Fix conflicts and red CI") }, { text: t("Merge in the next car of the merge queue, once CI passes on the car"), kind: "done" }],
     },
     {
       title: t("Automatic, for everything new"),

@@ -68,9 +68,8 @@ async function queueFor(db: Db, row: ItemRow, queues: ReadonlyMap<string, MergeQ
   const queue = queues.get(row.item.repo) ?? await queueOf(db, row.item.repo);
   const at = queue.entries.findIndex((e) => itemId(e.item) === itemId(row.item));
   if (at < 0) return null;
-  const batch = row.wait?.kind === "ci" ? (row.wait.detail.batch ?? null) : null;
-  const landing = row.wait?.kind === "item" && row.wait.detail.why === "car-landing" ? row.wait.detail.batch : undefined;
-  return { place: at + 1, of: queue.entries.length, batch, ...(landing !== undefined ? { landing } : {}) };
+  const d = row.wait?.kind === "ci" ? row.wait.detail : null;
+  return { place: at + 1, of: queue.entries.length, batch: d?.batch ?? null, ...(d?.car ? { car: d.car } : {}) };
 }
 
 /** One item's view inputs; `held`: its running task's queued call, whose reason heldWhy reads for the whole batch. */

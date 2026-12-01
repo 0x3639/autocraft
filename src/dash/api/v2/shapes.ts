@@ -209,18 +209,41 @@ export type QueueEntryShape = ItemFacts & {
   item: ItemKey; place: number;
   /** The login the merge runs as; null: the app identity. */
   approver: string | null;
-  weight: number; head: string; mode: "direct" | "batch" | null;
-  /** CI at the head is fresh: merges at once. */
-  fresh: boolean;
-  /** The batch the entry waits in, when it has one. */
+  weight: number; head: string;
+  /** The car the entry is in, when it is in one. */
   batch: number | null;
   redMain: boolean;
   line: string; label: ViewLabel; delayed: boolean;
   /** Staff only: why the last merge call was refused. */
   refused: string | null;
 };
-/** `GET /api/v2/queue?repo=`: each tracked repo's merge order. */
-export type QueueResponse = { repos: { repo: string; entries: QueueEntryShape[] }[] };
+/**
+ * A car of a repo's merge train, bottom first: car `index` of `of`, its integration PR once open, its members in build order, and
+ * about how many minutes of CI it has left (rounded up to 5; null before its CI started). `phase`: building, running (CI runs),
+ * green (it lands next), failed (`failedJob` failed), culprit (failed, and the train asks which PR caused it). `ciEndsAt`: when its
+ * CI is expected to end; null before its CI started.
+ */
+export type QueueCarShape = {
+  id: number; index: number; of: number; state: string; phase: "building" | "running" | "green" | "failed" | "culprit";
+  pr: number | null; prUrl: string | null; members: number[]; minutesLeft: number | null; ciEndsAt: string | null; failedJob: string | null;
+};
+/**
+ * What the queued PRs in no car wait for before the next car starts: `now` (the next pass starts it), `quiet` (approvals still
+ * arrive) or `hold` (the oldest PR's hold limit) until `until`, `pace` (time between car starts) until `until`, `value` (stacking on
+ * the running cars does not pay yet), `slots` (every CI run in use).
+ */
+export type QueueWaitShape = { kind: "now" | "quiet" | "hold" | "pace" | "value" | "slots"; until: string | null };
+/** A PR ejected from a car in the last day, with the one-line reason. */
+export type QueueEjectedShape = { item: ItemKey; title: string; at: string; reason: string | null };
+/** A car that landed: its integration PR, its members and when the default branch moved to its tip. */
+export type QueueLandedShape = { id: number; pr: number | null; prUrl: string | null; members: { item: ItemKey; title: string }[]; at: string };
+/**
+ * `GET /api/v2/queue?repo=`: each tracked repo's merge order, its cars, what the PRs in no car wait for (null: none waits), the PRs
+ * ejected in the last day and the last landed cars. A repo with nothing queued comes with every list empty.
+ */
+export type QueueResponse = {
+  repos: { repo: string; entries: QueueEntryShape[]; cars: QueueCarShape[]; wait: QueueWaitShape | null; ejected: QueueEjectedShape[]; landed: QueueLandedShape[] }[];
+};
 
 // ---- Agents (the Work queue) ---------------------------------------------------------------------------------------------------
 
