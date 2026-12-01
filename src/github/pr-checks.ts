@@ -55,10 +55,10 @@ export function checksQuery(numbers: number[]): string {
 }`;
 }
 
-type Ctx = { __typename?: string; name?: string; status?: string; conclusion?: string | null; context?: string; state?: string; checkSuite?: { workflowRun?: { databaseId?: number | null } | null } | null };
+export type Ctx = { __typename?: string; name?: string; status?: string; conclusion?: string | null; context?: string; state?: string; checkSuite?: { workflowRun?: { databaseId?: number | null } | null } | null };
 
 /** AutoCraft's own "AutoCraft merge" check run (src/merge/check.ts): it says where the item is in the merge queue, never what CI found. */
-const ownMergeCheck = (c: Ctx): boolean => c.__typename === "CheckRun" && c.name === MERGE_CHECK_NAME && !c.checkSuite?.workflowRun;
+export const ownMergeCheck = (c: Ctx): boolean => c.__typename === "CheckRun" && c.name === MERGE_CHECK_NAME && !c.checkSuite?.workflowRun;
 
 /** A context as stored: a failed check run keeps its conclusion and workflow run id. */
 export function storedCheck(c: Ctx): StoredCheck {

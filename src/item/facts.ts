@@ -21,13 +21,14 @@ import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_S
 import { endsMergeBreaker, mergeBreakerEnds, mergeBreakerKey, type BreakerEnds } from "./merge-breaker.ts";
 import { ACTIVE_BATCH, BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, countMerges, loadBatches, loadBatchMembership, loadFailedBatches, loadMainFailures, loadReleasedHeads, loadRunApprovals, RUNS_DENIED, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
 import { loadPermissions, loadUserTokenStatus, permKey } from "../data/access/index.ts";
-import { BUILD_CHECK_STEP, loadEnvs, loadStepTasks, loadWorkspaces, POD_STATES, type EnvRecord, type TaskRecord, type WorkspaceStateName } from "../data/build/index.ts";
+import { BUILD_CHECK_STEP, ciRunKey, loadCiRunsAt, loadEnvs, loadStepTasks, loadWorkspaces, POD_STATES, type EnvRecord, type TaskRecord, type WorkspaceStateName } from "../data/build/index.ts";
 import { readBuildTest, readKnownBuild, type BuildTestRead, type KnownBuildRead } from "../task/build-check.ts";
 import { buildManifestOf, repoToolchain } from "../build/toolchain-choice.ts";
 import type { MadePush } from "../data/control/types.ts";
 import { envSettings, sessionEnvProblem } from "../build/envs.ts";
 import { isOutsideAuthor, loadInsiders } from "../data/intake/index.ts";
 import { optionalChecksOf } from "../optional-checks.ts";
+import { CI_CHECK_NAME, CI_RERUN_ID } from "../autoci/report.ts";
 import { repoHasNoCi, reposWithNoCi } from "../merge/no-ci.ts";
 import { gitFreshness, type FreshnessRead } from "../merge/fresh.ts";
 import { mainMark } from "../merge/ci-state.ts";
@@ -517,9 +518,22 @@ export function ciSummary(o: { head: string; stored: StoredChecksRow | null; opt
     head: o.head, state, total: checks.length, running, failingChecks: failed.map((c) => c.name),
     // The mirror names the failing checks; test ids and locations come from the logs (src/mainci/no-new.ts).
     failing: failed.map((c) => ({ id: `check:${c.name}`, check: c.name })),
-    failingRunIds: [...new Set(failed.flatMap((c) => (c.run === undefined ? [] : [String(c.run)])))],
+    // A failed AutoCraft CI check has no workflow run: its marker makes a `rerun-failed` effect rerun it (src/autoci rerunCi).
+    failingRunIds: [...new Set(failed.flatMap((c) => (c.run !== undefined ? [String(c.run)] : c.name === CI_CHECK_NAME ? [CI_RERUN_ID] : [])))],
     transient: failed.length > 0 && failed.every((c) => c.conclusion !== undefined && TRANSIENT_CONCLUSIONS.has(c.conclusion)),
   };
+}
+
+/**
+ * AutoCraft CI's failing check at `head` ended timed_out (no verdict on the code): the first line of its run's summary and when the
+ * run ended (CiFacts.ownCiUnrun). Nothing when the check is not failing so, or is on the repo's optional list.
+ */
+async function ownCiUnrunAt(db: Db, item: ItemKey, head: string, sum: Pick<CiFacts, "failingChecks">, checks: readonly StoredCheck[], fetchedAt: string | null, now: string): Promise<Pick<CiFacts, "ownCiUnrun">> {
+  if (!sum.failingChecks.includes(CI_CHECK_NAME) || !checks.some((c) => c.name === CI_CHECK_NAME && c.state === "failure" && c.conclusion === "timed_out")) return {};
+  const at = { repo: item.repo, number: item.number, head };
+  const run = (await loadCiRunsAt(db, [at])).get(ciRunKey(at));
+  const reason = (run?.summary ?? "").split("\n")[0]!.trim().replace(/\.$/, "").slice(0, 300) || "the build could not run";
+  return { ownCiUnrun: { reason, at: run?.endedAt ?? fetchedAt ?? now } };
 }
 
 /** The stored check list (JSON text or parsed); none when unreadable. */
@@ -565,8 +579,10 @@ function restartAt(effects: readonly EffectRow[], head: string): NonNullable<CiF
   const skipped = (e: EffectRow): boolean => e.state === "done" && typeof (e.result as { skipped?: unknown } | null)?.skipped === "string";
   const last = [...sent].reverse().find((e) => !skipped(e));
   if (!last) return { sent: sent.length, last: null };
-  const r = last.result as { runs?: unknown; rerun?: unknown } | null;
-  return { sent: sent.length, last: { state: last.state, at: last.doneAt ?? last.createdAt, runs: typeof r?.runs === "number" ? r.runs : null, rerun: Array.isArray(r?.rerun) ? r.rerun.length : null, error: last.error } };
+  const r = last.result as { runs?: unknown; rerun?: unknown; ciRun?: unknown } | null;
+  // `ciRun`: the AutoCraft CI run the restart ran again, beside the workflow runs it reran.
+  const ci = typeof r?.ciRun === "number" ? 1 : 0;
+  return { sent: sent.length, last: { state: last.state, at: last.doneAt ?? last.createdAt, runs: typeof r?.runs === "number" ? r.runs : null, rerun: Array.isArray(r?.rerun) ? r.rerun.length + ci : null, error: last.error } };
 }
 
 /**
@@ -1355,6 +1371,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const ci: CiFacts = {
       ...sum,
       rerunsAtHead: reruns,
+      ...(build || !atHead ? {} : await ownCiUnrunAt(db, k, head, sum, parseStoredChecks(atHead.checks), atHead.fetched_at, new Date(nowMs).toISOString())),
       // Logs are read only once every check at the head ended (check 15 waits until then): GitHub serves no log of a run in progress.
       // A repo with no CI has no default-branch failures to compare with: a failed build and test is new.
       noNewFailures: sum.state !== "red" ? true : build ? false : sum.running > 0 ? "unknown" : await noNew(db, k.repo, head, sum.failing, sum.failingChecks, redMain, deps.readHead, deferred ? {
@@ -1549,6 +1566,7 @@ export async function ciFacts(db: Db, item: ItemKey, head: string, redMain: Fail
   const fork = forkRuns(approval, head);
   return {
     ...sum, rerunsAtHead: reruns,
+    ...(stored?.head_oid === head ? await ownCiUnrunAt(db, item, head, sum, parseStoredChecks(stored.checks), stored.fetched_at, new Date().toISOString()) : {}),
     noNewFailures: sum.state !== "red" ? true : sum.running > 0 ? "unknown" : await noNew(db, item.repo, head, sum.failing, sum.failingChecks, redMain, read),
     fresh: "unknown", forkRunsAwaiting: fork.awaiting, forkApprovalRefused: refused ?? fork.denied, touchesWorkflows: false,
   };

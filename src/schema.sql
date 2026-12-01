@@ -496,6 +496,14 @@ CREATE TABLE IF NOT EXISTS audit (
 CREATE INDEX IF NOT EXISTS audit_at ON audit(at);
 CREATE INDEX IF NOT EXISTS audit_target ON audit(target);
 CREATE INDEX IF NOT EXISTS audit_assign ON audit(target) WHERE action IN ('assign', 'unassign');
+-- Paced GitHub writes that leave no audit row (a check run's live output, src/github/write.ts): they count toward the pacing
+-- budget beside the audited writes until the pacing window has passed, when they are dropped.
+CREATE TABLE IF NOT EXISTS write_pace (
+  at TEXT NOT NULL,
+  identity TEXT NOT NULL,
+  owner TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS write_pace_key ON write_pace(identity, owner, at);
 
 -- Dashboard query indexes.
 CREATE INDEX IF NOT EXISTS items_closed ON items(closed_at, state);
@@ -3347,6 +3355,29 @@ CREATE TABLE IF NOT EXISTS merge_checks (
   updated_at TEXT NOT NULL,
   PRIMARY KEY (repo, number)
 ) WITHOUT ROWID;
+-- AutoCraft CI (src/autoci): one run of a repo's CI on one head, a PR's (number) or the default branch's (number 0), as a build
+-- task and the "AutoCraft CI" check run at that head. A newer head supersedes a run (src/autoci/index.ts).
+CREATE TABLE IF NOT EXISTS ci_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,            -- the PR; 0 for the default branch
+  head TEXT NOT NULL,
+  task_id INTEGER,                    -- the build task of the latest attempt; null before one was queued
+  attempts INTEGER NOT NULL DEFAULT 0,
+  state TEXT NOT NULL CHECK (state IN ('active', 'ended')),
+  conclusion TEXT CHECK (conclusion IN ('success', 'failure', 'cancelled', 'neutral', 'timed_out')),
+  summary TEXT,                       -- the check's summary once ended
+  superseded INTEGER NOT NULL DEFAULT 0, -- 1: ended because its head stopped being the PR's or branch's (or CI was turned off); the head runs again if it comes back
+  check_id TEXT,                      -- GitHub's check run id; null until posted
+  posted TEXT CHECK (posted IN ('in_progress', 'completed', 'skipped')), -- what GitHub shows; skipped: ended before anything was posted
+  posted_bytes INTEGER NOT NULL DEFAULT 0, -- the task's log bytes at the last post
+  posted_title TEXT,                  -- the output's title at the last post: the step that was running
+  posted_at TEXT,
+  created_at TEXT NOT NULL,
+  ended_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ci_runs_head ON ci_runs(repo, number, head);
+CREATE INDEX IF NOT EXISTS ci_runs_open ON ci_runs(state, posted);
 CREATE INDEX IF NOT EXISTS merge_batches_pr ON merge_batches(repo, pr_number);
 -- The recent batches the merge queue's publish backoff reads on every planner pass (src/data/merge/batches.ts loadPublishFailures).
 CREATE INDEX IF NOT EXISTS merge_batches_updated ON merge_batches(updated_at);

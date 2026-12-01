@@ -2,7 +2,7 @@
 // derives the next step from the facts; the reducer applies one event at a time. Types only, plus the constant tables
 // the design fixes. Every track codes against these shapes; a change goes through core-v2/contract-requests.md.
 import type { Command } from "../commands/contract.ts";
-import type { FindingClass, HealthLayer, InfraLayer, Placement, ReviewScope, Task, TaskKind, TaskSpec } from "../task/contract.ts";
+import { INFRA_BACKOFF_MS, type FindingClass, type HealthLayer, type InfraLayer, type Placement, type ReviewScope, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import type { BatchChange, MergeCall, MergeEvent } from "../merge/adapter.ts";
 
@@ -185,7 +185,9 @@ export type PausedWait =
 export type BackoffWait =
   | (WaitBase<"backoff", { taskId: number; infraFailures: number; layer?: InfraLayer; unread?: { head: string; error: string } }> & { ref: `task:${number}`; until: string })
   | (WaitBase<"backoff", { diff: { head: string; error: string } }> & { ref: `item:${ItemId}`; until: string })
-  | (WaitBase<"backoff", { merge: string }> & { ref: `item:${ItemId}`; until: string });
+  | (WaitBase<"backoff", { merge: string }> & { ref: `item:${ItemId}`; until: string })
+  /** AutoCraft CI could not run at the head (`ci`: why) after its reruns there: it runs again at `until` (next.ts check 17). */
+  | (WaitBase<"backoff", { ci: string }> & { ref: `item:${ItemId}`; until: string });
 export type InfraWait = WaitBase<"infra", { layer: HealthLayer; taskId?: number; error?: string }>;
 export type Wait = CiWait | RunnerWait | PodWait | GithubWait | AuthorWait | ItemWait | AccessWait | PausedWait | BackoffWait | InfraWait;
 
@@ -249,6 +251,12 @@ export const MERGE_CHECK_NAME = "AutoCraft merge";
 
 /** The one recheck interval of an infra wait (design 3.5). */
 export const INFRA_RECHECK_MS = 60 * 60_000;
+
+/**
+ * When AutoCraft CI that could not run at a head runs again past its two reruns there (next.ts check 17): this long after its last
+ * end, by its tries since, the last period repeating. The effect retry series (src/task/contract.ts INFRA_BACKOFF_MS), then hourly.
+ */
+export const OWN_CI_BACKOFF_MS: readonly number[] = [...INFRA_BACKOFF_MS, INFRA_RECHECK_MS];
 /** How long an event a write transaction stored is left to that commit before the item step applies it (src/item/events.ts). */
 export const INBOX_LEASE_MS = 5 * 60_000;
 
@@ -518,6 +526,12 @@ export type CiFacts = {
    */
   flakyTests?: string[];
   rerunsAtHead: number;
+  /**
+   * AutoCraft CI ended at the head without a verdict on the code (conclusion timed_out: its build could not run, timed out or ran
+   * out of memory): why (`reason`, the run's summary) and when its last run ended (`at`). Check 17 reruns it and never starts a CI
+   * fix for it. Absent otherwise.
+   */
+  ownCiUnrun?: { reason: string; at: string };
   /** Every failing test also fails on the default branch at the CI's base or its current head (4.3); unknown while a log is unread. */
   noNewFailures: boolean | "unknown";
   /**

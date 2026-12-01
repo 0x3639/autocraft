@@ -125,6 +125,22 @@ describe("next() on a pull request", () => {
     assert.ok(red.type === "start-task" && red.task.kind === "ci-fix");
     assert.deepEqual(red.task.trigger.failingTests, ["t9"]);
 
+    // AutoCraft CI that could not run (timed_out) is rerun twice at the head, then waits the backoff after its last end and runs
+    // again; it never starts a CI fix.
+    const ended = "2026-11-29T09:59:30.000Z";
+    const unrun = (reruns: number, now = NOW) => decide({ ...at({
+      state: "red", transient: true, rerunsAtHead: reruns, failingRunIds: ["autocraft-ci"], failingChecks: ["AutoCraft CI"], failing: [{ id: "check:AutoCraft CI", check: "AutoCraft CI" }],
+      noNewFailures: false, ownCiUnrun: { reason: "The build could not run", at: ended },
+    }), now });
+    const reruns = (n: Next) => (n.type === "wait" ? n.effects.filter((e) => e.kind === "rerun-failed").length : 0);
+    for (const n of [unrun(0), unrun(1)]) assert.ok(n.type === "wait" && n.wait.kind === "ci" && reruns(n) === 1, JSON.stringify(n));
+    const waits = unrun(2);
+    assert.ok(waits.type === "wait" && waits.wait.kind === "backoff" && waits.wait.until > NOW && reruns(waits) === 0, JSON.stringify(waits));
+    const again = unrun(2, waits.wait.until);
+    assert.ok(again.type === "wait" && reruns(again) === 1, JSON.stringify(again));
+    const later = unrun(3, waits.wait.until);
+    assert.ok(later.type === "wait" && later.wait.kind === "backoff" && later.wait.until > waits.wait.until);
+
     // Red with only the default branch's failures counts as green; stale CI joins the next batch.
     const stale = decide(at({ state: "red", failing: [{ id: "t3" }], failingChecks: ["test"], noNewFailures: true, fresh: false }));
     assert.ok(stale.type === "merge" && stale.mode === "batch" && stale.hold.kind === "ci" && stale.hold.ref === `queue:${REPO}`);

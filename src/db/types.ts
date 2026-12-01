@@ -371,6 +371,26 @@ export interface CiRunApprovals {
   approved_at: string | null;
 }
 
+export interface CiRuns {
+  id: Generated<number>;
+  repo: string;
+  number: number;
+  head: string;
+  task_id: number | null;
+  attempts: Generated<number>;
+  state: string;
+  conclusion: string | null;
+  summary: string | null;
+  superseded: Generated<number>;
+  check_id: string | null;
+  posted: string | null;
+  posted_bytes: Generated<number>;
+  posted_title: string | null;
+  posted_at: string | null;
+  created_at: string;
+  ended_at: string | null;
+}
+
 export interface CiVsMain {
   repo: string;
   number: number;
@@ -3205,6 +3225,12 @@ export interface Workspaces {
   toolchain: Generated<string>;
 }
 
+export interface WritePace {
+  at: string;
+  identity: string;
+  owner: string;
+}
+
 export interface DB {
   access: Access;
   account_usage_samples: AccountUsageSamples;
@@ -3235,6 +3261,7 @@ export interface DB {
   chat_messages: ChatMessages;
   ci_fixes: CiFixes;
   ci_run_approvals: CiRunApprovals;
+  ci_runs: CiRuns;
   ci_vs_main: CiVsMain;
   classifications: Classifications;
   classify_state: ClassifyState;
@@ -3454,6 +3481,7 @@ export interface DB {
   workspace_calls: WorkspaceCalls;
   workspace_sessions: WorkspaceSessions;
   workspaces: Workspaces;
+  write_pace: WritePace;
   "main.access": Access;
   "main.account_usage_samples": AccountUsageSamples;
   "main.actions": Actions;
@@ -3483,6 +3511,7 @@ export interface DB {
   "main.chat_messages": ChatMessages;
   "main.ci_fixes": CiFixes;
   "main.ci_run_approvals": CiRunApprovals;
+  "main.ci_runs": CiRuns;
   "main.ci_vs_main": CiVsMain;
   "main.classifications": Classifications;
   "main.classify_state": ClassifyState;
@@ -3702,6 +3731,7 @@ export interface DB {
   "main.workspace_calls": WorkspaceCalls;
   "main.workspace_sessions": WorkspaceSessions;
   "main.workspaces": Workspaces;
+  "main.write_pace": WritePace;
 }
 
 /** Each table's and view's columns in table order (no rowid), for selecting a whole row: `kx.cols`. */
@@ -3735,6 +3765,7 @@ export const COLUMNS = {
   chat_messages: ["id", "conversation_id", "author", "via", "kind", "body", "payload", "workflow_event_id", "turn_id", "workflow_id", "github_comment_id", "at"],
   ci_fixes: ["repo", "number", "head", "to_head", "kind", "state", "reason", "files", "attempt", "task_id", "runs", "created_at", "session", "patch", "lint_task", "lint_round", "lint_state", "session_turn"],
   ci_run_approvals: ["repo", "number", "head_oid", "cross_repo", "runs", "approved", "reread", "failed", "checked_at", "approved_at"],
+  ci_runs: ["id", "repo", "number", "head", "task_id", "attempts", "state", "conclusion", "summary", "superseded", "check_id", "posted", "posted_bytes", "posted_title", "posted_at", "created_at", "ended_at"],
   ci_vs_main: ["repo", "number", "head", "main_head", "state", "checks", "failing", "reason", "reads", "first_at", "read_at"],
   classifications: ["repo", "number", "classifier", "run_id", "at", "type_label", "want", "reference", "flags", "dup_of", "reason", "probs", "input_hash"],
   classify_state: ["kind", "repo", "number", "value", "at"],
@@ -3954,6 +3985,7 @@ export const COLUMNS = {
   workspace_calls: ["id", "workspace_id", "n", "tool", "args", "state", "result", "created_at", "started_at", "deadline_at", "finished_at", "run_id"],
   workspace_sessions: ["id", "kind", "repo", "base_sha", "item", "prompt", "env_id", "keep", "deadline_sec", "state", "outcome", "workspace_id", "remote_call_id", "job_id", "requested_by", "for_login", "created_at", "updated_at", "ended_at"],
   workspaces: ["id", "repo", "base_sha", "base_commit", "app", "env_id", "state", "state_at", "pod", "pod_created_at", "create_tries", "pvc", "node", "limits", "checkpoint", "checkpoint_at", "last_call_at", "next_call", "error", "owner", "created_at", "updated_at", "ended_at", "remote_call_id", "volume_fresh", "resume_tries", "checkpoint_error", "restored", "restored_at", "layout", "prepared", "warm", "warm_commit", "fail_kind", "toolchain"],
+  write_pace: ["at", "identity", "owner"],
 } as const;
 
 /** The columns that hold bytes: BLOB on SQLite, bytea on Postgres. */

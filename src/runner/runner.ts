@@ -17,7 +17,7 @@ import { pruneRuns } from "../agents/runs.ts";
 import { pruneJevUnsure } from "../agents/step.ts";
 import { pruneTasks, reapLost } from "../build/tasks.ts";
 import { wakeWaiters } from "../data/build/index.ts";
-import { loadStaleTasks } from "../data/build/index.ts";
+import { loadStaleTasks, pruneCiRuns } from "../data/build/index.ts";
 import { freshConfig, SETTINGS } from "../data/control/index.ts";
 import { pruneBench } from "../nightly/index.ts";
 import { drainCommands, pruneCommands } from "../github/commands.ts";
@@ -57,6 +57,8 @@ export const TICK_FAILURE_MARK = "tick_failure";
 export const WEBHOOK_DRAIN_MS = 5_000;
 /** How often the runner checks for a repo due for its daily reconcile. */
 export const RECONCILE_CHECK_MS = 5 * 60_000;
+/** How often AutoCraft CI's pass runs (src/autoci); the module's CI_EVERY_MS, kept here so the tick does not load it. */
+const CI_EVERY_MS = 15_000;
 const CLI = fileURLToPath(new URL("../cli.ts", import.meta.url));
 
 /**
@@ -156,6 +158,8 @@ export class Runner {
   private webhookClient: import("../mirror.ts").Client | null = null;
   private reconcileAt = 0;
   private reconciling: Promise<void> | null = null;
+  private ciAt = 0;
+  private ciRunning: Promise<void> | null = null;
   private reconcileClient: import("../mirror.ts").Client | null = null;
   private planning: Promise<void> | null = null;
   private detected: Detected | null = null;
@@ -274,6 +278,7 @@ export class Runner {
       }
     } catch (e) { this.fault("webhooks", e); }
     this.reconcileTick();
+    this.ciTick();
     await this.pruneTick();
     this.workerUpdateTick();
     await this.autopilot(read);
@@ -385,6 +390,20 @@ export class Runner {
   }
 
   /**
+   * AutoCraft CI's pass (src/autoci): runs, supersedes and reports the CI that AutoCraft runs for repos whose setting `ci` asks for
+   * it, off the tick, one pass at a time, every CI_EVERY_MS. It is the repos' CI, not pipeline work, so it runs with the pipeline off too.
+   */
+  private ciTick(): void {
+    if (this.ciRunning || this.stopping || Date.now() - this.ciAt < CI_EVERY_MS) return;
+    this.ciAt = Date.now();
+    this.ciRunning = (async () => {
+      const { ciPass } = await import("../autoci/index.ts");
+      await ciPass(this.db, { log: this.o.log });
+      this.passed("autocraft ci");
+    })().catch((e) => this.fault("autocraft ci", e)).finally(() => (this.ciRunning = null));
+  }
+
+  /**
    * The daily reconcile of one tracked repo (mirror.ts reconcileNext), off the tick, one at a time. Its reads give way to
    * the minute sync and a full re-sync: before each one it waits while either holds its lock, and it keeps the sync's reserve.
    * Sync is not pipeline work, so this runs with the pipeline off too.
@@ -477,6 +496,11 @@ export class Runner {
         await pruneTasks(this.db, t);
       } catch (e) {
         this.o.log(`prune build tasks: ${(e as Error).message}`);
+      }
+      try {
+        await pruneCiRuns(this.db, t);
+      } catch (e) {
+        this.o.log(`prune AutoCraft CI runs: ${(e as Error).message}`);
       }
       try {
         await pruneWorkspaceImages(this.db, t);

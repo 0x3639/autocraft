@@ -31,6 +31,8 @@ export const LOG_TAIL_BYTES = 64 * 1024;
 export const WARM_STEP = "warm";
 /** AutoCraft's build and test in a repo with no CI (design Q5): a PR head's own task (no patch) and the gate's (the change as a patch). */
 export const BUILD_CHECK_STEP = "ci-build-test";
+/** The step of AutoCraft CI's build tasks (src/autoci): a repo's CI on a PR or default-branch head. */
+export const AUTOCRAFT_CI_STEP = "autocraft-ci";
 /** An environment is online when it called within this long. */
 export const ONLINE_MS = 60_000;
 /** A private task's wait while no confidential environment can take it. */

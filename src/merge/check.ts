@@ -70,7 +70,7 @@ export function detailsUrl(repo: string, number: number): string | null {
 export type CheckPosted = { ok: true } | { ok: false; denied: boolean; reason: string };
 
 /** A refusal that only a change of the app's permissions or installation clears: one per instance, not per item. */
-const deniedOf = (r: ExecResult): boolean => (httpStatus(r) === 403 && !rateLimited(`${r.stderr} ${r.stdout}`)) || /^app identity:/.test(r.stderr);
+export const appDenied = (r: ExecResult): boolean => (httpStatus(r) === 403 && !rateLimited(`${r.stderr} ${r.stdout}`)) || /^app identity:/.test(r.stderr);
 
 /** The wait line of a merge whose check could not be posted because GitHub refused the app. */
 export const DENIED_REASON = `the GitHub App needs the Checks: write permission (and an installation on the repository) to post the "${MERGE_CHECK_NAME}" check`;
@@ -149,7 +149,7 @@ async function send(db: Db, w: Writer, g: Guarded<"merge"> | GuardedRepo, exec: 
   }, details);
   const at = new Date((w.now ?? Date.now)()).toISOString();
   if (r.code !== 0) {
-    const denied = deniedOf(r);
+    const denied = appDenied(r);
     if (denied) await saveMergeCheckDenied(db, at);
     return { ok: false, denied, reason: denied ? DENIED_REASON : clip(r.stderr || r.stdout || `exit code ${r.code}`, 300) };
   }

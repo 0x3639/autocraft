@@ -1,7 +1,7 @@
 // The pipeline's stages in one place: runner steps, lanes, limits, models and prompts. Plain data with type-only imports,
 // so the dashboard bundle and the runner both load it. No Node imports, no prompt texts. What an item waits for is the
 // item core's (src/item/contract.ts WAIT_TABLE); the support steps here retry on the runner's own failure backoff.
-import { CI_REPORT_MIN_MS, INBOX_LEASE_MS, INFRA_RECHECK_MS, UPSTREAM_POLL_MS } from "../item/contract.ts";
+import { CI_REPORT_MIN_MS, INBOX_LEASE_MS, INFRA_RECHECK_MS, OWN_CI_BACKOFF_MS, UPSTREAM_POLL_MS } from "../item/contract.ts";
 import { RATE_LIMIT_RETRY_MS } from "../effects/contract.ts";
 import { INFRA_BACKOFF_MS } from "../task/contract.ts";
 import { SOON_RETRY_MIN, TRANSIENT_BACKOFF_MIN, UNCLEAR_BACKOFF_MIN } from "../merge/retry.ts";
@@ -226,5 +226,6 @@ export const CORE_TIMERS: CoreTimer[] = [
   { name: "Merge retry", why: "A merge refused for a reason no event on the item clears is tried again after a period: GitHub's state not computed yet, a failed read or no room in the day's limit (the first), a refusal that says nothing yet (the second series, growing at each one in a row; past it the item waits `github` on the refusal), a failure of GitHub or the network, AutoCraft's own merge check that could not be posted or that GitHub did not see yet (the third series, growing at each one in a row)", everyMs: [SOON_RETRY_MIN, ...UNCLEAR_BACKOFF_MIN, ...TRANSIENT_BACKOFF_MIN].map((m) => m * 60_000), showsAs: "The item's `backoff` wait" },
   { name: "GitHub limit retry", why: "A write GitHub's write budget held back is sent again when the budget frees (the time GitHub's pacing names); one its rate limit refused, after each period. Neither counts as a failed try; the item waits `github` on the limit until a held write goes through", everyMs: RATE_LIMIT_RETRY_MS, showsAs: "The item's `github` wait (rate limit or budget)" },
   { name: "Event inbox", why: "An event a write transaction stored and its commit did not apply (a crash, a failed reduce) is applied by the item step after this period, then on the effect retry series; past the series it waits for new code", everyMs: INBOX_LEASE_MS, showsAs: "Job log of the item step" },
+  { name: "AutoCraft CI retry", why: "AutoCraft CI that could not run at a PR's head (a lost pod, no room, a timeout, out of memory) never starts a CI fix: after its two reruns there it runs again after each period from its last end, the last period repeating; a new head ends the wait", everyMs: OWN_CI_BACKOFF_MS, showsAs: "The item's `backoff` wait" },
   { name: "Effect retry series", why: "A write that failed is retried after each period in turn; the next failure after the last is final and health lists it", everyMs: INFRA_BACKOFF_MS, showsAs: "History line; health check `core`" },
 ];
