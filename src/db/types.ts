@@ -385,6 +385,7 @@ export interface CiRuns {
   check_id: string | null;
   posted: string | null;
   posted_bytes: Generated<number>;
+  posted_title: string | null;
   posted_at: string | null;
   created_at: string;
   ended_at: string | null;
@@ -3763,7 +3764,7 @@ export const COLUMNS = {
   chat_messages: ["id", "conversation_id", "author", "via", "kind", "body", "payload", "workflow_event_id", "turn_id", "workflow_id", "github_comment_id", "at"],
   ci_fixes: ["repo", "number", "head", "to_head", "kind", "state", "reason", "files", "attempt", "task_id", "runs", "created_at", "session", "patch", "lint_task", "lint_round", "lint_state", "session_turn"],
   ci_run_approvals: ["repo", "number", "head_oid", "cross_repo", "runs", "approved", "reread", "failed", "checked_at", "approved_at"],
-  ci_runs: ["id", "repo", "number", "head", "task_id", "attempts", "state", "conclusion", "summary", "superseded", "check_id", "posted", "posted_bytes", "posted_at", "created_at", "ended_at"],
+  ci_runs: ["id", "repo", "number", "head", "task_id", "attempts", "state", "conclusion", "summary", "superseded", "check_id", "posted", "posted_bytes", "posted_title", "posted_at", "created_at", "ended_at"],
   ci_vs_main: ["repo", "number", "head", "main_head", "state", "checks", "failing", "reason", "reads", "first_at", "read_at"],
   classifications: ["repo", "number", "classifier", "run_id", "at", "type_label", "want", "reference", "flags", "dup_of", "reason", "probs", "input_hash"],
   classify_state: ["kind", "repo", "number", "value", "at"],

@@ -8,16 +8,16 @@ export type CiConclusion = "success" | "failure" | "cancelled";
 export type CiPosted = "in_progress" | "completed" | "skipped";
 export type CiRunRow = {
   id: number; repo: string; number: number; head: string; taskId: number | null; attempts: number; state: "active" | "ended";
-  conclusion: CiConclusion | null; summary: string | null; superseded: boolean; checkId: string | null; posted: CiPosted | null; postedBytes: number; postedAt: string | null;
+  conclusion: CiConclusion | null; summary: string | null; superseded: boolean; checkId: string | null; posted: CiPosted | null; postedBytes: number; postedTitle: string | null; postedAt: string | null;
   createdAt: string; endedAt: string | null;
 };
 
-const COLS = ["id", "repo", "number", "head", "task_id", "attempts", "state", "conclusion", "summary", "superseded", "check_id", "posted", "posted_bytes", "posted_at", "created_at", "ended_at"] as const;
-type Raw = { id: number; repo: string; number: number; head: string; task_id: number | null; attempts: number; state: string; conclusion: string | null; summary: string | null; superseded: number; check_id: string | null; posted: string | null; posted_bytes: number; posted_at: string | null; created_at: string; ended_at: string | null };
+const COLS = ["id", "repo", "number", "head", "task_id", "attempts", "state", "conclusion", "summary", "superseded", "check_id", "posted", "posted_bytes", "posted_title", "posted_at", "created_at", "ended_at"] as const;
+type Raw = { id: number; repo: string; number: number; head: string; task_id: number | null; attempts: number; state: string; conclusion: string | null; summary: string | null; superseded: number; check_id: string | null; posted: string | null; posted_bytes: number; posted_title: string | null; posted_at: string | null; created_at: string; ended_at: string | null };
 const rowOf = (r: Raw): CiRunRow => ({
   id: Number(r.id), repo: r.repo, number: Number(r.number), head: r.head, taskId: r.task_id === null ? null : Number(r.task_id), attempts: Number(r.attempts),
   state: r.state as CiRunRow["state"], conclusion: r.conclusion as CiConclusion | null, summary: r.summary, superseded: Number(r.superseded) === 1, checkId: r.check_id, posted: r.posted as CiPosted | null,
-  postedBytes: Number(r.posted_bytes), postedAt: r.posted_at, createdAt: r.created_at, endedAt: r.ended_at,
+  postedBytes: Number(r.posted_bytes), postedTitle: r.posted_title, postedAt: r.posted_at, createdAt: r.created_at, endedAt: r.ended_at,
 });
 
 /** The runs AutoCraft still has to act on: active ones, and ended ones whose end GitHub has not been shown yet. 1 statement. */
@@ -81,7 +81,7 @@ export async function insertCiRun(db: Db, r: { repo: string; number: number; hea
   return out[0] ? Number(out[0].id) : null;
 }
 
-export type CiRunPatch = Partial<Pick<CiRunRow, "taskId" | "attempts" | "state" | "conclusion" | "summary" | "superseded" | "checkId" | "posted" | "postedBytes" | "postedAt" | "endedAt">>;
+export type CiRunPatch = Partial<Pick<CiRunRow, "taskId" | "attempts" | "state" | "conclusion" | "summary" | "superseded" | "checkId" | "posted" | "postedBytes" | "postedTitle" | "postedAt" | "endedAt">>;
 
 /**
  * Changes one run; with `when`, only while its task and start are still those (a rerun that came in meanwhile is not undone).
@@ -98,6 +98,7 @@ export async function updateCiRun(db: Db, id: number, p: CiRunPatch, when?: Pick
   if (p.checkId !== undefined) set.check_id = p.checkId;
   if (p.posted !== undefined) set.posted = p.posted;
   if (p.postedBytes !== undefined) set.posted_bytes = p.postedBytes;
+  if (p.postedTitle !== undefined) set.posted_title = p.postedTitle;
   if (p.postedAt !== undefined) set.posted_at = p.postedAt;
   if (p.endedAt !== undefined) set.ended_at = p.endedAt;
   if (!Object.keys(set).length) return true;
@@ -111,7 +112,7 @@ export async function updateCiRun(db: Db, id: number, p: CiRunPatch, when?: Pick
 export async function restartCiRun(db: Db, id: number, at: string): Promise<void> {
   const q = queryDb(db);
   await q.run(q.k.updateTable("ci_runs").set({
-    task_id: null, attempts: 0, state: "active", conclusion: null, summary: null, superseded: 0, check_id: null, posted: null, posted_bytes: 0, posted_at: null, created_at: at, ended_at: null,
+    task_id: null, attempts: 0, state: "active", conclusion: null, summary: null, superseded: 0, check_id: null, posted: null, posted_bytes: 0, posted_title: null, posted_at: null, created_at: at, ended_at: null,
   }).where("id", "=", id));
 }
 

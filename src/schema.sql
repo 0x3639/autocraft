@@ -3370,6 +3370,7 @@ CREATE TABLE IF NOT EXISTS ci_runs (
   check_id TEXT,                      -- GitHub's check run id; null until posted
   posted TEXT CHECK (posted IN ('in_progress', 'completed', 'skipped')), -- what GitHub shows; skipped: ended before anything was posted
   posted_bytes INTEGER NOT NULL DEFAULT 0, -- the task's log bytes at the last post
+  posted_title TEXT,                  -- the output's title at the last post: the step that was running
   posted_at TEXT,
   created_at TEXT NOT NULL,
   ended_at TEXT

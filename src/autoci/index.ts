@@ -21,12 +21,15 @@ import { listItems, loadItems, loadLatestMainHeads, loadRepos } from "../data/mi
 import { createTask, warmKeyOf } from "../build/tasks.ts";
 import { buildTestPlanOf, repoToolchain } from "../build/toolchain-choice.ts";
 import { envVar } from "../env.ts";
+import { knownOwner } from "../owners.ts";
 import { itemPath } from "../../web/src/lib/links.ts";
 import { CI_CHECK_NAME, CI_RERUN_ID, finalOutput, liveOutput, type FinalOutput } from "./report.ts";
 
 export { CI_CHECK_NAME, CI_RERUN_ID };
-/** Least time between two live updates of a run's check. */
-export const LIVE_EVERY_MS = 15_000;
+/** Least time between two live updates of a run's check while its step stays the same and its log grows; a new step is posted at once. */
+export const LIVE_EVERY_MS = 90_000;
+/** Live updates per repo owner in one pass: they share the owner's bulk write budget with the other repos' checks and comments. */
+export const LIVE_PER_OWNER = 10;
 /** A repo's runs with a task queued or going at once; the others wait for room, oldest first, the default branch's before any PR's. */
 export const ACTIVE_MAX = 20;
 /** Tasks a run gets in all: a task whose pod was lost is run once more. */
@@ -144,13 +147,13 @@ export async function ciPass(db: Db, deps: CiDeps = {}): Promise<CiPassReport> {
     const at = iso();
     if (row) {
       await restartCiRun(db, row.id, at);
-      runs.set(row.id, { ...row, taskId: null, attempts: 0, state: "active", conclusion: null, summary: null, superseded: false, checkId: null, posted: null, postedBytes: 0, postedAt: null, createdAt: at, endedAt: null });
+      runs.set(row.id, { ...row, taskId: null, attempts: 0, state: "active", conclusion: null, summary: null, superseded: false, checkId: null, posted: null, postedBytes: 0, postedTitle: null, postedAt: null, createdAt: at, endedAt: null });
       report.created++;
       continue;
     }
     const id = await insertCiRun(db, { ...t, taskId: null, at });
     if (id !== null) {
-      runs.set(id, { id, ...t, taskId: null, attempts: 0, state: "active", conclusion: null, summary: null, superseded: false, checkId: null, posted: null, postedBytes: 0, postedAt: null, createdAt: at, endedAt: null });
+      runs.set(id, { id, ...t, taskId: null, attempts: 0, state: "active", conclusion: null, summary: null, superseded: false, checkId: null, posted: null, postedBytes: 0, postedTitle: null, postedAt: null, createdAt: at, endedAt: null });
       report.created++;
     }
   }
@@ -222,12 +225,15 @@ async function queueTask(db: Db, r: CiRunRow, base: string): Promise<number> {
 type PostCtx = { isPublic: ReadonlySet<string>; finals: ReadonlyMap<number, FinalOutput>; deps: CiDeps; iso: () => string; nowMs: () => number; log: (line: string) => void };
 
 /**
- * Writes each run's check where GitHub's differs from what the run says: a new run in progress, a live update of a run whose log
- * grew (at most every LIVE_EVERY_MS), or its end. An ended run never posted that was superseded is not posted at all. A repo whose
- * write GitHub refused is left for the next pass. Returns the writes that went through.
+ * Writes each run's check where GitHub's differs from what the run says: its end (first, so a live update never delays it), a new
+ * run in progress, or a live update when the running step changed, or at most every LIVE_EVERY_MS while the log grows, and at most
+ * LIVE_PER_OWNER per owner in a pass. An ended run never posted that was superseded is not posted at all. A repo whose write GitHub
+ * refused is left for the next pass. Returns the writes that went through.
  */
 async function postChecks(db: Db, runs: CiRunRow[], c: PostCtx): Promise<number> {
-  const due = runs.filter((r) => (r.state === "ended" ? r.posted !== "completed" && r.posted !== "skipped" : r.posted === null || r.posted === "in_progress"));
+  const due = runs.filter((r) => (r.state === "ended" ? r.posted !== "completed" && r.posted !== "skipped" : r.posted === null || r.posted === "in_progress"))
+    .sort((a, b) => (a.state === "ended" ? 0 : 1) - (b.state === "ended" ? 0 : 1) || a.id - b.id);
+  const livePosts = new Map<string, number>();
   if (!due.length) return 0;
   // Live updates read their task's state and the log's tail now.
   const live = due.filter((r) => r.state === "active" && r.taskId !== null);
@@ -255,14 +261,21 @@ async function postChecks(db: Db, runs: CiRunRow[], c: PostCtx): Promise<number>
       status = "in_progress";
       // -1: posted while no step ran yet.
       bytes = t?.state === "running" ? t.logBytes : -1;
-      if (r.posted === "in_progress" && (bytes === r.postedBytes || c.nowMs() - Date.parse(r.postedAt ?? "") < LIVE_EVERY_MS)) continue;
       out = liveOutput(t, t ? tails.get(t.id)?.text ?? "" : "");
+      if (r.posted === "in_progress") {
+        const stepChanged = out.title !== r.postedTitle;
+        if (!stepChanged && (bytes === r.postedBytes || c.nowMs() - Date.parse(r.postedAt ?? "") < LIVE_EVERY_MS)) continue;
+        const owner = knownOwner(r.repo) ?? r.repo;
+        if ((livePosts.get(owner) ?? 0) >= LIVE_PER_OWNER) continue;
+        livePosts.set(owner, (livePosts.get(owner) ?? 0) + 1);
+      }
     }
     const g = await guardRepo(db, r.repo, "status", "pipeline", undefined, { members: [{ ok: true }] });
     if ("refused" in g) { refused.add(r.repo); continue; }
     const update = r.checkId !== null && r.posted === "in_progress" ? r.checkId : null;
     try {
-      const res = await ghCheckRun(w, g, exec, update ? "ci-check-update" : "ci-check", {
+      // The end is its own action, outside the bulk share: it moves the PR on.
+      const res = await ghCheckRun(w, g, exec, status === "completed" ? "ci-check-end" : update ? "ci-check-update" : "ci-check", {
         repo: r.repo, number: r.number, head: r.head, name: CI_CHECK_NAME, status, ...(conclusion ? { conclusion } : {}),
         title: out.title, summary: out.summary, ...(out.text ? { text: out.text } : {}), ...(out.annotations ? { annotations: out.annotations } : {}),
         detailsUrl: ciDetailsUrl(r, c.isPublic.has(r.repo)), checkRunId: update, live: status === "in_progress",
@@ -274,7 +287,7 @@ async function postChecks(db: Db, runs: CiRunRow[], c: PostCtx): Promise<number>
       }
       backoff.delete(r.repo);
       // A run restarted meanwhile (a rerun) keeps its fresh state: the next pass writes its check.
-      await updateCiRun(db, r.id, { checkId: res.checkRunId ?? r.checkId, posted: status, postedBytes: bytes, postedAt: c.iso() }, r);
+      await updateCiRun(db, r.id, { checkId: res.checkRunId ?? r.checkId, posted: status, postedBytes: bytes, postedTitle: out.title, postedAt: c.iso() }, r);
       posted++;
     } catch (e) {
       // A paced write waits for the next pass; so does any other failure of this one.
