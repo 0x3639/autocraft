@@ -1129,9 +1129,15 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
 
   // The frontend's build output: hashed files under /assets/ are cached for a
   // year; any other path gets index.html, never cached, so a new build is
-  // picked up on the next load.
+  // picked up on the next load. A missing asset (a chunk of a build no image
+  // carries any more) is a plain uncached 404, so the page's dynamic import
+  // fails cleanly and the app reloads itself onto the current build.
   async function sendWeb(res: ServerResponse, nonce: string, pathname: string): Promise<void> {
     const notFound = () => send(res, nonce, errorPage(nonce, 404, "Not found", "No such file."));
+    const assetMissing = () => {
+      res.writeHead(404, secure({ "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" }, "default-src 'none'"));
+      res.end("Not found\n");
+    };
     const rel: string[] = [];
     for (const raw of pathname.split("/")) {
       let seg: string;
@@ -1147,7 +1153,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     const ext = rel.length ? /\.([a-z0-9]+)$/.exec(rel[rel.length - 1]!)?.[1] : undefined;
     if (rel[0] === "assets") {
       const data = ext && FILE_TYPES[ext] ? await readDist(rel) : null;
-      if (!data) return notFound();
+      if (!data) return assetMissing();
       return sendFile(res, FILE_TYPES[ext!]!, "private, max-age=31536000, immutable", "default-src 'none'", data);
     }
     if (rel.length === 1 && ext && FILE_TYPES[ext]) {

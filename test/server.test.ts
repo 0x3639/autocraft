@@ -267,9 +267,20 @@ describe("permissions", () => {
 // Sends the path exactly as written; fetch would resolve dot segments first.
 
 describe("frontend", () => {
-
-
-
+  test("a missing asset is an uncached 404, never the app shell", async () => {
+    const c = await signedIn("viewer1");
+    const have = await c.get("/assets/index-abc123.js");
+    assert.equal(have.status, 200);
+    assert.match(have.headers.get("cache-control") ?? "", /immutable/);
+    // A chunk of an earlier build that no image carries any more.
+    for (const p of ["/assets/views-gone123.js", "/assets/no-extension", "/assets/nested/app.css"]) {
+      const gone = await c.get(p);
+      assert.equal(gone.status, 404, p);
+      assert.equal(gone.headers.get("cache-control"), "no-store", p);
+      assert.doesNotMatch(gone.headers.get("content-type") ?? "", /html/, p);
+      assert.ok(!(await gone.text()).includes(APP_MARKER), p);
+    }
+  });
 });
 
 describe("tokens", () => {
