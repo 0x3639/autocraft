@@ -23,6 +23,7 @@ import { switchOffUnapprovedSqlite } from "./db/switch-off-unapproved.ts";
 import { runsRecheckSqlite } from "./db/runs-recheck.ts";
 import { ownersExplicitSqlite } from "./db/owners-explicit.ts";
 import { linksOnRowsSqlite } from "./db/links-on-rows.ts";
+import { weightAutoSqlite } from "./db/weight-auto.ts";
 import { DEFAULT_OPTIONAL_CHECKS } from "./core/rules.ts";
 import { widenTaskKinds } from "./db/task-kinds.ts";
 import { backfillRefusalsSqlite } from "./db/refused-runs.ts";
@@ -605,6 +606,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["item_state", "approved_head", "TEXT"],
   // JSON DroppedWork[]: a person's asked work that did not run on an item approved for merge (src/item/contract.ts ItemRow.droppedWork).
   ["item_state", "dropped_work", "TEXT"],
+  // 1 while the row's weight is the automatic rule's default, not a number a person gave (src/item/contract.ts ItemRow.weightAuto).
+  ["item_state", "weight_auto", "INTEGER NOT NULL DEFAULT 0"],
   // Whose fault a run's failure was: 'own' for AutoCraft's own (FaultEnd, FailedEnd.own), null otherwise.
   ["task_runs", "fault", "TEXT"],
   // The lane a call runs on: 'interactive' on its user's Interactive slots (CallLane), null in the ordinary slots.
@@ -715,6 +718,7 @@ function backfill(db: DatabaseSync): void {
   runsRecheckSqlite(db);
   ownersExplicitSqlite(db);
   linksOnRowsSqlite(db);
+  weightAutoSqlite(db);
   // Reviews made before snapshots existed count as having read everything up to now: no wave of re-reviews.
   const now = new Date().toISOString();
   db.prepare("UPDATE main.opus_reviews SET seen_at = ? WHERE seen_at IS NULL").run(now);

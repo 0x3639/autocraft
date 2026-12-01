@@ -2,7 +2,7 @@
 // commands, applied against the open question: a yes runs its recommendation (design 6.3). Pure; the reducer writes the result.
 import { t } from "../i18n/index.ts";
 import { parsePrRef, repinTarget, trackedDep } from "../task/kinds/repin-manifest.ts";
-import { AUTO_RULE, itemId, proposalOf, WEIGHT_MAX, WEIGHT_MIN, type By, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type Part, type Question, type Recommendation } from "../item/contract.ts";
+import { AUTO_RULE, itemId, proposalOf, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN, type By, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type Part, type Question, type Recommendation } from "../item/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import { pushesOf, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
 import type { Command } from "./contract.ts";
@@ -273,6 +273,8 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   const who = { login: by.login };
 
   const list = expandAnswer(commands, o.question);
+  // A person's command lifts the automatic default weight to the person default; a weight word in it, or one given before, stays.
+  if (r.weightAuto && by.login !== AUTO_RULE && !list.some((c) => c.word === "weight")) Object.assign(r, { weight: WEIGHT_DEFAULT, weightAuto: false });
   // The head a person's start, answer or `do` was written at; check 14 approves fork runs only there.
   const seen = by.login !== AUTO_RULE && r.kind === "pr" ? o.seenHead ?? o.head : null;
   if (seen && ((o.question && answersQuestion(commands)) || list.some((c) => c.word === "do"))) r.seenHead = seen;
@@ -598,6 +600,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
       }
       case "weight":
         r.weight = Math.min(WEIGHT_MAX, Math.max(WEIGHT_MIN, Math.round(c.weight)));
+        r.weightAuto = false;
         lines.push(t("Weight {n}.", { n: r.weight }));
         break;
       case "take":

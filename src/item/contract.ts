@@ -54,6 +54,8 @@ export const WEIGHT_MIN = 1;
 export const WEIGHT_MAX = 10;
 export const WEIGHT_DEFAULT = 5;
 export const WEIGHT_WORDS = { urgent: 10, high: 8, low: 2 } as const;
+/** The weight of work the automatic merge rule started: the `low` weight, below the person default (ItemRow.weightAuto). */
+export const WEIGHT_AUTO: number = WEIGHT_WORDS.low;
 
 // ---- states (2.2) ---------------------------------------------------------------------------------------------------------
 
@@ -460,7 +462,7 @@ export type Carry = {
   off?: string;
 };
 /** What the carrying pull request takes over from the carried one, as it was when the carry was sent. */
-export type Carried = Pick<ItemRow, "goal" | "fullReview" | "afterReview" | "started" | "approved" | "acceptedHead" | "seenHead" | "weight" | "parts" | "requests" | "updateFirst" | "droppedWork">;
+export type Carried = Pick<ItemRow, "goal" | "fullReview" | "afterReview" | "started" | "approved" | "acceptedHead" | "seenHead" | "weight" | "weightAuto" | "parts" | "requests" | "updateFirst" | "droppedWork">;
 /**
  * The PR a carrying PR carries, and its author, whom AutoCraft addresses on the carrying PR in place of itself (facts.ts prAuthor);
  * null when GitHub named none, so AutoCraft addresses no author there.
@@ -486,6 +488,11 @@ export type ItemRow = {
    */
   seenHead: string | null;
   weight: number;
+  /**
+   * The weight is the automatic merge rule's default (WEIGHT_AUTO), not a number a person gave. A person's start, approval or
+   * command without a weight replaces it with WEIGHT_DEFAULT; a weight a person gave clears the flag and is never replaced.
+   */
+  weightAuto?: boolean;
   parts: Part[];
   /** Set by an `ask author`; cleared by the reducer when the author pushes or comments after it. */
   authorAsk: AuthorAsk | null;
