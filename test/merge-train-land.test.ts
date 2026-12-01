@@ -181,7 +181,7 @@ test("a PR ejected at its head is refused at the landing in any later pass, so a
   assert.deepEqual(await merged(w.db), []);
   assert.ok(!events.some((e) => e.kind === "merged"));
   assert.deepEqual(events.filter((e) => e.kind === "left-car").map((e) => e.item.number), [2], "the ejected PR leaves the car");
-  w.db.close();
+  await w.db.close();
 });
 
 test("a PR pushed to between the landing's guard and its fast-forward is not recorded merged", async () => {
@@ -200,7 +200,7 @@ test("a PR pushed to between the landing's guard and its fast-forward is not rec
   assert.deepEqual(await merged(w.db), [1], "only the PR GitHub shows at its landed head is recorded merged");
   const left = events.filter((e) => e.kind === "left-car");
   assert.deepEqual(left.map((e) => e.item.number), [2], "the moved PR goes back to the item core");
-  w.db.close();
+  await w.db.close();
 });
 
 test("an outside push whose head cannot be fetched keeps the old mark, and a train left on an old head is found stranded", async () => {
@@ -220,7 +220,7 @@ test("an outside push whose head cannot be fetched keeps the old mark, and a tra
   assert.equal(stranded({ ...train, main: { sha: outside, by: "outside", at: T0 } }, outside), true);
   assert.equal(stranded(train, m0), false);
   assert.equal(stranded(train, cars[0]!.tip), false, "a car's tip on the default branch is a landing to record, not a stranded train");
-  w.db.close();
+  await w.db.close();
 });
 
 test("an outside push cancels the cars and rebuilds every queued PR on the new head as one layered batch, started at once", async () => {
