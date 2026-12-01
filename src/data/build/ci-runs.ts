@@ -62,13 +62,13 @@ export async function loadLatestCiRuns(db: Db, repo: string, numbers: readonly n
   return out;
 }
 
-/** When the repo's default branch last had a run that completed (success or failure), or null. 1 statement. */
+/** When the repo's default branch last had a run that completed (success, failure or could not run), or null. 1 statement. */
 export async function lastCompletedMainRun(db: Db, repos: readonly string[]): Promise<Map<string, string>> {
   const out = new Map<string, string>();
   if (!repos.length) return out;
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("ci_runs").select(["repo", (eb) => eb.fn.max<string>("ended_at").as("at")])
-    .where(kx.inList(db, "repo", [...repos])).where("number", "=", 0).where("conclusion", "in", ["success", "failure"]).groupBy("repo"));
+    .where(kx.inList(db, "repo", [...repos])).where("number", "=", 0).where("conclusion", "in", ["success", "failure", "timed_out"]).groupBy("repo"));
   for (const r of rows) if (r.at) out.set(r.repo, r.at);
   return out;
 }

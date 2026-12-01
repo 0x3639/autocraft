@@ -31,19 +31,25 @@ export function liveOutput(t: Pick<TaskRecord, "state" | "results" | "plan"> | n
   return { title, summary: `Steps:\n\n${steps.split("\n").map((l) => `- ${l}`).join("\n")}`, ...(tail.trim() ? { text: fenced(tail) } : {}) };
 }
 
-export type FinalOutput = { conclusion: "success" | "failure" | "cancelled"; title: string; summary: string; text?: string; annotations?: CheckAnnotation[] };
+export type FinalOutput = { conclusion: "success" | "failure" | "cancelled" | "timed_out"; title: string; summary: string; text?: string; annotations?: CheckAnnotation[] };
 
-/** The check's output at the end of a task: `failedTail` is the failed step's log tail (empty when none failed). */
-export function finalOutput(t: Pick<TaskRecord, "state" | "results" | "summary">, failedTail: string): FinalOutput {
+/**
+ * The check's output at the end of a task: `failedTail` is the failed step's log tail (empty when none failed). Only a step
+ * that ran and failed is a `failure`; a build that could not run (a lost pod, no environment, no room before its deadline), a
+ * timeout, running out of memory or a failed networked fetch is `timed_out`, which the pipeline reads as transient: it reruns
+ * the check before it considers fixing the code.
+ */
+export function finalOutput(t: Pick<TaskRecord, "state" | "results" | "summary" | "plan">, failedTail: string): FinalOutput {
   const lines = t.results.map((r) => `- ${r.step}: ${r.oomKilled ? "out of memory" : r.timedOut ? "timed out" : r.exitCode === 0 ? "passed" : `failed (exit code ${r.exitCode ?? "none"})`}, ${secs(r.durationMs)}`);
   const steps = lines.length ? `\n\n${lines.join("\n")}` : "";
   if (t.state === "done") return { conclusion: "success", title: "All steps passed", summary: `All steps passed.${steps}` };
   const bad = t.results.find((r) => r.exitCode !== 0 || r.timedOut || r.oomKilled);
-  if (!bad) return { conclusion: "failure", title: "The build could not run", summary: `The build could not run${t.summary ? `: ${t.summary.slice(0, 500)}` : "."}${steps}` };
+  if (!bad) return { conclusion: "timed_out", title: "The build could not run", summary: `The build could not run${t.summary ? `: ${t.summary.slice(0, 500)}` : "."}${steps}` };
   const how = bad.oomKilled ? "ran out of memory" : bad.timedOut ? "timed out" : "failed";
   const annotations = annotationsOf(failedTail);
+  const fetch = t.plan.find((p) => p.name === bad.step)?.network === "fetch";
   return {
-    conclusion: "failure", title: `${bad.step} ${how}`, summary: `The ${bad.step} step ${how}.${steps}`,
+    conclusion: bad.oomKilled || bad.timedOut || fetch ? "timed_out" : "failure", title: `${bad.step} ${how}`, summary: `The ${bad.step} step ${how}.${steps}`,
     ...(failedTail.trim() ? { text: fenced(failedTail) } : {}), ...(annotations.length ? { annotations } : {}),
   };
 }
