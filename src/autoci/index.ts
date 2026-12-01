@@ -22,7 +22,7 @@ import {
 import { listItems, loadItems, loadLatestMainHeads, loadRepos } from "../data/mirror/index.ts";
 import { createTask, warmKeyOf } from "../build/tasks.ts";
 import { BuildError } from "../build/envs.ts";
-import { buildTestPlanOf, isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
+import { isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { envVar } from "../env.ts";
 import { knownOwner } from "../owners.ts";
 import { itemPath } from "../../web/src/lib/links.ts";
