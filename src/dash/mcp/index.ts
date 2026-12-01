@@ -1107,7 +1107,7 @@ async function sendCommand(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const a = args(raw, { item: "item", items: "items", text: "text", asked: "text" }, ["text"]);
   if (a.asked !== undefined && !/^\d{1,12}$/.test(a.asked as string)) throw new BadArgs(`"asked" must be the question id get_item gave`);
   const items = itemsArg(a);
-  if (a.asked !== undefined && items.length > 1) throw new BadArgs(`"asked" answers one item's question; send it with "item"`);
+  if (a.asked !== undefined && a.items !== undefined) throw new BadArgs(`"asked" answers one item's question; send it with "item"`);
   const user = await env.user(true);
   if (user.role !== "operator" && user.role !== "maintainer") throw new HttpError(403, `only operators and maintainers send commands; ${user.login} is a ${user.role}`);
   const q = a.asked === undefined ? undefined : Number(a.asked);

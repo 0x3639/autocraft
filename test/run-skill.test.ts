@@ -83,3 +83,20 @@ test("run_skill on a list of items applies the skill to each, a short reference 
   assert.deepEqual(said.map((e) => `${e.item.repo}#${e.item.number}`).sort(), ["photocraft#12", "photocraft#13", "soundcraft#4"]);
   for (const e of said) assert.deepEqual(e.kind === "command" ? e.commands?.find((c) => c.word === "close") : null, { word: "close", reason: { as: "duplicate", of: { repo: e.item.repo, number: 5 } } });
 });
+
+test("run_skill on items in several repos goes on after one repo's request fails, and says that repo's items may have run", async () => {
+  const s = world();
+  s.store.tracked = async () => new Set(["photocraft", "soundcraft", "fontcraft"]);
+  const facts = s.store.facts!;
+  s.store.facts = async (db, key, now) => { if (key.repo === "soundcraft") throw new Error("database locked"); return await facts(db, key, now); };
+  const logged = console.error;
+  console.error = () => {};
+  try {
+    const r = await runSkillV2(null as never, USER, { items: [ITEM, { repo: "soundcraft", number: 4 }, { repo: "fontcraft", number: 9 }], skill: "merge" }, opts(s));
+    assert.ok(r.ok);
+    assert.deepEqual(s.events.filter((e) => e.kind === "command").map((e) => e.item.repo).sort(), ["fontcraft", "photocraft"]);
+    assert.match(r.text, /soundcraft: .*may have run/);
+  } finally {
+    console.error = logged;
+  }
+});

@@ -83,8 +83,18 @@ export async function runSkillV2(db: Db, user: User, o: { items: ItemKey[]; skil
     if (!got.ok) return got;
     reqs.push({ actor: { login: user.login, githubId: null }, on: items.length === 1 ? items[0]! : null, items: items.length > 1 ? items : [], text: got.text, commands: got.commands, via: "agent" });
   }
+  if (reqs.length === 1) return { ok: true, text: await agentRequest(db, user, reqs[0]!, ro) };
+  // A repo whose request fails gets its own line and the next repo still runs: the repos before it have applied already.
   const lines: string[] = [];
-  for (const req of reqs) lines.push(await agentRequest(db, user, req, ro));
+  for (const req of reqs) {
+    const repo = (req.on ?? req.items[0]!).repo;
+    try {
+      lines.push(await agentRequest(db, user, req, ro));
+    } catch (e) {
+      console.error(`mcp run_skill on ${repo}: ${(e as Error).stack ?? e}`);
+      lines.push(t("{repo}: a server error stopped this request (it is logged); some of its items may have run already, so check them with get_item before sending it again.", { repo }));
+    }
+  }
   return { ok: true, text: lines.join("\n") };
 }
 
