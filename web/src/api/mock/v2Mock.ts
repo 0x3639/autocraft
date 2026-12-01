@@ -1,8 +1,9 @@
 // Mock of the new core's dashboard API: a few items in different states, and a request call that answers with a confirmation line.
 import type { Api } from "../client";
+import { nowMs } from "../../lib/format";
 import { mockRole } from "./mockApi";
 import { parseItemQuery, PRESETS } from "../../../../src/core/item-query.ts";
-import type { HomeResponse, ItemEntry, ItemEventsResponse, ItemResponse, ItemsResponse, ItemsRow, QuestionShape, RequestResult, RowFacts, ViewLabel } from "../v2";
+import type { HomeResponse, ItemEntry, ItemEventsResponse, ItemResponse, ItemsResponse, ItemsRow, QueueEntryShape, QueueResponse, QuestionShape, RequestResult, RowFacts, ViewLabel } from "../v2";
 
 const wait = <T,>(v: T, ms = 60) => new Promise<T>((r) => setTimeout(() => r(structuredClone(v)), ms));
 const LABELS: ViewLabel[] = ["Not started", "Working", "Waiting for author", "Waiting", "Needs answer", "On hold", "Backlog", "Merged", "Closed"];
@@ -131,7 +132,7 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
       },
       home: () => wait<HomeResponse>({ counts, inbox: rows.filter((r) => r.question).map((r) => ({ ...r, question: r.question! })),
         notes: [{ ...rows[1]!, note: { from: "lee", text: `@${me.login} can you check the shortcut clash with the crop tool?`, at: "2026-11-29T02:10:00Z" } }], delayed: rows.filter((r) => r.delayed), repos: [], running: [], runners: [{ login: me.login, runs: 1 }], runnerCount: { connected: 1, runs: 1 } }),
-      queue: () => wait({ repos: [] }),
+      queue: () => wait(queueMock()),
       agents: () => wait({ queued: [], running: [], recent: [], byRunner: [] }),
       github: (repo, number) => {
         const r = rows.find((x) => x.item.repo === repo && x.item.number === number);
@@ -159,4 +160,39 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
       },
     },
   };
+}
+
+// The merge queue: craft-libs with three stacked cars (the bottom one green and landing, one running, one building), four PRs waiting
+// for company, one ejected PR and two landed cars; photocraft and designcraft have nothing queued.
+const QUEUE_PRS: [number, string, string][] = [
+  [902, "Bump the image decoder to 0.25 and drop the vendored copy", "david"], [911, "Share one glyph cache between text layers", "mira"],
+  [915, "Fix the colour profile lookup on big-endian hosts", "lee"], [918, "Add a fast path for opaque blits", "jo"],
+  [920, "Read EXIF orientation before decoding", "sam"], [923, "Make the font fallback list configurable", "mira"],
+  [925, "Stop logging the full path on cache misses", "lee"], [927, "Retry the atlas upload once on a lost device", "david"],
+  [929, "Handle zero-width joiners in the shaper", "jo"], [931, "Move the noise generator into its own crate", "sam"],
+];
+function queueMock(): QueueResponse {
+  const now = nowMs();
+  const iso = (min: number) => new Date(now + min * 60_000).toISOString();
+  const entry = (i: number): QueueEntryShape => {
+    const [number, title, author] = QUEUE_PRS[i]!;
+    return { title, author, url: null, githubState: "open", draft: false, createdAt: iso(-600), updatedAt: iso(-20), item: { repo: "craft-libs", number }, place: i + 1,
+      approver: "mira", weight: 5, head: "4c1d2e0", batch: null, redMain: false, line: "In the merge queue", label: "Working", delayed: false, refused: null };
+  };
+  const car = (id: number, index: number, phase: "building" | "running" | "green", members: number[], startedMin: number | null) => ({
+    id, index, of: 3, state: phase === "building" ? "checking" : "open", phase, pr: phase === "building" ? null : 4400 + id, prUrl: phase === "building" ? null : `https://github.com/example/craft-libs/pull/${4400 + id}`,
+    members, minutesLeft: null, ciEndsAt: startedMin === null ? null : iso(startedMin + 24), failedJob: null,
+  });
+  return { repos: [
+    { repo: "craft-libs", entries: QUEUE_PRS.map((_, i) => entry(i)),
+      cars: [car(41, 1, "green", [902, 911, 915], -25), car(42, 2, "running", [918, 920], -9), car(43, 3, "building", [923], null)],
+      wait: { kind: "quiet", until: iso(2) },
+      ejected: [{ item: { repo: "craft-libs", number: 897 }, title: "Inline the row filter in the PNG encoder", at: iso(-95), reason: "Its car failed in test (ubuntu): png::filters::paeth_roundtrip, and the same car without it passed" }],
+      landed: [
+        { id: 40, pr: 4440, prUrl: "https://github.com/example/craft-libs/pull/4440", at: iso(-70), members: [{ item: { repo: "craft-libs", number: 889 }, title: "Cache the parsed font tables" }, { item: { repo: "craft-libs", number: 893 }, title: "Clamp the blur radius to the image size" }] },
+        { id: 39, pr: 4439, prUrl: "https://github.com/example/craft-libs/pull/4439", at: iso(-140), members: [{ item: { repo: "craft-libs", number: 885 }, title: "Drop the unused SIMD feature flag" }] },
+      ] },
+    { repo: "photocraft", entries: [], cars: [], wait: null, ejected: [], landed: [] },
+    { repo: "designcraft", entries: [], cars: [], wait: null, ejected: [], landed: [] },
+  ] };
 }

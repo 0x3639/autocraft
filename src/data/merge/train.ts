@@ -93,6 +93,13 @@ export async function loadCars(db: Db, ids: readonly number[]): Promise<Map<numb
   return new Map(rows.map((r) => { const c = toCar(r); return [c.id, c] as const; }));
 }
 
+/** The repo's `limit` most recently landed cars, newest first; a landed car's `updatedAt` is when it landed. 1 statement. */
+export async function loadLandedCars(db: Db, repo: string, limit: number): Promise<Car[]> {
+  const rows = await queryDb(db).all(carViews(db).where("b.repo", "=", repo).where("b.state", "=", "merged").orderBy("b.updated_at", "desc").orderBy("b.id", "desc").limit(limit),
+    { label: "merge.landedCars" });
+  return rows.map(toCar);
+}
+
 /**
  * Opens a layered batch in one write: cars bottom first, each with its branch name, members and `batch-start` audit row. The first car
  * is built on `cars[0].below` (or the default branch); every later one on the car before it, whose id its `below` takes. Each car's

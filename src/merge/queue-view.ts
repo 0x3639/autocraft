@@ -2,7 +2,7 @@
 // the wait the close rule names for the PRs not in a car yet. Read by `merge queue` (src/merge/cli.ts), the dashboard's queue
 // (GET /api/v2/queue) and MCP list_merge_queue. Nothing here writes.
 import type { Db } from "../db/index.ts";
-import { loadTrain } from "../data/merge/index.ts";
+import { loadCarRuns, loadTrain } from "../data/merge/index.ts";
 import { mergeQueueRows } from "../data/item/index.ts";
 import type { BatchState } from "../data/merge/types.ts";
 import type { MergeQueue } from "./adapter.ts";
@@ -10,21 +10,54 @@ import { closeRule } from "./train/close.ts";
 import { loadMetrics } from "./train/metrics.ts";
 import { loadParams } from "./train/params.ts";
 import { minutesLeft } from "./train/status.ts";
-import type { Car, CloseWait, InFlight, Train, Waiting } from "./train/types.ts";
+import type { Car, CarRun, CloseWait, InFlight, Train, Waiting } from "./train/types.ts";
 
-/** A car in flight: `index` of `of`, bottom first. `minutesLeft`: about how much CI it has left, rounded up to 5; null before its CI started. */
+/**
+ * What a car is doing, as people read it: `building` (built, or waiting for conflict resolutions, before its CI starts), `running`
+ * (its CI runs), `green` (every run on its tip passed; the next pass lands it), `failed` (a job failed), `culprit` (a job failed and
+ * the train asks which PR caused it).
+ */
+export type CarPhase = "building" | "running" | "green" | "failed" | "culprit";
+
+/**
+ * A car in flight: `index` of `of`, bottom first. `minutesLeft`: about how much CI it has left, rounded up to 5; null before its CI
+ * started. `ciEndsAt`: when its CI is expected to end, from the repo's CI time; null before its CI started.
+ */
 export type CarLine = {
   id: number; branch: string; state: BatchState; index: number; of: number; below: number | null;
-  pr: number | null; members: number[]; minutesLeft: number | null; summary: string | null;
+  pr: number | null; prUrl: string | null; members: number[]; minutesLeft: number | null; ciEndsAt: string | null; phase: CarPhase; failedJob: string | null;
+  summary: string | null;
 };
 
-/** The train's cars as lines; the repo's CI time is read only when a car's CI runs. */
+const PASSED = new Set(["success", "skipped", "neutral"]);
+
+/** The car's phase from its row and its recorded runs (the newest run per workflow counts; cancelled runs do not). Pure. */
+export function carPhase(car: Car, runs: readonly CarRun[]): CarPhase {
+  if (car.state !== "open") return "building";
+  if (car.culpritCall !== null) return "culprit";
+  if (car.firstFailedAt !== null || car.buildState === "failed") return "failed";
+  if (car.buildState === "passed" || car.buildState === "skipped") return "green";
+  const newest = new Map<string, CarRun>();
+  for (const r of runs) {
+    const had = newest.get(r.workflow);
+    if (!r.cancelled && (!had || r.createdAt >= had.createdAt)) newest.set(r.workflow, r);
+  }
+  const counted = [...newest.values()];
+  if (counted.length && counted.every((r) => r.completedAt !== null && r.conclusion !== null && PASSED.has(r.conclusion))) return "green";
+  return car.prAt ? "running" : "building";
+}
+
+/** The train's cars as lines; the repo's CI time and the cars' runs are read only when a car's CI runs. */
 export async function carLines(db: Db, train: Train, now: Date): Promise<CarLine[]> {
-  const ciMs = train.cars.some((c) => c.prAt) ? (await loadMetrics(db, train.repo, now)).ciMs : 0;
+  // A car's runs can start with the push of its branch, before its PR opens: they are read from when the car was made.
+  const made = train.cars.flatMap((c) => (c.prAt ? [c.createdAt] : []));
+  const since = made.length ? made.reduce((a, b) => (b < a ? b : a)) : null;
+  const [ciMs, runs] = since === null ? [0, []] : await Promise.all([loadMetrics(db, train.repo, now).then((m) => m.ciMs), loadCarRuns(db, train.repo, since)]);
   const of = train.cars.length;
   return train.cars.map((c, i) => ({
-    id: c.id, branch: c.branch, state: c.state, index: i + 1, of, below: c.below, pr: c.pr?.number ?? null,
-    members: c.members.map((m) => m.number), minutesLeft: minutesLeft(c, ciMs, now), summary: c.summary,
+    id: c.id, branch: c.branch, state: c.state, index: i + 1, of, below: c.below, pr: c.pr?.number ?? null, prUrl: c.pr?.url ?? null,
+    members: c.members.map((m) => m.number), minutesLeft: minutesLeft(c, ciMs, now), ciEndsAt: c.prAt ? new Date(Date.parse(c.prAt) + ciMs).toISOString() : null,
+    phase: carPhase(c, runs.filter((r) => r.car === c.id)), failedJob: c.failedJob, summary: c.summary,
   }));
 }
 

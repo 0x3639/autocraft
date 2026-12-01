@@ -81,7 +81,14 @@ One item pane. It reads the item (`GET /api/v2/items/<repo>/<n>`: `view()`'s lab
 
 ### Work queue (`/queue`)
 
-`GET /api/v2/queue` and `GET /api/v2/agents`. **Tasks**: the running and queued tasks. Then one **Merge queue** per repo with entries: each entry's place, item, how it merges (direct, or batch n), whether its CI is fresh, whether it is a red-main PR, its state line and, for staff, the last refusal. Read only.
+`GET /api/v2/queue` and `GET /api/v2/agents`. **Tasks**: the running and queued tasks. Then one **Merge queue** per repo with entries, showing its merge train. Read only.
+
+- The train as a vertical stack: the default branch first, then the cars from the one that lands next. Each car shows its number, its phase (Building; CI running, about n min left; Green, landing; Failed in a job; Failed, finding the culprit), its integration PR on GitHub, and its PRs in build order.
+- **Waiting**: the queued PRs in no car, with what the next car waits for in one line: waiting for company until a time, the next car's start time, the cars ahead, or the cars running.
+- **Ejected**: PRs ejected from a car in the last day, with the reason and the time.
+- **Landed**: the last three landed cars, with the time, the integration PR and their PRs.
+- A red-main PR carries a red main badge; for staff, a PR shows the last merge refusal.
+- Repos with nothing queued share one line at the end.
 
 ### Agents (`/agents`)
 

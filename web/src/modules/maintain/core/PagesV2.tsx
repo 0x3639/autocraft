@@ -2,7 +2,7 @@
 import { Link } from "react-router-dom";
 import { t } from "../../../../../src/i18n/index.ts";
 import { useQuery } from "../../../api/client";
-import type { AgentTask, ItemKey, QueueResponse } from "../../../api/v2";
+import type { AgentTask, ItemKey } from "../../../api/v2";
 import type { ViewProps } from "../../../registry/types";
 import { EmptyState } from "../../../ui/atoms/EmptyState";
 import { Pending } from "../../../ui/atoms/Pending";
@@ -13,6 +13,7 @@ import { ItemRef } from "../../../ui/molecules/ItemRef";
 import { RowList } from "../../../ui/molecules/RowList";
 import { Section } from "../../../ui/molecules/Section";
 import { Page } from "../../../ui/organisms/Page";
+import { MergeTrain } from "./MergeTrain";
 import { labelText, StateLine } from "./StateLine";
 
 const ref = (k: ItemKey) => `${k.repo}#${k.number}`;
@@ -88,33 +89,20 @@ export function QueueV2View(_: ViewProps) {
   const agents = useQuery("v2:agents", (a) => a.v2.agents()).data;
   if (!d) return <Pending error={error} />;
   const live = [...(agents?.running ?? []), ...(agents?.queued ?? [])];
+  const queued = d.repos.filter((r) => r.entries.length > 0);
+  const idle = d.repos.filter((r) => r.entries.length === 0).map((r) => r.repo);
   return (
     <Page narrow title={t("Work queue")}>
       {live.length > 0 && <Section title={t("Tasks")}><TaskRows tasks={live} /></Section>}
-      {d.repos.map((r) => (
-        <Section key={r.repo} title={`${t("Merge queue")}: ${r.repo}`}>
-          {r.entries.length === 0 ? <Empty text={t("Nothing is queued to merge.")} /> : (
-            <Rows>{r.entries.map((e) => (
-              <li key={ref(e.item)} className="flex flex-col gap-1 px-3 py-2.5">
-                <div className="flex flex-wrap items-baseline gap-x-3 text-sm">
-                  <span className="num text-ink/60">#{e.place}</span><ItemLink k={e.item} title={e.title} />
-                  <span className="text-ink/60">{carText(r.cars, e.item.number, e.redMain)}</span>
-                </div>
-                <StateLine s={e} />
-                {e.refused && <p className="text-sm text-warn">{e.refused}</p>}
-              </li>
-            ))}</Rows>
-          )}
+      {queued.map((r) => (
+        <Section key={r.repo} title={`${t("Merge queue")}: ${r.repo}`} count={r.entries.length}>
+          <MergeTrain r={r} />
         </Section>
       ))}
+      {queued.length === 0 && <Empty text={t("Nothing is queued to merge.")} />}
+      {queued.length > 0 && idle.length > 0 && <p className="text-sm text-ink/60">{t("Nothing queued in {repos}", { repos: idle.join(", ") })}</p>}
     </Page>
   );
-}
-
-/** The entry's car in the merge train (car n of m), and whether it is the red-main PR. */
-function carText(cars: QueueResponse["repos"][number]["cars"], n: number, redMain: boolean): string {
-  const car = cars.find((c) => c.members.includes(n));
-  return [car ? t("car {index} of {of}", { index: car.index, of: car.of }) : "", redMain ? t("red main") : ""].filter(Boolean).join(" · ");
 }
 
 function TaskRows({ tasks }: { tasks: AgentTask[] }) {
