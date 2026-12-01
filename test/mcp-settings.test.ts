@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { handleMcp, type McpEnv } from "../src/dash/mcp/index.ts";
 import type { Role } from "../src/dash/types.ts";
 import { userReserve } from "../src/remote/reserve.ts";
+import { trackRepo } from "../src/repos.ts";
 import { RateLimiter } from "../src/dash/server/util.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -33,4 +34,19 @@ test("set_my_settings changes the caller's reserve and audits it; a viewer is re
   const refused = await call(env("vera", "viewer"), "set_my_settings", { reserve_five_hour: 50 });
   assert.equal(refused.result.isError, true);
   assert.equal((await userReserve(db, "vera")).fiveHour, (await userReserve(db, "nobody")).fiveHour);
+});
+
+test("cancel_job and set_fix_red_main refuse a maintainer without write access on the repo", async () => {
+  await trackRepo(db, "op", "storytold/photocraft");
+  await db.run(db.k.insertInto("jobs").values({ step: "opus-review", params: "{}", requested_by: "pipeline", requested_at: new Date().toISOString(), state: "queued", repo: "photocraft" }));
+  const job = (await db.get(db.k.selectFrom("jobs").select("id").where("repo", "=", "photocraft")))!.id;
+  const noWrite = (): McpEnv => ({ ...env("mia", "maintainer"), canAnswer: true, user: async () => ({ login: "mia", role: "maintainer", canWrite: async () => false, canRead: async () => true }) as never });
+  const cancel = await call(noWrite(), "cancel_job", { id: job });
+  assert.equal(cancel.result.isError, true);
+  assert.match(cancel.result.content[0]!.text, /write access/);
+  assert.equal((await db.get(db.k.selectFrom("jobs").select("state").where("id", "=", job)))?.state, "queued");
+  const fix = await call(noWrite(), "set_fix_red_main", { repo: "photocraft", on: true });
+  assert.equal(fix.result.isError, true);
+  assert.match(fix.result.content[0]!.text, /write access/);
+  assert.equal((await call({ ...noWrite(), user: async () => ({ login: "mia", role: "maintainer", canWrite: async () => true, canRead: async () => true }) as never }, "set_fix_red_main", { repo: "photocraft", on: true })).result.isError, undefined);
 });

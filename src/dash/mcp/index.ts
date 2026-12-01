@@ -61,6 +61,8 @@ export type McpEnv = {
   credential: "connector" | "runner";
   /** The credential was made to send commands and its login is an operator or maintainer: the command tool is offered and allowed. */
   canAnswer: boolean;
+  /** The calling token's id and expiry: a token it makes ends no later, and is revoked with it. */
+  token?: { id: number; expiresAt: string };
   /** Spends one of the token's expensive calls (list_repos, list_merge_queue); the number of seconds to wait when it has none left, else 0. */
   expensive: () => number;
   /** One of the login's Task Runners reports in: the task tools are offered. `canWrite` reads the user's live write permission on a repo. */
@@ -498,6 +500,7 @@ export const PROMPT_EDIT_TOOLS = [
         id: { type: "string", description: PROMPT_ID_HELP },
         repo: { type: "string", description: GUIDANCE_REPO_HELP },
         body: { type: "string", maxLength: BODY_MAX_BYTES, description: "The whole new text form." },
+        note: { type: "string", maxLength: 300, description: "The note edit_prompt would record, checked like edit_prompt's. Without it the check passes on the text alone and warns that a save needs a note." },
         base_rev: { type: "integer", minimum: 1, description: "The revision the edit started from; reported stale when another revision became active since. Default: the active one." },
       },
     },
@@ -980,12 +983,13 @@ async function createTokenTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const a = args(raw, { label: "text", answer: "flag" });
   if (env.credential !== "connector") throw new HttpError(403, "a Task Runner credential makes no tokens: use an MCP Connector token or the dashboard's Connect page");
   if (a.answer && !env.canAnswer) throw new HttpError(403, "only a credential that sends commands makes a token that sends commands; make it on the dashboard's Connect page");
-  const r = await tokenApi.create(env.db, reqOf(await env.user(true), { method: "POST", json: { ...(a.label !== undefined && { label: a.label }), answer: a.answer === true } }));
+  const r = await tokenApi.create(env.db, reqOf(await env.user(true), { method: "POST", json: { ...(a.label !== undefined && { label: a.label }), answer: a.answer === true } }), env.token);
   return { text: `Made token ${r.id}. It is shown this once; give it to your user and do not repeat it:\n${r.token}\n\n${tokensText(r)}` };
 }
 
 /** revoke_token: POST /api/mcp/tokens/revoke. */
 async function revokeTokenTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
+  requireCommands(env);
   const a = args(raw, { id: "count" }, ["id"]);
   const r = await tokenApi.revoke(env.db, reqOf(await env.user(true), { method: "POST", json: { id: a.id } }));
   return { text: `Revoked token ${a.id as number}.\n${tokensText(r)}` };
@@ -1052,8 +1056,13 @@ async function cancelTaskTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
     cursor = p.next;
   }
   if (!ids.length) return { text: `${refText(r)} has no queued or running build task.` };
-  for (const id of ids) await cancel(id);
-  return { text: `Asked ${ids.length} build task${ids.length === 1 ? "" : "s"} of ${refText(r)} to stop: ${ids.join(", ")}.` };
+  const stopped: number[] = [];
+  const failed: string[] = [];
+  for (const id of ids) {
+    try { await cancel(id); stopped.push(id); } catch (e) { failed.push(`${id} (${e instanceof Error ? e.message : String(e)})`); }
+  }
+  const head = `Asked ${stopped.length} of ${ids.length} build task${ids.length === 1 ? "" : "s"} of ${refText(r)} to stop${stopped.length ? `: ${stopped.join(", ")}` : ""}.`;
+  return failed.length ? { text: `${head}\nCould not cancel: ${failed.join("; ")}.`, isError: true } : { text: head };
 }
 
 const runnersText = (r: Awaited<ReturnType<typeof runnersApi.list>>): ToolResult =>
@@ -1070,6 +1079,7 @@ async function listRunners(env: McpEnv, raw: unknown): Promise<ToolResult> {
 
 /** rename_runner: POST /api/runners/rename. */
 async function renameRunner(env: McpEnv, raw: unknown): Promise<ToolResult> {
+  requireCommands(env);
   const a = args(raw, { id: "count", label: "text" }, ["id", "label"]);
   const r = await runnersApi.rename(env.db, reqOf(await env.user(true), { method: "POST", json: { id: a.id, label: a.label } }));
   return { text: `Renamed Task Runner ${a.id as number}.\n\n${runnersText(r).text}` };
@@ -1077,6 +1087,7 @@ async function renameRunner(env: McpEnv, raw: unknown): Promise<ToolResult> {
 
 /** revoke_runner: POST /api/runners/revoke. */
 async function revokeRunner(env: McpEnv, raw: unknown): Promise<ToolResult> {
+  requireCommands(env);
   const a = args(raw, { id: "count" }, ["id"]);
   const r = await runnersApi.revoke(env.db, reqOf(await env.user(true), { method: "POST", json: { id: a.id } }));
   return { text: `Removed Task Runner ${a.id as number}.\n\n${runnersText(r).text}` };
@@ -1084,16 +1095,18 @@ async function revokeRunner(env: McpEnv, raw: unknown): Promise<ToolResult> {
 
 /** check_prompt: POST /api/prompts/:id/check, or POST /api/repos/:repo/guidance/check with repo. */
 async function checkPromptTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
-  const a = args(raw, { id: "id", repo: "repo", body: "body", base_rev: "count" }, ["id", "body"]);
+  const a = args(raw, { id: "id", repo: "repo", body: "body", note: "text", base_rev: "count" }, ["id", "body"]);
   const user = await env.user(true);
   const guidance = a.id === GUIDANCE_PROMPT_ID;
   if (guidance && a.repo === undefined) throw new BadArgs(`${GUIDANCE_PROMPT_ID} needs repo`);
   if (!guidance && a.repo !== undefined) throw new BadArgs(`a repository has one guidance text: id ${GUIDANCE_PROMPT_ID} with repo`);
-  const json = { body: a.body, ...(a.base_rev !== undefined && { baseRev: a.base_rev }) };
+  // The note is required only to save: without one, the checks run with a stand-in note and the missing note is a warning.
+  const noted = typeof a.note === "string" && a.note.trim() !== "";
+  const json = { body: a.body, note: noted ? a.note : "check", ...(a.base_rev !== undefined && { baseRev: a.base_rev }) };
   const r = guidance
     ? await promptApi.checkGuidance(env.db, reqOf(user, { method: "POST", params: { repo: String(a.repo) }, json }))
     : await promptApi.check(env.db, reqOf(user, { method: "POST", params: { id: String(a.id) }, json }));
-  const head = r.ok ? `The text passes every check; a save would record version ${r.version || "none"}. Nothing was saved.` : `A save would be refused; nothing was saved:\n${r.problems.map((p) => `- ${p.where}: ${p.message}`).join("\n")}`;
+  const head = r.ok ? `The text passes every check; a save would record version ${r.version || "none"}. Nothing was saved.${noted ? "" : "\nWarning: edit_prompt needs a note saying why."}` : `A save would be refused; nothing was saved:\n${r.problems.map((p) => `- ${p.where}: ${p.message}`).join("\n")}`;
   return { text: `${head}\n\nChanges from the active text:\n${diffText(r.diff)}`, ...(!r.ok && { isError: true }) };
 }
 
@@ -1187,6 +1200,9 @@ export const external = (msg: Msg): boolean => msg.method === "tools/call" && ms
 /** One MCP server over JSON-RPC: what initialize reports, the tools it lists and how a tool call runs. */
 export type McpServerDef = { name: string; title: string; instructions?: string; tools: readonly unknown[]; call: (name: unknown, args: unknown) => Promise<ToolResult> };
 
+/** Destructive tools of tokens and Task Runners: listed and allowed only to a credential that sends commands, like the cancel and settings tools. */
+const NEEDS_COMMANDS: ReadonlySet<string> = new Set(["revoke_token", "revoke_runner", "rename_runner"]);
+
 /** The reply to one JSON-RPC message for `server` (initialize, ping, tools/list, tools/call), or null for a notification or a response. */
 export async function mcpReply(server: McpServerDef, msg: Msg): Promise<Reply | null> {
   if (msg.id === undefined || msg.id === null || typeof msg.method !== "string") return null;
@@ -1231,7 +1247,7 @@ export const TOOL_ROUTES: Readonly<Record<string, readonly string[]>> = {
   set_repo_switch: ["POST /api/repos/:repo/switch"],
   set_fix_red_main: ["POST /api/repos/mainfix-approve", "POST /api/repos/mainfix-revoke"],
   set_optional_check: ["POST /api/repos/optional-check-add", "POST /api/repos/optional-check-remove"],
-  set_build_feature: ["POST /api/repos/build-feature", "POST /api/build/features"],
+  set_build_feature: ["POST /api/repos/build-feature"],
   resume_breaker: ["POST /api/pipeline/trips/:stage/resume"],
   create_token: ["POST /api/mcp/tokens"],
   revoke_token: ["POST /api/mcp/tokens/revoke"],
@@ -1258,6 +1274,6 @@ export async function handleMcp(env: McpEnv, msg: Msg): Promise<Reply | null> {
       + MODEL_CALL_INSTRUCTIONS + (steers ? MODEL_PICK_INSTRUCTIONS : ""),
     tools: [...TOOLS, ...WORKFLOW_READ_TOOLS, ...(env.canAnswer && steers ? [...WORKFLOW_COMMAND_TOOLS, ...REPO_CONTROL_TOOLS] : []), ...(env.run ? RUN_TOOLS : []),
       ...MODEL_CALL_TOOLS, ...(steers ? [...MODEL_PICK_TOOLS, ...SETTINGS_TOOLS] : []), ...PROMPT_READ_TOOLS, ...(steers ? PROMPT_EDIT_TOOLS : []),
-      ...WORK_READ_TOOLS, ...TOKEN_TOOLS, ...(steers && env.credential === "connector" ? TOKEN_MAKE_TOOLS : []), ...RUNNER_TOOLS], call: (name, raw) => callTool(env, name, raw),
+      ...WORK_READ_TOOLS, ...TOKEN_TOOLS, ...(steers && env.credential === "connector" ? TOKEN_MAKE_TOOLS : []), ...RUNNER_TOOLS].filter((t) => !NEEDS_COMMANDS.has(t.name) || (env.canAnswer && steers)), call: (name, raw) => callTool(env, name, raw),
   }, msg);
 }

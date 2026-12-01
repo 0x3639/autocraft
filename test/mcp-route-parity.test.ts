@@ -15,6 +15,7 @@ const EXEMPT: Record<string, string> = {
   "POST /api/contributors/:login/override": "operator-only: a whitelist override",
   "POST /api/repos/track": "operator-only: which repositories are tracked",
   "POST /api/repos/untrack": "operator-only: which repositories are tracked",
+  "POST /api/build/features": "operator-only parts: instance-wide features, PR build scope and daily cap; the per-repo part is set_build_feature",
   // A credential cannot approve, refuse or widen another one: a Task Runner's device login and its scopes are confirmed in the browser.
   "POST /api/runners/approve": "browser only: approving a Task Runner's device login",
   "POST /api/runners/deny": "browser only: refusing a Task Runner's device login",

@@ -252,7 +252,8 @@ CREATE TABLE IF NOT EXISTS mcp_tokens (
   idle_tiers TEXT, idle_repos TEXT,   -- JSON: the tiers and repos (null: any) that empty claim asked for
   kind TEXT NOT NULL DEFAULT 'connector', -- connector | runner
   machine TEXT,                       -- runner: JSON { hostname, platform, arch } the runner sent at login
-  can_agent INTEGER NOT NULL DEFAULT 0
+  can_agent INTEGER NOT NULL DEFAULT 0,
+  parent_id INTEGER                   -- the token that made this one (create_token); revoking the parent revokes it
 );
 -- Leases that ended without a release or a reply (lost heartbeat, past a time limit), at most one per token in 10 minutes
 -- and one per call and token in 2 hours, newest 2 hours kept; counted per token toward its cool-off (src/remote/cooloff.ts).
