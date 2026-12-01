@@ -15,7 +15,7 @@ import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
 import { ciMedianMsOf, effectsOf, eventApplied, eventLines, loadItemRows, openQuestion } from "../data/item/index.ts";
 import { liveRuns, liveSessions, liveTasksMany, loadTask, tasksOf, triesAt } from "../data/task/index.ts";
-import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
+import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadItemAuthors, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import type { MainHeadSummary } from "../data/mirror/types.ts";
 import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig, REPO_SETTINGS, settingKey } from "../data/control/index.ts";
 import { endsMergeBreaker, mergeBreakerEnds, mergeBreakerKey, type BreakerEnds } from "./merge-breaker.ts";
@@ -1130,6 +1130,8 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   for (const k of issueKeys) { const a = issues.get(keyOf(k))?.author; if (a) authorOf.set(keyOf(k), a); }
   const byAuthor = new Map<string, ItemKey[]>();
   for (const k of present) { const a = authorOf.get(keyOf(k)); if (a) (byAuthor.get(a) ?? byAuthor.set(a, []).get(a)!).push(k); }
+  // The authors and commit co-authors of each item, whose runners take no judging task of it (src/runner/core-route.ts routeTasks).
+  const itemAuthors = present.length ? await loadItemAuthors(db, present) : new Map<string, string[]>();
   // Only repos with a PR on a red-main branch name read their red-main state; the branch name alone proves nothing.
   const onRedBranch = prKeys.filter((k) => redMainHead(prs.get(keyOf(k))?.item.head_ref ?? ""));
   const redRepos = [...new Set(onRedBranch.map((k) => k.repo))];
@@ -1290,11 +1292,11 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const liveTasks = liveOf(live.get(key) ?? []);
     const ownRunners: Record<string, RunnerFacts> = {};
     for (const s of [liveTasks.pushing?.task, ...liveTasks.readOnly.map((x) => x.task), ...row.requests])
-      if (s?.requestedBy && s.requestedBy.login !== AUTO_RULE) ownRunners[s.requestedBy.login] ??= ownRunner(snapshot, s.requestedBy.login, k.repo, s.kind, s.scope, { quiet: quiet.has(key) });
+      if (s?.requestedBy && s.requestedBy.login !== AUTO_RULE) ownRunners[s.requestedBy.login] ??= ownRunner(snapshot, s.requestedBy.login, k.repo, s.kind, s.scope, { quiet: quiet.has(key), row });
     const isRedMain = redHeads.has(key);
     const runner: Partial<Record<TaskKind, RunnerFacts>> = {};
     // A `do` next() starts is the automatic autorepin of a found link (a person's own `do` reads ownRunners).
-    for (const kind of MODEL_KINDS) runner[kind] = runnerRoute(snapshot, { row, repo: k.repo, kind, redMain: isRedMain, ...(kind === "do" && AUTOREPIN_TRIGGER.routeAs ? { routeAs: AUTOREPIN_TRIGGER.routeAs } : {}) });
+    for (const kind of MODEL_KINDS) runner[kind] = runnerRoute(snapshot, { row, repo: k.repo, kind, redMain: isRedMain, authors: new Set(itemAuthors.get(key) ?? []), ...(kind === "do" && AUTOREPIN_TRIGGER.routeAs ? { routeAs: AUTOREPIN_TRIGGER.routeAs } : {}) });
     const paused = pausesOf({ row, repo: k.repo, repoOn: tracked.get(k.repo)?.on ?? false, pipelineOn: cfg.pipelineEnabled, outside: outside.has(key), trips: tripSet, mergeLimit: mergeLimitHit, endsBreaker: endsBreaker(k, isRedMain) });
     const defaultBranch = repoRows.get(k.repo)?.default_branch ?? "";
     const commented = commentStats.get(key)?.newest ?? null;

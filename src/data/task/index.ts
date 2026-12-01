@@ -426,19 +426,13 @@ export async function liveRuns(db: Db, o?: { runner?: string }): Promise<TaskRun
   return (await q.all(sel.orderBy("id"))).map((r) => runOf(r as RunDbRow));
 }
 
-/**
- * The logins of the runs claimed and not ended, each with whether it is a question of another person's that runs on the login's
- * Interactive slots (a read-only `do` task whose requester is not the runner's user, src/runner/core-route.ts).
- */
-export async function liveRunLanes(db: Db): Promise<{ login: string; interactive: boolean }[]> {
+/** The runs claimed and not ended: their login and what decides where they run (src/runner/core-route.ts runLane). */
+export async function liveRunLanes(db: Db): Promise<{ login: string; kind: TaskKind; pushes: boolean; requestedBy: { login: string } | null }[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id")
     .select(["r.runner_login as login", "t.kind as kind", "t.pushes as pushes", "t.requested_by as requested_by"])
     .where("r.ended_at", "is", null).where("r.runner_login", "is not", null));
-  return rows.map((r) => ({
-    login: r.login as string,
-    interactive: r.kind === "do" && Number(r.pushes) === 0 && !!r.requested_by && (r.requested_by as string).toLowerCase() !== (r.login as string).toLowerCase(),
-  }));
+  return rows.map((r) => ({ login: r.login as string, kind: r.kind as TaskKind, pushes: Number(r.pushes) === 1, requestedBy: r.requested_by ? { login: r.requested_by as string } : null }));
 }
 /**
  * The newest run of each running task when that run has ended: its end was written but the reducer has not applied it (a

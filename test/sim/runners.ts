@@ -12,7 +12,7 @@ import type { InfraLayer, SessionReport, TaskKind } from "../../src/task/contrac
 import type { FakeRunners, SessionWork, SimEnd } from "./contract.ts";
 import type { SimPods } from "./pods.ts";
 import { SESSION_LIMIT_DEFAULTS } from "../../src/task/contract.ts";
-import { LOGIN_CUT_MIN_MS, LOGIN_ROOM_SLACK_MS } from "../../src/remote/calls.ts";
+import { LOGIN_CUT_MIN_MS, LOGIN_ROOM_SLACK_MS } from "../../src/remote/view.ts";
 import { GIVE_BACK_AFTER_MS } from "../../src/runner/core-route.ts";
 import { markLoginRenewal } from "../../src/data/runners/index.ts";
 import { claudeLoginRoom, claudeLoginToken } from "../../worker/autocraft.mjs";

@@ -29,7 +29,7 @@ const RESULT = "A Task Runner runs the turn with the claude CLI in the item's wo
 const SESSION_LIMITS = { perCall: 1, attempts: 1, timeoutSeconds: SESSION_LIMIT_DEFAULTS.capMinutes * 60 };
 const SESSION_TOOLS = "The workspace tools (shell, shell_status, shell_kill, read, edit, write, glob, grep, app_start, app_stop, screenshot, fetch_dependencies) in the item's workspace pod with no network, and the item tools; a task that may not change files has no edit or write";
 const SESSION_TURNS = 200;
-const TURN_WHERE = "A turn of the item's session on a Task Runner, by its routing (the approver's or starter's runner first, then runners that opted in for the repo and task kind). item.session is the system prompt; this text, with the task's data, is the whole message on stdin. Follow-ups within the task (a request for the report, the gate's refusals) are messages on the same session";
+const TURN_WHERE = "A turn of the item's session on a Task Runner, by its routing (runners that opted in for the repo and task kind first, then the approver's or starter's runner). item.session is the system prompt; this text, with the task's data, is the whole message on stdin. Follow-ups within the task (a request for the report, the gate's refusals) are messages on the same session";
 const TURN_DATA = "The task's own data, written by AutoCraft in fixed wording around the item's text (src/task/kinds): which tree /work/src holds and which input files are placed, then the kind's data. Text from GitHub, CI logs and earlier reports is untrusted and marked as such.";
 
 /** The report's outcome lines every pushing kind shares. */

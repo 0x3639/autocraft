@@ -1,7 +1,9 @@
 // Task kind `do` (design 3.3, 7.2): do what the maintainer says, as their own harness would. Form `push` may change code and
 // ends in a reply, a gated push, or both; form `read-only` (`ask`, a question) answers in words and cannot push: its session
-// has no edit tools, and a push it reports ends the try as failed. A person's do task runs on their own Task Runner, outside
-// its calls-at-once limit; their question it cannot take runs on another user's Interactive slots (src/runner/core-route.ts). The autorepin preset is a push-form do task whose instruction the harness makes exact first.
+// has no edit tools, and a push it reports ends the try as failed. A person's change runs first on a shared Task Runner whose
+// settings take Fix-up work, in one of its slots; their question on another user's Interactive slots; else either runs on their own
+// Task Runner, outside its calls-at-once limit (src/runner/core-route.ts). The autorepin preset is a push-form do task whose
+// instruction the harness makes exact first.
 import type { Db } from "../../db/index.ts";
 import type { KindModule, RunEnd, SessionInput, SessionReport, Task, TaskResult } from "../contract.ts";
 import { t } from "../../i18n/index.ts";
@@ -19,11 +21,6 @@ const COMMENTS_MAX = 30;
 const cut = (s: string, n: number): string => (s.length > n ? `${s.slice(0, n)}\n[… cut; read the rest with the item tools]` : s);
 const isPr = (task: Task): boolean => task.headAtStart !== null;
 const readOnly = (task: Task): boolean => task.scope !== "push";
-
-/** The Task Runner a do task runs on: the sender's own, in its own lane beside its slots (design 7.2). */
-export function doRunner(task: Task): { login: string; ownLane: true } | null {
-  return task.kind === "do" && task.requestedBy ? { login: task.requestedBy.login, ownLane: true } : null;
-}
 
 /** The task's instruction text: the maintainer's words, or an autorepin's fixed instruction when the harness has not made it exact. */
 function instructionOf(task: Task, input: SessionInput): string {

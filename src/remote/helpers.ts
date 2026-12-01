@@ -68,8 +68,9 @@ export function parseStatus(raw: unknown): HelperStatus {
     if (!m || typeof m !== "object" || !field(m.hostname, 253) || !field(m.platform, 40) || !field(m.arch, 40)) throw new HttpError(400, "machine must be { hostname, platform, arch }");
     machine = { hostname: m.hostname, platform: m.platform, arch: m.arch };
   }
+  if (s.interactiveLane !== undefined && typeof s.interactiveLane !== "boolean") throw new HttpError(400, "interactiveLane must be a boolean");
   return {
-    slots, busy: Math.min(busy, slots), ...(lastError && { lastError }), ...(typeof s.helperVersion === "string" && { helperVersion: s.helperVersion }), ...(machine && { machine }),
+    slots, busy: Math.min(busy, slots), ...(lastError && { lastError }), ...(typeof s.interactiveLane === "boolean" && { interactiveLane: s.interactiveLane }), ...(typeof s.helperVersion === "string" && { helperVersion: s.helperVersion }), ...(machine && { machine }),
     readiness: s.readiness as Readiness, ...(isoTime(s.until) && { until: s.until }), ...(reason && { reason }),
     harness: s.harness as HarnessId, models, reserve: { fiveHour: r.fiveHour as number, weekly: r.weekly as number }, ...(usage && { usage }),
   };

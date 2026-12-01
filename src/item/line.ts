@@ -1,5 +1,5 @@
 // The one state line (design 5.1, 8.3), for every state, wait kind and question kind, through i18n. Each names what ends it. T1.9.
-import type { ItemRow, Question, Wait } from "./contract.ts";
+import type { ItemRow, Question, RunnerWhy, Wait } from "./contract.ts";
 import { delayedAfter, UPSTREAM_POLL_MS } from "./contract.ts";
 import { DEPS_GIVE_UP_FAILS } from "../deps/policy.ts";
 import type { Command } from "../commands/contract.ts";
@@ -58,6 +58,12 @@ export function commandsText(commands: Command[]): string {
 export type Said = { line: string; head: string };
 
 const said = (line: string, head: string): Said => ({ line, head });
+
+/** A person's Task Runner state as a runner wait names it in parentheses. */
+const runnerState = (why: Exclude<RunnerWhy, "not-opted-in">): string => ({
+  offline: t("offline"), busy: t("all slots busy"), "quota-held": t("holding back for its usage reserve"), "login-refresh": t("waiting for its login to refresh"),
+  "not-ready": t("not ready to take work"), "no-model": t("it offers no model this task needs"), "manual-only": t("set to manual only"),
+})[why];
 
 /** Free text inside a headline: up to its first `;`, without parenthesised asides. */
 const plain = (s: string): string => s.split(";")[0]!.replace(/\s*\([^()]*\)/g, "");
@@ -178,6 +184,9 @@ function waitSaid(wait: Wait): Said {
       const login = d.login ?? (wait.ref.startsWith("login:") ? refTail(wait.ref) : null);
       const ends = t("ends when a runner claims the {task} task.", { task: d.task });
       const theirs = login ? t("Waiting for {login}'s Task Runner", { login }) : "";
+      if (d.shared && login) return said(t("Waiting for a shared Task Runner (all slots busy) or {login}'s Task Runner; {ends}", { login, ends }), t("Waiting for a shared Task Runner"));
+      if (d.author && login && d.why && d.why !== "not-opted-in")
+        return said(t("Waiting for {login}'s Task Runner ({state}), the author's: no other Task Runner can take this task; {ends}", { login, state: runnerState(d.why), ends }), theirs);
       if (d.why === "offline" && login)
         return said(t("Waiting for {login}'s Task Runner (offline{since}); {ends}", { login, since: d.offlineSince ? t(" since {at}", { at: when(d.offlineSince) }) : "", ends }), theirs);
       if (d.why === "quota-held" && login) return said(t("Waiting for {login}'s Task Runner (holding back for its usage reserve); {ends}", { login, ends }), theirs);

@@ -97,7 +97,7 @@ export type Claim = {
   withOwnLane?: boolean;
   /**
    * The room left on the helper's harness login before its refresh, in seconds: no call may run longer. With enough room the
-   * server leases a longer call with its bundle's `timeoutSeconds` cut to the room (calls.ts LOGIN_CUT_MIN_MS); with less it
+   * server leases a longer call with its bundle's `timeoutSeconds` cut to the room (view.ts LOGIN_CUT_MIN_MS); with less it
    * leases only calls that fit. Absent: any timeout. A server without the field offers any call, and the helper gives back one that does not fit.
    */
   maxTimeoutSeconds?: number;
@@ -172,6 +172,8 @@ export type HelperStatus = {
   helperVersion?: string;
   /** The machine the helper runs on. */
   machine?: Machine;
+  /** Whether the helper runs an interactive lane beside its slots (claims with Claim.interactiveLane); absent from older helpers. */
+  interactiveLane?: boolean;
 };
 /** The user's reserve, so a helper knows it before its first claim. */
 export type StatusReply = { ok: true; reserve: Reserve; /** As in ClaimReply. */ encodings?: Encoding[] };
