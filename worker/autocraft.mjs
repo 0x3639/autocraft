@@ -5718,7 +5718,7 @@ export function queueSummary(text) {
   for (const [repo, { prs, cars }] of byRepo) {
     out.push(repo, "  queued PRs:");
     if (!prs.length) out.push("    none");
-    for (const p of prs) out.push(`    ${p.item}  place ${p.place ?? "-"}  weight ${p.weight ?? "-"}  ${[p.state, p.line].filter(Boolean).join(": ")}${p.car ? `  (car ${p.car})` : ""}`);
+    for (const p of prs) out.push(`    ${p.item}  place ${p.place ?? "-"}  weight ${p.weight ?? "-"}  ${[p.state, p.line].filter(Boolean).join(": ")}${p.car ? `  (car ${p.car}${p.carPr ? ` (#${p.carPr})` : ""})` : ""}`);
     out.push("  cars, bottom first:");
     if (!cars.length) out.push("    none");
     for (const c of cars) {

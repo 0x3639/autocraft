@@ -62,6 +62,12 @@ export type Said = { line: string; head: string };
 
 const said = (line: string, head: string): Said => ({ line, head });
 
+/** A merge car as people name it: "car <place>" (1 lands first) and its integration PR once open; the car's own id is not shown. */
+function carName(d: Extract<Wait, { kind: "ci" }>["detail"], capital = false): string {
+  const name = d.car ? `car ${d.car.index}${d.car.pr ? ` (#${d.car.pr.number})` : ""}` : "the merge car";
+  return capital ? name[0]!.toUpperCase() + name.slice(1) : name;
+}
+
 /** Free text inside a headline: up to its first `;`, without parenthesised asides. */
 const plain = (s: string): string => s.split(";")[0]!.replace(/\s*\([^()]*\)/g, "");
 
@@ -160,19 +166,18 @@ function waitSaid(wait: Wait): Said {
       }
       if (d.batch !== undefined && d.held && d.until) {
         const until = when(d.until);
-        return said(t("Merge car {batch} did not land ({reason}); it is tried again at {until}.", { batch: d.batch, reason: oneLine(d.held, 160), until }), t("Merge car {batch} is tried again at {until}", { batch: d.batch, until }));
+        return said(t("{car} did not land ({reason}); it is tried again at {until}.", { car: carName(d, true), reason: oneLine(d.held, 160), until }), t("{car} is tried again at {until}", { car: carName(d, true), until }));
       }
       if (d.batch !== undefined && d.reruns && !wait.ref.startsWith("queue:")) {
-        return said(t("Rerunning merge car {batch}'s failed CI; ends when the rerun finishes.", { batch: d.batch }), t("Rerunning merge car {batch}'s failed CI", { batch: d.batch }));
+        return said(t("Rerunning the failed CI of {car}; ends when the rerun finishes.", { car: carName(d) }), t("Rerunning the failed CI of {car}", { car: carName(d) }));
       }
       const head = short(d.head);
-      const car = d.car ? t("car {index} of {of}", { index: d.car.index, of: d.car.of }) : null;
       const subject = wait.ref.startsWith("queue:")
         ? queueSaid(d.close)
         : d.batch !== undefined
           ? d.total === 0
-            ? said(t("Waiting for CI on merge car {batch}{place} to report; ends when the checks settle.", { batch: d.batch, place: car ? ` (${car})` : "" }), t("Waiting for CI on merge car {batch} to report", { batch: d.batch }))
-            : said(t("Waiting for CI on merge car {batch} ({place}{running} of {total} checks running); ends when the checks settle.", { batch: d.batch, place: car ? `${car}, ` : "", running: d.running, total: d.total }), t("Waiting for CI on merge car {batch}", { batch: d.batch }))
+            ? said(t("Waiting for CI on {car} to report; ends when the checks settle.", { car: carName(d) }), t("Waiting for CI on {car} to report", { car: carName(d) }))
+            : said(t("Waiting for CI on {car} ({running} of {total} checks running); ends when the checks settle.", { car: carName(d), running: d.running, total: d.total }), t("Waiting for CI on {car}", { car: carName(d) }))
           : d.build
             ? said(t("Waiting for AutoCraft's build and test of {head} (the repo has no CI); ends when it finishes or the head changes.", { head }), t("Waiting for AutoCraft's build and test of {head}", { head }))
             : d.total === 0 && d.restart
