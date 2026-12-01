@@ -1495,3 +1495,15 @@ export interface MaintainRepo {
   waiting: number;
   mergedWeek: number;
 }
+
+/** A browser error a dashboard page reports (POST /api/web-errors); the server adds the time and the login. */
+export interface WebErrorReport {
+  message: string;
+  /** At most 4 KB; the server trims a longer one. */
+  stack?: string;
+  /** The page's path, without query or fragment. */
+  path?: string;
+  /** The hash of the build's entry chunk. */
+  build?: string;
+  userAgent?: string;
+}

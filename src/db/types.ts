@@ -3098,6 +3098,16 @@ export interface Verifications {
   errors: Generated<number>;
 }
 
+export interface WebErrors {
+  at: string;
+  login: string;
+  message: string;
+  stack: string | null;
+  path: string | null;
+  build: string | null;
+  user_agent: string | null;
+}
+
 export interface WebhookRedeliveries {
   guid: string;
   asked: number;
@@ -3476,6 +3486,7 @@ export interface DB {
   user_token_revocations: UserTokenRevocations;
   user_tokens: UserTokens;
   verifications: Verifications;
+  web_errors: WebErrors;
   webhook_redeliveries: WebhookRedeliveries;
   whitelist_overrides: WhitelistOverrides;
   work_leases: WorkLeases;
@@ -3726,6 +3737,7 @@ export interface DB {
   "main.user_token_revocations": UserTokenRevocations;
   "main.user_tokens": UserTokens;
   "main.verifications": Verifications;
+  "main.web_errors": WebErrors;
   "main.webhook_redeliveries": WebhookRedeliveries;
   "main.whitelist_overrides": WhitelistOverrides;
   "main.work_leases": WorkLeases;
@@ -3980,6 +3992,7 @@ export const COLUMNS = {
   user_token_revocations: ["id", "login", "token_enc", "queued_at", "kind", "aad", "attempts"],
   user_tokens: ["login", "github_id", "token_enc", "version", "updated_at", "status", "refresh_error"],
   verifications: ["repo", "number", "head_sha", "base_sha", "kind", "reason", "plan", "model", "head_task_id", "base_task_id", "state", "summary", "note", "created_at", "finished_at", "errors"],
+  web_errors: ["at", "login", "message", "stack", "path", "build", "user_agent"],
   webhook_redeliveries: ["guid", "asked", "asked_at", "updated_at"],
   whitelist_overrides: ["login", "status", "note", "by", "at", "github_id"],
   work_leases: ["key", "job_id", "step", "taken_at"],

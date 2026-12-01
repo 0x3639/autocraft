@@ -18,7 +18,7 @@ import { pruneJevUnsure } from "../agents/step.ts";
 import { pruneTasks, reapLost } from "../build/tasks.ts";
 import { wakeWaiters } from "../data/build/index.ts";
 import { loadStaleTasks, pruneCiRuns } from "../data/build/index.ts";
-import { freshConfig, SETTINGS } from "../data/control/index.ts";
+import { freshConfig, pruneWebErrors, SETTINGS } from "../data/control/index.ts";
 import { pruneBench } from "../nightly/index.ts";
 import { drainCommands, pruneCommands } from "../github/commands.ts";
 import { checkPendingUpdate } from "../build/worker-update.ts";
@@ -477,7 +477,7 @@ export class Runner {
 
   private pruneAt = 0;
 
-  /** Prunes old jobs, logs and agent data hourly. */
+  /** Prunes old jobs, logs, agent data and browser error reports hourly. */
   private async pruneTick(): Promise<void> {
     const t = Date.now();
     if (t - this.pruneAt >= 3600_000) {
@@ -526,6 +526,11 @@ export class Runner {
         await pruneCommands(this.db, t);
       } catch (e) {
         this.o.log(`prune github commands: ${(e as Error).message}`);
+      }
+      try {
+        await pruneWebErrors(this.db, t);
+      } catch (e) {
+        this.o.log(`prune web errors: ${(e as Error).message}`);
       }
     }
   }
