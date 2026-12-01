@@ -42,7 +42,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.10.0";
+export const HELPER_VERSION = "1.11.0";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -130,6 +130,8 @@ export const ENCODINGS = /** @type {const} */ (["gzip+base64"]);
 const machine = () => ({ hostname: hostname(), platform: process.platform, arch: process.arch });
 
 /** The calls this process runs at once, how many run now and whether it runs an interactive lane, for status reports (set by `work`). */
+/** The most `--parallel` slots of one Task Runner: the server's highest "Max calls at once" (src/data/runners/user-settings.ts MAX_CALLS_MAX). */
+const PARALLEL_MAX = 64;
 const capacity = { slots: 1, busy: 0, interactive: false };
 /**
  * @typedef {{ kind: "git", path: string, owner: string, repo: string, sha: string, ref?: string }
@@ -1403,7 +1405,8 @@ const codexAdapter = {
 // re-open a path below them (a harness installed in ~/.claude/local, the helper's Codex home and session stores).
 
 export const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
-const MAC_MAX_SLOTS = 16;
+/** Slot roots: one per parallel call, the fast lane and the own lane. */
+const MAC_MAX_SLOTS = PARALLEL_MAX + 2;
 
 /** Platform files every process reads: libraries, frameworks, zoneinfo, certificates and configuration in /etc. */
 const MAC_SYSTEM = ["/usr/lib", "/usr/share", "/usr/libexec", "/usr/bin", "/usr/sbin", "/bin", "/sbin", "/System/Library", "/System/Cryptexes", "/System/Volumes/Preboot/Cryptexes", "/System/iOSSupport", "/Library/Apple", "/Library/Preferences", "/Library/Filesystems/NetFSPlugins", "/private/etc", "/private/var/db"];
@@ -4044,7 +4047,7 @@ const REVOKED_RETRY_MS = scaled(10 * 60_000);
 function parallelOf(argv) {
   const i = argv.indexOf("--parallel");
   const n = i >= 0 ? Number(argv[i + 1]) : 1;
-  if (!Number.isInteger(n) || n < 1 || n > 16) throw new Error("--parallel takes a number from 1 to 16");
+  if (!Number.isInteger(n) || n < 1 || n > PARALLEL_MAX) throw new Error(`--parallel takes a number from 1 to ${PARALLEL_MAX}`);
   return n;
 }
 

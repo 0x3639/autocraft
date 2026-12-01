@@ -35,7 +35,7 @@ export const CALLER_STALE_MS = 2 * SEEN_EVERY_MS + scaled(15_000);
  * operators take) and are of `step` (only helpers whose users take its task count; undefined: every task). A helper's fast-lane slot takes only small-tier and gating calls, and the planner does not
  * know which calls it is about to make, so the fast lane is not room. The status names no fast lane: a helper reporting 2
  * or more slots is taken to run one (work adds it to `--parallel N`, except for a harness that runs one call at a time,
- * which reports 1, and on macOS at `--parallel 16`, which this undercounts by one). A lease in the fast lane is not told
+ * which reports 1). A lease in the fast lane is not told
  * apart from the others', so it also undercounts by one while it runs.
  *
  * Write permission is the cached one (repo_permissions, roomCanWrite): only a non-write permission confirmed within
