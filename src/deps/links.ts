@@ -14,9 +14,9 @@ import { emit } from "../item/events.ts";
 import { depFiles, lockField } from "../build/mirror-sources.ts";
 import { perAlias } from "../github/aliased.ts";
 import type { Querier } from "../mirror.ts";
-import { defaultKey, pinCommit, readOnDefault, type DefaultAsk } from "./on-default.ts";
+import { changedFrom, defaultKey, OFF_DEFAULT_MOVES, pinCheck, pinCommit, readOnDefault, tryDue, type DefaultAsk, type Reading } from "./on-default.ts";
 import { DEPS_GIVE_UP_FAILS, depsReadDue, MANIFEST_NAMES, readsDeps, slugsOf } from "./policy.ts";
-import { readDeps, trackedPins, type DepPin } from "./reader.ts";
+import { readDeps, trackedPins, type DepPin, type OnDefault } from "./reader.ts";
 import { bodyRefs, namesDependency, NEEDS } from "./text.ts";
 
 export { bodyRefs, namesDependency, ownText } from "./text.ts";
@@ -195,6 +195,8 @@ export const DEPS_PER_PASS = 50;
 /** Heads per query: each answer holds a Cargo.lock, which can be several hundred KB. */
 const HEADS_PER_QUERY = 10;
 
+const limited = (e: unknown): boolean => /rate limit/i.test(String((e as Error)?.message ?? e));
+
 /** The tracked repos, their `owner/name` and default branch heads in the mirror, to check pinned commits against. */
 type Upstreams = { slugs: Map<string, string>; names: Map<string, string>; mains: Map<string, string> };
 
@@ -216,27 +218,27 @@ function asksOf(pins: readonly DepPin[], self: string, u: Upstreams): DefaultAsk
 
 /**
  * `pins` with each checked commit's reading (OnDefault). `main` is the mirror's default branch head when it has one, since the
- * check is made again when that head moves. Null when a commit to check has no reading: the read counts as failed.
+ * check is made again when that head moves. A commit GitHub gave no answer for is stored as one failed try (`on` null), which
+ * recheckOffDefault makes again on the infra retry series; the other pins keep their readings.
  */
-function withOnDefault(pins: readonly DepPin[], self: string, u: Upstreams, got: ReadonlyMap<string, { main: string; on: boolean }>): DepPin[] | null {
-  const out: DepPin[] = [];
-  for (const p of pins) {
+function withOnDefault(pins: readonly DepPin[], self: string, u: Upstreams, got: ReadonlyMap<string, Reading>, at: string): DepPin[] {
+  return pins.map((p) => {
     const name = u.names.get(p.repo);
     const commit = pinCommit(p);
-    if (!name || name === self || !commit) { out.push(p); continue; }
+    if (!name || name === self || !commit) return p;
     const r = got.get(defaultKey(p.repo, commit));
-    if (!r) return null;
-    out.push({ ...p, onDefault: { upstream: name, main: u.mains.get(name) ?? r.main, on: r.on } });
-  }
-  return out;
+    const main = u.mains.get(name) ?? null;
+    return { ...p, onDefault: r ? { upstream: name, main: main ?? r.main, on: r.on } : { upstream: name, main: main ?? "", on: null, fails: 1, at } };
+  });
 }
 
 /**
  * Reads the dependency manifests of the open PRs with a goal whose head is not read yet (readsDeps), and of those whose last
  * read failed once the infra retry series says so, and whether each commit they pin a tracked repo to is on its default branch;
  * stores each read or failure, finds the PR's links again and sends `links-changed`: a read lets the PR's merge go on with its
- * pins known, and a failure that ends the series lets it go on without them. Then checks again the pins not on their default
- * branch whose upstream's default branch moved (recheckOffDefault). Returns how many heads it read. Nothing while the core is off.
+ * pins known, and a failure that ends the series lets it go on without them. Only manifests GitHub did not return fail a read: a
+ * commit it could not compare is stored without an answer. Then checks again the pins not known to be on their default branch
+ * (recheckOffDefault). Returns how many heads it read. Nothing while the core is off.
  */
 export async function syncPrDeps(db: Db, client: Querier, now: Date = new Date()): Promise<number> {
   if (!(await freshConfig(db, [SETTINGS.coreV2.name])).coreV2) return 0;
@@ -246,7 +248,6 @@ export async function syncPrDeps(db: Db, client: Querier, now: Date = new Date()
   const slugs = await slugsOf(due.map((x) => x.item.repo));
   const upstreams = due.length ? await upstreamsOf(db) : null;
   const field = (x: { item: ItemKey; head: string }) => { const [o, n] = slugs.get(x.item.repo)!.split("/") as [string, string]; return lockField(o, n, x.head); };
-  const limited = (e: unknown): boolean => /rate limit/i.test(String((e as Error)?.message ?? e));
   let read = 0;
   for (let i = 0; i < due.length; i += HEADS_PER_QUERY) {
     const chunk = due.slice(i, i + HEADS_PER_QUERY);
@@ -267,7 +268,7 @@ export async function syncPrDeps(db: Db, client: Querier, now: Date = new Date()
       if (stop) break;
     }
     const reads = chunk.map((_, j) => { const f = files[j]; return f ? readDeps(f) : null; });
-    let onDefault: Map<string, { main: string; on: boolean }>;
+    let onDefault: Map<string, Reading>;
     try {
       onDefault = await readOnDefault(client, reads.flatMap((r, j) => (r ? asksOf(r.pins, chunk[j]!.item.repo, upstreams!) : [])));
     } catch (e) {
@@ -277,16 +278,15 @@ export async function syncPrDeps(db: Db, client: Querier, now: Date = new Date()
     for (const [j, x] of chunk.entries()) {
       read++;
       const r = reads[j];
-      const pins = r ? withOnDefault(r.pins, x.item.repo, upstreams!, onDefault) : null;
+      const pins = r ? withOnDefault(r.pins, x.item.repo, upstreams!, onDefault, at) : [];
       // The read, the links it finds and the events that tell the items commit together: the events go through the inbox.
       await db.write(async () => {
-        if (r && pins) {
+        if (r) {
           await savePrDeps(db, x.item, { head: x.head, ecosystems: r.ecosystems, pins, readAt: at });
           const changed = await computeLinks(db, x.item, at);
           await tellLinks(db, x.item, changed, at, `read:${x.head}`);
         } else {
-          const note = r ? "GitHub could not say whether the pinned commits are on their default branches" : "GitHub did not return the dependency manifests";
-          const fail = await failPrDeps(db, x.item, x.head, note, at);
+          const fail = await failPrDeps(db, x.item, x.head, "GitHub did not return the dependency manifests", at);
           if (fail.count === DEPS_GIVE_UP_FAILS) await tellLinks(db, x.item, [], at, `gave-up:${x.head}`);
         }
       });
@@ -297,48 +297,63 @@ export async function syncPrDeps(db: Db, client: Querier, now: Date = new Date()
 }
 
 /**
- * The pins of open PR heads with a goal whose commit was not on its upstream's default branch, read again once that branch's
- * head in the mirror moved past the one they were read at (a merge there can bring the commit). A pin found there now sends
- * `links-changed` to its PR, which re-checks its wait. DEPS_PER_PASS heads at most. Rate limits end the pass.
+ * The pins of open PR heads with a goal that the head changes (changedFrom) and whose commit is not known to be on its
+ * upstream's default branch, checked again: one found off it once that branch's head in the mirror moved past the one it was
+ * read at (a merge there can bring the commit), one with no answer yet on the infra retry series. A failed try is recorded
+ * with its count, so it waits out its backoff like a first try. A change the merge sees (the commit got there, an answer came,
+ * the retry series ran out, or the branch moved OFF_DEFAULT_MOVES times without it) sends `links-changed` to its PR, which
+ * decides again. DEPS_PER_PASS heads at most. Rate limits end the pass. Returns how many PRs it told.
  */
 export async function recheckOffDefault(db: Db, client: Querier, at: string): Promise<number> {
+  const nowMs = Date.parse(at);
   const open = await openPrsWithGoal(db);
   const stored = await loadPrDeps(db, open.map((x) => x.item));
-  const off = open.flatMap((x) => {
+  const heads = open.flatMap((x) => {
     const d = stored.get(keyOf(x.item));
-    return d?.head === x.head && d.pins.some((p) => p.onDefault?.on === false) ? [{ ...x, pins: d.pins, ecosystems: d.ecosystems, readAt: d.readAt ?? at }] : [];
+    return d?.head === x.head && d.pins.some((p) => p.onDefault && p.onDefault.on !== true) ? [{ ...x, pins: d.pins, ecosystems: d.ecosystems, readAt: d.readAt ?? at }] : [];
   });
-  if (!off.length) return 0;
+  if (!heads.length) return 0;
   const u = await upstreamsOf(db);
-  const moved = (p: DepPin): boolean => {
-    const main = u.mains.get(u.names.get(p.repo) ?? "");
-    return p.onDefault?.on === false && !!main && main !== p.onDefault.main;
+  const base = new Map<string, DepPin[]>();
+  for (const r of await loadRepoDeps(db, { repos: [...new Set(heads.map((x) => x.item.repo))] })) base.set(r.repo, [...(base.get(r.repo) ?? []), ...r.pins]);
+  const dueIn = (repo: string) => (p: DepPin): boolean => {
+    const d = p.onDefault;
+    if (!d || d.on === true || !pinCommit(p) || !changedFrom(base.get(repo) ?? [], p) || !tryDue(d, nowMs)) return false;
+    if (d.on === null) return true;
+    const main = u.mains.get(d.upstream);
+    return !!main && main !== d.main;
   };
-  const due = off.filter((x) => x.pins.some(moved)).slice(0, DEPS_PER_PASS);
+  const due = heads.filter((x) => x.pins.some(dueIn(x.item.repo))).slice(0, DEPS_PER_PASS);
   if (!due.length) return 0;
-  let got: Map<string, { main: string; on: boolean }>;
+  let got: Map<string, Reading>;
   try {
-    got = await readOnDefault(client, due.flatMap((x) => asksOf(x.pins.filter(moved), x.item.repo, u)));
+    got = await readOnDefault(client, due.flatMap((x) => asksOf(x.pins.filter(dueIn(x.item.repo)), x.item.repo, u)));
   } catch (e) {
-    if (/rate limit/i.test(String((e as Error)?.message ?? e))) return 0;
-    throw e;
+    if (limited(e)) return 0;
+    got = new Map();
   }
-  let found = 0;
+  const view = (d: OnDefault | undefined): string => (d ? `${pinCheck(d)}:${(d.moves ?? 0) >= OFF_DEFAULT_MOVES}` : "");
+  let told = 0;
   for (const x of due) {
-    let now = false;
-    const pins = x.pins.map((p) => {
-      if (!moved(p)) return p;
-      const r = got.get(defaultKey(p.repo, pinCommit(p) ?? ""));
-      if (!r) return p;
-      if (r.on) now = true;
-      const name = u.names.get(p.repo)!;
-      return { ...p, onDefault: { upstream: name, main: u.mains.get(name)!, on: r.on } };
+    const isDue = dueIn(x.item.repo);
+    let changed = false;
+    const pins = x.pins.map((p): DepPin => {
+      if (!isDue(p)) return p;
+      const d = p.onDefault!;
+      const r = got.get(defaultKey(p.repo, pinCommit(p)!));
+      // A pin still off after a move of its branch counts the move; an answer to a try that had none counts nothing yet.
+      const moves = r && !r.on ? (d.moves ?? 0) + (d.on === false ? 1 : 0) : 0;
+      const next: OnDefault = r
+        ? { upstream: d.upstream, main: u.mains.get(d.upstream) ?? r.main, on: r.on, ...(moves ? { moves } : {}) }
+        : { ...d, fails: (d.fails ?? 0) + 1, at };
+      if (view(next) !== view(d)) changed = true;
+      return { ...p, onDefault: next };
     });
     await db.write(async () => {
       await savePrDeps(db, x.item, { head: x.head, ecosystems: x.ecosystems, pins, readAt: x.readAt });
-      if (now) await tellLinks(db, x.item, [], at, `default:${x.head}:${at}`);
+      if (changed) await tellLinks(db, x.item, [], at, `default:${x.head}:${at}`);
     });
-    if (now) found++;
+    if (changed) told++;
   }
-  return found;
+  return told;
 }

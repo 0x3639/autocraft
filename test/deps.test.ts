@@ -289,6 +289,57 @@ test("a pin not on its upstream's default branch is read again only once that br
   assert.deepEqual((await loadPrDeps(db, [app5])).get("app#5")?.pins[0]?.onDefault, { upstream: "lib", main: M2, on: true });
 });
 
+test("a pinned commit GitHub cannot compare keeps the head's other pins and links, and is asked again after its backoff", async () => {
+  const { connectDb } = await import("./helpers/raw-db.ts");
+  const { recheckOffDefault, syncPrDeps } = await import("../src/deps/links.ts");
+  const { loadLinks, loadPrDeps } = await import("../src/data/deps/index.ts");
+  const { ensureItemRow, loadItemRow, writeItemRow } = await import("../src/data/item/index.ts");
+  const db = await connectDb(":memory:");
+  const H = "a".repeat(40), UP = "b".repeat(40), GONE = "d".repeat(40), M = "1".repeat(40);
+  await db.script(`INSERT INTO settings (key, value) VALUES ('core_v2', '1');
+    INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('lib', 1), ('core', 1);
+    INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main'), ('lib', 'acme', 'public', 'main'), ('core', 'acme', 'public', 'main');
+    INSERT INTO repo_deps (repo, upstream, sha, pins, read_at) VALUES ('app', 'lib', 'm', '[]', 't');
+    INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES ('app', 5, 'pr', 'OPEN', '${H}', 'use-lib', 'acme/app', ''), ('lib', 12, 'pr', 'OPEN', '${UP}', 'feature', 'acme/lib', '');`);
+  const app5 = { repo: "app", number: 5 };
+  await ensureItemRow(db, app5, "pr", "t");
+  const r = (await loadItemRow(db, app5))!;
+  await writeItemRow(db, { ...r, state: "working", goal: "merge", started: { login: "mira", at: "t", via: "github" } }, r.version);
+  const toml = `[dependencies]\nlib-core = { git = "https://github.com/acme/lib", rev = "${UP}" }\ncore-x = { git = "https://github.com/acme/core", rev = "${GONE}" }\n`;
+  let compares = 0;
+  const client = {
+    spent: 0, remaining: null,
+    query: async (q: string, vars: Record<string, string>) => {
+      if (!q.includes("compare(")) {
+        // The manifest read: Cargo.toml under the alias field its variable names.
+        const node: Record<string, unknown> = { object: null };
+        for (const [k, v] of Object.entries(vars)) {
+          const m = /^x([a-z])0$/.exec(k);
+          if (m && v.endsWith(":Cargo.toml")) node[`f${m[1]!.charCodeAt(0) - 97}`] = { __typename: "Blob", text: toml, isTruncated: false };
+        }
+        return { a0: node };
+      }
+      compares++;
+      const out: Record<string, unknown> = {};
+      for (let j = 0; `h${j}` in vars; j++) out[`a${j}`] = { defaultBranchRef: { target: { oid: M }, compare: vars[`h${j}`] === GONE ? null : { status: "DIVERGED" } } };
+      return out;
+    },
+  };
+  const t0 = Date.parse("2026-12-01T10:00:00Z");
+  assert.equal(await syncPrDeps(db, client, new Date(t0)), 1);
+  const read = (await loadPrDeps(db, [app5])).get("app#5")!;
+  assert.equal(read.head, H, "the read is stored, not failed");
+  assert.equal(read.pins.find((p) => p.repo === "acme/lib")?.onDefault?.on, false);
+  assert.equal(read.pins.find((p) => p.repo === "acme/core")?.onDefault?.on, null, "the commit with no answer is stored as unknown");
+  assert.ok((await loadLinks(db, [app5])).from.get("app#5")?.some((l) => l.on.repo === "lib" && l.on.number === 12), "the link to the open upstream PR stays");
+  const before = compares;
+  await recheckOffDefault(db, client, new Date(t0 + 30_000).toISOString());
+  assert.equal(compares, before, "not asked again inside its backoff");
+  await recheckOffDefault(db, client, new Date(t0 + 61_000).toISOString());
+  assert.equal(compares, before + 1, "asked again once the backoff ran out");
+  assert.equal((await loadPrDeps(db, [app5])).get("app#5")!.pins.find((p) => p.repo === "acme/core")?.onDefault?.fails, 2);
+});
+
 test("the train's repin moves only commit pins on the repo, to the oldest default-branch commit that holds every pin", async () => {
   const { setCargoRev } = await import("../src/deps/cargo.ts");
   const OLD = "1".repeat(40), NEW = "9".repeat(40);

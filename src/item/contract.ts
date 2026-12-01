@@ -210,9 +210,11 @@ export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId
  * (ItemRow.carry) and closes this one; `reason` says why it cannot push here. `what: "changes-requested"`: `reviewer` names the
  * writers whose review holds the PR (MergeFacts.changesRequested); a mirror event on the item re-checks it. `what: "dep-default"`:
  * the head pins `pin`, which is not on its repo's default branch; the sync checks again when that branch moves (src/deps/links.ts
- * recheckOffDefault) and tells the item.
+ * recheckOffDefault) and tells the item; `unchecked`: GitHub could not say through the infra retry series, so it is held as off.
+ * `what: "dep-check"`: GitHub has not said yet whether pin `pin` is on its repo's default branch; the sync asks again on the infra
+ * retry series and tells the item when it answers or the series runs out.
  */
-export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "upstream" | "deps" | "dep-default" | "carry"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; item?: ItemKey; branch?: string; head?: string; pin?: PinRef; hidden?: true }>;
+export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "upstream" | "deps" | "dep-default" | "dep-check" | "carry"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; item?: ItemKey; branch?: string; head?: string; pin?: PinRef; hidden?: true; unchecked?: true }>;
 /** A commit of tracked repo `repo` (its name) that a PR head pins. */
 export type PinRef = { repo: string; commit: string };
 export type AuthorWait = WaitBase<"author", { what: "push" | "reply" | "ready"; asked?: string; askedBy?: string }>;
@@ -868,7 +870,20 @@ export type LinkFacts = {
  * A pin on tracked repo `upstream` (its name) at `commit`, which is not on its default branch, read at PR head `head`; `crates`:
  * the crates that use it.
  */
-export type OffDefaultPin = { upstream: string; commit: string; crates: string[]; head: string };
+export type OffDefaultPin = {
+  upstream: string; commit: string; crates: string[]; head: string;
+  /** The branch or tag names the pins at this commit use (a merged link that names one is the same pin). */
+  refs: string[];
+  /** `off`: GitHub says it is not on the branch; `checking`: no answer yet; `failed`: none through the infra retry series (held as off). */
+  check: "off" | "checking" | "failed";
+  /** Moves of the upstream's default branch after which it was still off (OFF_DEFAULT_MOVES). */
+  moves: number;
+};
+/**
+ * Moves of an upstream's default branch without a pinned commit after which the PR's maintainers are asked how to go on: by
+ * then the commit is unlikely to get there (a tag on a release branch, a squash-merged PR the mirror did not link).
+ */
+export const OFF_DEFAULT_MOVES = 3;
 /** `head`: the PR head a manifest link was read at (null for a text link); a person's `ignore` of the link names it. */
 export type WaitLink = { item: ItemKey; source: "manifest" | "body"; state: "open" | "merged" | "closed" | "unknown"; pin: string | null; head: string | null; atHead: boolean; repinRan: boolean };
 

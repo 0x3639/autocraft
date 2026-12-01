@@ -600,9 +600,10 @@ describe("next() on a pull request", () => {
     };
     const app5 = await start(5), app9 = await start(9);
     // A read of the head as the sync stores it: the pin, and whether lib's default branch holds its commit.
-    const readAt = async (item: { repo: string; number: number }, rev: string, on: boolean) => {
-      const pins = readDeps(new Map([["Cargo.toml", `[dependencies]\nlib-core = { git = "https://github.com/acme/lib", rev = "${rev}" }\n`]])).pins
-        .map((p) => ({ ...p, onDefault: { upstream: "lib", main: MAIN, on } }));
+    const toml = (rev: string) => `[dependencies]\nlib-core = { git = "https://github.com/acme/lib", rev = "${rev}" }\n`;
+    const readAt = async (item: { repo: string; number: number }, rev: string, on: boolean, moves?: number) => {
+      const pins = readDeps(new Map([["Cargo.toml", toml(rev)]])).pins
+        .map((p) => ({ ...p, onDefault: { upstream: "lib", main: MAIN, on, ...(moves ? { moves } : {}) } }));
       await savePrDeps(db, item, { head: H, ecosystems: ["cargo"], pins, readAt: NOW });
       await computeLinks(db, item, NOW);
     };
@@ -616,6 +617,16 @@ describe("next() on a pull request", () => {
     assert.ok(waits.type === "wait" && waits.wait.kind === "github" && waits.wait.detail.what === "dep-default" && waits.wait.detail.pin?.commit === X, JSON.stringify(waits));
     await readAt(app9, X, true);
     assert.equal((await decideAt(app9)).type, "merge", "the commit reached the default branch");
+
+    // The same pin on the default branch itself: the PR does not change it, so it holds nothing.
+    await db.script(`UPDATE repo_deps SET pins = '${JSON.stringify(readDeps(new Map([["Cargo.toml", toml(X)]])).pins)}' WHERE repo = 'app'`);
+    await readAt(app9, X, false);
+    assert.equal((await decideAt(app9)).type, "merge", "a pin the default branch has too does not hold the merge");
+    await db.script(`UPDATE repo_deps SET pins = '[]' WHERE repo = 'app'`);
+    // Still off after the default branch moved OFF_DEFAULT_MOVES times: the maintainers are asked.
+    await readAt(app9, X, false, 3);
+    const stale = await decideAt(app9);
+    assert.ok(stale.type === "ask" && stale.ask.cause.kind === "decision" && stale.ask.cause.rule === "pin-off-default", JSON.stringify(stale));
 
     // A pin on an open upstream PR waits on that PR; once it merged and the autorepin left the pin as it was, it asks.
     await readAt(app5, UP, false);
