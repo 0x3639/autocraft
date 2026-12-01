@@ -66,7 +66,7 @@ function world(row: ItemRow, question: Question | null, o: { asked?: Question } 
 }
 
 /** The dashboard's options (src/dash/api/v2/request.ts). */
-const DASHBOARD: RequestOptions = { replyLater: true, notes: true, chatItem: true, refuseWithoutRunner: true };
+const DASHBOARD: RequestOptions = { replyLater: true, notes: true, refuseWithoutRunner: true };
 
 const send = (text: string, w: ReturnType<typeof world>, extra: Partial<Request> = {}, o: RequestOptions = {}) =>
   request(null as never, { actor: { login: "mira", githubId: 1 }, on: ITEM, items: [], text, via: "github", ...extra }, { store: w.store, readers: false, now: () => AT, ...o });
@@ -163,7 +163,7 @@ test("a question from the dashboard with no Task Runner of the sender's own is r
 test("on a surface that takes a late reply, text the parser cannot read is recorded at once and its read job answers it once", async () => {
   const w = world(rowOf(), null);
   w.store.talk = async () => ({ state: "busy", ahead: 2, changes: false });
-  const readers = { choose: async () => null, translate: async () => ({ command: "merge", confidence: 0.9 }), score: async () => 0.97 };
+  const readers = { choose: async () => null, translate: async () => ({ plan: { kind: "skills" as const, skills: [{ skill: "merge" as const }], weight: null }, confidence: 0.9 }), score: async () => 0.97 };
   const r = await request(null as never, { actor: { login: "mira", githubId: 1 }, on: ITEM, items: [], text: "get this in", via: "dashboard" }, { ...DASHBOARD, store: w.store, now: () => AT, readers });
   assert.equal(r.kind, "waiting");
   assert.deepEqual(w.events.map((e) => e.kind), ["message"]);
@@ -180,13 +180,13 @@ test("on a surface that takes a late reply, text the parser cannot read is recor
   // A job that stopped after it applied the reading, before it replied, answers with what ran and reads nothing again.
   w.events.pop();
   let reads = 0;
-  await readMessage(null as never, w.queued[0]!, { store: w.store, now: () => AT, readers: { ...readers, translate: async () => (reads++, { command: "merge", confidence: 0.9 }) } });
+  await readMessage(null as never, w.queued[0]!, { store: w.store, now: () => AT, readers: { ...readers, translate: async () => (reads++, { plan: { kind: "skills" as const, skills: [{ skill: "merge" as const }], weight: null }, confidence: 0.9 }) } });
   assert.equal(reads, 0);
   assert.deepEqual(w.events.map((e) => e.kind), ["message", "command", "reply"]);
   assert.equal(w.events[2]!.kind === "reply" && w.events[2]!.text, "Approved for merge by mira.");
 });
 
-test("prose goes to the readers whatever command words it holds: instructions become the fix's words as written, and a natural command reads as that command", async () => {
+test("prose goes to the router whatever command words it holds: instructions become the fix's words as written, and a natural command reads as that command", async () => {
   const paragraph = "The loader drops rows when two ids match.\nKeep both, merge them into one entry with a counter, and do not touch the export path.";
   const instructions = world(rowOf(), null);
   const asFix = { choose: async () => ({ "fix as written": 0.95, merge: 0.02 }), translate: async () => null, score: async () => null };
@@ -196,12 +196,12 @@ test("prose goes to the readers whatever command words it holds: instructions be
 
   // Jev choosing none of the commands is not the end: Haiku reads the text, and Jev's score of that reading decides.
   const natural = world(rowOf(), null);
-  const viaHaiku = { choose: async () => ({ "none of these": 0.8 }), translate: async () => ({ command: "merge", confidence: 0.9 }), score: async () => 0.97 };
+  const viaHaiku = { choose: async () => ({ "none of these": 0.8 }), translate: async () => ({ plan: { kind: "skills" as const, skills: [{ skill: "merge" as const }], weight: null }, confidence: 0.9 }), score: async () => 0.97 };
   await send("could you get this one in for me", natural, {}, { readers: viaHaiku });
   assert.equal(natural.now().row.goal, "merge");
   const polite = world(rowOf(), null);
-  await send("please merge it", polite, {}, { readers: asFix });
-  assert.equal(polite.now().row.goal, "merge", "a plain command in polite words needs no reader");
+  await send("please merge it", polite, {}, { readers: { choose: async () => ({ merge: 0.97, "fix as written": 0.01 }), translate: async () => null, score: async () => null } });
+  assert.equal(polite.now().row.goal, "merge", "a command in polite words is the router's: Jev's clear choice runs it");
 
   // Neither reader reads it: nothing runs, and the reply quotes no command word picked out of the prose.
   const unread = world(rowOf(), null);
@@ -232,12 +232,12 @@ test("on an item approved for merge, a reading that runs a fix merges after it: 
 
   // Jev chose none and Haiku reads a merge that Jev scores low: proposed, not run.
   const low = world(rowOf(), null);
-  const lowMerge = { choose: async () => ({ "none of these": 0.8 }), translate: async () => ({ command: "merge", confidence: 0.9 }), score: async () => 0.92 };
+  const lowMerge = { choose: async () => ({ "none of these": 0.8 }), translate: async () => ({ plan: { kind: "skills" as const, skills: [{ skill: "merge" as const }], weight: null }, confidence: 0.9 }), score: async () => 0.92 };
   assert.equal((await send("could you get this one in for me", low, {}, { readers: lowMerge })).kind, "ambiguous");
   assert.equal(low.now().row.goal, null);
   // A high score with Jev's own choice close behind is proposed too.
   const close = world(rowOf(), null);
-  const rivalled = { choose: async () => ({ hold: 0.85, "none of these": 0.1 }), translate: async () => ({ command: "merge", confidence: 0.9 }), score: async () => 0.97 };
+  const rivalled = { choose: async () => ({ hold: 0.85, "none of these": 0.1 }), translate: async () => ({ plan: { kind: "skills" as const, skills: [{ skill: "merge" as const }], weight: null }, confidence: 0.9 }), score: async () => 0.97 };
   assert.equal((await send("could you get this one in for me", close, {}, { readers: rivalled })).kind, "ambiguous");
   assert.equal(close.now().row.goal, null);
 });
@@ -246,7 +246,7 @@ test("a replayed surface message is recorded and read once, and its reply goes t
   const w = world(rowOf(), null);
   w.store.facts = async (_db, item) => factsOf({ ...w.now().row, item }, null);
   w.store.tracked = async () => new Set(["photocraft"]);
-  const readers = { choose: async () => null, translate: async () => ({ command: "hold", confidence: 0.9 }), score: async () => 0.97 };
+  const readers = { choose: async () => null, translate: async () => ({ plan: { kind: "skills" as const, skills: [{ skill: "hold" as const }], weight: null }, confidence: 0.9 }), score: async () => 0.97 };
   const items = [ITEM, { repo: "photocraft", number: 13 }];
   const sent = () => request(null as never, { actor: { login: "mira", githubId: 1 }, on: null, items, text: "pause these two", via: "discord", replyTo: "discord:1/2/3" },
     { store: w.store, now: () => AT, readers, replyLater: true });

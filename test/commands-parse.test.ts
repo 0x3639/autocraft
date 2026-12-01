@@ -32,12 +32,14 @@ test("everything after a command word's colon is its instructions, as written, w
   assert.ok(!words(parse("fix-up: rename the helper, then merge")).includes("merge"));
 });
 
-test("plain commands read as before, and a command word inside a sentence of the person's own runs nothing", () => {
+test("only a message that is commands in the registry's words is an exact match; any other words go to the router", () => {
   assert.deepEqual(words(parse("review and merge")), ["review", "merge"]);
   assert.deepEqual(words(parse("fix-up and merge")), ["fix-up", "merge"]);
-  assert.deepEqual(words(parse("fix the UV seam normals, then merge")), ["fix", "merge"]);
+  assert.deepEqual(words(parse("fix 1 and 3, drop 2, then merge")), ["fix", "fix", "drop", "merge"]);
   assert.deepEqual(words(parse("weight 8")), ["weight"]);
-  assert.equal(parse("The export path is wrong on Windows; fix the separator handling, then merge.").kind, "ambiguous");
+  for (const prose of ["fix the UV seam normals, then merge", "please merge it", "The export path is wrong on Windows; fix the separator handling, then merge.", "sure, fix the typo", "do not close this"]) {
+    assert.equal(parse(prose).kind, "ambiguous", prose);
+  }
 });
 
 test("after a command word's colon, a clause that puts the merge off keeps the work from merging, and any other clause about the process runs nothing", () => {
@@ -57,6 +59,8 @@ test("after a command word's colon, a clause that puts the merge off keeps the w
   }
 });
 
-test("a fix after an item, a yes or an assent keeps its words as written", () => {
-  for (const lead of ["sure,", "agreed,", "ok", "photocraft#12"]) assert.equal(fixText(parse(`${lead} fix the typo`)), "the typo", lead);
+test("ask author keeps the person's words for the author, unless they speak about the process", () => {
+  const p = parse("ask the author to wire the group editor into the tab bar");
+  assert.deepEqual(p.kind === "commands" && p.parts, [{ word: "ask-author", args: "wire the group editor into the tab bar" }]);
+  assert.equal(parse("ask the author to rebase, then merge when they push").kind, "ambiguous");
 });

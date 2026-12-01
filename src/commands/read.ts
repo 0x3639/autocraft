@@ -1,20 +1,19 @@
-// A model reading of text the command parser could not read, on every surface. The caller lists the commands the items can take now
-// (read-choice.ts, over a ReadContext it loads) and Jev picks one with a single choice question, server side, with no Task Runner;
-// choices that would run the same command count as one. A reading runs as if the sender had typed it only with Jev's probability at
-// READ_RUN_SCORE or more, a lead of READ_MARGIN or more over the next choice, the message's own items (a text that names another item
-// is only proposed), and no condition or hedge in the text (a hold runs anyway; a reading that only carries out the text as
-// instructions may hold its own not, if and when) (readingRuns). "None of these" is no choice: Haiku reads the text as when Jev is
-// unsure. A reading of `ask` (the text is only a question) runs at the same bar; on a surface without questions `ask` is no choice.
-// When Jev's choice does not run (Jev unsure, or no answer), Haiku translates the text into one command in the parser's words: on
-// another user's free Interactive slot first, else on the sender's own Task Runner (the call's fallback, outside its slots), never
-// on other users' pipeline slots; for a quiet item only on the sender's own Task Runner (a bound call). The command must parse in
-// full, name no item the text does not, and hold no word in a fix's instructions that the text (or a plan part's title) does not;
-// Jev's score of whether the text asks for exactly it decides as above, with its lead over Jev's most probable other choice than
-// "none of these"; a translation that merges or closes runs only from READ_TRANSLATED_MERGE_SCORE.
-// When Haiku's reading does not run either, the caller proposes Jev's choice, and the next one too at READ_SECOND_SCORE or more
-// (Haiku's reading when Jev gave no answer); when no Task Runner was free for Haiku, the caller's reply gives that reason. The
-// text goes only into the calls, whose recorded texts are deleted when they end.
-// run-text.ts runs readings for the workflow core; src/commands/request.ts for the item core.
+// The chat router (design 5-7): every message the exact match (parse.ts) does not read, on every surface, becomes a run plan over the
+// skills registry. Jev first: the caller lists what the items can run now (read-choice.ts, over a ReadContext it loads) and Jev
+// picks one with a single choice question, server side, with no Task Runner; choices whose plans run the same commands count as one.
+// When Jev's choice does not run (unsure, "none of these", or no answer), Haiku writes the plan as JSON (command.read): on another
+// user's free Interactive slot first, else on the sender's own Task Runner (the call's fallback, outside its slots), never on other
+// users' pipeline slots; for a quiet item only on the sender's own Task Runner (a bound call). Haiku's plan must pass validatePlan (every skill applies, parts exist,
+// instructions are the message's own words, no item the message does not name), and Jev scores whether the message asks for
+// exactly it, with its lead over Jev's most probable other choice.
+//
+// A reading runs only when (readingRuns): Jev's score clears the bar of the plan's risk (READ_BARS: low 0.8, medium 0.9, high 0.95)
+// with a lead of READ_MARGIN; the plan is on the message's own items; and the text holds no condition, hedge, negation or question,
+// apart from conditions the plan's workflow meets anyway (green CI beside a merge). A hold runs whatever the text says, a question
+// is only answered, and a plan that only carries out the message as instructions may hold the message's own not, if and when.
+// When nothing runs, the caller proposes Jev's choice (and the next one at READ_SECOND_SCORE or more), or Haiku's plan; when no Task
+// Runner was free for Haiku, the reply gives that reason. The text goes only into the calls, whose recorded texts are deleted when
+// they end.
 import { runModelStep, type ClaudeStep, type JevStep } from "../agents/step.ts";
 import { removeRunTexts } from "../data/inference/index.ts";
 import type { Db } from "../db/index.ts";
@@ -22,53 +21,43 @@ import { homeOwner, knownOwner } from "../owners.ts";
 import { CLAUDE_PROMPTS, jevRequestOf } from "../prompts/index.ts";
 import { tierOfModel } from "../remote/mode.ts";
 import { interactiveTaker, ownTaker } from "../remote/takers.ts";
-import { askedQuestion, CONDITION, GUARD, instructionsInDoubt, MEANING_WORDS, parse, type ParseOptions } from "./parse.ts";
-import type { ItemRef, Parsed } from "./parsed.ts";
-import { addedWords, jevScore, NONE_CHOICE, parseTranslation, READ_MARGIN, READ_RUN_SCORE, READ_SECOND_SCORE, READ_TRANSLATED_MERGE_SCORE, readState, scoreState, type ReadAsk, type ScoreAsk } from "./read-ask.ts";
-import { ASK_CHOICE, candidatesFor, choiceCriteria, groupChoice, jevChoice, rivalScore, type Candidate, type ChoiceItem, type Distribution } from "./read-choice.ts";
+import { hedged, instructionsInDoubt, withoutAccepted } from "./doubt.ts";
+import type { ItemRef } from "./parsed.ts";
+import { approvesMerge, describePlan, onlyHolds, planFromReply, planRisk, validatePlan, type RunPlan } from "./plan.ts";
+import { jevScore, NONE_CHOICE, READ_BARS, READ_MARGIN, READ_SECOND_SCORE, READ_TEXT_CHARS, readState, scoreState, type ReadAsk, type ScoreAsk } from "./read-ask.ts";
+import { candidatesFor, choiceCriteria, effectOf, groupChoice, jevChoice, rivalScore, type Candidate, type ChoiceItem, type Distribution } from "./read-choice.ts";
+import type { Risk } from "../skills/registry.ts";
 
-export { READ_MARGIN, READ_RUN_SCORE, READ_SECOND_SCORE, READ_TRANSLATED_MERGE_SCORE } from "./read-ask.ts";
-/** The longest a reading may take, from the first call to the score, while the sender waits for the reply (dashboard, agent, Discord); past it the parser's own reply goes out. */
+export { READ_BARS, READ_MARGIN, READ_SECOND_SCORE } from "./read-ask.ts";
+/** The longest a reading may take, from the first call to the score, while the sender waits for the reply (dashboard, agent, Discord). */
 export const READ_WAIT_MS = 45_000;
 /** The same for a reading off the request (a GitHub comment, read off the comment drain). */
 export const READ_BACKGROUND_WAIT_MS = 90_000;
 /** Items one message may be about. */
 export const READ_OWN_MAX = 100;
-/** How long each translate call waits in the queue for a Task Runner to take it. */
+/** How long each plan call waits in the queue for a Task Runner to take it. */
 export const READ_TAKE_WAIT_MS = 8_000;
 /** The step the calls are recorded under; their texts are deleted when they end. */
 export const READ_STEP = "command-read";
-/** Words that put a command off to a later time or carve something out of it, beside the parser's own condition words (CONDITION). */
-const LATER = /(?<![\w-])(?:if|after|when|until|once|before|later|tomorrow|except|without|minus|other than|apart from|instead of)(?![\w-])/i;
-/**
- * A text that negates, hedges, asks or sets a condition: the parser's guard (GUARD), the words an unclear reply never reads back as a
- * command (MEANING_WORDS), its condition words (CONDITION) and LATER. Such a text never runs a reading, unless it is a hold.
- */
-export function hedged(text: string): boolean {
-  const s = text.replace(/[\u2018\u2019]/g, "'");
-  return GUARD.test(s) || MEANING_WORDS.test(s) || LATER.test(s) || s.toLowerCase().split(/[^\p{L}']+/u).some((w) => CONDITION.test(w));
-}
 
-export type Translation = { command: string | null; confidence: number };
+/** Haiku's plan and how sure it is. */
+export type Translation = { plan: RunPlan; confidence: number };
 /**
- * `fit`: how its items fit the message (itemsFit). `asks`: the command is ask, the text only a question. `lead`: how far Jev's choice,
- * or Jev's score of a translation, is ahead of Jev's next most probable choice (absent when Jev gave no choice). `also`: the next most
- * probable command, proposed beside it. `translated`: Haiku's translation, whatever scored it.
+ * `fit`: how its items fit the message (own: the message's own items; text: the text names another item, so it is only proposed).
+ * `lead`: how far Jev's choice, or Jev's score of Haiku's plan, is ahead of Jev's next most probable choice (absent when Jev gave no
+ * choice). `also`: the next most probable plan, proposed beside it. `translated`: Haiku's plan, whatever scored it. `risk`: the plan's.
  */
-export type Reading = { command: string; parsed: Parsed; score: number; source: "jev" | "haiku"; fit: "own" | "text"; asks?: true; lead?: number; also?: string; translated?: true };
-
-/** A translation that reads the text as a question: `ask` alone, or with words after it other than the author's. */
-const readsAsk = (command: string): boolean => /^ask$/i.test(command.trim()) || askedQuestion(command) !== null;
+export type Reading = { plan: RunPlan; command: string; score: number; source: "jev" | "haiku"; fit: "own" | "text"; risk: Risk; lead?: number; also?: string; translated?: true };
 
 /** The choice question's input: the message and its items as the call shows them, and the choices. */
 export type ChooseAsk = { ask: ReadAsk; candidates: Candidate[] };
 
-/** What tests replace: Jev's choice, the translate call and Jev's score (each null: no answer). */
+/** What tests and the eval replace: Jev's choice, Haiku's plan and Jev's score (each null: no answer). */
 export type ReadDeps = {
   choose?: (db: Db, ask: ChooseAsk) => Promise<Distribution | null>;
   /** `ownOnly`: only the sender's own Task Runner may read it (a quiet item). `no-runner`: no Task Runner could take the call. */
   translate?: (db: Db, ask: ReadAsk, login: string, o: { ownOnly: boolean; takeWaitMs?: number }) => Promise<Translation | "no-runner" | null>;
-  score?: (db: Db, ask: ScoreAsk) => Promise<number | null>;
+  score?: (db: Db, ask: ScoreAsk & { field: "exact" | "question" }) => Promise<number | null>;
 };
 
 export type ReadText = {
@@ -76,21 +65,18 @@ export type ReadText = {
   text: string;
   /** The items the message was written on, or names. */
   own: readonly ItemRef[];
-  /**
-   * The command must name its items, exactly the items of `own` (a surface with no item of its own: Discord, a dashboard list typed
-   * as text). Otherwise `own` is the item the text was written on, or the items selected: the command names none, or only those.
-   */
+  /** The message names its items itself (a surface with no item of its own): a plan names none, and runs on exactly `own`. */
   named: boolean;
-  /** The parser found a condition beside the text's command (parseComment): a reading is only proposed. */
+  /** The exact match found a condition beside the text's command (parseComment): a reading is only proposed. */
   condition?: boolean;
   /** An item of the message is approved for merge: a fix keeps the approval, so a reading that fixes merges after it. */
   approved?: boolean;
   /** The longest the reading may take (default READ_WAIT_MS). */
   waitMs?: number;
-  /** How long each translate call waits for a Task Runner to take it (default READ_TAKE_WAIT_MS): longer for a reading nobody waits on. */
+  /** How long each plan call waits for a Task Runner to take it (default READ_TAKE_WAIT_MS): longer for a reading nobody waits on. */
   takeWaitMs?: number;
-  /** How the command read is parsed (the item's repo for a bare #n). */
-  parse?: ParseOptions;
+  /** The repo of the item the text was written on (a bare #n in the text is its item). */
+  repo?: string;
   deps?: ReadDeps;
 };
 
@@ -113,30 +99,11 @@ export function refsIn(text: string, repo?: string): ItemRef[] {
   return out;
 }
 
-/**
- * How the command's items fit the message: `own` when they are the message's own (none, or exactly the items of `own`; a named list
- * must name them), `text` when every item the command names stands in the text but they are not that, a part of `own` included (it
- * may only be proposed), `none` when it names an item the text does not. A duplicate's original and an autorepin target count as named.
- */
-function itemsFit(p: Parsed, command: string, read: ReadText): "own" | "text" | "none" {
-  if (p.kind === "ambiguous") return "none";
-  const items = p.items ?? [];
-  const inText = [...read.own, ...refsIn(read.text, read.parse?.repo)];
-  const home = read.parse?.repo ?? read.own[0]?.repo ?? "";
-  const originals = p.kind === "commands" ? p.parts.flatMap((x) => (x.word === "close" && x.reason?.as === "duplicate" ? [{ repo: x.reason.of.repo ?? home, number: x.reason.of.number }] : [])) : [];
-  // A bare #n in the command's words is a plan part or an item the parse already resolved; named items are checked by name.
-  if (![...items, ...originals, ...refsIn(command)].every((i) => inText.some((o) => sameRef(i, o)))) return "none";
-  const ofOwn = items.every((i) => read.own.some((o) => sameRef(i, o)));
-  const all = ofOwn && read.own.every((o) => items.some((i) => sameRef(i, o)));
-  const fits = read.named ? items.length > 0 && all : items.length === 0 || all;
-  return fits ? "own" : "text";
-}
-
-const TRANSLATE = (id: "command.read" | "interactive.command-read"): ClaudeStep<ReadAsk, Translation> => ({
+const PLAN = (id: "command.read" | "interactive.command-read"): ClaudeStep<ReadAsk, Translation> => ({
   provider: "claude", id,
   toPrompt: (a) => [a],
   parse: async (text) => {
-    const v = parseTranslation(text);
+    const v = planFromReply(text);
     return v === null ? null : { value: v };
   },
 });
@@ -154,19 +121,19 @@ const CHOOSE: JevStep<ChooseAsk, Distribution> = {
     return c === null ? null : { value: c };
   },
 };
-const SCORE: JevStep<ScoreAsk, number> = {
+const SCORE: JevStep<ScoreAsk & { field: "exact" | "question" }, number> = {
   provider: "jev", id: "command.read.jev",
-  request: (a) => ({ item: { ref: "command" }, body: readRequest(readsAsk(a.command) ? "question" : "exact", scoreState(a)) }),
-  parse: (answers, _a, ctx) => {
-    const p = ctx.code === 0 ? jevScore(answers, readsAsk(_a.command) ? "question" : "exact") : null;
+  request: (a) => ({ item: { ref: "command" }, body: readRequest(a.field, scoreState(a)) }),
+  parse: (answers, a, ctx) => {
+    const p = ctx.code === 0 ? jevScore(answers, a.field) : null;
     return p === null ? null : { value: p };
   },
 };
 
-/** One translate call; null when no Task Runner took it in time or it gave no answer. */
-async function translateOn(db: Db, id: "command.read" | "interactive.command-read", a: ReadAsk, waitMs: number, who: { forLogin: string } | { fallbackLogin: string }): Promise<Translation | null> {
+/** One plan call; null when no Task Runner took it in time or it gave no answer. */
+async function planOn(db: Db, id: "command.read" | "interactive.command-read", a: ReadAsk, waitMs: number, who: { forLogin: string } | { fallbackLogin: string }): Promise<Translation | null> {
   try {
-    const r = await runModelStep(db, TRANSLATE(id), a, { maxWaitMs: waitMs, ...who });
+    const r = await runModelStep(db, PLAN(id), a, { maxWaitMs: waitMs, ...who });
     return r.ok ? r.value : null;
   } catch {
     return null;
@@ -188,7 +155,7 @@ async function translate(db: Db, a: ReadAsk, login: string, o: { ownOnly: boolea
   const c = { prompt_id: id, repos, tier: tierOfModel(CLAUDE_PROMPTS[id].models[0]!) };
   try {
     if (!await (o.ownOnly ? ownTaker(db, login, c) : interactiveTaker(db, login, c))) return "no-runner";
-    return await translateOn(db, id, a, wait, o.ownOnly ? { forLogin: login } : { fallbackLogin: login });
+    return await planOn(db, id, a, wait, o.ownOnly ? { forLogin: login } : { fallbackLogin: login });
   } finally {
     await removeRunTexts(db, { steps: [READ_STEP], finishedOnly: true }).catch(() => 0);
   }
@@ -205,7 +172,7 @@ async function choose(db: Db, a: ChooseAsk): Promise<Distribution | null> {
   }
 }
 
-async function score(db: Db, a: ScoreAsk): Promise<number | null> {
+async function score(db: Db, a: ScoreAsk & { field: "exact" | "question" }): Promise<number | null> {
   try {
     const r = await runModelStep(db, SCORE, a);
     return r.ok ? r.value : null;
@@ -216,95 +183,62 @@ async function score(db: Db, a: ScoreAsk): Promise<number | null> {
   }
 }
 
-/** The text's question as `ask` proposes it: whole when it is short, else the usage. */
-export const askProposal = (text: string): string => {
-  const said = text.trim().replace(/\s+/g, " ");
-  return said.length <= PROPOSED_QUESTION_CHARS ? `ask ${said}` : "ask <question>";
-};
-
-/** What a reading runs, as one key: the same commands in any order count as one, and a fix in the message's words as one whatever its wording. */
-const runsKey = (p: Parsed): string =>
-  p.kind === "commands"
-    ? JSON.stringify(p.parts.map((x) => JSON.stringify([x.word, "part" in x ? (typeof x.part === "string" ? "words" : x.part) : null, "weight" in x ? x.weight : null, "reason" in x ? x.reason ?? null : null])).sort())
-    : p.kind;
-/** The choices that run what a translation runs. */
-const sameAs = (p: Parsed | "ask") => (c: Candidate): boolean => (p === "ask" ? c.label === ASK_CHOICE : c.parsed !== null && runsKey(c.parsed) === runsKey(p));
-
-/** Jev's most probable choice other than "none of these" and those `same` matches: what a translation must lead; undefined when Jev gave no choice. */
+/** Jev's most probable choice other than "none of these" and those `same` matches: what Haiku's plan must lead; undefined when Jev gave no choice. */
 type Rival = (same: (c: Candidate) => boolean) => number | undefined;
 
-/**
- * Jev's choice among the commands the items can take now: null when Jev gave no answer or chose none of them. A text that names an
- * item that is not one of the message's own only proposes it.
- */
+/** What the router sees of the message's items: the call's input, whether one item is quiet, the items as the choices see them, and whether `ask` is a choice. */
+export type ReadContext = { ask: ReadAsk; quiet: boolean; choice: ChoiceItem[]; /** The surface answers questions: `ask` is a choice. */ asks: boolean };
+
+/** The plan's items: `text` when the text names an item that is not one of the message's own (it may only be proposed). */
+const fitOf = (read: ReadText): "own" | "text" => (refsIn(read.text, read.repo).some((r) => !read.own.some((o) => sameRef(r, o))) ? "text" : "own");
+const recOf = (ctx: ReadContext): ChoiceItem["rec"] => (ctx.choice.length === 1 ? ctx.choice[0]!.rec : null);
+
+/** Jev's choice among what the items can run now: null when Jev gave no answer or chose none of them. */
 async function chosen(db: Db, read: ReadText, ctx: ReadContext): Promise<{ reading: Reading | null; rival: Rival }> {
-  const { ask } = ctx;
   const candidates = candidatesFor(ctx.choice, read.text, { asks: ctx.asks });
-  const dist = await (read.deps?.choose ?? choose)(db, { ask, candidates });
-  const effects = ctx.effects?.(candidates);
-  const rival: Rival = (same) => (dist ? rivalScore(dist, candidates, same, effects) : undefined);
-  return { reading: picked(read, candidates, dist ? groupChoice(dist, candidates, effects) : null), rival };
-}
-
-function picked(read: ReadText, candidates: readonly Candidate[], c: ReturnType<typeof groupChoice>): Reading | null {
-  if (!c) return null;
+  const dist = await (read.deps?.choose ?? choose)(db, { ask: ctx.ask, candidates });
+  const rival: Rival = (same) => (dist ? rivalScore(dist, candidates, same) : undefined);
+  const c = dist ? groupChoice(dist, candidates) : null;
+  if (!c) return { reading: null, rival };
   const pick = candidates.find((x) => x.label === c.label)!;
-  if (pick.label === NONE_CHOICE) return null;
+  if (pick.label === NONE_CHOICE || !pick.plan) return { reading: null, rival };
   const next = c.second ? candidates.find((x) => x.label === c.second!.label) : undefined;
-  const also = next && c.second!.score >= READ_SECOND_SCORE ? (next.label === ASK_CHOICE ? askProposal(read.text) : next.parsed ? next.command : undefined) : undefined;
-  const lead = c.score - (c.second?.score ?? 0);
-  const base = { score: c.score, source: "jev" as const, lead, ...(also ? { also } : {}) };
-  if (pick.label === ASK_CHOICE) return { ...base, command: "ask", parsed: { kind: "ambiguous", understood: "", rest: "" }, fit: read.own.length === 1 ? "own" : "text", asks: true };
-  const others = refsIn(read.text, read.parse?.repo).some((r) => !read.own.some((o) => sameRef(r, o)));
-  const parsed: Parsed = read.named ? { ...pick.parsed!, items: [...read.own] } as Parsed : pick.parsed!;
-  return { ...base, command: pick.command, parsed, fit: others ? "text" : "own" };
+  const also = next?.plan && c.second!.score >= READ_SECOND_SCORE ? next.command : undefined;
+  const reading: Reading = {
+    plan: pick.plan, command: pick.command, score: c.score, source: "jev", lead: c.score - (c.second?.score ?? 0), fit: fitOf(read), risk: planRisk(pick.plan, recOf(ctx)),
+    ...(also ? { also } : {}),
+  };
+  return { reading, rival };
 }
 
 /**
- * What the readers see of the message's items, from whichever core holds their state: the call's input, whether one item is quiet,
- * the items as the choices see them, what each choice would run (choices with the same key are one effect), and whether `ask` is a choice.
+ * The router over a context the caller loaded. `noRunner`: Jev's choice did not run and no Task Runner was free for Haiku, so the
+ * reading is Jev's unsure one, or none.
  */
-export type ReadContext = { ask: ReadAsk; quiet: boolean; choice: ChoiceItem[]; effects?: (cands: readonly Candidate[]) => ReadonlyMap<string, string>; /** The surface answers questions: `ask` is a choice. */ asks: boolean };
-
-/**
- * readCommand over a context the caller loaded. `noRunner`: Jev's choice did not run and no Task Runner was free for Haiku, so
- * the reading is Jev's unsure one, or none.
- */
-export async function readCommandWith(db: Db, login: string, read: ReadText, ctx: ReadContext): Promise<{ reading: Reading | null; noRunner: boolean }> {
-  // Jev choosing none of the commands is Jev unsure too: Haiku reads the text in its own words, and only when neither reads it does nothing run.
+export async function routeMessage(db: Db, login: string, read: ReadText, ctx: ReadContext): Promise<{ reading: Reading | null; noRunner: boolean }> {
+  // Jev choosing none of the choices is Jev unsure too: Haiku writes the plan, and only when neither reads it does nothing run.
   const { reading: jev, rival } = await chosen(db, read, ctx);
   if (jev && readingRuns(jev, read)) return { reading: jev, noRunner: false };
-  const haiku = await translated(db, login, read, ctx.ask, ctx.quiet, rival);
+  const haiku = await planned(db, login, read, ctx, rival);
   if (haiku === "no-runner") return { reading: jev ?? null, noRunner: true };
   return { reading: jev && !(haiku && readingRuns(haiku, read)) ? jev : haiku, noRunner: false };
 }
 
-/** Haiku's translation of the text, checked by the parser and scored by Jev; null when there is none, `no-runner` when no Task Runner could take it. */
-async function translated(db: Db, login: string, read: ReadText, ask: ReadAsk, quiet: boolean, rival: Rival): Promise<Reading | "no-runner" | null> {
-  const tr = await (read.deps?.translate ?? translate)(db, ask, login, { ownOnly: quiet, ...(read.takeWaitMs !== undefined && { takeWaitMs: read.takeWaitMs }) });
+/** Haiku's plan of the text, validated and scored by Jev; null when there is none, `no-runner` when no Task Runner could take it. */
+async function planned(db: Db, login: string, read: ReadText, ctx: ReadContext, rival: Rival): Promise<Reading | "no-runner" | null> {
+  const tr = await (read.deps?.translate ?? translate)(db, ctx.ask, login, { ownOnly: ctx.quiet, ...(read.takeWaitMs !== undefined && { takeWaitMs: read.takeWaitMs }) });
   if (tr === "no-runner") return tr;
-  if (!tr?.command) return null;
-  if (readsAsk(tr.command)) {
-    const p = await (read.deps?.score ?? score)(db, { message: ask.message, command: "ask" });
-    const fit = read.own.length === 1 ? "own" : "text";
-    const parsed: Parsed = { kind: "ambiguous", understood: "", rest: "" };
-    const r = rival(sameAs("ask"));
-    return p === null ? { command: "ask", parsed, score: tr.confidence, source: "haiku", fit, asks: true, translated: true }
-      : { command: "ask", parsed, score: p, source: "jev", fit, asks: true, translated: true, ...(r === undefined ? {} : { lead: p - r }) };
-  }
-  const parsed = parse(tr.command, read.parse);
-  const fit = itemsFit(parsed, tr.command, read);
-  if (fit === "none") return null;
-  // A fix's words are the person's own: a reading that adds to them is no reading.
-  if (parsed.kind === "commands" && parsed.parts.some((x) => x.word === "fix" && typeof x.part === "string" && addedWords(x.text ?? x.part, ask).length)) return null;
-  const p = await (read.deps?.score ?? score)(db, { message: ask.message, command: tr.command });
-  const r = rival(sameAs(parsed));
-  return p === null ? { command: tr.command, parsed, score: tr.confidence, source: "haiku", fit, translated: true }
-    : { command: tr.command, parsed, score: p, source: "jev", fit, translated: true, ...(r === undefined ? {} : { lead: p - r }) };
+  if (!tr || tr.plan.kind === "unclear") return null;
+  const plan: RunPlan = tr.plan.kind === "question" || tr.plan.kind === "request" ? { ...tr.plan, text: read.text.trim() } : tr.plan;
+  if (validatePlan(plan, { message: read.text, items: ctx.choice, named: [...read.own, ...refsIn(read.text, read.repo)], repo: read.repo ?? read.own[0]?.repo ?? "" }) !== null) return null;
+  const command = describePlan(plan, READ_TEXT_CHARS);
+  const field = plan.kind === "question" ? "question" : "exact";
+  const p = await (read.deps?.score ?? score)(db, { message: ctx.ask.message, command, field });
+  const key = effectOf({ label: "", meaning: "", plan, command });
+  const r = rival((c) => effectOf(c) === key);
+  const base = { plan, command: describePlan(plan), fit: fitOf(read), risk: planRisk(plan, recOf(ctx)), translated: true as const };
+  return p === null ? { ...base, score: tr.confidence, source: "haiku" } : { ...base, score: p, source: "jev", ...(r === undefined ? {} : { lead: p - r }) };
 }
-
-/** The longest question a proposal quotes whole; a longer one is proposed as the usage. */
-const PROPOSED_QUESTION_CHARS = 200;
 
 /** Resolves after `ms` with null, or with the promise's value; a rejection is null. */
 export const within = <T>(ms: number, p: Promise<T>): Promise<T | null> => {
@@ -312,30 +246,36 @@ export const within = <T>(ms: number, p: Promise<T>): Promise<T | null> => {
   return Promise.race([p.catch(() => null), new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), ms); })]).finally(() => clearTimeout(timer));
 };
 
-const isHold = (p: Parsed): boolean => p.kind === "commands" && p.parts.length > 0 && p.parts.every((x) => x.word === "hold");
-
-const carriesNoMerge = (p: Parsed): boolean => p.kind === "commands" && p.parts.some((x) => x.word === "no-merge");
-/** A reading that merges or closes: a merge or close command, or a yes, which may run a recommendation that merges. */
-const mergesOrCloses = (p: Parsed): boolean => p.kind === "yes" || (p.kind === "commands" && (!!p.yes || p.parts.some((x) => x.word === "merge" || x.word === "close")));
+/** Steps that carry out the message's own words: a fix or fix-up with instructions, an implementation. */
+const carriesWords = (p: RunPlan): boolean =>
+  p.kind === "request" ||
+  (p.kind === "skills" && p.skills.some((s) => !!s.instructions) && p.skills.every((s) => s.skill === "implement" || ((s.skill === "fix" || s.skill === "fix-up") && !s.parts?.length)));
 
 /**
- * A reading that only carries out the message as instructions (a fix or an implementation in its words, no merge, perhaps no-merge):
- * the message's own "not", "if" or "when" inside clauses about the code say what the code should do, so they doubt nothing. A question,
- * a hedge, a later time or a clause about the process still does (instructionsInDoubt). On an item approved for merge the fix merges
- * after it, so only a reading that keeps it from merging counts.
+ * A plan that only carries out the message as instructions (a fix or an implementation in its words, no merge): the message's own
+ * "not", "if" or "when" inside clauses about the code say what the code should do, so they doubt nothing. A question, a hedge, a later
+ * time or a clause about the process still does (instructionsInDoubt). On an item approved for merge the fix merges after it, so it
+ * never counts there.
  */
-const asInstructions = (p: Parsed, read: Pick<ReadText, "text" | "condition" | "approved">): boolean =>
-  p.kind === "commands" && p.parts.some((x) => x.word === "fix" && typeof x.part === "string") &&
-  p.parts.every((x) => x.word === "implement" || x.word === "no-merge" || (x.word === "fix" && typeof x.part === "string")) &&
-  !read.condition && (!read.approved || carriesNoMerge(p)) && !instructionsInDoubt(read.text);
+const asInstructions = (p: RunPlan, read: Pick<ReadText, "text" | "condition" | "approved">): boolean =>
+  carriesWords(p) && !read.condition && !read.approved && !instructionsInDoubt(read.text);
+
+/** Whether the plan's workflow holds a review before its merge, so "if the review is clean" is a condition it meets. */
+const reviews = (p: RunPlan): boolean => p.kind === "skills" && p.skills.some((s) => s.skill === "review" || s.skill === "fix-up" || s.skill === "implement");
 
 /**
- * Whether a reading runs without asking: Jev's score at READ_RUN_SCORE or more (READ_TRANSLATED_MERGE_SCORE for a translation that
- * merges or closes) with READ_MARGIN or more ahead of Jev's next choice when Jev gave one (Haiku's own
- * confidence only proposes), items that are the message's own, and no condition the parser found and no hedge in the text, unless it
- * is a hold or the message read as instructions (asInstructions).
+ * Whether a reading runs without asking: Jev's score at the bar of the plan's risk with READ_MARGIN or more ahead of Jev's next
+ * choice when Jev gave one (Haiku's own confidence only proposes), items that are the message's own, and no condition the exact match
+ * found and no hedge in the text beyond those the plan meets anyway, unless it is a hold, a question, or the message read as
+ * instructions (asInstructions).
  */
 export const readingRuns = (r: Reading, read: Pick<ReadText, "text" | "condition" | "approved">): boolean =>
-  r.source === "jev" && r.score >= READ_RUN_SCORE && (r.lead === undefined || r.lead >= READ_MARGIN) && r.fit === "own" &&
-  (!r.translated || !mergesOrCloses(r.parsed) || r.score >= READ_TRANSLATED_MERGE_SCORE) &&
-  (isHold(r.parsed) || !!r.asks || asInstructions(r.parsed, read) || (!read.condition && !hedged(read.text)));
+  r.source === "jev" && r.score >= READ_BARS[r.risk] && (r.lead === undefined || r.lead >= READ_MARGIN) && r.fit === "own" &&
+  (onlyHolds(r.plan) || r.plan.kind === "question" || asInstructions(r.plan, read) ||
+    (!read.condition && !hedged(withoutAccepted(read.text, { merges: approvesMerge(r.plan), reviews: reviews(r.plan) }))));
+
+/** The Jev request bodies the router sends, as the router eval's live mode sends them (scripts/router-eval.ts). */
+export const routerJevBodies = {
+  choose: (a: ChooseAsk): string => readRequest("command", readState(a.ask), choiceCriteria(a.candidates)),
+  score: (a: ScoreAsk & { field: "exact" | "question" }): string => readRequest(a.field, scoreState(a)),
+};

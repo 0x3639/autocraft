@@ -37,8 +37,9 @@ import type { CommandPart, Parsed } from "./parsed.ts";
 import { answersQuestion, applicable, applyCommands, reviewedOf } from "./apply.ts";
 import type { Command, ItemResult, Reader, Reading, RefusedCode, Request, RequestResult } from "./contract.ts";
 import { classifyText, type Classified } from "./classify.ts";
-import { parse, startsAsCommand, withoutMention } from "./parse.ts";
-import { readCommandWith, readingRuns, READ_BACKGROUND_WAIT_MS, READ_TAKE_WAIT_MS, READ_WAIT_MS, within, type ReadContext, type ReadDeps, type ReadText } from "./read.ts";
+import { parse, withoutMention } from "./parse.ts";
+import { planCommands } from "./plan.ts";
+import { routeMessage, readingRuns, READ_BACKGROUND_WAIT_MS, READ_TAKE_WAIT_MS, READ_WAIT_MS, within, type ReadContext, type ReadDeps, type ReadText } from "./read.ts";
 import type { ChoiceItem } from "./read-choice.ts";
 import type { ReadItem } from "./read-ask.ts";
 import { partsMatching } from "./parts.ts";
@@ -96,8 +97,6 @@ export type RequestOptions = {
   replyLater?: boolean;
   /** The surface takes notes: a text that starts with a person's @login is a note to them. */
   notes?: boolean;
-  /** The text was written in an item's chat: text the parser reads as nothing that holds a question mark is a question to the model. */
-  chatItem?: boolean;
   /**
    * The sender waits for the outcome: a `do` whose runner route (taskRoute, as queuedHold reads it) cannot take it soon is refused
    * at once instead of waiting on the item for a runner.
@@ -273,37 +272,31 @@ function readItemOf(f: Facts, veiled: boolean): { read: ReadItem; choice: Choice
 type Target = { key: ItemKey; facts: Facts };
 
 const classifyOf = (text: string, o: RequestOptions, repo: string | undefined): Classified =>
-  classifyText(text, { ...(o.slug ? { slug: o.slug } : {}), ...(repo ? { repo } : {}), chat: o.chatItem === true, notes: o.notes === true });
+  classifyText(text, { ...(o.slug ? { slug: o.slug } : {}), ...(repo ? { repo } : {}), notes: o.notes === true });
 
-/** The model reading of text the parser could not read, on the targets; null when no reader gave one in time. */
+/** The router's reading of text the exact match could not read, on the targets. */
 async function modelReading(db: Db, req: Request, s: RequestStore, o: RequestOptions, targets: Target[], waits?: Pick<ReadText, "waitMs" | "takeWaitMs">): Promise<Reading> {
   const plainReply = (p: Extract<Parsed, { kind: "ambiguous" }>): Reading => ({ kind: "ambiguous", understood: p.understood, rest: p.rest, reply: ambiguousReply(p, req.text) });
+  // What the exact match read before the words it could not is quoted only when the message opens with a command.
   const parsed = parse((o.slug ? withoutMention(req.text, o.slug) : req.text).trim(), targets[0] ? { repo: targets[0].key.repo } : {});
-  // What the parser read of a sentence of the person's own is only command words picked out of it: the reply quotes none of it.
-  const fallback = plainReply(parsed.kind === "ambiguous" && startsAsCommand(req.text, o.slug) ? parsed : { kind: "ambiguous", understood: "", rest: req.text });
+  const fallback = plainReply(parsed.kind === "ambiguous" ? parsed : { kind: "ambiguous", understood: "", rest: req.text });
   if (o.readers === false || !targets.length) return fallback;
   const quiet = await s.quiet(db, targets.map((x) => x.key));
   const seen = targets.map((x) => readItemOf(x.facts, quiet.has(itemId(x.key))));
+  const repo = targets[0]!.key.repo;
   const read: ReadText = {
     text: req.text, own: targets.map((x) => x.key), named: req.on === null && !req.items.length, approved: targets.some((x) => x.facts.row.approved !== null),
-    waitMs: o.readWaitMs ?? READ_WAIT_MS, ...waits,
-    parse: { repo: targets[0]!.key.repo, ...(o.slug ? { slug: o.slug } : {}) }, ...(o.readers ? { deps: o.readers } : {}),
+    waitMs: o.readWaitMs ?? READ_WAIT_MS, ...waits, repo, ...(o.readers ? { deps: o.readers } : {}),
   };
   const ctx: ReadContext = { ask: { ref: refOf(targets[0]!.key), message: req.text, items: seen.map((x) => x.read) }, quiet: quiet.size > 0, choice: seen.map((x) => x.choice), asks: true };
-  const out = await within(read.waitMs!, readCommandWith(db, req.actor.login, read, ctx));
+  const out = await within(read.waitMs!, routeMessage(db, req.actor.login, read, ctx));
   const reading = out?.reading ?? null;
   // Jev was unsure and no Task Runner was free for Haiku: nothing runs, and the reply says why.
   const noRunner = out?.noRunner === true;
   if (!reading) return noRunner ? { kind: "ambiguous", understood: "", rest: req.text, reply: noReaderLine() } : fallback;
   const reader: Reader = reading.source;
-  if (readingRuns(reading, read)) {
-    if (reading.asks) return { kind: "commands", commands: [{ word: "do", instructions: req.text.trim(), form: "read-only" }], items: [], reader, score: reading.score };
-    if (reading.parsed.kind !== "ambiguous") {
-      const one = targets.length === 1 ? targets[0]!.facts.row.parts : null;
-      return { kind: "commands", commands: commandsOf(reading.parsed, { repo: targets[0]!.key.repo, parts: one, planned: targets.length === 1 && plannedIssue(targets[0]!.facts) }), items: [], reader, score: reading.score };
-    }
-  }
-  const proposed = reading.asks ? `ask ${req.text.trim().slice(0, 200)}` : reading.command;
+  if (readingRuns(reading, read)) return { kind: "commands", commands: planCommands(reading.plan, { repo }), items: [], reader, score: reading.score };
+  const proposed = reading.command;
   const reply = noRunner
     ? t("I read this as `{command}`, but no Task Runner was free to read it more closely. Nothing runs: send `{command}` to run it.", { command: proposed })
     : reading.also && reading.also !== proposed
@@ -312,7 +305,7 @@ async function modelReading(db: Db, req: Request, s: RequestStore, o: RequestOpt
   return { kind: "ambiguous", understood: proposed, rest: req.text, reply };
 }
 
-/** Reads the text: the parser for plain commands, Jev for the rest, Haiku for what Jev is unsure of (design 6.3). */
+/** Reads the text: the exact match for plain commands, the router (Jev, then Haiku when Jev is unsure) for the rest. */
 export async function readText(db: Db, req: Request, o: RequestOptions = {}): Promise<Reading> {
   const s = { ...STORE, ...o.store };
   const now = o.now?.() ?? new Date().toISOString();
@@ -445,7 +438,7 @@ export async function readMessage(db: Db, m: { item: ItemKey; key: string }, o: 
     actor: { login: msg.by.login, githubId: null }, on: items.length === 1 ? items[0]! : null, items, text: msg.text, via: msg.by.via as Surface,
     ...(msg.replyTo ? { replyTo: msg.replyTo } : {}), ...(msg.questionId !== undefined ? { questionId: msg.questionId } : {}), ...(msg.head ? { head: msg.head } : {}),
   };
-  const opts: RequestOptions = { ...o, slug: o.slug ?? await s.slug(db), refuseWithoutRunner: true, chatItem: false };
+  const opts: RequestOptions = { ...o, slug: o.slug ?? await s.slug(db), refuseWithoutRunner: true };
   const now = o.now?.() ?? new Date().toISOString();
   const targets: Target[] = [];
   for (const key of items) {
