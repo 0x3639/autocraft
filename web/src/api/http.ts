@@ -1,6 +1,6 @@
 import type { Api } from "./client";
 import { requestProject, SCOPE_HEADER } from "./scope";
-import type { MySettings, MySettingsChange, PendingRunnerLogin, User } from "./types";
+import type { MySettings, MySettingsChange, PendingRunnerLogin, User, WebErrorReport } from "./types";
 
 /** Query string from the set fields; booleans as 1 / 0. */
 function qs(f: object): string {
@@ -95,6 +95,18 @@ export function createHttpApi(): Api {
     }),
     repos: () => get("/api/repos"),
     repoOwners: () => get("/api/repos/owners"),
+    // Outside `call`: a report must not send the page to sign-in or refresh the views.
+    reportError: async (report: WebErrorReport) => {
+      if (!csrf) return;
+      await fetch("/api/web-errors", {
+        method: "POST",
+        headers: { "content-type": "application/json", [CSRF_HEADER]: csrf },
+        body: JSON.stringify(report),
+        credentials: "same-origin",
+        cache: "no-store",
+        keepalive: true,
+      }).catch(() => {});
+    },
     health: () => get("/api/health"),
     search: (q) => (q.trim() ? get(`/api/search?${new URLSearchParams({ q })}`) : Promise.resolve([])),
     progress: () => get("/api/progress"),

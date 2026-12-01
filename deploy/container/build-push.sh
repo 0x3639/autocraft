@@ -55,10 +55,15 @@ if [ -n "$toolchain" ]; then
   "$engine" build -f "deploy/container/Containerfile.$toolchain" ${BUILD_ARGS:-} -t "${tags[0]}" -t "${tags[1]}" deploy/container
 else
   tags=("$repo:$commit" "$repo:latest")
+  # The image this one replaces, whose recent dashboard assets the new image keeps serving (the Dockerfile's
+  # PREVIOUS_IMAGE): the local `latest` when this machine has it, else none, rather than the published image the
+  # Dockerfile defaults to. BUILD_ARGS="--build-arg PREVIOUS_IMAGE=<image>" names another.
+  previous=(--build-arg "PREVIOUS_IMAGE=no-previous-image")
+  if "$engine" image inspect "$repo:latest" >/dev/null 2>&1; then previous=(--build-arg "PREVIOUS_IMAGE=$repo:latest"); fi
   echo "building ${tags[0]} with $engine"
   # shellcheck disable=SC2086
   "$engine" build -f deploy/container/Dockerfile --build-arg "SOURCE_COMMIT=$(git rev-parse HEAD)" \
-    ${BUILD_ARGS:-} -t "${tags[0]}" -t "${tags[1]}" .
+    "${previous[@]}" ${BUILD_ARGS:-} -t "${tags[0]}" -t "${tags[1]}" .
 fi
 
 if [ "$push" = 1 ]; then

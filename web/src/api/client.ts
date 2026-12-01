@@ -3,7 +3,7 @@ import { createContext, useCallback, useContext, useRef } from "react";
 import { topicsFor, type Topic } from "./topics";
 import { usePageProject, withProject } from "./scope";
 import type { AgentsResponse, HomeResponse, ItemEventsResponse, ItemGithubResponse, ItemResponse, ItemsQuery, ItemsResponse, QueueResponse, RequestBody, RequestReply, StatsResponse, V2Enabled } from "./v2";
-import type { WorkspaceCallOutput, WorkspaceCalls, WorkspaceDetail, WorkspacePage, TranscriptStoreInput, TranscriptStoreStatus, TranscriptView, RunTranscriptView } from "./types";
+import type { WorkspaceCallOutput, WorkspaceCalls, WorkspaceDetail, WorkspacePage, TranscriptStoreInput, TranscriptStoreStatus, TranscriptView, RunTranscriptView, WebErrorReport } from "./types";
 import type {
   DownloadsReport,
   DownloadsRange,
@@ -88,6 +88,8 @@ export interface Api {
   repos(): Promise<RepoName[]>;
   /** Owners of the visible repos that are not storytold's, by repo name. */
   repoOwners(): Promise<Record<string, string>>;
+  /** Sends a browser error report; never throws, and sends nothing before the session's token is known. */
+  reportError(report: WebErrorReport): Promise<void>;
   /** What needs attention on the instance. */
   health(): Promise<Health>;
   /** Top bar: jumps by number, logins, words in titles and bodies. */

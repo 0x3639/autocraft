@@ -505,6 +505,19 @@ CREATE TABLE IF NOT EXISTS write_pace (
   owner TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS write_pace_key ON write_pace(identity, owner, at);
+-- Errors the dashboard's pages hit in the browser (uncaught errors and unhandled rejections), sent by the signed-in
+-- page (POST /api/web-errors) and listed by `autocraft-server web-errors`; rows older than 30 days are dropped.
+CREATE TABLE IF NOT EXISTS web_errors (
+  at TEXT NOT NULL,
+  login TEXT NOT NULL,
+  message TEXT NOT NULL,
+  stack TEXT,
+  path TEXT,
+  build TEXT,
+  user_agent TEXT
+);
+CREATE INDEX IF NOT EXISTS web_errors_at ON web_errors(at);
+CREATE INDEX IF NOT EXISTS web_errors_login ON web_errors(login, at);
 
 -- Dashboard query indexes.
 CREATE INDEX IF NOT EXISTS items_closed ON items(closed_at, state);
