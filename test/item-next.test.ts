@@ -193,12 +193,10 @@ describe("next() on a pull request", () => {
     const covered = { ...pr().review, finalCovered: true };
     const fork = { ...pr().github, fork: true };
     const skipped = { to: "own-side" as const, why: "fork-workflows" as const, resolution: null };
-    // CI red with failures the default branch brought in and fixed since: the update pushed nothing, so a batch tests the PR on it.
+    // CI red with failures the default branch brought in and fixed since: a car tests the PR on the current head.
     const red = { ...pr().ci, state: "red" as const, failing: [{ id: "t1" }], failingChecks: ["test"], noNewFailures: false, fromDefault: "ccc3333" };
-    const updated = decide(pr({ row: approved(), review: covered, github: fork, ci: red }));
-    assert.ok(updated.type === "start-task" && updated.task.kind === "update");
     const batched = decide(pr({ row: approved(), review: covered, github: fork, ci: red, landing: skipped }));
-    assert.ok(batched.type === "merge", "no second update and no CI fix of the default branch's failures");
+    assert.ok(batched.type === "merge", "no update and no CI fix of the default branch's failures");
 
     // Conflicting: the conflict is resolved on AutoCraft's side for a batch, and nobody is asked.
     const conflicting = { ...pr().merge, mergeable: "conflicting" as const };

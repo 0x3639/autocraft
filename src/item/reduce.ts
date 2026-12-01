@@ -134,7 +134,7 @@ async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: strin
   const items = event.kind === "time-due" ? await d.waitsDue(db, event.at, { after }) : event.keys.length ? await d.itemsWaitingOn(db, event.keys) : [];
   // A question's cause can read the default branch: an ejection is set aside once the branch moves past its car base, and
   // failures can be the default branch's. Questions carry no re-check key, so each default-branch head re-runs the repo's.
-  if (event.kind === "main-ci") items.push(...(await d.itemsInStates(db, ["asking"], { repo: event.repo })));
+  if (event.kind === "main-ci" || event.kind === "main-moved") items.push(...(await d.itemsInStates(db, ["asking"], { repo: event.repo })));
   if (redMainPr) items.push(redMainPr);
   // New code released AutoCraft's own faults (src/runner/core-health.ts releaseFaults): it may have fixed what failed on any
   // layer, so every infra wait is re-checked (queuedHold tries again at once), a failed-twice question whose tries were
