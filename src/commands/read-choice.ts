@@ -122,20 +122,30 @@ export function jevChoice(answers: unknown, cands: readonly Candidate[]): Distri
   return out;
 }
 
+/** The steps a plan runs, whatever words its instructions carry: a fix-up in Haiku's words runs the steps of one in the message's. */
+const stepsOf = (p: RunPlan): string =>
+  p.kind === "question" ? "question"
+    : JSON.stringify(planCommands(p).map((x) => JSON.stringify(x, (k, v: unknown) => ((k === "instructions" || k === "words") && typeof v === "string" ? "…" : v))).sort());
+
 /**
- * The most probable effect in Jev's distribution other than "none of these" and those `same` matches: what a reading from elsewhere (a
- * Haiku plan) must lead by READ_MARGIN, as a choice must lead the next one. 0 when there is none.
+ * Jev's choice probability for a plan read elsewhere (Haiku's), and for its likeliest rival, on the one scale of the choice question:
+ * `mine` sums the choices that run the plan's steps; when no choice does, "none of these" is the answer Jev had for it, so its
+ * probability is the plan's. `rival` is the likeliest other steps, "none of these" left out (0 when there are none). Haiku's plan runs
+ * only with `mine` READ_MARGIN or more ahead of `rival`, as Jev's choice must lead the next one.
  */
-export function rivalScore(dist: Distribution, cands: readonly Candidate[], same: (c: Candidate) => boolean): number {
-  const groups = new Map<string, { score: number; out: boolean }>();
+export function planOdds(dist: Distribution, cands: readonly Candidate[], plan: RunPlan): { mine: number; rival: number } {
+  const key = stepsOf(plan);
+  const groups = new Map<string, number>();
+  let offered = false;
   for (const c of cands) {
-    const key = effectOf(c);
-    const g = groups.get(key) ?? { score: 0, out: false };
-    g.score += dist[c.label] ?? 0;
-    g.out ||= c.label === NONE_CHOICE || same(c);
-    groups.set(key, g);
+    if (!c.plan) continue;
+    const k = stepsOf(c.plan);
+    if (k === key) offered = true;
+    groups.set(k, (groups.get(k) ?? 0) + (dist[c.label] ?? 0));
   }
-  return Math.min(1, Math.max(0, ...[...groups.values()].filter((g) => !g.out).map((g) => g.score)));
+  const mine = offered ? groups.get(key)! : dist[NONE_CHOICE] ?? 0;
+  groups.delete(key);
+  return { mine: Math.min(1, mine), rival: Math.min(1, Math.max(0, ...groups.values())) };
 }
 
 /** The likeliest effect: its clearest label and the summed probability of its labels, and the next effect the same way. */

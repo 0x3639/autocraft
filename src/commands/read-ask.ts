@@ -38,8 +38,11 @@ export type ReadItem = {
 
 /** One message to read. `ref`: the first item, which the call is recorded under. */
 export type ReadAsk = { ref?: string; message: string; items: ReadItem[] };
-/** What Jev scores: the message and the plan read from it, as a person would type it, with the meanings of its command words. */
-export type ScoreAsk = { message: string; command: string };
+/**
+ * What Jev scores: the message and the plan read from it, as a person would type it, with the meanings of its command words and
+ * `workflow`, what the plan's workflow does anyway (workflowOf).
+ */
+export type ScoreAsk = { message: string; command: string; workflow?: readonly string[] };
 
 /** The skills and the run-plan shape as the prompt lists them, from the registry. */
 export const READ_VOCABULARY = [
@@ -55,7 +58,22 @@ export const READ_VOCABULARY = [
   "- unclear: the message hedges, sets a condition AutoCraft cannot check, says not to do something other than stop, or mixes a question with a request.",
 ].join("\n");
 
-export const READ_QUESTION = "Does the message ask AutoCraft for exactly the command given, nothing more and nothing less, and without a condition or a question?";
+export const READ_QUESTION = "Does the message ask AutoCraft to run this command? Yes when it asks for the same steps in any words, however short, polite or casual (merge it, ship it, close this out), and when every condition it sets is one that `workflow` says AutoCraft meets anyway, such as green CI before a merge or a clean review before the merge. No when it asks for more or fewer steps than the command, hedges, says not to run a step of the command, puts one of its steps off to a later time or to another person, sets a condition that `workflow` does not cover, asks a question, or contradicts itself.";
+
+/** The answer-yes plan's meaning, which the score's state gives as it gives a command word's. */
+const YES_MEANING = "Do what AutoCraft recommends for the item, as it stands.";
+
+/**
+ * What a plan's workflow does anyway, which a condition in the message may name without doubting the plan (doubt.ts withoutAccepted
+ * strips the same ones): a merge waits for green CI and the pre-merge check, and a merge after a review waits for a clean review.
+ */
+export function workflowOf(o: { merges: boolean; reviews: boolean }): string[] {
+  if (!o.merges) return [];
+  return [
+    "AutoCraft merges only once CI is green and the pull request can merge, after its pre-merge check.",
+    ...(o.reviews ? ["The review runs before the merge: AutoCraft merges only when the review finds nothing that blocks it."] : []),
+  ];
+}
 /** Jev's second question: whether the message is only a question, which `ask` answers in words. */
 export const READ_ASKS = "Is the message only a question about the item, asking for an answer in words and asking AutoCraft to do nothing?";
 
@@ -74,10 +92,11 @@ export const readState = (a: ReadAsk): string => safe({
   items: a.items.slice(0, READ_ITEMS_MAX).map((i) => ({ ...i, ...(i.parts && { parts: i.parts.slice(0, READ_PARTS_MAX).map((p) => ({ n: p.n, title: cut(p.title, READ_TITLE_CHARS) })) }) })),
 });
 
-/** Jev's request state: the message, the plan as a person would type it, and the meanings of the command words it uses. */
+/** Jev's request state: the message, the plan as a person would type it, the meanings of the command words it uses, and its workflow. */
 export function scoreState(a: ScoreAsk): string {
   const words = COMMANDS.filter((c) => [c.word, ...c.aliases].some((w) => new RegExp(`(?<![\\w-])${w.replace(/[- ]/g, "[-\\s]?")}(?![\\w-])`, "i").test(a.command)));
-  return safe({ message: cut(a.message, READ_TEXT_CHARS), command: a.command, meanings: Object.fromEntries(words.map((c) => [c.word, c.short])) });
+  const meanings = Object.fromEntries([...(/^yes(?![\w-])/i.test(a.command) ? [["yes", YES_MEANING]] : []), ...words.map((c) => [c.word, c.short])]);
+  return safe({ message: cut(a.message, READ_TEXT_CHARS), command: a.command, meanings, ...(a.workflow?.length ? { workflow: a.workflow } : {}) });
 }
 
 /**

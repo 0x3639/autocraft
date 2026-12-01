@@ -8,7 +8,7 @@
 // the number, interactive-slots.ts), else on the sender's own Task Runner (the call's fallback, outside its slots), never on other
 // users' pipeline slots; for a quiet item only on the sender's own Task Runner (a bound call). Haiku's plan must pass validatePlan
 // (every skill applies, parts exist, instructions are the message's own words, no item the message does not name), and Jev scores
-// whether the message asks for exactly it, with its lead over Jev's most probable other choice.
+// whether the message asks for it; its lead is Jev's choice probability for its steps over Jev's likeliest other steps (planOdds).
 //
 // A reading runs only when (readingRuns): Jev's score clears the bar of the plan's risk (READ_BARS: low 0.8, medium 0.9, high 0.95)
 // with a lead of READ_MARGIN; the plan is on the message's own items; and the text holds no hedge, negation, condition or question,
@@ -28,8 +28,8 @@ import { interactiveTaker, ownTaker } from "../remote/takers.ts";
 import { hedged, instructionsInDoubt, withoutAccepted } from "./doubt.ts";
 import type { ItemRef } from "./parsed.ts";
 import { approvesMerge, describePlan, onlyHolds, planFromReply, planRisk, validatePlan, type RunPlan } from "./plan.ts";
-import { jevScore, NONE_CHOICE, READ_BARS, READ_MARGIN, READ_SECOND_SCORE, READ_TEXT_CHARS, readState, scoreState, type ReadAsk, type ScoreAsk } from "./read-ask.ts";
-import { candidatesFor, choiceCriteria, effectOf, groupChoice, jevChoice, rivalScore, type Candidate, type ChoiceItem, type Distribution } from "./read-choice.ts";
+import { jevScore, NONE_CHOICE, READ_BARS, READ_MARGIN, READ_SECOND_SCORE, READ_TEXT_CHARS, readState, scoreState, workflowOf, type ReadAsk, type ScoreAsk } from "./read-ask.ts";
+import { candidatesFor, choiceCriteria, groupChoice, jevChoice, planOdds, type Candidate, type ChoiceItem, type Distribution } from "./read-choice.ts";
 import type { Risk } from "../skills/registry.ts";
 
 export { READ_BARS, READ_MARGIN, READ_SECOND_SCORE } from "./read-ask.ts";
@@ -48,7 +48,7 @@ export const READ_STEP = "command-read";
 export type Translation = { plan: RunPlan; confidence: number };
 /**
  * `fit`: how its items fit the message (own: the message's own items; text: the text names another item, so it is only proposed).
- * `lead`: how far Jev's choice, or Jev's score of Haiku's plan, is ahead of Jev's next most probable choice (absent when Jev gave no
+ * `lead`: how far Jev's choice probability for the plan's steps is ahead of Jev's next most probable steps (absent when Jev gave no
  * choice). `also`: the next most probable plan, proposed beside it. `translated`: Haiku's plan, whatever scored it. `risk`: the plan's.
  */
 export type Reading = { plan: RunPlan; command: string; score: number; source: "jev" | "haiku"; fit: "own" | "text"; risk: Risk; lead?: number; also?: string; translated?: true };
@@ -185,8 +185,8 @@ async function score(db: Db, a: ScoreAsk & { field: "exact" | "question" }): Pro
   }
 }
 
-/** Jev's most probable choice other than "none of these" and those `same` matches: what Haiku's plan must lead; undefined when Jev gave no choice. */
-type Rival = (same: (c: Candidate) => boolean) => number | undefined;
+/** Jev's choice probability for Haiku's plan and its likeliest rival (planOdds); undefined when Jev gave no choice. */
+type Odds = (plan: RunPlan) => { mine: number; rival: number } | undefined;
 
 /** What the router sees of the message's items: the call's input, whether one item is quiet, the items as the choices see them, and whether `ask` is a choice. */
 export type ReadContext = { ask: ReadAsk; quiet: boolean; choice: ChoiceItem[]; /** The surface answers questions: `ask` is a choice. */ asks: boolean };
@@ -196,24 +196,24 @@ const fitOf = (read: ReadText): "own" | "text" => (refsIn(read.text, read.repo).
 const recOf = (ctx: ReadContext): ChoiceItem["rec"] => (ctx.choice.length === 1 ? ctx.choice[0]!.rec : null);
 
 /** Jev's choice among what the items can run now: null when Jev gave no answer or chose none of them. */
-async function chosen(db: Db, read: ReadText, ctx: ReadContext): Promise<{ reading: Reading | null; rival: Rival }> {
+async function chosen(db: Db, read: ReadText, ctx: ReadContext): Promise<{ reading: Reading | null; odds: Odds }> {
   const candidates = candidatesFor(ctx.choice, read.text, { asks: ctx.asks });
   const dist = await (read.deps?.choose ?? choose)(db, { ask: ctx.ask, candidates });
-  const rival: Rival = (same) => (dist ? rivalScore(dist, candidates, same) : undefined);
+  const odds: Odds = (plan) => (dist ? planOdds(dist, candidates, plan) : undefined);
   const c = dist ? groupChoice(dist, candidates) : null;
-  if (!c) return { reading: null, rival };
+  if (!c) return { reading: null, odds };
   const pick = candidates.find((x) => x.label === c.label)!;
-  if (pick.label === NONE_CHOICE || !pick.plan) return { reading: null, rival };
+  if (pick.label === NONE_CHOICE || !pick.plan) return { reading: null, odds };
   const next = c.second ? candidates.find((x) => x.label === c.second!.label) : undefined;
   const also = next?.plan && c.second!.score >= READ_SECOND_SCORE ? next.command : undefined;
   const risk = planRisk(pick.plan, recOf(ctx), read.approved === true);
   // A high-risk choice runs at the lower of its choice score and Jev's score of the command against the message alone.
-  const exact = risk === "high" ? await (read.deps?.score ?? score)(db, { message: ctx.ask.message, command: describePlan(pick.plan, READ_TEXT_CHARS), field: "exact" }) : c.score;
+  const exact = risk === "high" ? await (read.deps?.score ?? score)(db, { message: ctx.ask.message, command: describePlan(pick.plan, READ_TEXT_CHARS), workflow: workflowOfPlan(pick.plan), field: "exact" }) : c.score;
   const reading: Reading = {
     plan: pick.plan, command: pick.command, score: Math.min(c.score, exact ?? 0), source: "jev", lead: c.score - (c.second?.score ?? 0), fit: fitOf(read), risk,
     ...(also ? { also } : {}),
   };
-  return { reading, rival };
+  return { reading, odds };
 }
 
 /**
@@ -222,15 +222,15 @@ async function chosen(db: Db, read: ReadText, ctx: ReadContext): Promise<{ readi
  */
 export async function routeMessage(db: Db, login: string, read: ReadText, ctx: ReadContext): Promise<{ reading: Reading | null; noRunner: boolean }> {
   // Jev choosing none of the choices is Jev unsure too: Haiku writes the plan, and only when neither reads it does nothing run.
-  const { reading: jev, rival } = await chosen(db, read, ctx);
+  const { reading: jev, odds } = await chosen(db, read, ctx);
   if (jev && readingRuns(jev, read)) return { reading: jev, noRunner: false };
-  const haiku = await planned(db, login, read, ctx, rival);
+  const haiku = await planned(db, login, read, ctx, odds);
   if (haiku === "no-runner") return { reading: jev ?? null, noRunner: true };
   return { reading: jev && !(haiku && readingRuns(haiku, read)) ? jev : haiku, noRunner: false };
 }
 
 /** Haiku's plan of the text, validated and scored by Jev; null when there is none, `no-runner` when no Task Runner could take it. */
-async function planned(db: Db, login: string, read: ReadText, ctx: ReadContext, rival: Rival): Promise<Reading | "no-runner" | null> {
+async function planned(db: Db, login: string, read: ReadText, ctx: ReadContext, odds: Odds): Promise<Reading | "no-runner" | null> {
   const tr = await (read.deps?.translate ?? translate)(db, ctx.ask, login, { ownOnly: ctx.quiet, ...(read.takeWaitMs !== undefined && { takeWaitMs: read.takeWaitMs }) });
   if (tr === "no-runner") return tr;
   if (!tr || tr.plan.kind === "unclear") return null;
@@ -238,11 +238,10 @@ async function planned(db: Db, login: string, read: ReadText, ctx: ReadContext, 
   if (validatePlan(plan, { message: read.text, items: ctx.choice, named: [...read.own, ...refsIn(read.text, read.repo)], repo: read.repo ?? read.own[0]?.repo ?? "" }) !== null) return null;
   const command = describePlan(plan, READ_TEXT_CHARS);
   const field = plan.kind === "question" ? "question" : "exact";
-  const p = await (read.deps?.score ?? score)(db, { message: ctx.ask.message, command, field });
-  const key = effectOf({ label: "", meaning: "", plan, command });
-  const r = rival((c) => effectOf(c) === key);
+  const p = await (read.deps?.score ?? score)(db, { message: ctx.ask.message, command, workflow: workflowOfPlan(plan), field });
+  const o = odds(plan);
   const base = { plan, command: describePlan(plan), fit: fitOf(read), risk: planRisk(plan, recOf(ctx), read.approved === true), translated: true as const };
-  return p === null ? { ...base, score: tr.confidence, source: "haiku" } : { ...base, score: p, source: "jev", ...(r === undefined ? {} : { lead: p - r }) };
+  return p === null ? { ...base, score: tr.confidence, source: "haiku" } : { ...base, score: p, source: "jev", ...(o === undefined ? {} : { lead: o.mine - o.rival }) };
 }
 
 /** Resolves after `ms` with null, or with the promise's value; a rejection is null. */
@@ -267,6 +266,8 @@ const asInstructions = (p: RunPlan, read: Pick<ReadText, "text" | "approved">): 
 
 /** Whether the plan's workflow holds a review before its merge, so "if the review is clean" is a condition it meets. */
 const reviews = (p: RunPlan): boolean => p.kind === "skills" && p.skills.some((s) => s.skill === "review" || s.skill === "fix-up" || s.skill === "implement");
+/** What the plan's workflow does anyway, as Jev's score sees it. */
+const workflowOfPlan = (p: RunPlan): string[] => workflowOf({ merges: approvesMerge(p), reviews: reviews(p) });
 
 /**
  * Whether a reading runs without asking: Jev's score at the bar of the plan's risk with READ_MARGIN or more ahead of Jev's next
