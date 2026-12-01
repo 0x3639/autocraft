@@ -40,12 +40,12 @@ const knownMergeable = (m: string | null): boolean => m === "MERGEABLE" || m ===
 
 /**
  * Whether the mirror's rollup differs from the stored checks, which leave out AutoCraft's own merge check. While that check is in
- * progress the rollup reads PENDING whatever the other checks do (a failure still reads FAILURE): PENDING then matches any stored
- * state but a failure.
+ * progress the rollup reads PENDING whatever the other checks do (a failure still reads FAILURE), so it cannot show the others
+ * going green: a stored pending or failure is read again, a stored green or none is not.
  */
 function rollupDiffers(r: CiReadRow): boolean {
   const stored = storedAsRollup(r);
-  if (r.ownPending && overallOfRollup(r.ciState) === "pending") return stored === "failure";
+  if (r.ownPending && overallOfRollup(r.ciState) === "pending") return stored === "failure" || stored === "pending";
   return overallOfRollup(r.ciState) !== stored;
 }
 

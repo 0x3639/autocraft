@@ -40,15 +40,16 @@ import { refreshChecks } from "../github/pr-checks.ts";
 import { approveBatchRuns } from "./ci-approval.ts";
 import { freshAfterMerge, freshnessAt } from "./fresh.ts";
 import { BatchGit } from "./batch-git.ts";
+import { loadItemRows } from "../data/item/index.ts";
 import { readUpToDate } from "./up-to-date.ts";
 import { ACTIVE_BATCH, BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, MAX_PUBLISH_FAILURES, PUBLISH_FAILED, RUNS_WAIT_NOTE, BUILD_MAX_MS, MAX_BUILD_TRIES, admits, cancelBuild, retryDelayMs, getBatch, publishBackoffs, publishDelayMs, updateBatch, type BatchMember, type BatchView } from "./batch-store.ts";
 import { baseRefusal, recordLiveBase } from "./base.ts";
 import { allowFailedArgs, ciNow, CHECK_NOT_POSTED, commandNote, prInfo, mergeRun, DEFAULT_MERGE_COMMAND, MERGED_SHA, type CommandResult } from "./index.ts";
-import { mergeCheckOn, postMergeSuccess } from "./check.ts";
+import { mergeCheckOn, postMergeSuccess, reopenMergeCheck } from "./check.ts";
 import { t } from "../i18n/index.ts";
 import { liveGateChecked } from "./changes-requested.ts";
 import { headFailures } from "../mainci/no-new.ts";
-import type { FailingTest } from "../item/contract.ts";
+import { itemId, type FailingTest } from "../item/contract.ts";
 import { optionalChecks } from "../optional-checks.ts";
 import { repoHasNoCi } from "./no-ci.ts";
 import { hasKnownBuild } from "../task/build-check.ts";
@@ -276,14 +277,22 @@ export type DirectHold = (pick: { number: number; head: string }) => Promise<{ b
  * fresh PR whose direct merge would make such a car's CI stale (src/merge/fresh.ts; any merge, for a car of a failed batch's PRs) is
  * batched instead: it lands in a car after it, or merges directly once the car has landed or ended, so the repo's own direct merges never
  * restart a car's CI. A fresh PR the car's CI does not care about merges directly beside it. A comparison that cannot be made holds too:
- * the hold ends with the car either way.
+ * the hold ends with the car either way. A car that waits for a person holds nothing.
  */
 export async function directHold(db: Db, repo: string, deps?: BatchDeps, log: (line: string) => void = console.log): Promise<DirectHold | null> {
   const active = (await loadBatchRun(db, repo)).active;
   const ids = new Set(active.map((b) => b.id));
+  const rows = await loadItemRows(db, active.flatMap((b) => b.members.map((m) => ({ repo, number: m.number }))));
+  // A car that waits for a person (its runs wait for approval, a member asks or a person refused its landing) is not about to land:
+  // holding fresh PRs for it would only stall them.
+  const needsPerson = (b: BatchView): boolean => b.summary === RUNS_WAIT_NOTE || b.members.some((m) => {
+    const r = rows.get(itemId({ repo, number: m.number }));
+    return !!r && (r.state === "asking" || r.state === "parked" || (r.mergeRefused !== null && !r.mergeRefused.canClear));
+  });
   const cars: { car: BatchView; strict: boolean }[] = [];
   for (const b of active) {
     if (b.below_id !== null && b.below_id !== undefined && ids.has(b.below_id)) continue;
+    if (needsPerson(b)) continue;
     cars.push({ car: b, strict: await fromFailed(db, b) });
   }
   if (!cars.length) return null;
@@ -386,7 +395,7 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
     if ("refused" in g) { log(`  ${g.refused}`); return; }
     const r = await ghClosePr(w, g, d.exec, { repo, number: b.pr_number }, { by: "fixed" }, why, { run: runId, batch: b.branch });
     if (r.code !== 0) log(`  ${b.branch}: could not close the batch PR: ${oneLine(r.stderr)}`);
-    const c = await ghCancelOwnRuns(w, g, d.exec, { repo, head: b.commit_sha }, { run: runId, batch: b.branch });
+    const c = await ghCancelOwnRuns(w, g, d.exec, b, { run: runId, batch: b.branch });
     if ("off" in c) log(`  ${b.branch}: could not cancel its CI runs: ${oneLine(c.off.stderr || c.off.stdout)}`);
     else if (c.cancelled.length) log(`  ${b.branch}: cancelled ${c.cancelled.length} CI run${c.cancelled.length === 1 ? "" : "s"} still going`);
   };
@@ -1145,6 +1154,7 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
       if ("refused" in g) { log(`  ${b.branch}: not merged: ${g.refused}`); s.waiting.push(b.branch); return; }
       const extra = await allowFailedArgs(db, repo, d.mergeCommand, { number: b.pr_number!, head: b.commit_sha, base: rootOf(b), targets });
       // The check a ruleset may require, as success on exactly the batch tip merged now (src/merge/check.ts). Without it the car waits.
+      let checkUp = false;
       if (await mergeCheckOn(db, repo)) {
         const posted = await postMergeSuccess(db, w, g, d.exec, { repo, number: b.pr_number!, head: b.commit_sha, text: t("AutoCraft is merging this batch"), details: { run: runId, batch: b.branch } });
         if (!posted.ok) {
@@ -1154,6 +1164,7 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
           s.waiting.push(b.branch);
           return;
         }
+        checkUp = true;
       }
       s.landing.push(b.id);
       await params.onLanding?.(b, members);
@@ -1164,6 +1175,8 @@ export async function runTrain(db: Db, source: MergeSource, params: BatchParams,
       if (r.code !== 0) {
         // The merge may have gone through although the command failed afterwards.
         if (after?.state === "MERGED") return await bookLanded(b, members, q);
+        // The success posted for this tip is taken back at once: it must not let anyone's merge of that commit through.
+        if (checkUp) await reopenMergeCheck(db, w, g, d.exec, { repo, number: b.pr_number!, head: b.commit_sha, details: { run: runId, batch: b.branch } }, log);
         const why = (oneLine(r.stderr) || oneLine(r.stdout) || `exit code ${r.code}`) + await commandNote(db, repo, d.mergeCommand, { number: b.pr_number!, head: b.commit_sha, base: rootOf(b), targets });
         await updateBatch(db, b.id, at(), { summary: `${d.mergeCommand}: ${why}`.slice(0, 400) });
         log(`  ${b.branch}: refused: ${why}`);

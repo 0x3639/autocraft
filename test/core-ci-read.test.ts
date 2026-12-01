@@ -105,6 +105,7 @@ test("a queued PR whose rollup is PENDING only for AutoCraft's own merge check i
   assert.equal(ciReadIsDue({ ...row, ownPending: true }, later), false, "our in-progress check is the pending one");
   assert.equal(ciReadIsDue(row, later), true, "without our check, PENDING against green is a change");
   assert.equal(ciReadIsDue({ ...row, ownPending: true, overall: "failure" }, later), true, "a stored failure would roll up as FAILURE");
+  assert.equal(ciReadIsDue({ ...row, ownPending: true, overall: "pending" }, later), true, "stored pending checks may have gone green behind our check");
 });
 
 test("one CI read packs several repos' due PRs into queries of at most the per-query limit; a repo with no known owner fails alone", async () => {

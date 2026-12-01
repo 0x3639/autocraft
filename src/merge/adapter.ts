@@ -16,7 +16,8 @@ import { ACTIVE_BATCH, BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, type BatchView } fro
 import type { ItemRow } from "../item/contract.ts";
 import { release, take } from "../runner/leases.ts";
 import { loadItems } from "../data/mirror/index.ts";
-import { mergeDirect, personRefusal, type MergeDeps } from "./index.ts";
+import { mergeDirect, OWN_CHECK_REFUSAL, personRefusal, type MergeDeps } from "./index.ts";
+import { mergeCheckOn } from "./check.ts";
 import { directHold, runTrain, type BatchDeps, type DirectHold } from "./batch.ts";
 import { mergeDryRun } from "./dry-run.ts";
 import type { BatchCand, MemberInfo, MergePick, MergeSource, MergeVerdict } from "./source.ts";
@@ -293,9 +294,13 @@ async function onePass(db: Db, queue: MergeQueue, job: MergeJob, apply: ApplyMer
   }
   // A landing whose merge call did not merge leaves its batch active: its members are no longer in flight, and the car tries again,
   // unless only a person can clear the refusal (a required review of the batch PR, a ruleset): then its members ask.
-  for (const b of after.filter((x) => train.landing.includes(x.id))) {
-    const reason = `the batch PR did not merge: ${why(b)}`;
-    for (const m of b.members) await apply({ kind: "refused", item: key(m.number), head: m.head_oid, reason, canClear: !personRefusal(reason) });
+  const refusedLandings = after.filter((x) => train.landing.includes(x.id));
+  // GitHub's refusal for our own check while the repo's check is off: nothing posts it, so a person turns it on or changes the ruleset.
+  const checkOff = refusedLandings.some((b) => OWN_CHECK_REFUSAL.test(why(b))) && !(await mergeCheckOn(db, repo));
+  for (const b of refusedLandings) {
+    const own = OWN_CHECK_REFUSAL.test(why(b));
+    const reason = `the batch PR did not merge: ${why(b)}${own && checkOff ? `; the repository's merge check is off, so AutoCraft does not post it (merge-check ${repo} on)` : ""}`;
+    for (const m of b.members) await apply({ kind: "refused", item: key(m.number), head: m.head_oid, reason, canClear: !(own && checkOff) && !personRefusal(reason) });
   }
   // PRs whose conflict resolution no longer merges with the default branch: the core resolves the conflict again.
   for (const u of train.unresolved) {
@@ -331,26 +336,35 @@ const dryLines = new Map<string, string>();
  */
 async function dryPass(db: Db, queue: MergeQueue, active: readonly BatchView[], apply: ApplyMergeEvent, deps: PassDeps, log: (line: string) => void): Promise<MergePass["batches"]> {
   const { repo } = queue;
-  const source = queueSource(db, queue, active);
+  // The same hold a live pass applies (it reads and fetches only), so the lines say what a live pass would do.
+  const holds = await directHold(db, repo, deps.batch, log);
+  const held: { number: number; why: string }[] = [];
+  const hold: DirectHold | null = holds && (async (p) => { const h = await holds(p); if (h) held.push({ number: p.number, why: h.why }); return h; });
+  const source = queueSource(db, queue, active, hold);
   const direct = await mergeDirect(db, source, { repo, dryRun: true, by: "pipeline" }, log, deps.merge);
   const train = await runTrain(db, source, { repo, by: "pipeline", dryRun: true }, log, deps.batch);
   const heads = new Map(queue.entries.map((e) => [e.item.number, e.head]));
-  const tell = async (number: number, would: string) => {
-    const head = heads.get(number);
-    if (head === undefined) return;
-    const id = refOf(repo, number), line = `${head} ${would}`;
-    if (dryLines.get(id) === line) return;
-    await apply({ kind: "dry-run", item: { repo, number }, head, would });
-    dryLines.set(id, line);
-  };
+  // One line per item and pass, so a pass that repeats the last one adds nothing to the item's history.
+  const lines = new Map<number, string[]>();
+  const say = (number: number, would: string) => lines.set(number, [...(lines.get(number) ?? []), would]);
   for (const ref of direct.attempted) {
     const number = Number(ref.slice(ref.lastIndexOf("#") + 1));
-    await tell(number, `would merge #${number} directly at ${heads.get(number)?.slice(0, 7)}`);
+    say(number, `would merge #${number} directly at ${heads.get(number)?.slice(0, 7)}`);
   }
+  for (const h of held) say(h.number, `would hold: ${h.why}`);
   const car = train.wouldBuild;
   if (car) {
     const on = car.below ? `${car.below} at ${car.base.slice(0, 7)}` : car.base.slice(0, 7);
-    for (const m of car.members) await tell(m.number, `would build car: ${car.members.map((x) => `#${x.number}`).join(" ")} on ${on}`);
+    for (const m of car.members) say(m.number, `would build car: ${car.members.map((x) => `#${x.number}`).join(" ")} on ${on}`);
+  }
+  for (const [number, said] of lines) {
+    const head = heads.get(number);
+    if (head === undefined) continue;
+    const would = said.join("; ");
+    const id = refOf(repo, number), line = `${head} ${would}`;
+    if (dryLines.get(id) === line) continue;
+    await apply({ kind: "dry-run", item: { repo, number }, head, would });
+    dryLines.set(id, line);
   }
   return [];
 }

@@ -26,6 +26,7 @@ import { resumedRun } from "../runner/resuming.ts";
 import { createHash } from "node:crypto";
 import { filterSeq, forEachSeq } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
+import { getBatch } from "../data/merge/index.ts";
 import { abandonWrites, addOwnCommits, addOwnPush, beginWrite, finishWrite, landOwnPush, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries } from "../data/control/index.ts";
 import { openDb } from "../db/open.ts";
 import { effect } from "../db/effects.ts";
@@ -846,8 +847,12 @@ const RUN_OPEN = new Set(["queued", "in_progress", "waiting", "requested", "pend
  * longer decides anything. Part of the close-own cleanup, so a close-own grant makes it too. A run waiting for a maintainer's approval
  * uses no runner and is left alone.
  */
-export async function ghCancelOwnRuns(w: Writer, g: Grant, exec: Exec, o: { repo: string; head: string }, details: Details = {}): Promise<{ cancelled: number[] } | { off: ExecResult }> {
-  covers(g, o.repo, undefined, { closeOwn: true });
+export async function ghCancelOwnRuns(w: Writer, g: Grant, exec: Exec, b: { id: number; repo: string; commit_sha: string }, details: Details = {}): Promise<{ cancelled: number[] } | { off: ExecResult }> {
+  covers(g, b.repo, undefined, { closeOwn: true });
+  // Only the tip of one of our own cars, as its batch row has it now: never the runs of another commit.
+  const car = await getBatch(w.db, b.id);
+  if (!car || car.repo !== b.repo || car.commit_sha !== b.commit_sha) throw new Error(`batch ${b.id} of ${b.repo} is not at ${b.commit_sha.slice(0, 8)}`);
+  const o = { repo: car.repo, head: car.commit_sha };
   if (!/^[0-9a-f]{40}$/.test(o.head)) throw new Error("not a commit id");
   exec = await laneExec(w, g, exec);
   const identity = await idOf(w, g);

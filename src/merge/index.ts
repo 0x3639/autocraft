@@ -27,7 +27,7 @@ import { authFailure, laneForOperator, noWriteReason, SIGN_IN_REASON, type Lane,
 import { ownerOf } from "../owners.ts";
 import { readEnvFor } from "../github/read.ts";
 import { addAudit } from "../data/control/index.ts";
-import { listMerges, loadRunApprovals, recordAttempts } from "../data/merge/index.ts";
+import { clearMergeCheckUnseen, listMerges, loadRunApprovals, recordAttempts, saveMergeCheckUnseen } from "../data/merge/index.ts";
 import { freeMergeRoom, holdMergeRoom } from "./day-limit.ts";
 import { SOON_RETRY_MIN, TRANSIENT_BACKOFF_MIN, UNCLEAR_BACKOFF_MIN } from "./retry.ts";
 import { loadChecks, loadLatestMainHeads } from "../data/mirror/index.ts";
@@ -36,7 +36,7 @@ import type { FailingTest } from "../item/contract.ts";
 import type { Db } from "../db/index.ts";
 import { exec as realExec, type Exec } from "../github/exec.ts";
 import { MERGE_CHECK_NAME } from "../item/contract.ts";
-import { mergeCheckOn, postMergeSuccess } from "./check.ts";
+import { mergeCheckOn, postMergeSuccess, reopenMergeCheck } from "./check.ts";
 import { t } from "../i18n/index.ts";
 
 /** Name of the built-in guarded merge (`autocraft-server safe-merge`); any other `$AUTOCRAFT_MERGE_CMD` is run as an external command that must accept `--head <sha>` and refuse when the PR head differs. */
@@ -305,15 +305,25 @@ export async function mergeDirect(db: Db, source: MergeSource, params: MergePara
    * is judged against the default branch, as a CI refusal, and ends on its CI event.
    */
   /** The next try of a refusal that clears by itself, on the GitHub-failure series: later at each such refusal in a row at the head. */
-  const backoffAt = async (e: MergePick, like: (m: { outcome: string; reason: string | null }) => boolean): Promise<number> => {
+  /** How many refusals like this one came in a row at the head, newest first. */
+  const inRowAt = async (e: MergePick, like: (m: { outcome: string; reason: string | null }) => boolean): Promise<number> => {
     const before = (await listMerges(db, { refs: [{ repo, number: e.number }], limit: TRANSIENT_BACKOFF_MIN.length })).filter((m) => m.head === e.head);
     const i = before.findIndex((m) => !(m.outcome === "refused" && like(m)));
-    return TRANSIENT_BACKOFF_MIN[Math.min(i === -1 ? before.length : i, TRANSIENT_BACKOFF_MIN.length - 1)]!;
+    return i === -1 ? before.length : i;
   };
+  const backoffAt = async (e: MergePick, like: (m: { outcome: string; reason: string | null }) => boolean): Promise<number> =>
+    TRANSIENT_BACKOFF_MIN[Math.min(await inRowAt(e, like), TRANSIENT_BACKOFF_MIN.length - 1)]!;
   const commandEnds = async (e: MergePick, why: string, required: string[] | null, reason: string, targets: readonly FailingTest[] | null): Promise<Ends> => {
     if (personRefusal(why)) return { canClear: false };
-    // GitHub did not see AutoCraft's own check at the head yet: it is posted again right before the next try.
-    if (OWN_CHECK_REFUSAL.test(why)) return { retryMin: await backoffAt(e, (m) => OWN_CHECK_REFUSAL.test(m.reason ?? "")) };
+    if (OWN_CHECK_REFUSAL.test(why)) {
+      // The repo's check is off, so nothing posts it: a person turns it on or changes the ruleset (the reason names the setting).
+      if (!checkOn) return { canClear: false };
+      // GitHub did not see the check posted at the head yet: it is posted again right before the next try. Refused that often in a
+      // row at the head, the ruleset does not take our check: the instance warns and the PR asks a person.
+      const n = await inRowAt(e, (m) => OWN_CHECK_REFUSAL.test(m.reason ?? ""));
+      if (n + 1 >= OWN_CHECK_TRIES) { await saveMergeCheckUnseen(db, repo, at()); return { canClear: false }; }
+      return { retryMin: await backoffAt(e, (m) => OWN_CHECK_REFUSAL.test(m.reason ?? "")) };
+    }
     if (STATE_REFUSAL.test(why)) {
       if (!required) return {};
       const { excused } = await allowedFailures(db, repo, { number: e.number, head: e.head, targets });
@@ -420,10 +430,14 @@ export async function mergeDirect(db: Db, source: MergeSource, params: MergePara
     // The day's merge limit, held for this call and given back once it ended (src/merge/day-limit.ts): passes of other repos merge
     // meanwhile. With no room the PR is tried again shortly; once the day's merges reach the limit, next() pauses it until the day ends.
     if (!(await holdMergeRoom(db, 1, d.now()))) { summary.attempted.pop(); await notNow(e, "the daily merge limit has no room left now", { retryMin: SOON_RETRY_MIN }); continue; }
+    // Set once the success check is up and once the PR merged: a success on a head that did not merge is taken back at once.
+    let checkUp = false, done = false;
+    const checkW: Writer = { ...w, ...(d.mint ? { mint: d.mint } : {}) };
     try {
       // The check a ruleset may require, as success on exactly the head merged now. Without it the merge waits and is tried again.
       if (checkOn) {
-        const posted = await postMergeSuccess(db, { ...w, ...(d.mint ? { mint: d.mint } : {}) }, g, d.exec ?? realExec, { repo, number: e.number, head: e.head, text: t("AutoCraft is merging this commit"), details: { run: runId } });
+        const posted = await postMergeSuccess(db, checkW, g, d.exec ?? realExec, { repo, number: e.number, head: e.head, text: t("AutoCraft is merging this commit"), details: { run: runId } });
+        checkUp = posted.ok;
         if (!posted.ok) {
           await refuse(e, null, `${CHECK_NOT_POSTED}: ${posted.reason}`, { retryMin: await backoffAt(e, (m) => (m.reason ?? "").startsWith(CHECK_NOT_POSTED)) });
           continue;
@@ -459,6 +473,8 @@ export async function mergeDirect(db: Db, source: MergeSource, params: MergePara
         await refuse(e, method, reason, await commandEnds(e, why, requiredOf(r.stdout), reason, targets));
         continue;
       }
+      done = true;
+      if (checkUp) await clearMergeCheckUnseen(db, repo);
       // The attempt row, the mirror's merged state and the `merged` stage row are written together. The merge already happened on
       // GitHub, so a failed write is tried once more before the error stops the run (a lost row would repeat the merge command, which `--head` guards).
       const landed = attempt(e, method, "merged", null);
@@ -474,11 +490,15 @@ export async function mergeDirect(db: Db, source: MergeSource, params: MergePara
       log(`  ${refOf(key(e))}: merged (${method})`);
     } finally {
       freeMergeRoom(1);
+      if (checkUp && !done) await reopenMergeCheck(db, checkW, g, d.exec ?? realExec, { repo, number: e.number, head: e.head, details: { run: runId } }, log);
     }
   }
   log(`merge ${repo}: ${summary.merged.length} merged, ${summary.refused.length} refused; run ${runId}`);
   return summary;
 }
+
+/** Refusals for AutoCraft's own check in a row at one head, with the check posted before each, after which a person is asked. */
+export const OWN_CHECK_TRIES = 3;
 
 /** The start of the refusal of a merge whose "AutoCraft merge" check could not be posted first. */
 export const CHECK_NOT_POSTED = `the "${MERGE_CHECK_NAME}" check could not be posted`;

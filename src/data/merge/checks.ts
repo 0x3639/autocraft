@@ -49,6 +49,30 @@ export async function mergeCheckDeniedSince(db: Db): Promise<string | null> {
   return r?.value ?? null;
 }
 
+const UNSEEN = { kind: "mark", step: "merge-check-unseen" } as const;
+
+/**
+ * Marks, once per repo, that GitHub kept refusing merges for the "AutoCraft merge" check AutoCraft had posted (the ruleset may
+ * require it from another app, or the check name differs): `at` is when.
+ */
+export async function saveMergeCheckUnseen(db: Db, repo: string, at: string): Promise<void> {
+  const q = queryDb(db);
+  await q.run(q.k.insertInto("lane_state").values({ ...UNSEEN, repo, value: at, job_id: null, at }).onConflict((oc) => oc.columns(["kind", "step", "repo"]).doNothing()));
+}
+
+/** Clears the repo's mark: a merge with the check went through, or the check was turned off. */
+export async function clearMergeCheckUnseen(db: Db, repo: string): Promise<void> {
+  const q = queryDb(db);
+  await q.run(q.k.deleteFrom("lane_state").where("kind", "=", UNSEEN.kind).where("step", "=", UNSEEN.step).where("repo", "=", repo));
+}
+
+/** The repos GitHub keeps refusing merges in for the check AutoCraft posted, with since when. 1 statement. */
+export async function mergeCheckUnseen(db: Db): Promise<{ repo: string; since: string }[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("lane_state").select(["repo", "value"]).where("kind", "=", UNSEEN.kind).where("step", "=", UNSEEN.step).orderBy("repo"));
+  return rows.map((r) => ({ repo: r.repo, since: r.value ?? "" }));
+}
+
 /** An item whose check may need a write: its head on GitHub as the mirror has it, and the check as last posted. */
 export type MergeCheckCandidate = { item: ItemKey; head: string; row: MergeCheckRow | null };
 

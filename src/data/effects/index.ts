@@ -58,6 +58,13 @@ export async function hasEarlierPending(db: Db, row: EffectRow, now: string): Pr
   return !!r;
 }
 
+/** The items (`repo#number`) with a pending effect of `kind`. 1 statement. */
+export async function pendingEffectItems(db: Db, kind: Effect["kind"]): Promise<Set<string>> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.effects").select(["repo", "number"]).where("state", "=", "pending").where("kind", "=", kind));
+  return new Set(rows.map((r) => `${r.repo}#${Number(r.number)}`));
+}
+
 /** Moves a pending effect; false when it was not pending any more (another worker took it). */
 export async function settleEffect(db: Db, id: number, patch: { state: EffectState; tries: number; nextAt?: string; doneAt?: string | null; error?: string | null; result?: unknown }): Promise<boolean> {
   const q = queryDb(db);

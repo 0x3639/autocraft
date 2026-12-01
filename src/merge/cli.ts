@@ -3,6 +3,7 @@ import { openDb } from "../db/open.ts";
 import { loadRepoScopes } from "../data/control/index.ts";
 import { loadMergeReportData } from "../data/merge/index.ts";
 import { mergeDryRun, setMergeDryRun } from "./dry-run.ts";
+import { MERGE_CHECK_NAME, mergeCheckOn } from "./check.ts";
 import { mergeReport, reportText } from "./report.ts";
 
 const USAGE = "usage: merge report --repo R [--days N] [--json] | merge dry-run --repo R [on|off]";
@@ -41,7 +42,10 @@ export const commands = {
       }
       if (a.sub === "dry-run" && a.rest.length <= 1 && (!a.rest.length || a.rest[0] === "on" || a.rest[0] === "off")) {
         if (a.rest.length) await setMergeDryRun(db, a.repo, a.rest[0] === "on", "cli");
-        console.log(`${a.repo}: merge queue ${(await mergeDryRun(db, a.repo)) ? "in dry run: nothing is pushed, opened or merged" : "live"}`);
+        const dry = await mergeDryRun(db, a.repo);
+        console.log(`${a.repo}: merge queue ${dry ? "in dry run: nothing is pushed, opened or merged" : "live"}`);
+        // No check is written in dry run: a ruleset that requires the check keeps every PR from merging, people's merges included.
+        if (dry && (await mergeCheckOn(db, a.repo))) console.log(`${a.repo}: the "${MERGE_CHECK_NAME}" check is on and not posted in dry run; a ruleset that requires it blocks people's merges too`);
         return;
       }
       throw new Error(USAGE);

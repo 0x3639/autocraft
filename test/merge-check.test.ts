@@ -6,7 +6,7 @@ import { afterEach, test } from "node:test";
 import { runQueue, type MergeEvent } from "../src/merge/adapter.ts";
 import type { MergeDeps } from "../src/merge/index.ts";
 import type { ExecResult } from "../src/github/exec.ts";
-import { mergeCheckDeniedSince } from "../src/data/merge/index.ts";
+import { mergeCheckDeniedSince, mergeCheckUnseen } from "../src/data/merge/index.ts";
 import { AUTO_RULE } from "../src/item/contract.ts";
 import { installFactsDeps } from "../src/item/facts.ts";
 import { queueMergeCheckEffects, writeMergeCheck } from "../src/merge/check.ts";
@@ -76,6 +76,17 @@ test("the success check goes up on the merged head before the merge call; one Gi
   assert.equal(await mergeCheckDeniedSince(w.db), null, "a write that goes through clears the mark");
 });
 
+test("a merge that does not go through after its success check puts the check back in progress on that head", async () => {
+  const w = await setup();
+  const calls: Call[] = [];
+  const [refused] = await pass(w, calls, () => created(90), "safe-merge: HTTP 502: Bad Gateway");
+  assert.ok(refused?.canClear, "the refusal clears by itself");
+  assert.deepEqual(calls.map((c) => c.what), ["check", "merge", "check"]);
+  assert.equal(calls[0]!.body?.conclusion, "success");
+  assert.equal(calls[2]!.body?.status, "in_progress", "the success does not stay on a head that did not merge");
+  assert.equal(calls[2]!.body?.head_sha, HEAD);
+});
+
 test("GitHub's refusal for our own required check is tried again, never asked; another required check still asks", async () => {
   const w = await setup();
   const own = `safe-merge: GraphQL: Repository rule violations found Required status check "AutoCraft merge" is expected. (mergePullRequest)`;
@@ -85,6 +96,26 @@ test("GitHub's refusal for our own required check is tried again, never asked; a
   const other = `safe-merge: GraphQL: Repository rule violations found Required status check "ci / build" is expected. (mergePullRequest)`;
   const [theirs] = await pass(w, [], () => created(79), other);
   assert.equal(theirs?.canClear, false, "a check AutoCraft does not post is a person's to clear");
+
+  // The other check's refusal ended the run of ours; two more in a row are tried again, the third asks.
+  for (const id of [80, 81]) {
+    const [again] = await pass(w, [], () => created(id), own);
+    assert.ok(again?.canClear, "refused for our check again, still tried again");
+  }
+  assert.deepEqual(await mergeCheckUnseen(w.db), []);
+  const [third] = await pass(w, [], () => created(83), own);
+  assert.equal(third?.canClear, false, "refused that often in a row at the head, the ruleset does not take our check: a person is asked");
+  assert.deepEqual((await mergeCheckUnseen(w.db)).map((u) => u.repo), ["app"], "and the instance warns");
+});
+
+test("GitHub's refusal for our own check in a repo whose check is off asks a person and names the setting", async () => {
+  const w = await setup();
+  await w.db.prepare("DELETE FROM settings WHERE key = 'merge_check:app'").run();
+  const calls: Call[] = [];
+  const [off] = await pass(w, calls, () => created(82), `safe-merge: GraphQL: Repository rule violations found Required status check "AutoCraft merge" is expected. (mergePullRequest)`);
+  assert.deepEqual(calls.map((c) => c.what), ["merge"], "no check is posted while it is off");
+  assert.equal(off?.canClear, false);
+  assert.match(off?.reason ?? "", /merge-check app on/);
 });
 
 test("a queued item's check is in progress at its head, and an item put on hold completes it neutral", async () => {

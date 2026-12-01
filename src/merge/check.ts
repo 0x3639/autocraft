@@ -7,9 +7,11 @@ import type { Db } from "../db/index.ts";
 import { guardRepo, type Guarded, type GuardedRepo } from "../github/guard.ts";
 import { ghCheckRun, httpStatus, type Writer } from "../github/write.ts";
 import { exec as realExec, type Exec, type ExecResult } from "../github/exec.ts";
+import { rateLimited } from "../github/unsent.ts";
 import { REPO_SETTINGS, listSettings, loadTrackedRepos, saveSettings, setting, settingKey } from "../data/control/index.ts";
-import { loadMergeCheck, mergeCheckCandidates, saveMergeCheck, saveMergeCheckDenied, type MergeCheckRow, type MergeCheckStatus } from "../data/merge/index.ts";
+import { clearMergeCheckUnseen, loadMergeCheck, mergeCheckCandidates, saveMergeCheck, saveMergeCheckDenied, type MergeCheckRow, type MergeCheckStatus } from "../data/merge/index.ts";
 import { enqueue } from "../effects/outbox.ts";
+import { pendingEffectItems } from "../data/effects/index.ts";
 import type { Effect, EffectRow } from "../effects/contract.ts";
 import { AUTO_RULE, itemId, MERGE_CHECK_NAME, type ItemKey, type View } from "../item/contract.ts";
 import { views } from "../item/view.ts";
@@ -52,6 +54,7 @@ export async function setMergeCheck(db: Db, by: string, repo: string, on: boolea
   if (!(await loadTrackedRepos(db, [repo])).has(repo)) throw new Error(`${repo} is not tracked`);
   if ((await mergeCheckOn(db, repo)) === on) return false;
   await saveSettings(db, [{ key: def().name, repo, value: on ? "on" : null }], by, { action: "merge-check-setting", target: repo, details: { on } });
+  if (!on) await clearMergeCheckUnseen(db, repo);
   return true;
 }
 
@@ -67,7 +70,7 @@ export function detailsUrl(repo: string, number: number): string | null {
 export type CheckPosted = { ok: true } | { ok: false; denied: boolean; reason: string };
 
 /** A refusal that only a change of the app's permissions or installation clears: one per instance, not per item. */
-const deniedOf = (r: ExecResult): boolean => httpStatus(r) === 403 || /^app identity:/.test(r.stderr);
+const deniedOf = (r: ExecResult): boolean => (httpStatus(r) === 403 && !rateLimited(`${r.stderr} ${r.stdout}`)) || /^app identity:/.test(r.stderr);
 
 /** The wait line of a merge whose check could not be posted because GitHub refused the app. */
 export const DENIED_REASON = `the GitHub App needs the Checks: write permission (and an installation on the repository) to post the "${MERGE_CHECK_NAME}" check`;
@@ -84,6 +87,21 @@ export async function postMergeSuccess(db: Db, w: Writer, g: Guarded<"merge">, e
     return r === true ? { ok: true } : r;
   } catch (e) {
     return { ok: false, denied: false, reason: clip(String((e as Error).message ?? e), 300) };
+  }
+}
+
+/**
+ * Puts the check back in progress on `head` right after a merge call that did not merge, so the success posted for it does not
+ * leave the ruleset's gate open on that commit for anyone's merge. Never throws: a failure is logged and the next effects pass
+ * writes the check again.
+ */
+export async function reopenMergeCheck(db: Db, w: Writer, g: Guarded<"merge"> | GuardedRepo, exec: Exec, o: { repo: string; number: number; head: string; details?: Record<string, unknown> }, log: (line: string) => void = console.log): Promise<void> {
+  try {
+    const prev = await loadMergeCheck(db, o.repo, o.number);
+    const r = await send(db, w, g, exec, "merge-check-update", prev, { repo: o.repo, number: o.number, head: o.head, status: "in_progress", text: t("Not merged yet: AutoCraft tries again"), final: false }, o.details ?? {});
+    if (r !== true) log(`  ${o.repo}#${o.number}: the "${MERGE_CHECK_NAME}" check could not be put back in progress: ${r.reason}`);
+  } catch (e) {
+    log(`  ${o.repo}#${o.number}: the "${MERGE_CHECK_NAME}" check could not be put back in progress: ${clip(String((e as Error).message ?? e))}`);
   }
 }
 
@@ -107,7 +125,8 @@ export function wantedCheck(o: { on: boolean; view: Pick<View, "state" | "label"
   if (!v) return null;
   const open = row && !row.final ? row : null;
   const done = (status: MergeCheckStatus, text: string, final: boolean): WantedCheck | null => (open ? { head: open.head, status, text, final } : null);
-  if (v.state === "merged") return done("success", open?.status === "success" ? open.text : t("Merged"), true);
+  // Success only on the commit that merged: a check open on an earlier head completes neutral there.
+  if (v.state === "merged") return open && open.head !== o.head ? done("neutral", t("Merged at a later commit"), true) : done("success", open?.status === "success" ? open.text : t("Merged"), true);
   if (v.state === "closed") return done("neutral", t("Closed without merging"), true);
   if (!o.on) return done("neutral", t("The {name} check is off for this repository", { name: MERGE_CHECK_NAME }), true);
   if (v.state === "parked") return done("neutral", v.label === "Backlog" ? t("In the backlog") : v.people.heldBy ? t("On hold by {login}", { login: v.people.heldBy }) : t("On hold"), false);
@@ -142,12 +161,6 @@ async function send(db: Db, w: Writer, g: Guarded<"merge"> | GuardedRepo, exec: 
 
 type MergeCheckEffect = Extract<Effect, { kind: "merge-check" }>;
 
-const hash = (s: string): string => {
-  let h = 5381;
-  for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0;
-  return (h >>> 0).toString(36);
-};
-
 /** What each candidate (src/data/merge/checks.ts mergeCheckCandidates) should show, with its check as last posted. */
 async function wantedOf(db: Db, at: string, o: { repos?: readonly string[]; items?: readonly ItemKey[] }): Promise<{ item: ItemKey; row: MergeCheckRow | null; want: WantedCheck | null }[]> {
   const { on, dry } = await checkRepos(db);
@@ -158,19 +171,23 @@ async function wantedOf(db: Db, at: string, o: { repos?: readonly string[]; item
 }
 
 /**
- * Queues a `merge-check` effect for each item whose check should change (wantedCheck); a check that only becomes final is marked
- * so without a write. `repos`, `items`: only those. The key holds the wanted state, so a pass that runs twice queues it once.
+ * Queues a `merge-check` effect for each item whose check should change (wantedCheck) and has none pending; a check that only
+ * becomes final is marked so without a write. `repos`, `items`: only those. The effect has no key: its writer writes what the item
+ * should show when it is sent, so the same state can be queued again (after a failed write, or on a return to an earlier state).
  * Returns how many were queued.
  */
 export async function queueMergeCheckEffects(db: Db, at: string, o: { repos?: readonly string[]; items?: readonly ItemKey[] } = {}): Promise<number> {
   const effects: Effect[] = [];
-  for (const { item, row, want } of await wantedOf(db, at, o)) {
+  const wanted = await wantedOf(db, at, o);
+  const pending = wanted.length ? await pendingEffectItems(db, "merge-check") : new Set<string>();
+  for (const { item, row, want } of wanted) {
     if (!want) continue;
     if (same(row, want)) {
       if (row!.final !== want.final) await saveMergeCheck(db, { ...row!, final: want.final, updatedAt: at });
       continue;
     }
-    effects.push({ item, as: null, key: `merge-check:${itemId(item)}:${want.head}:${want.status}:${hash(want.text)}`, kind: "merge-check", head: want.head, status: want.status, text: want.text });
+    if (pending.has(itemId(item))) continue;
+    effects.push({ item, as: null, key: null, kind: "merge-check", head: want.head, status: want.status, text: want.text });
   }
   return effects.length ? (await enqueue(db, effects, at)).length : 0;
 }
@@ -187,8 +204,9 @@ export async function writeMergeCheck(db: Db, e: MergeCheckEffect, row: EffectRo
   if (!now?.want || same(now.row, now.want)) return { posted: false, skipped: "nothing to change" };
   const shown = (await views(db, [e.item], { now: at })).get(itemId(e.item));
   // An item a person started or approved needs no switch for its check: their approval is the merge's. The automatic rule is not a person.
-  const g = await guardRepo(db, e.item.repo, "merge", "pipeline", undefined, { members: [{ ok: byPerson(shown?.people.startedBy) || byPerson(shown?.people.approvedBy) }] });
-  if ("refused" in g) return { posted: false, skipped: g.refused };
+  // A status write, like the status comment: a refusal is thrown, so the outbox retries it instead of dropping the write.
+  const g = await guardRepo(db, e.item.repo, "status", "pipeline", undefined, { members: [{ ok: byPerson(shown?.people.startedBy) || byPerson(shown?.people.approvedBy) }] });
+  if ("refused" in g) throw new Error(g.refused);
   const w: Writer = { db, login: ACTOR, ...(o.mint ? { mint: o.mint } : {}), ...(o.now ? { now: () => o.now!().getTime() } : {}) };
   const r = await send(db, w, g, o.exec ?? realExec, "merge-check-update", now.row, { ...now.want, repo: e.item.repo, number: e.item.number }, { run: `effect:${row.id}` });
   if (r !== true) throw new Error(r.reason);
