@@ -14,6 +14,7 @@ import { emit } from "../item/events.ts";
 import { depFiles, lockField } from "../build/mirror-sources.ts";
 import { perAlias } from "../github/aliased.ts";
 import type { Querier } from "../mirror.ts";
+import { defaultKey, pinCommit, readOnDefault, type DefaultAsk } from "./on-default.ts";
 import { DEPS_GIVE_UP_FAILS, depsReadDue, MANIFEST_NAMES, readsDeps, slugsOf } from "./policy.ts";
 import { readDeps, trackedPins, type DepPin } from "./reader.ts";
 import { bodyRefs, namesDependency, NEEDS } from "./text.ts";
@@ -194,11 +195,48 @@ export const DEPS_PER_PASS = 50;
 /** Heads per query: each answer holds a Cargo.lock, which can be several hundred KB. */
 const HEADS_PER_QUERY = 10;
 
+/** The tracked repos, their `owner/name` and default branch heads in the mirror, to check pinned commits against. */
+type Upstreams = { slugs: Map<string, string>; names: Map<string, string>; mains: Map<string, string> };
+
+async function upstreamsOf(db: Db): Promise<Upstreams> {
+  const tracked = [...(await loadTrackedRepos(db)).keys()];
+  const slugs = await slugsOf(tracked);
+  const mains = await loadLatestMainHeads(db, tracked);
+  return { slugs, names: new Map([...slugs].map(([n, s]) => [s.toLowerCase(), n])), mains: new Map([...mains].map(([n, m]) => [n, m.head_sha.toLowerCase()])) };
+}
+
+/** The commits of `pins` on tracked repos other than `self` to check, with the upstream's default branch head in the mirror. */
+function asksOf(pins: readonly DepPin[], self: string, u: Upstreams): DefaultAsk[] {
+  return pins.flatMap((p) => {
+    const name = u.names.get(p.repo);
+    const commit = pinCommit(p);
+    return name && name !== self && commit ? [{ slug: p.repo, commit, main: u.mains.get(name) ?? null }] : [];
+  });
+}
+
+/**
+ * `pins` with each checked commit's reading (OnDefault). `main` is the mirror's default branch head when it has one, since the
+ * check is made again when that head moves. Null when a commit to check has no reading: the read counts as failed.
+ */
+function withOnDefault(pins: readonly DepPin[], self: string, u: Upstreams, got: ReadonlyMap<string, { main: string; on: boolean }>): DepPin[] | null {
+  const out: DepPin[] = [];
+  for (const p of pins) {
+    const name = u.names.get(p.repo);
+    const commit = pinCommit(p);
+    if (!name || name === self || !commit) { out.push(p); continue; }
+    const r = got.get(defaultKey(p.repo, commit));
+    if (!r) return null;
+    out.push({ ...p, onDefault: { main: u.mains.get(name) ?? r.main, on: r.on } });
+  }
+  return out;
+}
+
 /**
  * Reads the dependency manifests of the open PRs with a goal whose head is not read yet (readsDeps), and of those whose last
- * read failed once the infra retry series says so; stores each read or failure, finds the PR's links again and sends
- * `links-changed`: a read lets the PR's merge go on with its pins known, and a failure that ends the series lets it go on
- * without them. Returns how many heads it read. Nothing while the core is off.
+ * read failed once the infra retry series says so, and whether each commit they pin a tracked repo to is on its default branch;
+ * stores each read or failure, finds the PR's links again and sends `links-changed`: a read lets the PR's merge go on with its
+ * pins known, and a failure that ends the series lets it go on without them. Then checks again the pins not on their default
+ * branch whose upstream's default branch moved (recheckOffDefault). Returns how many heads it read. Nothing while the core is off.
  */
 export async function syncPrDeps(db: Db, client: Querier, now: Date = new Date()): Promise<number> {
   if (!(await freshConfig(db, [SETTINGS.coreV2.name])).coreV2) return 0;
@@ -206,6 +244,7 @@ export async function syncPrDeps(db: Db, client: Querier, now: Date = new Date()
   await findTextLinksOnce(db, at);
   const due = await headsDue(db, now.getTime());
   const slugs = await slugsOf(due.map((x) => x.item.repo));
+  const upstreams = due.length ? await upstreamsOf(db) : null;
   const field = (x: { item: ItemKey; head: string }) => { const [o, n] = slugs.get(x.item.repo)!.split("/") as [string, string]; return lockField(o, n, x.head); };
   const limited = (e: unknown): boolean => /rate limit/i.test(String((e as Error)?.message ?? e));
   let read = 0;
@@ -227,22 +266,78 @@ export async function syncPrDeps(db: Db, client: Querier, now: Date = new Date()
       }
       if (stop) break;
     }
+    const reads = chunk.map((x, j) => { const f = files[j]; return f ? readDeps(f) : null; });
+    let onDefault: Map<string, { main: string; on: boolean }>;
+    try {
+      onDefault = await readOnDefault(client, reads.flatMap((r, j) => (r ? asksOf(r.pins, chunk[j]!.item.repo, upstreams!) : [])));
+    } catch (e) {
+      if (limited(e)) break;
+      onDefault = new Map();
+    }
     for (const [j, x] of chunk.entries()) {
       read++;
-      const f = files[j];
+      const r = reads[j];
+      const pins = r ? withOnDefault(r.pins, x.item.repo, upstreams!, onDefault) : null;
       // The read, the links it finds and the events that tell the items commit together: the events go through the inbox.
       await db.write(async () => {
-        if (f) {
-          const r = readDeps(f);
-          await savePrDeps(db, x.item, { head: x.head, ecosystems: r.ecosystems, pins: r.pins, readAt: at });
+        if (r && pins) {
+          await savePrDeps(db, x.item, { head: x.head, ecosystems: r.ecosystems, pins, readAt: at });
           const changed = await computeLinks(db, x.item, at);
           await tellLinks(db, x.item, changed, at, `read:${x.head}`);
         } else {
-          const fail = await failPrDeps(db, x.item, x.head, "GitHub did not return the dependency manifests", at);
+          const note = r ? "GitHub could not say whether the pinned commits are on their default branches" : "GitHub did not return the dependency manifests";
+          const fail = await failPrDeps(db, x.item, x.head, note, at);
           if (fail.count === DEPS_GIVE_UP_FAILS) await tellLinks(db, x.item, [], at, `gave-up:${x.head}`);
         }
       });
     }
   }
+  await recheckOffDefault(db, client, at);
   return read;
+}
+
+/**
+ * The pins of open PR heads with a goal whose commit was not on its upstream's default branch, read again once that branch's
+ * head in the mirror moved past the one they were read at (a merge there can bring the commit). A pin found there now sends
+ * `links-changed` to its PR, which re-checks its wait. DEPS_PER_PASS heads at most. Rate limits end the pass.
+ */
+export async function recheckOffDefault(db: Db, client: Querier, at: string): Promise<number> {
+  const open = await openPrsWithGoal(db);
+  const stored = await loadPrDeps(db, open.map((x) => x.item));
+  const off = open.flatMap((x) => {
+    const d = stored.get(keyOf(x.item));
+    return d?.head === x.head && d.pins.some((p) => p.onDefault?.on === false) ? [{ ...x, pins: d.pins, ecosystems: d.ecosystems, readAt: d.readAt ?? at }] : [];
+  });
+  if (!off.length) return 0;
+  const u = await upstreamsOf(db);
+  const moved = (p: DepPin): boolean => {
+    const main = u.mains.get(u.names.get(p.repo) ?? "");
+    return p.onDefault?.on === false && !!main && main !== p.onDefault.main;
+  };
+  const due = off.filter((x) => x.pins.some(moved)).slice(0, DEPS_PER_PASS);
+  if (!due.length) return 0;
+  let got: Map<string, { main: string; on: boolean }>;
+  try {
+    got = await readOnDefault(client, due.flatMap((x) => asksOf(x.pins.filter(moved), x.item.repo, u)));
+  } catch (e) {
+    if (/rate limit/i.test(String((e as Error)?.message ?? e))) return 0;
+    throw e;
+  }
+  let found = 0;
+  for (const x of due) {
+    let now = false;
+    const pins = x.pins.map((p) => {
+      if (!moved(p)) return p;
+      const r = got.get(defaultKey(p.repo, pinCommit(p) ?? ""));
+      if (!r) return p;
+      if (r.on) now = true;
+      return { ...p, onDefault: { main: u.mains.get(u.names.get(p.repo)!)!, on: r.on } };
+    });
+    await db.write(async () => {
+      await savePrDeps(db, x.item, { head: x.head, ecosystems: x.ecosystems, pins, readAt: x.readAt });
+      if (now) await tellLinks(db, x.item, [], at, `default:${x.head}:${at}`);
+    });
+    if (now) found++;
+  }
+  return found;
 }

@@ -8,7 +8,13 @@ import { cargoReader } from "./cargo.ts";
  * lockfile resolved it to, when it has one. `crates`: the dependency names that use the pin. `patch`: a [patch] entry
  * (it replaces a source for the whole build).
  */
-export type DepPin = { repo: string; how: "rev" | "branch" | "tag" | "default"; ref: string | null; commit: string | null; crates: string[]; patch: boolean };
+export type DepPin = { repo: string; how: "rev" | "branch" | "tag" | "default"; ref: string | null; commit: string | null; crates: string[]; patch: boolean; onDefault?: OnDefault };
+
+/**
+ * Whether a tracked repo's pinned commit (src/deps/on-default.ts pinCommit) is on that repo's default branch, as read when its
+ * default branch head was `main`. Only on a PR head's pins of tracked repos; absent where nothing was checked.
+ */
+export type OnDefault = { main: string; on: boolean };
 
 export type DepReader = {
   ecosystem: string;
