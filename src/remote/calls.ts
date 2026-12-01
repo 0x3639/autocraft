@@ -1104,6 +1104,27 @@ const parseJson = (v: string | null): unknown => {
   try { return JSON.parse(v) as unknown; } catch { return {}; }
 };
 
+/**
+ * One look at a call its caller does not wait on in place (the caller records the call's id and comes back on its own passes):
+ * `waiting` while it is queued or leased, else its end as awaitCall gives it. Each look stamps the caller's `seen_at` first, so a call
+ * looked at at least every CALLER_STALE_MS stays queued; a lost lease is ended in the same look. A done call's reply is taken (handed
+ * out once). Every failed end comes back as `failed` with its error, no taker and a withdrawn item included.
+ */
+export async function peekCall(db: Db, id: number, nowMs: number = Date.now()): Promise<Outcome | { state: "waiting" }> {
+  await runners.markCallersSeen(db, [id], nowMs);
+  await runners.expireLeases(db, { now: nowMs, ids: [id] });
+  const r = (await runners.loadCallPolls(db, [id], nowMs)).get(id)?.call ?? null;
+  if (!r) return { state: "failed", error: "the call is gone", tokens: null, runId: null };
+  if (r.state === "queued" || r.state === "leased") return { state: "waiting" };
+  if (r.state === "done") {
+    await runners.takeReplies(db, [id], nowMs);
+    const stored = parseJson(r.usage) as { byModel?: Record<string, { input: number; output: number; cacheRead: number; cacheWrite: number }>; costUsd?: number };
+    const costUsd = typeof stored.costUsd === "number" ? stored.costUsd : null;
+    return { state: "done", text: r.reply ?? "", usage: { ...storedTokens(stored), cost: costUsd }, byModel: stored.byModel ?? null, costUsd, turns: r.turns, sessionId: r.sessionId, runId: r.runId };
+  }
+  return { state: "failed", error: r.error ?? "failed", tokens: r.usage ? storedTokens(parseJson(r.usage)) : null, runId: r.runId };
+}
+
 async function pollCall(db: Db, id: number, opts: AwaitOptions, ws: WorkspaceServer | null, poller: CallPoller): Promise<Outcome> {
   const log = opts.log ?? console.log;
   let lastLog = 0, lastProgress: string | null = null;
