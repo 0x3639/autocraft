@@ -320,7 +320,7 @@ function TalkStep({ mention }: { mention: string }) {
       <Bullets>
         <li>{t("Write ask and your question in the message box on the item's page.")}</li>
         <li>{t("The model reads the item, its earlier turns and the repository's code in the item's session; it changes nothing.")}</li>
-        <li>{t("It runs on your own Task Runner, else on a free Interactive slot of a maintainer who opted in.")}</li>
+        <li>{t("It runs on a free Interactive slot of a maintainer who opted in, else on your own Task Runner.")}</li>
         <li>{t("Everyone who can see the repository reads the answer.")}</li>
         <li>{t("It may recommend a command; nothing runs until someone sends it.")}</li>
         <li>
