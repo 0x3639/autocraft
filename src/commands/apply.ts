@@ -149,6 +149,10 @@ export function applicable(row: ItemRow, commands: Command[], linked: readonly L
       case "implement":
         if (row.kind === "pr") return no(t("{ref} is a pull request; implement is for issues. Send merge or review.", { ref }));
         break;
+      case "plan":
+        if (row.kind === "pr") return no(t("{ref} is a pull request; a plan is for issues. Send review or merge.", { ref }));
+        if (!c.reviewFirst && row.goal === null) return no(t("Nothing is started on {ref}: send review and plan, or implement.", { ref }));
+        break;
       case "merge":
         if (row.kind === "issue" && row.goal === null) return no(t("{ref} is an issue: it merges through its pull request. Send implement and merge.", { ref }));
         break;
@@ -295,6 +299,42 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
             : t("Implementation started by {login}; the pull request comes back with one recommendation.", who));
         }
         if (c.instructions) lines.push(t("Your instructions are part of the implementation."));
+        break;
+      }
+      case "plan": {
+        if (c.reviewFirst) {
+          // `review and plan`: the issue review runs first, and the issue is planned when it recommends implementing; the plan comes
+          // back to the person. A review that has ended already is acted on now, as for `review and implement`.
+          const ended = reviewEnded;
+          const recommended = ended ? recommendedImplement(o.reviewed?.recommendation) : null;
+          start("review");
+          r.approved = null;
+          r.fullReview = false;
+          if (!ended || recommended) r.afterReview = "plan";
+          r.parts = withInstructions(withInstructions(r.parts, c.instructions), recommended?.instructions);
+          lines.push(!ended ? t("Review started by {login}; AutoCraft plans the issue if the review recommends implementing it, and comes back with the plan. Any other recommendation comes back to you.", who)
+            : recommended ? t("The issue review recommends implementing it: AutoCraft plans it and comes back with the plan.")
+            : t("The issue review is done and recommends something other than implementing it: it comes back to you with its recommendation."));
+          break;
+        }
+        // A change to the plan: a new revision with the person's words. It waits behind a running implementation or plan, and takes
+        // the place of an implementation AutoCraft queued, which then follows the new plan.
+        const spec: TaskSpec = {
+          item: row.item, kind: "plan", scope: null, pushes: false, instruction: c.instructions ?? null,
+          trigger: { replyTo: { via: by.via, ...(o.replyRef ? { ref: o.replyRef } : {}) } }, requestedBy: by, headAtStart: o.head,
+        };
+        const implementing = o.live.pushing?.task.kind === "implement" ? o.live.pushing : null;
+        const planning = o.live.readOnly.find((x) => x.task.kind === "plan");
+        if (implementing?.claimed || planning) {
+          r.requests.push(spec);
+          lines.push(t("Queued after task {id}: the plan is written again with your changes.", { id: (planning ?? implementing)!.task.id }));
+          break;
+        }
+        if (implementing && implementing.task.requestedBy === null) replaced.push(implementing.task.id);
+        tasks.push(spec);
+        lines.push(r.goal === "review"
+          ? t("The plan is written again with your changes and comes back to you.")
+          : t("The plan is written again with your changes; the implementation follows it."));
         break;
       }
       case "fix": {

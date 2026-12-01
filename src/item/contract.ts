@@ -2,7 +2,7 @@
 // derives the next step from the facts; the reducer applies one event at a time. Types only, plus the constant tables
 // the design fixes. Every track codes against these shapes; a change goes through core-v2/contract-requests.md.
 import type { Command } from "../commands/contract.ts";
-import type { FindingClass, HealthLayer, InfraLayer, Placement, ReviewScope, Task, TaskKind, TaskSpec } from "../task/contract.ts";
+import type { FindingClass, HealthLayer, InfraLayer, Placement, PlanSize, ReviewScope, Task, TaskKind, TaskSpec } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import type { BatchChange, MergeCall, MergeEvent } from "../merge/adapter.ts";
 
@@ -50,9 +50,11 @@ export type Goal = "review" | "merge" | "implement";
 /**
  * What a person asked to follow the item's next review without coming back to them (ItemRow.afterReview): `fix-up` plans the
  * review's findings for fixing (a fix-up sent before anything was listed); `implement` starts the implementation when an issue
- * review recommends it (`review and implement`).
+ * review recommends it (`review and implement`); `plan` plans the issue when its review recommends implementing it and comes back
+ * with the plan (`review and plan`). Unlike the others, `plan` stays after the review that recommends implementing, until the plan
+ * is answered or the item starts again: next() reads it as "plan, then ask".
  */
-export type AfterReview = "fix-up" | "implement";
+export type AfterReview = "fix-up" | "implement" | "plan";
 
 export type ParkedKind = "hold" | "backlog";
 export type Parked = { kind: ParkedKind; by: string; at: string };
@@ -287,9 +289,10 @@ export type LinkRule = "upstream-closed" | "dependency-cycle";
 export type Cause =
   /**
    * `taskId` null: carried over at the cut-over, `pr` names the closed implementation PR (2.8 check 6), or `neededBy` names the
-   * items with goal merge that wait on this PR, which nobody started (2.7 check 6).
+   * items with goal merge that wait on this PR, which nobody started (2.7 check 6). `plan`: the plan task whose plan an issue's
+   * question shows (`review and plan`); a newer plan or a review after it ends it.
    */
-  | { kind: "recommendation"; head: string | null; taskId: number | null; pr?: number; neededBy?: string[] }
+  | { kind: "recommendation"; head: string | null; taskId: number | null; pr?: number; neededBy?: string[]; plan?: number }
   /**
    * `taskId` null: carried over at the cut-over, a later head of a rule-approved PR has sensitive content (2.7), or `rule`
    * names a decision about the PR's dependency links. `rule` `uncovered`: the newest review (`taskId`) of a rule-approved head
@@ -790,6 +793,11 @@ export type IssueFacts = FactsBase & {
   /** The newest issue review task and its recommendation; null when there is none. */
   review: { taskId: number; recommendation: Recommendation | null } | null;
   implementationPr: { number: number; state: "open" | "merged" | "closed" } | null;
+  /**
+   * The issue's current plan (src/task/plan.ts currentPlan): the newest plan task's, when it is newer than the newest issue review.
+   * The implementation follows it; null: the issue is planned first.
+   */
+  plan: { taskId: number; rev: number; head: string | null; size: PlanSize } | null;
   /** The close effect sent after the implementation PR merged failed past its last retry: next() waits `github` and sends nothing. */
   closeRefused: CloseRefused | null;
 };

@@ -3519,13 +3519,13 @@ CREATE INDEX IF NOT EXISTS item_state_ci ON item_state(repo, number) WHERE kind 
 -- The rows changed since a time (statusCandidates' changedSince).
 CREATE INDEX IF NOT EXISTS item_state_updated ON item_state(updated_at);
 
--- A piece of work on an item. kind: review | fix | ci-fix | conflict | update | implement | do. scope: a review's scope
+-- A piece of work on an item. kind: review | fix | ci-fix | conflict | update | implement | plan | do. scope: a review's scope
 -- (full, delta, final, post-merge, issue) or a do task's form (push, read-only). state: queued | running | done | cancelled.
 CREATE TABLE IF NOT EXISTS tasks (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   repo TEXT NOT NULL,
   number INTEGER NOT NULL,
-  kind TEXT NOT NULL CHECK (kind IN ('review', 'fix', 'ci-fix', 'conflict', 'update', 'implement', 'do')),
+  kind TEXT NOT NULL CHECK (kind IN ('review', 'fix', 'ci-fix', 'conflict', 'update', 'implement', 'plan', 'do')),
   scope TEXT,
   pushes INTEGER NOT NULL DEFAULT 0,  -- 1: the task may push (or open a PR); one such task is live per item. Fixed by kind (PUSHES)
   instruction TEXT,                   -- a person's words for a do task, or the preset's fixed instruction

@@ -24,6 +24,7 @@ import { runsRecheckSqlite } from "./db/runs-recheck.ts";
 import { ownersExplicitSqlite } from "./db/owners-explicit.ts";
 import { linksOnRowsSqlite } from "./db/links-on-rows.ts";
 import { DEFAULT_OPTIONAL_CHECKS } from "./core/rules.ts";
+import { widenTaskKinds } from "./db/task-kinds.ts";
 import { backfillRefusalsSqlite } from "./db/refused-runs.ts";
 import { backfillRunTokensSqlite } from "./db/run-tokens.ts";
 import { builtAfterCopy, copyStateSqlite } from "./db/state-copy.ts";
@@ -926,6 +927,7 @@ function open(path: string): DatabaseSync {
     return db;
   }
   db.exec(schema);
+  widenTaskKinds(db);
   addColumns(db);
   dropColumns(db);
   for (const ix of ADDED_INDEXES) if (!builtAfterCopy(ix)) db.exec(ix);

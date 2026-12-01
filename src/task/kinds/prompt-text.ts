@@ -35,7 +35,7 @@ function treeLines(i: SessionInput, merged?: { branch: string; sha: string; batc
 export function taskPromptId(task: Pick<Task, "kind" | "scope">): TaskPromptId | null {
   switch (task.kind) {
     case "review": return `task.review.${(REVIEW_SCOPES as readonly unknown[]).includes(task.scope) ? task.scope as ReviewScope : "full"}`;
-    case "fix": case "ci-fix": case "conflict": case "implement": case "do": return `task.${task.kind}`;
+    case "fix": case "ci-fix": case "conflict": case "implement": case "plan": case "do": return `task.${task.kind}`;
     case "update": return null;
   }
 }
