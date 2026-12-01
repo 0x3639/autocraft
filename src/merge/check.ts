@@ -33,7 +33,18 @@ export async function mergeCheckOn(db: Db, repo: string): Promise<boolean> {
 
 /** The repos whose merge check is on, read in one query. */
 export async function mergeCheckRepos(db: Db): Promise<Set<string>> {
-  return new Set((await listSettings(db, { scope: "repo" })).filter((r) => r.def === def() && r.repo !== null && def().read(r.value ?? undefined)).map((r) => r.repo!));
+  return (await checkRepos(db)).on;
+}
+
+/**
+ * The repos whose merge check is on, and the repos whose merge queue runs dry (src/merge/dry-run.ts), from one read of the settings.
+ * A dry run writes nothing to GitHub, so the checks of its items are left as they are until it is turned off.
+ */
+async function checkRepos(db: Db): Promise<{ on: Set<string>; dry: Set<string> }> {
+  const rows = await listSettings(db, { scope: "repo" });
+  const where = (d: typeof REPO_SETTINGS.mergeCheck | typeof REPO_SETTINGS.mergeDryRun): Set<string> =>
+    new Set(rows.filter((r) => r.def === d && r.repo !== null && d.read(r.value ?? undefined)).map((r) => r.repo!));
+  return { on: where(def()), dry: where(REPO_SETTINGS.mergeDryRun) };
 }
 
 /** Turns the repo's merge check on or off, audited as `merge-check-setting`. Returns false when nothing changed. */
@@ -81,7 +92,8 @@ export type WantedCheck = { head: string; status: MergeCheckStatus; text: string
 
 /** The one line of an item in the queue: its place, its batch, or its current step. */
 export function queueText(v: Pick<View, "queue" | "headline" | "label">): string {
-  if (v.queue) return v.queue.batch !== null ? t("In merge batch {batch}", { batch: v.queue.batch }) : v.queue.place <= QUEUE_EXACT ? t("#{place} in line", { place: v.queue.place }) : t("In the merge queue");
+  // A direct merge held back while a car lands says so (its headline names the car), not its place in the line.
+  if (v.queue && v.queue.landing === undefined) return v.queue.batch !== null ? t("In merge batch {batch}", { batch: v.queue.batch }) : v.queue.place <= QUEUE_EXACT ? t("#{place} in line", { place: v.queue.place }) : t("In the merge queue");
   return clip(v.headline || v.label);
 }
 
@@ -138,8 +150,8 @@ const hash = (s: string): string => {
 
 /** What each candidate (src/data/merge/checks.ts mergeCheckCandidates) should show, with its check as last posted. */
 async function wantedOf(db: Db, at: string, o: { repos?: readonly string[]; items?: readonly ItemKey[] }): Promise<{ item: ItemKey; row: MergeCheckRow | null; want: WantedCheck | null }[]> {
-  const on = await mergeCheckRepos(db);
-  const cands = await mergeCheckCandidates(db, [...on], o);
+  const { on, dry } = await checkRepos(db);
+  const cands = (await mergeCheckCandidates(db, [...on].filter((r) => !dry.has(r)), o)).filter((c) => !dry.has(c.item.repo));
   if (!cands.length) return [];
   const shown = await views(db, cands.map((c) => c.item), { now: at });
   return cands.map((c) => ({ item: c.item, row: c.row, want: wantedCheck({ on: on.has(c.item.repo), view: shown.get(itemId(c.item)) ?? null, head: c.head, row: c.row }) }));

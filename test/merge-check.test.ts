@@ -105,11 +105,27 @@ test("a queued item's check is in progress at its head, and an item put on hold 
   assert.equal(calls[0]?.body?.head_sha, HEAD);
   assert.equal(await queueMergeCheckEffects(w.db, T1), 0, "nothing new to write while nothing changed");
 
+  // Its direct merge held back while a car lands: the check names the wait instead of the item's place in the line.
+  await w.db.prepare("UPDATE item_state SET wait_kind = 'item', wait_ref = 'batch:5', wait_detail = ? WHERE repo = 'app' AND number = 1").run(JSON.stringify({ batch: 5, why: "car-landing" }));
+  assert.equal(await queueMergeCheckEffects(w.db, T1), 1);
+  await sendDue();
+  assert.equal(calls[1]?.body?.status, "in_progress");
+  assert.match(String((calls[1]?.body as { output?: { title?: string } } | undefined)?.output?.title), /batch 5 to land/);
+
   await w.db.prepare(`UPDATE item_state SET state = 'parked', parked_kind = 'hold', parked_by = 'mira', parked_at = ?, wait_kind = NULL, wait_ref = NULL, wait_since = NULL, wait_detail = NULL,
     merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL WHERE repo = 'app' AND number = 1`).run(T1);
   assert.equal(await queueMergeCheckEffects(w.db, T1), 1);
   await sendDue();
-  const held = calls[1]!;
+  const held = calls[2]!;
   assert.ok(held.args.some((a) => a.endsWith("/check-runs/80")), "the run in progress is completed, not left beside a new one");
   assert.equal(held.body?.conclusion, "neutral", "a held item no longer shows as in the queue, and a neutral check is not a pass AutoCraft gave");
+});
+
+test("a repo whose merge queue runs dry posts and updates no check", async () => {
+  const w = await setup();
+  await w.db.prepare("INSERT INTO settings (key, value) VALUES ('merge_dry_run:app', 'on')").run();
+  const calls: Call[] = [];
+  assert.deepEqual(await pass(w, calls, () => created(81)), []);
+  assert.deepEqual(calls, [], "neither the check nor the merge is called");
+  assert.equal(await queueMergeCheckEffects(w.db, T1), 0, "the queued item's in-progress check is not queued either");
 });

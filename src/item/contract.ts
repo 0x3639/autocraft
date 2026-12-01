@@ -932,7 +932,8 @@ export type View = {
   question: { id: number; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; options: QuestionOption[] } | null;
   parts: Part[];
   task: { id: number; kind: TaskKind; scope: ReviewScope | "push" | "read-only" | null; runner: string | null; since: string } | null;
-  queue: { place: number; of: number; batch: number | null } | null;
+  /** `landing`: the car whose landing holds this PR's direct merge back (ItemWait `car-landing`). */
+  queue: { place: number; of: number; batch: number | null; landing?: number } | null;
   /** An issue's implementation PR; a PR's issue. */
   link: ItemKey | null;
   history: { at: string; kind: EventKind; actor: string | null; line: string }[];

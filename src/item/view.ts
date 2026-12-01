@@ -65,7 +65,8 @@ async function queueFor(db: Db, row: ItemRow): Promise<View["queue"]> {
   const at = queue.entries.findIndex((e) => itemId(e.item) === itemId(row.item));
   if (at < 0) return null;
   const batch = row.wait?.kind === "ci" ? (row.wait.detail.batch ?? null) : null;
-  return { place: at + 1, of: queue.entries.length, batch };
+  const landing = row.wait?.kind === "item" && row.wait.detail.why === "car-landing" ? row.wait.detail.batch : undefined;
+  return { place: at + 1, of: queue.entries.length, batch, ...(landing !== undefined ? { landing } : {}) };
 }
 
 /** One item's view inputs; `held`: its running task's queued call, whose reason heldWhy reads for the whole batch. */
