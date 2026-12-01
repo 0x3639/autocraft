@@ -1240,7 +1240,7 @@ The check is written through the write wrapper with the app's installation token
 
 Only a tracked public repo can switch it on: a build pod fetches the source as an anonymous tarball, which a private repo does not serve.
 
-Logs: the check's Details link is `<dashboard>/ci/<run id>/log`, the last 2 MB of the run's log as plain text, readable without sign-in (60 requests a minute per address); the item page's GitHub tab links to it too. A repo that is not public answers 404 there. The log is the build task's log, also on the task's page in full. An ended run's page carries an ETag and `cache-control: public, max-age=300`, answers 304 to a matching `If-None-Match`, and the last 8 served are kept in memory.
+Logs: the check's text carries the build log itself, up to 60,000 characters (GitHub keeps 65,535): on a failure the failed step's output first, as much as fits, then the other steps' output most recent first, each under its step's name; on success the steps in order. A step that does not fit keeps its end and says how many lines were left out. A running check carries the running log's tail. The check's Details link is `<dashboard>/ci/<run id>/log`, the last 2 MB of the run's log as plain text, readable without sign-in (60 requests a minute per address); the item page's GitHub tab links to it too. A repo that is not public answers 404 there. The log is the build task's log, also on the task's page in full. An ended run's page carries an ETag and `cache-control: public, max-age=300`, answers 304 to a matching `If-None-Match`, and the last 8 served are kept in memory.
 
 Superseded runs are deleted 30 days after they ended.
 

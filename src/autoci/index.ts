@@ -57,6 +57,7 @@ const failures = new Map<number, { n: number; until: number }>();
 const SHORT_SUMMARY = 1000;
 const LIVE_TAIL_BYTES = 60_000;
 const FAILED_TAIL_BYTES = 60_000;
+const STEP_LOG_BYTES = 60_000;
 const ACTOR = "autocraft-ci";
 
 const short = (sha: string): string => sha.slice(0, 7);
@@ -282,7 +283,9 @@ export async function ciPass(db: Db, deps: CiDeps = {}): Promise<CiPassReport> {
 async function finalOf(db: Db, t: TaskRecord, r?: CiRunRow): Promise<FinalOutput> {
   const bad = t.results.find((x) => x.exitCode !== 0 || x.timedOut || x.oomKilled);
   const tail = bad ? (await loadLogTails(db, [{ id: t.id, step: bad.step }], { maxBytes: FAILED_TAIL_BYTES })).get(t.id)?.text ?? "" : "";
-  return finalOutput(t, tail, r && bad && (bad.timedOut || bad.oomKilled) ? await rerunsOf(db, r) : 0);
+  // Each step's log comes from its own chunks (build_task_logs.step); only the end of each can reach the check's text.
+  const logs = await Promise.all(t.results.map(async (x) => ({ step: x.step, text: x.step === bad?.step ? tail : (await loadLogTails(db, [{ id: t.id, step: x.step }], { maxBytes: STEP_LOG_BYTES })).get(t.id)?.text ?? "" })));
+  return finalOutput(t, tail, r && bad && (bad.timedOut || bad.oomKilled) ? await rerunsOf(db, r) : 0, logs);
 }
 
 /** A run as it restarts at `at` (restartCiRun). */
