@@ -99,6 +99,19 @@ const sameRef = (a: ItemRef, b: ItemRef): boolean => a.number === b.number && lo
 /** What validatePlan checks a plan against: the message as written, its items, and the items the message or the chat names. */
 export type PlanCheck = { message: string; items: readonly PlanItem[]; named: readonly ItemRef[]; repo: string };
 
+/** A message this long holds words of its own beyond the commands in it. */
+const LONG_MESSAGE = 160;
+
+/**
+ * Whether a plan of work that takes instructions (a fix-up, a fix, an implementation) carries none of a long message's words: it
+ * would run the bare command and drop the rest silently. Such a plan is proposed, never run.
+ */
+export function dropsWords(p: RunPlan, message: string): boolean {
+  if (p.kind !== "skills" || squash(message).length < LONG_MESSAGE) return false;
+  const takes = p.skills.filter((s) => skillDef(s.skill)?.takes.some((x) => x === "instructions" || x === "words"));
+  return takes.length > 0 && !p.skills.some((s) => s.instructions || s.parts?.length || s.reason);
+}
+
 /**
  * Why a plan cannot run on these items, or null when it can (design 7): every skill is runnable and applies to every item in its
  * state, part numbers exist, instructions are a span of the message, and no item outside the message is named. A plan that fails
@@ -111,6 +124,7 @@ export function validatePlan(p: RunPlan, c: PlanCheck): string | null {
   if (p.kind === "answer") return !one?.rec?.again ? "no question a task asked" : p.text.trim() ? null : "no text";
   if (p.kind === "question" || p.kind === "request") return p.text.trim() ? null : "no text";
   if (!p.skills.length) return "no skill";
+  if (dropsWords(p, c.message)) return "instructions are left out";
   if (p.weight !== null && !(Number.isInteger(p.weight) && p.weight >= WEIGHT_MIN && p.weight <= WEIGHT_MAX)) return "weight out of range";
   if (p.answersQuestion && !(one?.rec)) return "no open question";
   const seen = new Set<SkillId>();
