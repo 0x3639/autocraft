@@ -1,10 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { connectDb } from "./helpers/raw-db.ts";
+import { SCRATCH } from "./scratch.ts";
 import { SHADOWED_TABLES } from "../src/repos.ts";
 
 test("a scoped handle sees tracked repos only and writes through main. to every repo", async () => {
-  const db = await connectDb(":memory:");
+  // A file, so reads outside a transaction run on SQLite's reader connections, which carry the views too.
+  const db = await connectDb(join(SCRATCH, `scoped-${process.pid}.db`));
   try {
     await db.run(db.k.insertInto("tracked_repos").values({ name: "app", pipeline: 1 }));
     const item = db.prepare("INSERT INTO main.items (repo, number, kind, state, title, updated_at) VALUES (?, ?, 'issue', 'OPEN', 't', '2026-01-01')");
