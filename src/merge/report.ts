@@ -1,7 +1,7 @@
 // A repo's merge queue report (merge-queue plan G9), per UTC day and for the whole window: merge latency and where it goes, the
 // default branch's red time and the red episodes AutoCraft's merges started, the cars and why they were superseded, and the share
 // of the repo's merges AutoCraft made. The maths is pure over the rows src/data/merge/report.ts loads.
-import type { MergeReportData } from "../data/merge/report.ts";
+import type { MergeReportData } from "../data/merge/index.ts";
 
 /** Nearest-rank percentiles, in minutes rounded to 0.1; null with no samples. */
 export type Pct = { n: number; p50: number | null; p90: number | null };

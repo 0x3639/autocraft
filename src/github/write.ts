@@ -933,7 +933,10 @@ export async function ghCheckRun(w: Writer, g: Guarded<"merge"> | GuardedRepo, e
     ...(o.detailsUrl ? { details_url: o.detailsUrl } : {}), external_id: refOf(o.repo, o.number), output: { title: o.title, summary: o.summary },
   };
   const path = `repos/${slugOf(o.repo)}/check-runs${update ? `/${o.checkRunId}` : ""}`;
-  const r = await recorded(w, "app", action, refOf(o.repo, o.number),
+  // The grant's identity for a write that is not a person's merge or close: the app, also while other writes use the box account,
+  // since a ruleset requires the check from the app.
+  const identity = identityFor(g);
+  const r = await recorded(w, identity, action, refOf(o.repo, o.number),
     { ...details, head: o.head, status: o.status, ...(o.conclusion ? { conclusion: o.conclusion } : {}), text: o.summary, ...(update ? { checkRun: o.checkRunId } : {}) },
     async () => {
       let env: Record<string, string>;
