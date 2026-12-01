@@ -78,7 +78,7 @@ const PLAN: NonNullable<ItemResponse["plan"]> = {
 };
 
 const detail = (r: ItemsRow): ItemResponse => ({
-  ...r, head: r.kind === "pr" ? "3f2a1c0" : null, parts: [{ n: 1, title: "Read the trailing byte", state: "planned" }, { n: 2, title: "Add a regression test", state: "planned" }] as never, link: null, canAct: mockRole() !== "viewer",
+  ...r, head: r.kind === "pr" ? "3f2a1c0" : null, parts: [{ n: 1, title: "Read the trailing byte", state: "planned" }, { n: 2, title: "Add a regression test", state: "planned" }] as never, link: null, canAct: mockRole() !== "viewer", heldOutside: r.item.number === 12040,
   plan: r.kind === "issue" ? PLAN : null, planned: r.kind === "issue",
   // One item of each composer state: a runner of the sender's own, other users' Interactive slots all in use, and none. Viewers get none.
   talk: mockRole() === "viewer" ? null : r.item.number === 12025 ? { state: "none", changes: false } : r.item.number === 12040 ? { state: "busy", ahead: 3, changes: false } : { state: "own", changes: true },

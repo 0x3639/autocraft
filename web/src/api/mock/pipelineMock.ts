@@ -3,6 +3,8 @@ import { mayRunMock } from "./adminMock";
 import type { Api } from "../client";
 import type { Job, JobDetail, PipelineOverview, PipelineState, PipelineStep, StageLimit, User } from "../types";
 import { NOW, REPOS } from "./fixtures";
+import { pausedBreakers } from "./maintainMock";
+import { mayFlipMock } from "./repoSwitchMock";
 import { heldAuthors, outside, releaseAuthor, resumeSurge } from "./outsideMock";
 
 const wait = <T>(v: T, ms = 60) => new Promise<T>((r) => setTimeout(() => r(structuredClone(v)), ms));
@@ -196,6 +198,12 @@ export function createPipelineMock(me: User, changed: () => void): Pick<Api, "pi
         return wait({ ...outside }, 30);
       },
       async resumeTrip(stage) {
+        if (stage.startsWith("merge:")) {
+          if (!mayFlipMock(me, stage.slice("merge:".length))) throw new Error("only an operator, or a maintainer of its repo for a merge breaker, resumes the breaker");
+          pausedBreakers.delete(stage);
+          changed();
+          return wait(state(), 30);
+        }
         requireOperator();
         if (stage === "outside-surge") resumeSurge();
         changed();

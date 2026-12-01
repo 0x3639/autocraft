@@ -58,12 +58,12 @@ export function veilRow(r: Reader, x: { v: View; card: ItemCardFacts | undefined
 }
 
 /** The item page's response for the reader: in full, or veiled (a quiet pull request for a reader without internals). */
-export function veilItem(r: Reader, x: { v: View; card: ItemCardFacts | undefined; canAct: boolean; talk: Talk | null }): ItemResponse {
+export function veilItem(r: Reader, x: { v: View; card: ItemCardFacts | undefined; canAct: boolean; talk: Talk | null; heldOutside: boolean }): ItemResponse {
   const { v } = x;
-  if (veiled(r, v.item)) return { ...veiledBase(v.item, v.kind, v.label), parts: [], link: null, plan: null, planned: false, canAct: false, talk: null };
+  if (veiled(r, v.item)) return { ...veiledBase(v.item, v.kind, v.label), parts: [], link: null, plan: null, planned: false, canAct: false, talk: null, heldOutside: false };
   return {
     item: v.item, kind: v.kind, ...factsOf(x.card), ...stateFor(stateFields(v), r),
-    question: v.question ? questionShape(v.question) : null, head: headOf(x.card), parts: v.parts, link: v.link, plan: v.plan, planned: v.planned, canAct: x.canAct, talk: x.talk,
+    question: v.question ? questionShape(v.question) : null, head: headOf(x.card), parts: v.parts, link: v.link, plan: v.plan, planned: v.planned, canAct: x.canAct, talk: x.talk, heldOutside: x.heldOutside,
   };
 }
 

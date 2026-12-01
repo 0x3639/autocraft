@@ -12,11 +12,12 @@ export function StateLabel({ label, className }: { label: ViewLabel; className?:
   return <Badge tone={STATE_TONE[label]} className={className}>{labelText(label)}</Badge>;
 }
 
-export function StateLine({ s, className }: { s: Pick<StateFields, "label" | "line" | "delayed">; className?: string }) {
+export function StateLine({ s, className }: { s: Pick<StateFields, "label" | "line" | "delayed"> & { heldOutside?: boolean }; className?: string }) {
   return (
     <p className={cn("flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-sm", className)}>
       <StateLabel label={s.label} />
       <span className="min-w-0 break-words text-ink/80">{s.line}</span>
+      {s.heldOutside && <Badge tone="warn">{t("Held: outside author")}</Badge>}
       {s.delayed && <Badge tone="warn">{t("Delayed")}</Badge>}
     </p>
   );

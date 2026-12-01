@@ -2,6 +2,7 @@
 // log (tasks, runs, questions, history) is its own read, GET /api/v2/items/:repo/:n/events. GET /api/v2/items/:repo/:n
 import { loadCards } from "../../../data/views/core-items.ts";
 import { markNotesRead } from "../../../data/item/index.ts";
+import { loadHoldStatus } from "../../../data/intake/index.ts";
 import { talkFor } from "../../../runner/core-route.ts";
 import { commandsText } from "../../../item/line.ts";
 import { view } from "../../../item/view.ts";
@@ -47,7 +48,7 @@ export async function itemResponse(db: Db, req: Req, item: ItemKey): Promise<Ite
   await needVisible(db, req, item.repo);
   const v = await view(db, item);
   if (!v) throw new HttpError(404, `no item ${refOf(item)} on the core`);
-  const [r, cards, canAct] = await Promise.all([reader(db, req), loadCards(db, [item]), mayRunRepo(req.user, item.repo)]);
+  const [r, cards, canAct, holds] = await Promise.all([reader(db, req), loadCards(db, [item]), mayRunRepo(req.user, item.repo), loadHoldStatus(db, [item])]);
   const talk = canAct ? await talkFor(db, req.user.login, item) : null;
-  return veilItem(r, { v, card: cards.get(refOf(item)), canAct, talk });
+  return veilItem(r, { v, card: cards.get(refOf(item)), canAct, talk, heldOutside: holds.get(refOf(item))?.reason != null });
 }

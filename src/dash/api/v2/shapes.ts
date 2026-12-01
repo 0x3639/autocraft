@@ -102,6 +102,8 @@ export type ItemResponse = ItemFacts & StateFields & {
   canAct: boolean;
   /** For a reader who may act: whether a model can read what they write here now (own, opted-in, busy, none), and whether a change can run. */
   talk: Talk | null;
+  /** The outside-author budget holds the item: its author is over the daily limit or it came in during a surge, and no operator released it. */
+  heldOutside: boolean;
 };
 
 // ---- Item events and chat log -----------------------------------------------------------------------------------------------
