@@ -119,6 +119,28 @@ export function colonEnd(instruction: string): "waits" | { words: string } | nul
   return waits ? "waits" : null;
 }
 
+/** A day, a time or a release: what a condition about the process waits for ("before Friday", "after the 2.4 release"). */
+const WHEN_WORD = /(?<![\w-])(?:today|tonight|tomorrow|morning|afternoon|evening|weekend|week|month|monday|tuesday|wednesday|thursday|friday|saturday|sunday|release|sprint|deadline|demo|\d{1,2}(?::\d\d)?\s*(?:am|pm))(?![\w-])/i;
+/** A person the work would wait on: the writer, the reader, or someone named. */
+const PERSON = /(?<![\w-])(?:i|we|you|me|us|i'm|we're|you're|i'll|we'll|you'll)(?![\w-])|(?<![\w.-])@[\w-]+/i;
+/** A name in a sentence ("when Marta is back"): a capitalised word after the first that is no code (no dot, bracket or underscore around it). */
+const NAME = /(?<=\s)[A-Z][a-z]+(?![\w(.])/;
+/** Being somewhere or free: a person's state, not the code's. */
+const AWAY = /(?<![\w-])(?:back|available|around|online|offline|free|away|returns?|returned)(?![\w-])/i;
+
+/**
+ * Whether instructions that open with a condition word describe the code ("when merging the two layers, keep the top blend mode",
+ * "when the user closes the last tab the session should stay open") rather than set a condition on the work ("once CI is green",
+ * "when you're ready", "after the release", "once Dylan approves"): every clause is about the code (colonEnd), and the opening clause
+ * names no check, wait, person, day or step of the process. Five words at least: a short condition is a condition.
+ */
+export function codeCondition(instructions: string): boolean {
+  const s = withoutCode(instructions).replace(/[‘’]/g, "'");
+  if (s.trim().split(/\s+/).length < 5 || colonEnd(s) !== null) return false;
+  const first = s.split(/[,;.!\n]/)[0]!;
+  return !(CHECKS.test(first) || COLON_WAIT.test(first) || COLON_GATE.test(first) || COLON_TELL.test(first) || WHEN_WORD.test(first) || NAME.test(first) || AWAY.test(first) || PERSON.test(first.split(/\s+/).slice(0, 3).join(" ")) || mergesItem(first) || (PROCESS_WORD.test(first) && !/merg/i.test(PROCESS_WORD.exec(first)![0])));
+}
+
 /** Words that put work off to a later time. */
 const LATER_TIME = /(?<![\w-])(?:later|until|till|tomorrow|tonight|unless|soon|eventually|someday|sometime|next\s+(?:week|time|release|sprint))(?![\w-])/i;
 

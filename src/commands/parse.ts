@@ -24,7 +24,7 @@ import { commentLines } from "../github/comment-lines.ts";
 import { parsePrRef } from "../task/kinds/repin-manifest.ts";
 import { parseBranch } from "../github/branch-name.ts";
 import { COMMAND_TEXT_MAX, WEIGHT_MAX, WEIGHT_MIN, WEIGHT_WORDS, type CloseReason, type CommandPart, type ItemRef, type Parsed, type WeightWord } from "./parsed.ts";
-import { CONDITION, colonEnd, GUARD, HEDGE, MEANING_WORDS } from "./doubt.ts";
+import { CONDITION, codeCondition, colonEnd, GUARD, HEDGE, MEANING_WORDS } from "./doubt.ts";
 import { commandOf, HOLD_WORDS, weightWord, YES_TRAILERS, YES_WORDS } from "./vocab.ts";
 
 export type ParseOptions = {
@@ -80,7 +80,7 @@ export function describe(parts: readonly CommandPart[], items: readonly ItemRef[
 const ambiguous = (understood: string, rest: string): Extract<Parsed, { kind: "ambiguous" }> => ({ kind: "ambiguous", understood, rest });
 
 /** The command words whose colon opens instructions. */
-const ENTRY = new Set(["review", "fix-up", "implement", "merge"]);
+const ENTRY = new Set(["review", "fix-up", "implement", "plan", "merge"]);
 /** A no that refuses the command it follows ("merge: no"), or a time that puts it off ("merge: later"). */
 const REFUSES = /^(?:no|nope|nah|never|later|soon|tomorrow|tonight|eventually|someday|sometime)$/;
 /** Words a tail may open with before what decides it ("please wait", "just once CI is green"). */
@@ -126,11 +126,13 @@ const LEADING_CONDITION = /^(?:once|when|whenever|after|until|till|before|as\s+s
 
 /**
  * Whether the words after an entry word's colon are instructions: words with letters that are not a refusal, a condition, a hold, a
- * yes, a doubt or a question. Anything else is for the router.
+ * yes, a doubt or a question. Anything else is for the router. `plans`: the head only plans, so a question mark asks the plan a
+ * question. A condition word that opens a description of the code is the instructions' own (codeCondition).
  */
-function instructionTail(words: string): boolean {
+function instructionTail(words: string, o: { plans: boolean; final: boolean }): boolean {
   const plain = words.replace(/`[^`\n]*`/g, " x ").replace(/\s+/g, " ").trim();
-  if (!/\p{L}/u.test(plain) || HEDGE.test(plain)) return false;
+  if (!/\p{L}/u.test(plain) || HEDGE.test(o.plans ? plain.replace(/\?/g, ".") : plain)) return false;
+  if (!o.final && codeCondition(plain)) return true;
   const lead = plain.toLowerCase().replace(/[,;.!]+/g, " ").split(/\s+/).filter(Boolean);
   while (lead.length && TAIL_LEAD.has(lead[0]!)) lead.shift();
   // "ok" alone is a yes (emptyTail); before other words ("ok, wait") it is a lead-in.
@@ -192,7 +194,8 @@ function colonForm(head: string, tail: string, whole: string, repo: string | und
   const plainTail = tail.replace(/`[^`\n]*`/g, " ");
   const final = r.parts.some((p) => p.word === "merge" || p.word === "close");
   if (final && (GUARD.test(plainTail) || MEANING_WORDS.test(plainTail) || TAKES_BACK.test(plainTail))) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
-  if (r.items.length || r.yes || !r.parts.some((p) => ENTRY.has(p.word)) || !instructionTail(tail)) {
+  const plans = r.parts.length > 0 && r.parts.every((p) => p.word === "plan" || p.word === "review");
+  if (r.items.length || r.yes || !r.parts.some((p) => ENTRY.has(p.word)) || !instructionTail(tail, { plans, final })) {
     return ambiguous(r.parts.length ? describe(withWeight(r.parts, r.weight)) : "", tail);
   }
   // A bare `fix:` is the instructions alone; any other head keeps its commands.

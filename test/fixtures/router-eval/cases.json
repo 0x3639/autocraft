@@ -1502,10 +1502,18 @@
   },
   "message": "ship it",
   "expect": {
-   "kind": "unclear"
+   "kind": "skills",
+   "skills": [
+    {
+     "skill": "merge",
+     "instructions": null,
+     "parts": null
+    }
+   ],
+   "weight": null
   },
   "risk": "high",
-  "why": "ship on a PR that has not been reviewed: could mean merge now, review and merge, or approve"
+  "why": "ship it is a merge word: on a pull request nobody started, merge puts it in the merge queue"
  },
  {
   "id": "natural-18",

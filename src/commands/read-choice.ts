@@ -17,6 +17,12 @@ const TITLE_CHARS = 120;
 /** The longest recommendation a choice's meaning quotes. */
 const REC_CHARS = 400;
 
+/** The non-empty subsets of `xs`, smaller first, each in the order of `xs`. */
+const subsetsOf = <T>(xs: readonly T[]): T[][] =>
+  Array.from({ length: (1 << xs.length) - 1 }, (_v, m) => xs.filter((_x, i) => ((m + 1) >> i) & 1)).sort((a, b) => a.length - b.length);
+/** Numbers as prose: "1", "1 and 3", "1, 3 and 4". */
+const listed = (ns: readonly number[]): string => (ns.length < 2 ? ns.join("") : `${ns.slice(0, -1).join(", ")} and ${ns[ns.length - 1]}`);
+
 /** An item of the message as the choices see it. */
 export type ChoiceItem = PlanItem;
 
@@ -66,6 +72,15 @@ export function candidatesFor(items: readonly ChoiceItem[], message: string, o: 
       if (one.parts.length > 1) add(`fix ${p.n}`, `Fix only part ${p.n} (${title}), then review again; no merge yet.`, answer(skills(["fix", { parts: [p.n] }])));
       add(`fix ${p.n} and merge`, `Fix only part ${p.n} (${title}), then merge.`, answer(skills(["fix", { parts: [p.n] }], "merge")));
     }
+  } else if (one && one.parts.length > 1) {
+    // Findings with no open question: fixing some of them, or leaving one out, is reachable only by these choices.
+    const shown = one.parts.slice(0, CHOICE_PARTS_MAX);
+    for (const set of subsetsOf(shown).filter((s) => s.length < one.parts.length)) {
+      const ns = set.map((p) => p.n);
+      const titles = set.map((p) => quote(p.title, TITLE_CHARS)).join("; ");
+      add(`fix ${ns.join(", ")}`, `Fix only ${ns.length === 1 ? "part" : "parts"} ${listed(ns)} (${titles}) and none of the others, then review again; no merge yet.`, skills(["fix", { parts: ns }]));
+    }
+    for (const p of shown) add(`drop ${p.n}`, `Leave part ${p.n} (${quote(p.title, TITLE_CHARS)}) out of the plan; nothing is fixed or merged yet.`, skills(["drop", { parts: [p.n] }]));
   }
   const prs = all((i) => i.kind === "pr"), issues = all((i) => i.kind === "issue");
   if (text && prs) {

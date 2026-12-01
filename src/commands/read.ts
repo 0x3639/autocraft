@@ -11,7 +11,7 @@
 // whether the message asks for it; its lead is Jev's choice probability for its steps and "none of these" over Jev's likeliest other
 // steps (planOdds).
 //
-// A reading runs only when (readingRuns): Jev's score clears the bar of the plan's risk (READ_BARS: low 0.8, medium 0.9, high 0.95)
+// A reading runs only when (readingRuns): Jev's score clears the bar of the plan's risk (READ_BARS: low 0.8, medium 0.9, high 0.9)
 // with a lead of READ_MARGIN; the plan is on the message's own items; and the text holds no hedge, negation, condition or question,
 // apart from conditions the plan's workflow meets anyway (green CI beside a merge). A plan that only holds runs at the low bar
 // whatever the text says, on Haiku's own confidence when Jev gives no score; a question is only answered, and a plan that only

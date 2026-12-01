@@ -216,6 +216,13 @@ export function commandsOf(p: Exclude<Parsed, { kind: "ambiguous" }>, o: { repo:
       case "fix-up": out.push({ word: "fix", parts: null }); break;
       case "fix": {
         if (typeof x.part === "number") { fixPart(x.part); break; }
+        // `plan: <words>`: the words are the plan's own, as `implement: <words>` are the implementation's.
+        if (planning && x.colon) {
+          const at = out.findIndex((c) => c.word === "plan");
+          const plan: Command = { word: "plan", instructions: x.text ?? x.part, ...(words.has("merge") ? { thenMerge: true as const } : {}) };
+          if (at >= 0) out[at] = plan; else out.push(plan);
+          break;
+        }
         const found = o.parts ? partsMatching(o.parts, x.part, ["planned", "listed"]) : [];
         if (found.length === 1) fixPart(found[0]!.n);
         else if (implementing) instructions.push(x.text ?? x.part);
@@ -262,10 +269,10 @@ function readItemOf(f: Facts, veiled: boolean): { read: ReadItem; choice: Choice
   const q = f.question?.state === "open" ? f.question : null;
   const parts = veiled ? [] : row.parts.filter((p) => p.state === "planned" || p.state === "listed").map((p) => ({ n: p.n, title: p.title }));
   return {
-    read: { ref: refOf(f.item), kind: row.kind === "pr" ? "pull request" : "issue", work: row.goal === null ? "not started" : row.state, ...(q && !veiled ? { question: q.text, parts } : {}) },
+    read: { ref: refOf(f.item), kind: row.kind === "pr" ? "pull request" : "issue", work: row.goal === null ? "not started" : row.state, ...(q && !veiled ? { question: q.text } : {}), ...(parts.length ? { parts } : {}) },
     choice: {
       kind: row.kind, live: row.goal !== null && row.state !== "merged" && row.state !== "closed", held: row.parked !== null, approved: row.approved !== null, planned: plannedIssue(f),
-      rec: q ? { text: veiled ? null : q.text, merges: q.recommendation.some((c) => c.word === "merge") } : null, parts: q ? parts : [],
+      rec: q ? { text: veiled ? null : q.text, merges: q.recommendation.some((c) => c.word === "merge") } : null, parts,
     },
   };
 }

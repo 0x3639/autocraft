@@ -50,10 +50,10 @@ export function itemOf(c: EvalCase): { read: ReadItem; choice: PlanItem } {
   const parts = Array.from({ length: c.item.parts }, (_v, k) => ({ n: k + 1, title: `Finding ${k + 1}` }));
   const q = c.item.question;
   return {
-    read: { ref: `${REPO}#${NUMBER}`, kind: c.item.kind === "pr" ? "pull request" : "issue", work: WORK[c.item.state] ?? "waiting", ...(q ? { question: q, parts } : {}) },
+    read: { ref: `${REPO}#${NUMBER}`, kind: c.item.kind === "pr" ? "pull request" : "issue", work: WORK[c.item.state] ?? "waiting", ...(q ? { question: q } : {}), ...(parts.length ? { parts } : {}) },
     choice: {
       kind: c.item.kind, live: c.item.state !== "not-started", held: c.item.state === "on-hold", approved: false,
-      rec: q ? { text: q, merges: /(?<![\w-])merge/i.test(q) } : null, parts: q ? parts : c.item.parts ? parts : [],
+      rec: q ? { text: q, merges: /(?<![\w-])merge/i.test(q) } : null, parts,
     },
   };
 }

@@ -132,7 +132,7 @@ export const SKILLS: readonly SkillDef[] = [
     applies: { kinds: ISSUE }, takes: ["instructions"], steps: IMPLEMENT_STEPS, approvesMerge: false, risk: "medium", who: STAFF, available: true,
   },
   {
-    kind: "skill", id: "merge", word: "merge", name: "merge", usage: "merge", aliases: ["merge queue", "merge-queue", "mergequeue", "land", "ship"], entry: "merge",
+    kind: "skill", id: "merge", word: "merge", name: "merge", usage: "merge", aliases: ["merge queue", "merge-queue", "mergequeue", "land", "ship", "merge it", "land it", "ship it"], entry: "merge",
     summary: tk("Approve the merge once the fixes are done; on a pull request nobody started, the merge queue."),
     does: tk("Approves the merge once any outstanding fixes or implementation are done, with no full review; review and merge approves it if the full review finds no blocker, once its recommended fixes are done. AutoCraft makes the fixes and merges on green CI. On a started item the steps stay the same and end in a merge; on an open recommendation, it runs the recommendation, then merges. A pull request nobody started goes straight to the merge queue, with no full review: a final check of the code runs while CI runs."),
     back: tk("Only at a blocker."),
@@ -342,7 +342,7 @@ export function entryNamed(text: string): RegistryEntry | null {
 
 /** Answers that run the open recommendation as it stands, lower case and without punctuation. */
 export const YES_WORDS: readonly string[] = [
-  "yes", "y", "yep", "yeah", "yup", "ok", "okay", "approve", "approved", "lgtm", "looks good", "looks good to me", "looks great", "go", "go ahead", "go for it", "sounds good", "do it", "ship it", "proceed", "continue",
+  "yes", "y", "yep", "yeah", "yup", "ok", "okay", "approve", "approved", "lgtm", "looks good", "looks good to me", "looks great", "go", "go ahead", "go for it", "sounds good", "do it", "proceed", "continue",
 ];
 /** Words a yes may carry after it without changing it: "yes please", "lgtm, thanks". */
 export const YES_TRAILERS: readonly string[] = ["please", "thanks", "thank you", "thx"];

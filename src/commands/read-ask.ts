@@ -6,9 +6,10 @@ import { COMMANDS, WEIGHT_HELP, YES_WORDS } from "./vocab.ts";
 
 /**
  * The score from which a reading runs without asking, by the plan's risk (design 6): low (review, a question, a weight) 0.8, medium
- * (fix-up, implement, hold, free-form work) 0.9, high (merge, close, a yes that merges) 0.95. Every reading also needs READ_MARGIN.
+ * (fix-up, implement, hold, free-form work) 0.9, high (merge, close, a yes that merges) 0.9: a merge or close also needs Jev's text-only
+ * score. Every reading also needs READ_MARGIN.
  */
-export const READ_BARS: Readonly<Record<Risk, number>> = { low: 0.8, medium: 0.9, high: 0.95 };
+export const READ_BARS: Readonly<Record<Risk, number>> = { low: 0.8, medium: 0.9, high: 0.9 };
 /** The lead a reading must have over Jev's next most probable choice to run without asking. */
 export const READ_MARGIN = 0.2;
 /** The score from which the next most probable command is proposed beside the chosen one. */
@@ -32,7 +33,7 @@ export type ReadItem = {
   work: string;
   /** The open question's recommendation, when one is open. */
   question?: string;
-  /** The parts of the plan the open question is about, by number. */
+  /** The parts of its plan (the review's findings) by number, with or without an open question. */
   parts?: { n: number; title: string }[];
 };
 
