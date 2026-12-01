@@ -252,9 +252,13 @@ export const MERGE_CHECK_NAME = "AutoCraft merge";
 /** The one recheck interval of an infra wait (design 3.5). */
 export const INFRA_RECHECK_MS = 60 * 60_000;
 
+/** Reruns at once of AutoCraft CI that ended without a verdict at a head (next.ts check 17, src/autoci for the default branch). */
+export const OWN_CI_RERUNS = 2;
 /**
- * When AutoCraft CI that could not run at a head runs again past its two reruns there (next.ts check 17): this long after its last
- * end, by its tries since, the last period repeating. The effect retry series (src/task/contract.ts INFRA_BACKOFF_MS), then hourly.
+ * When AutoCraft CI that ended without a verdict at a head runs again past its OWN_CI_RERUNS reruns there (next.ts check 17,
+ * src/autoci for the default branch): this long after its last end, one run per period. The effect retry series
+ * (src/task/contract.ts INFRA_BACKOFF_MS), then an hour. Past the last period a PR asks a person (`ci-unrun`) and the default
+ * branch's head stays red.
  */
 export const OWN_CI_BACKOFF_MS: readonly number[] = [...INFRA_BACKOFF_MS, INFRA_RECHECK_MS];
 /** How long an event a write transaction stored is left to that commit before the item step applies it (src/item/events.ts). */
@@ -279,10 +283,14 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  */
 /** `ci-silent`: no check reported at the head after the one restart of its workflow runs, or with no run to restart (design 5.1). */
 /**
+ * `ci-unrun`: AutoCraft CI ended at the head without a verdict on the code through all its reruns there (next.ts check 17,
+ * OWN_CI_BACKOFF_MS).
+ */
+/**
  * `diff-unread`: neither GitHub nor git gave the PR's diff at the head DIFF_UNREAD_MAX times in a row (src/task/contract.ts), for
  * the review (its UnreadEnd) or the automatic rule's sensitive-content check.
  */
-export type CannotRule = "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "diff-unread" | "package-sources";
+export type CannotRule = "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-unrun" | "diff-unread" | "package-sources";
 
 /**
  * A decision about the PR's dependency links (design 5.2). `upstream-closed`: a PR it waits on (LinkFacts.waitsOn) was closed
@@ -309,8 +317,9 @@ export type Cause =
   /**
    * `taskId`: the task whose end found it (`FailedEnd.cannot`); absent for a rule the merge facts found. `too-large`: a rule no
    * longer asked (a change too large to review, before every change was reviewed), kept so stored questions still read.
+   * `defaultHead`: on a PR's `package-sources`, the default branch's head when it was asked.
    */
-  | { kind: "cannot"; head: string | null; rule: CannotRule | "too-large"; detail?: string; taskId?: number };
+  | { kind: "cannot"; head: string | null; rule: CannotRule | "too-large"; detail?: string; taskId?: number; defaultHead?: string };
 
 export type QuestionOption = { label: string; commands: Command[] };
 export type QuestionState = "open" | "answered" | "withdrawn";
@@ -527,11 +536,12 @@ export type CiFacts = {
   flakyTests?: string[];
   rerunsAtHead: number;
   /**
-   * AutoCraft CI ended at the head without a verdict on the code (conclusion timed_out: its build could not run, timed out or ran
-   * out of memory): why (`reason`, the run's summary) and when its last run ended (`at`). Check 17 reruns it and never starts a CI
-   * fix for it. Absent otherwise.
+   * AutoCraft CI ended at the head without a verdict on the code (conclusion timed_out: its build could not run, or a networked
+   * fetch failed; or cancelled): why (`reason`, the run's summary), when its last run ended (`at`), its reruns at the head since
+   * the tries were last reset (`tries`), and whether its build failed before any step ran because no environment can take it
+   * (`noEnv`). Check 17 reruns it and never starts a CI fix for it. Absent otherwise.
    */
-  ownCiUnrun?: { reason: string; at: string };
+  ownCiUnrun?: { reason: string; at: string; tries: number; noEnv?: true };
   /** Every failing test also fails on the default branch at the CI's base or its current head (4.3); unknown while a log is unread. */
   noNewFailures: boolean | "unknown";
   /**
@@ -747,7 +757,8 @@ export type RepinFacts = { item: ItemKey; waits: string | null; on?: "github"; v
 export type PrFacts = FactsBase & {
   kind: "pr";
   /** `authorActiveAt`: the author's last push or comment on the item (check 6a). */
-  github: { state: "open" | "merged" | "closed"; draft: boolean; head: string; base: string; defaultBranch: string; author: string; authorActiveAt: string | null; fork: boolean; maintainerCanModify: boolean };
+  /** `defaultHead`: the default branch's latest head the mirror read; null before the first read. */
+  github: { state: "open" | "merged" | "closed"; draft: boolean; head: string; base: string; defaultBranch: string; defaultHead: string | null; author: string; authorActiveAt: string | null; fork: boolean; maintainerCanModify: boolean };
   /**
    * A red-main PR (design 4.4): the default branch's failing tests it exists to fix, derived from its branch (which names the
    * default-branch head it was cut from, src/item/red-main.ts) and the failures stored for that head. Null for any other PR.

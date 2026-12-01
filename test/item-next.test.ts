@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { AUTO_RULE, WAIT_KINDS, type Facts, type IssueFacts, type ItemRow, type Next, type PrFacts, type Question } from "../src/item/contract.ts";
-import { next } from "../src/item/next.ts";
+import { causeHolds, next } from "../src/item/next.ts";
 import { pausesOf, podsOf, pushesBetween, reviewFacts } from "../src/item/facts.ts";
 import type { EnvRecord } from "../src/data/build/index.ts";
 import { applyIntent } from "../src/item/reduce.ts";
@@ -30,7 +30,7 @@ function pr(over: Partial<PrFacts> = {}): PrFacts {
     kind: "pr", item: { repo: REPO, number: 7 }, row: row(), now: NOW, question: null, live: { pushing: null, readOnly: [] },
     tries: {}, runner: { review: ready, fix: ready, "ci-fix": ready, conflict: ready, implement: ready }, ownRunners: {}, repins: {},
     pods: { workspace: true, build: true }, paused: {}, infra: {},
-    github: { state: "open", draft: false, head: "aaa1111", base: "main", defaultBranch: "main", author: "lee", authorActiveAt: null, fork: false, maintainerCanModify: true },
+    github: { state: "open", draft: false, head: "aaa1111", base: "main", defaultBranch: "main", defaultHead: null, author: "lee", authorActiveAt: null, fork: false, maintainerCanModify: true },
     landing: { to: "branch", why: null, resolution: null },
     redMain: null,
     ci: { head: "aaa1111", state: "green", total: 4, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, fresh: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
@@ -128,9 +128,9 @@ describe("next() on a pull request", () => {
     // AutoCraft CI that could not run (timed_out) is rerun twice at the head, then waits the backoff after its last end and runs
     // again; it never starts a CI fix.
     const ended = "2026-11-29T09:59:30.000Z";
-    const unrun = (reruns: number, now = NOW) => decide({ ...at({
-      state: "red", transient: true, rerunsAtHead: reruns, failingRunIds: ["autocraft-ci"], failingChecks: ["AutoCraft CI"], failing: [{ id: "check:AutoCraft CI", check: "AutoCraft CI" }],
-      noNewFailures: false, ownCiUnrun: { reason: "The build could not run", at: ended },
+    const ownFailing = { state: "red" as const, transient: true, failingRunIds: ["autocraft-ci"], failingChecks: ["AutoCraft CI"], failing: [{ id: "check:AutoCraft CI", check: "AutoCraft CI" }], noNewFailures: false };
+    const unrun = (reruns: number, now = NOW, extra: Partial<PrFacts["ci"]> = {}) => decide({ ...at({
+      ...ownFailing, rerunsAtHead: reruns, ownCiUnrun: { reason: "The build could not run", at: ended, tries: reruns }, ...extra,
     }), now });
     const reruns = (n: Next) => (n.type === "wait" ? n.effects.filter((e) => e.kind === "rerun-failed").length : 0);
     for (const n of [unrun(0), unrun(1)]) assert.ok(n.type === "wait" && n.wait.kind === "ci" && reruns(n) === 1, JSON.stringify(n));
@@ -140,6 +140,26 @@ describe("next() on a pull request", () => {
     assert.ok(again.type === "wait" && reruns(again) === 1, JSON.stringify(again));
     const later = unrun(3, waits.wait.until);
     assert.ok(later.type === "wait" && later.wait.kind === "backoff" && later.wait.until > waits.wait.until);
+    // The series ends: past its last period a person is asked, and a yes (the tries count from it) starts it again.
+    const late = "2026-11-29T13:00:00.000Z";
+    const runs = (n: number) => decide({ ...at({ ...ownFailing, rerunsAtHead: n, ownCiUnrun: { reason: "The build could not run", at: ended, tries: n } }), now: late });
+    let n = 2;
+    while (runs(n).type === "wait") n++;
+    const stuck = runs(n);
+    assert.ok(n > 2 && n < 10 && stuck.type === "ask" && stuck.ask.cause.kind === "cannot" && stuck.ask.cause.rule === "ci-unrun", JSON.stringify(stuck));
+    const yes = decide({ ...at({ ...ownFailing, rerunsAtHead: n, ownCiUnrun: { reason: "The build could not run", at: ended, tries: 0 } }), now: late });
+    assert.ok(yes.type === "wait" && reruns(yes) === 1);
+    // A build no environment can take waits on the pod layer, and runs again an hour after its end.
+    const noEnv = (now: string) => decide({ ...at({ ...ownFailing, ownCiUnrun: { reason: "The build could not run", at: ended, tries: 0, noEnv: true } }), now });
+    const infra = noEnv(NOW);
+    assert.ok(infra.type === "wait" && infra.wait.kind === "infra" && reruns(infra) === 0, JSON.stringify(infra));
+    assert.ok(reruns(noEnv(late)) === 1);
+    // Another check's real failure beside it gets its CI fix, which leaves AutoCraft CI out.
+    const withReal = unrun(0, NOW, {
+      transient: false, failingRunIds: ["r1", "autocraft-ci"], failingChecks: ["AutoCraft CI", "test"], failing: [{ id: "check:AutoCraft CI", check: "AutoCraft CI" }, { id: "check:test", check: "test" }],
+    });
+    assert.ok(withReal.type === "start-task" && withReal.task.kind === "ci-fix", JSON.stringify(withReal));
+    assert.deepEqual(withReal.task.trigger.failingChecks, ["test"]);
 
     // Red with only the default branch's failures counts as green; stale CI joins the next batch.
     const stale = decide(at({ state: "red", failing: [{ id: "t3" }], failingChecks: ["test"], noNewFailures: true, fresh: false }));
@@ -212,6 +232,19 @@ describe("next() on a pull request", () => {
     const review = { ...asked.wait, detail: { what: "push" as const, asked: "Please add the missing tests." } };
     const fresh = decide(pr({ row: approved({ wait: review }), review: covered, ...later, merge: conflicting, landing: skipped, tries: { conflict: failed } }));
     assert.ok(fresh.type === "wait" && fresh.effects.some((e) => e.kind === "ask-author"));
+  });
+
+  test("a PR's package-sources question, the default branch's sources, ends when the default branch's head moves", () => {
+    const at = (defaultHead: string) => pr({ row: approved(), github: { ...pr().github, defaultHead } });
+    const ended = { item: { repo: REPO, number: 7 }, at: NOW, kind: "run-ended" as const, taskId: 41, runId: 1 };
+    const cannot = { rule: "package-sources" as const, detail: "the default branch already names package sources AutoCraft does not fetch with" };
+    const end = { end: "outcome" as const, outcome: "failed" as const, why: cannot.detail, cannot };
+    const it = applyIntent(approved(), ended, { facts: at("m1"), task: task("ci-fix", { state: "running", headAtStart: pr().github.head }), end, startAccepted: true });
+    const ask = it.asks[0];
+    assert.ok(ask?.cause.kind === "cannot" && ask.cause.rule === "package-sources", JSON.stringify(it.asks));
+    const q = { id: 1, item: { repo: REPO, number: 7 }, state: "open", askedAt: NOW, ...ask } as unknown as Question;
+    assert.equal(causeHolds(q, at("m1")), true, "it holds while both heads stay");
+    assert.equal(causeHolds(q, at("m2")), false, "a new default-branch head ends it");
   });
 
   test("a fork's branch that cannot take the default branch leaves its own red CI to a batch, whose failure gets the CI fix", () => {

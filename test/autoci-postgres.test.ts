@@ -5,6 +5,7 @@ import { afterEach, test } from "node:test";
 import { ciPass } from "../src/autoci/index.ts";
 import { setCiScripts } from "../src/autoci/scripts.ts";
 import { satisfies } from "../src/build/choose.ts";
+import { createEnv } from "../src/build/envs.ts";
 import { DEFAULT_SETTINGS, groupsOf, kubeCapabilities, stepPod, type Prepared } from "../src/build/pods.ts";
 import type { Requires, TaskStep } from "../web/src/api/types.ts";
 import { T0, world, type World } from "./world-db.ts";
@@ -19,6 +20,8 @@ test("a @postgres script runs in a pod with the Postgres sidecar before it, on a
   const head = "1".repeat(40);
   await w.db.prepare("INSERT INTO main_ci (repo, head_sha, branch, state, failing, checks, first_seen_at, state_changed_at, updated_at) VALUES ('app', ?, 'main', 'running', '[]', '[]', ?, ?, ?)").run(head, T0, T0, T0);
   await w.db.prepare("INSERT INTO settings (key, value) VALUES ('ci:app', 'autocraft'), ('toolchain:app', 'node-24')").run();
+  await assert.rejects(setCiScripts(w.db, "test", "app", "test:pg:ci@postgres"), /no build environment has a postgres image/, "no environment would take the run");
+  await createEnv(w.db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 2, settings: { image: "autocraft:test", toolchainImages: { "node-24": "node-24:test" }, postgresImage: "postgres:18@sha256:" + "0".repeat(64) } }, "op");
   await assert.rejects(setCiScripts(w.db, "test", "app", "test@postgres"), /already runs/);
   await setCiScripts(w.db, "test", "app", "test:pg:ci@postgres");
 

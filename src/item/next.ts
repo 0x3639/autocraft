@@ -1,7 +1,7 @@
 // next(facts): the one pure, total decision for an item (design 2.7 for a PR, 2.8 for an issue). Every path returns one of
 // the five Next variants (I6); nothing here reads a clock other than `facts.now` or writes anything.
 import {
-  AUTO_RULE, autoRepinText, BUILD_CHECK_LOSSES, ciReportBoundMs, INFRA_RECHECK_MS, itemId, OWN_CI_BACKOFF_MS, redMainCloseKey, refs, runsAs, triesKey,
+  AUTO_RULE, autoRepinText, BUILD_CHECK_LOSSES, ciReportBoundMs, INFRA_RECHECK_MS, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, redMainCloseKey, refs, runsAs, triesKey,
   type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type LinkRule, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type Part, type Pause, type RepinFacts,
   type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type Wait, type WaitKind,
 } from "./contract.ts";
@@ -13,7 +13,7 @@ import { unreadText } from "../task/retry.ts";
 import type { Command } from "../commands/contract.ts";
 import { isBotLogin } from "../github/bots.ts";
 import type { Effect } from "../effects/contract.ts";
-import { CI_RERUN_ID } from "../autoci/report.ts";
+import { CI_CHECK_NAME, CI_RERUN_ID } from "../autoci/report.ts";
 
 /** The next step for any item: start a task, merge, one named wait, one question, or done (invariant I6). */
 export function next(facts: Facts): Next {
@@ -352,9 +352,13 @@ function ownCi(f: PrFacts, ownSide: boolean): Next | null {
     const batchDecides = ownSide && !ci.onDefault && !targetsFail;
     if (!(ci.noNewFailures === true && !targetsFail) && !batchDecides) {
       // 17
-      // A rerun the mirror has not seen yet reads as pending (15), so the failure counted here is the newest one.
+      // A rerun the mirror has not seen yet reads as pending (15), so the failure counted here is the newest one. AutoCraft CI
+      // that ended without a verdict is the only failing check: its own rule. Beside other failing checks the shared rule
+      // below takes them all (a rerun of the failed runs reruns it too); a CI fix leaves it out and gives a new head, where it
+      // runs again.
       const unrun = ci.ownCiUnrun;
-      if (unrun) return ownCiAgain(f, unrun);
+      if (unrun && ci.failingChecks.every((c) => c === CI_CHECK_NAME)) return ownCiAgain(f, unrun);
+      const unrunCheck = unrun ? CI_CHECK_NAME : null;
       if (ci.transient && ci.rerunsAtHead < 2 && ci.failingRunIds.length > 0) {
         const reruns = ci.rerunsAtHead + 1;
         const rerun: Effect = { item: f.item, as: null, key: `rerun-failed:${itemId(f.item)}:${head}:${reruns}`, kind: "rerun-failed", head, runIds: ci.failingRunIds };
@@ -377,7 +381,7 @@ function ownCi(f: PrFacts, ownSide: boolean): Next | null {
       if (ci.onDefault) return wait(mainWait(f, ci.onDefault), [], `CI is red with failures of the default branch, red at ${short(ci.onDefault.sha)}`);
       // 18
       return start(f, "ci-fix", null, {
-        failingChecks: ci.failingChecks, failingTests: ci.failing.map((t) => t.id),
+        failingChecks: ci.failingChecks.filter((c) => c !== unrunCheck), failingTests: ci.failing.filter((t) => t.check === undefined || t.check !== unrunCheck).map((t) => t.id),
         ...(ci.fromDefault ? { fromDefault: ci.fromDefault } : {}), ...(f.redMain ? { redMain: true as const } : {}),
         ...(ci.build?.state === "failed" && ci.build.taskId !== null ? { buildTask: ci.build.taskId } : {}),
       }, `CI is red: ${ci.failingChecks.join(", ") || "failing checks"}`);
@@ -387,17 +391,27 @@ function ownCi(f: PrFacts, ownSide: boolean): Next | null {
 }
 
 /**
- * Check 17 for AutoCraft CI that ended without a verdict on the code (timed_out): it never starts a CI fix. It is rerun twice at the
- * head (with every failed run when all failures are transient, as for any check), then waits the backoff after its last end and
- * runs again; a new head ends the wait. GitHub workflow checks keep the shared rule.
+ * Check 17 for AutoCraft CI that ended without a verdict on the code (CiFacts.ownCiUnrun) as the only failing check: it never
+ * starts a CI fix. A build no environment can take waits `infra` on the pod layer and runs again an hour after its end. Otherwise
+ * it runs again OWN_CI_RERUNS times at once, then once after each period of OWN_CI_BACKOFF_MS from its last end; past those it
+ * asks a person `cannot` (ci-unrun). The tries count from the last answer, so a yes starts the series again; a new head ends it.
  */
 function ownCiAgain(f: PrFacts, unrun: NonNullable<PrFacts["ci"]["ownCiUnrun"]>): Next {
   const ci = f.ci, head = f.github.head;
   const reruns = ci.rerunsAtHead + 1;
-  const runIds = ci.rerunsAtHead < 2 && ci.transient ? ci.failingRunIds : [CI_RERUN_ID];
-  const rerun: Effect = { item: f.item, as: null, key: `rerun-failed:${itemId(f.item)}:${head}:${reruns}`, kind: "rerun-failed", head, runIds };
-  if (ci.rerunsAtHead >= 2) {
-    const until = new Date(Date.parse(unrun.at) + OWN_CI_BACKOFF_MS[Math.min(ci.rerunsAtHead - 2, OWN_CI_BACKOFF_MS.length - 1)]!).toISOString();
+  const rerun: Effect = { item: f.item, as: null, key: `rerun-failed:${itemId(f.item)}:${head}:${reruns}`, kind: "rerun-failed", head, runIds: [CI_RERUN_ID] };
+  if (unrun.noEnv) {
+    const error = `AutoCraft CI could not run at ${short(head)}: ${unrun.reason}`;
+    if (Date.parse(f.now) - Date.parse(unrun.at) < INFRA_RECHECK_MS) return wait(infraWait(f, "pod", undefined, error), [], error);
+    return wait(ciWait(f, reruns), [rerun], `${error}; run it again`);
+  }
+  if (unrun.tries >= OWN_CI_RERUNS) {
+    const n = unrun.tries - OWN_CI_RERUNS;
+    if (n >= OWN_CI_BACKOFF_MS.length) {
+      const text = `AutoCraft CI could not run at ${short(head)} in ${unrun.tries + 1} tries: ${unrun.reason}. Check the build environment, then reply yes to run it again; a new head ends this.`;
+      return { type: "ask", ask: cannotAsk(f, "ci-unrun", text, [], unrun.reason), why: `AutoCraft CI could not run at ${short(head)} in ${unrun.tries + 1} tries: ${unrun.reason}` };
+    }
+    const until = iso(Date.parse(unrun.at) + OWN_CI_BACKOFF_MS[n]!);
     if (f.now < until) {
       const ref = refs.item(f.item);
       return wait({ kind: "backoff", ref, since: since(f, "backoff", ref), until, detail: { ci: unrun.reason } }, [], `AutoCraft CI could not run: ${unrun.reason}`);
@@ -641,9 +655,11 @@ export function causeHolds(question: Question, facts: Facts): boolean {
           && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
         // Until the head moves, or the tries were reset after it was asked.
         case "fork-workflows": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
+        // Until the head or the default branch's head moves: the sources are the default branch's, which only a person changes.
+        case "package-sources": return f.github.head === c.head && (c.defaultHead === undefined || f.github.defaultHead === c.defaultHead);
+        // Until the head moves, AutoCraft CI there reports or is run again by other means, or an answer reset the tries after it was asked.
+        case "ci-unrun": return f.github.head === c.head && !!f.ci.ownCiUnrun && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
         // Until a check reports at the head (or AutoCraft's own build takes its place), or the head moves.
-        // Until the head moves: the default branch's package sources are the repository's, which only a person changes.
-        case "package-sources": return f.github.head === c.head;
         case "ci-silent": return f.github.head === c.head && f.ci.total === 0 && !f.ci.build && (f.ci.state === "pending" || f.ci.state === "unreported");
         // Until the head moves, or an answer reset the tries after it was asked (the read is tried again).
         case "diff-unread": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);

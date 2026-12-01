@@ -3,7 +3,7 @@
 import type { Db } from "../db/index.ts";
 import { AUTO_RULE, itemId, triesKey } from "./contract.ts";
 import { t } from "../i18n/index.ts";
-import type { Ask, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, Reduced, State, Tries, Via, Wait } from "./contract.ts";
+import type { Ask, Cause, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, Reduced, State, Tries, Via, Wait } from "./contract.ts";
 import { DIFF_UNREAD_MAX, HARNESS_KINDS, INFRA_LAYERS, WORK_TRIES_MAX, type CannotBlock, type FailedEnd, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState, type UnreadEnd } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import * as itemData from "../data/item/index.ts";
@@ -377,7 +377,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       const task = ctx.task;
       const end = ctx.end;
       if (!task || !end || !LIVE.includes(task.state)) break;
-      onRunEnd(it, task, end, triesOf(f, task), event.at, fns, ctx.startAccepted ?? (task.headAtStart !== null && task.headAtStart === row0.acceptedHead), ctx.stops ?? NO_STOPS);
+      onRunEnd(it, task, end, triesOf(f, task), event.at, fns, ctx.startAccepted ?? (task.headAtStart !== null && task.headAtStart === row0.acceptedHead), ctx.stops ?? NO_STOPS, prDefaultHead(f));
       // A ci-fix for a batch the PR failed alone in that found nothing of the PR's to fix (notThePrs, or nothing to do): the
       // batch is set aside once per head (no ci-fix try counted at it before), so the queue tests the PR again. A second one
       // at the head counts as the failed try that asks.
@@ -391,7 +391,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
     case "run-lost": {
       const task = ctx.task;
       if (!task || !LIVE.includes(task.state)) break;
-      onRunEnd(it, task, { end: "infra", layer: event.layer, error: event.error }, triesOf(f, task), event.at, fns, false, ctx.stops ?? NO_STOPS);
+      onRunEnd(it, task, { end: "infra", layer: event.layer, error: event.error }, triesOf(f, task), event.at, fns, false, ctx.stops ?? NO_STOPS, prDefaultHead(f));
       break;
     }
     case "merge-event": {
@@ -485,8 +485,21 @@ const short = (sha: string | null) => (sha ? sha.slice(0, 7) : "the head");
 
 const NO_STOPS: taskData.TaskStops = { wentOn: 0, pending: null };
 
-/** `startAccepted`: the task's start head was accepted, so a push from it moves the accepted head (I8). `stops`: the task's progress stops before this run. */
-function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string, fns: PureFns, startAccepted: boolean, stops: taskData.TaskStops): void {
+const prDefaultHead = (f: Facts | null): string | null => (f?.kind === "pr" ? f.github.defaultHead : null);
+
+/**
+ * The cause of a `cannot` a task's end found. A PR's `package-sources` also records the default branch's head (`defaultHead`): the
+ * sources are the default branch's, so its next head ends the question too.
+ */
+function cannotCause(task: Task, block: CannotBlock, defaultHead: string | null): Extract<Cause, { kind: "cannot" }> {
+  return { kind: "cannot", head: task.headAtStart, rule: block.rule, detail: block.detail, taskId: task.id, ...(block.rule === "package-sources" && defaultHead ? { defaultHead } : {}) };
+}
+
+/**
+ * `startAccepted`: the task's start head was accepted, so a push from it moves the accepted head (I8). `stops`: the task's progress
+ * stops before this run. `defaultHead`: a PR's default-branch head now (cannotCause).
+ */
+function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string, fns: PureFns, startAccepted: boolean, stops: taskData.TaskStops, defaultHead: string | null): void {
   const row = it.row;
   const done = (outcome: Task["outcome"], result: TaskResult | null, pushedHead: string | null = null, extra: { tries?: number } = {}) =>
     it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome, result, pushedHead, ...extra } });
@@ -495,7 +508,7 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
       // A failed end counts as a work try, as every failed end does (triesAt sums `tries`).
       done("failed", { ...(end.result ?? { summary: end.why }), cannot: end.cannot }, null, { tries: task.tries + 1 });
       if (!fixStops(row, task, { kind: "cannot", triesLeft: tries.work + 1 < WORK_TRIES_MAX })) return;
-      it.asks.push({ kind: "cannot", text: cannotText(end.cannot), recommendation: [], cause: { kind: "cannot", head: task.headAtStart, rule: end.cannot.rule, detail: end.cannot.detail, taskId: task.id } });
+      it.asks.push({ kind: "cannot", text: cannotText(end.cannot), recommendation: [], cause: cannotCause(task, end.cannot, defaultHead) });
       return;
     }
     retry(it, task, end, tries, at, fns, stops);
@@ -623,7 +636,7 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | 
     case "cannot":
       // Neither a work try nor an infra failure: the task ends and a person is asked.
       it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome: "failed", result: { summary: d.block.detail, cannot: d.block } } });
-      it.asks.push({ kind: "cannot", text: cannotText(d.block), recommendation: [], cause: { kind: "cannot", head: task.headAtStart, rule: d.block.rule, detail: d.block.detail, taskId: task.id } });
+      it.asks.push({ kind: "cannot", text: cannotText(d.block), recommendation: [], cause: cannotCause(task, d.block, null) });
       break;
     case "infra":
       requeue({ infraFailures: d.infraFailures, notBefore: null });

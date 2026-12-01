@@ -167,7 +167,7 @@ test("next(): red CI with checks still running waits; flaky tests rerun once bef
       prNumber: null, redMain: null, ignored: [], afterReview: null, version: 1, updatedAt: at,
     },
     runner: { review: ready, fix: ready, "ci-fix": ready, conflict: ready, implement: ready }, pods: { workspace: true, build: true }, paused: {}, infra: {},
-    github: { state: "open", draft: false, head: "h1", base: "main", defaultBranch: "main", author: "lee", authorActiveAt: null, fork: false, maintainerCanModify: true },
+    github: { state: "open", draft: false, head: "h1", base: "main", defaultBranch: "main", defaultHead: null, author: "lee", authorActiveAt: null, fork: false, maintainerCanModify: true },
     landing: { to: "branch", why: null, resolution: null },
     redMain: null,
     ci: { head: "h1", state: "red", total: 4, running: 0, failing: [{ id: "check:unit", check: "unit" }], failingChecks: ["unit"], failingRunIds: ["r1"], transient: false, rerunsAtHead: 0, noNewFailures: false, fresh: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false, ...ci },

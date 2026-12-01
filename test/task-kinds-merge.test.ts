@@ -382,7 +382,7 @@ test("a conflicting PR whose update fails starts a conflict task and asks nothin
         tries: await triesAt(db, item, head, row.triesSince),
         runner: { review: route, fix: route, "ci-fix": route, conflict: route, implement: route, do: route }, ownRunners: {}, repins: {},
         pods: { workspace: true, build: true }, paused: {}, infra: {},
-        github: { state: "open", draft: false, head, base: "main", defaultBranch: "main", author: "alice", authorActiveAt: null, fork: false, maintainerCanModify: true },
+        github: { state: "open", draft: false, head, base: "main", defaultBranch: "main", defaultHead: null, author: "alice", authorActiveAt: null, fork: false, maintainerCanModify: true },
         landing: { to: "branch", why: null, resolution: null },
         redMain: null,
         ci: { head, state: "green", total: 1, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, fresh: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },

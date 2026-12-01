@@ -43,7 +43,7 @@ function pr(now: string, ci: Partial<CiFacts>, r: Partial<ItemRow> = {}): PrFact
     kind: "pr", item: { repo: REPO, number: 7 }, row: row(r), now, question: null, live: { pushing: null, readOnly: [] },
     tries: {}, runner: { review: ready, fix: ready, "ci-fix": ready, conflict: ready, implement: ready }, ownRunners: {}, repins: {},
     pods: { workspace: true, build: true }, paused: {}, infra: {},
-    github: { state: "open", draft: false, head: HEAD, base: "main", defaultBranch: "main", author: "lee", authorActiveAt: null, fork: false, maintainerCanModify: true },
+    github: { state: "open", draft: false, head: HEAD, base: "main", defaultBranch: "main", defaultHead: null, author: "lee", authorActiveAt: null, fork: false, maintainerCanModify: true },
     landing: { to: "branch", why: null, resolution: null },
     redMain: null, ci: { ...silentCi, ...ci },
     review: { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: null, recommendation: null },

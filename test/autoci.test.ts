@@ -1,9 +1,13 @@
 // AutoCraft CI (src/autoci): a new head gets a build task and an in-progress "AutoCraft CI" check; a newer PR head supersedes the
 // older run (task cancelled, check completed as cancelled); the default branch keeps its oldest run while none has completed since;
-// and AutoCraft's CI readers count the check as CI while still leaving out AutoCraft's own merge check.
+// AutoCraft's CI readers count the check as CI while still leaving out AutoCraft's own merge check; a check that ended without a
+// verdict on the code is told from a failure a CI fix reads, and the default branch's such run runs again a bounded number of times.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { ciPass } from "../src/autoci/index.ts";
+import { finalOutput } from "../src/autoci/report.ts";
+import { LOCK_SOURCE_EXIT, SOURCE_REFUSED } from "../src/worker/node.ts";
+import type { TaskResult, TaskStep } from "../web/src/api/types.ts";
 import { parseChecks } from "../src/github/pr-checks.ts";
 import { reposWithNoCi } from "../src/merge/no-ci.ts";
 import type { ExecResult } from "../src/github/exec.ts";
@@ -84,4 +88,39 @@ test("CI reads count the AutoCraft CI check and leave out AutoCraft's merge chec
   assert.equal(red!.overall, "failure");
   const [green] = parseChecks("app", { pr7: node([merge, ci("SUCCESS")]) } as never);
   assert.equal(green!.overall, "success");
+});
+
+test("a fetch the tree broke, and a step that times out on every run, report a failure a CI fix reads; a networked fetch's failure does not", () => {
+  const plan: TaskStep[] = [{ name: "fetch", cmd: ["true"], network: "fetch", timeoutSec: 600 }, { name: "test", cmd: ["true"], network: "none", timeoutSec: 600 }];
+  const failed = (r: Partial<TaskResult> & { step: string }) => ({ state: "failed" as const, summary: null, plan, results: [{ exitCode: 1, durationMs: 1000, timedOut: false, ...r }] });
+  assert.equal(finalOutput(failed({ step: "fetch", exitCode: LOCK_SOURCE_EXIT }), `${SOURCE_REFUSED}\tpackage.json\thttps://packages.example.net/x.tgz\tnot an allowed source`).conclusion, "failure");
+  assert.equal(finalOutput(failed({ step: "fetch" }), "ERR_PNPM_OUTDATED_LOCKFILE Cannot install with frozen-lockfile").conclusion, "failure");
+  assert.equal(finalOutput(failed({ step: "fetch" }), "ERR_PNPM_FETCH_503 Service Unavailable").conclusion, "timed_out");
+  const hung = failed({ step: "test", exitCode: null, timedOut: true });
+  assert.equal(finalOutput(hung, "running 12 tests").conclusion, "timed_out", "a first timeout runs again");
+  assert.equal(finalOutput(hung, "running 12 tests", 2).conclusion, "failure", "a timeout after the reruns is the code's");
+});
+
+test("the default branch's run that could not run runs again, a bounded number of times", async () => {
+  const w = (current = await (await world()).repo());
+  await mainHead(w, sha("1"), T0);
+  await w.db.prepare("INSERT INTO settings (key, value) VALUES ('ci:app', 'autocraft')").run();
+  let now = Date.parse(T1);
+  const run = () => ciPass(w.db, { now: () => now, mint: async () => "installation-token", exec: async (): Promise<ExecResult> => ({ code: 0, stdout: JSON.stringify({ id: 7 }), stderr: "" }) });
+  await run();
+  let tasksMade = (await tasks(w)).length;
+  for (let i = 0; i < 20; i++) {
+    // Its build fails before any step; the next pass ends and posts the run, a later one may run it again.
+    await w.db.prepare("UPDATE build_tasks SET state = 'failed', ended_at = ?, results = '[]' WHERE step = 'autocraft-ci' AND state = 'queued'").run(new Date(now).toISOString());
+    await run();
+    now += 2 * 60 * 60_000;
+    await run();
+    const n = (await tasks(w)).length;
+    if (n === tasksMade) break;
+    tasksMade = n;
+  }
+  assert.ok(tasksMade > 3, `it ran again (${tasksMade} builds)`);
+  now += 24 * 60 * 60_000;
+  await run();
+  assert.equal((await tasks(w)).length, tasksMade, "past the series the head stays red");
 });

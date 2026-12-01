@@ -2,6 +2,9 @@
 // naming the failed step, the failed step's log tail and annotations for the file:line errors that are cheap to recognise.
 import type { CheckAnnotation } from "../github/write.ts";
 import type { TaskRecord } from "../data/build/index.ts";
+import { OWN_CI_RERUNS } from "../item/contract.ts";
+import { LOCKED_REFUSAL } from "../task/lint/index.ts";
+import { LOCK_SOURCE_EXIT, SOURCE_REFUSED } from "../worker/node.ts";
 
 export const CI_CHECK_NAME = "AutoCraft CI";
 /** What a failing AutoCraft CI check stands for among a head's failing workflow run ids (src/item/facts.ts ciSummary): the run a `rerun-failed` effect reruns there (src/autoci rerunCi). */
@@ -34,12 +37,14 @@ export function liveOutput(t: Pick<TaskRecord, "state" | "results" | "plan"> | n
 export type FinalOutput = { conclusion: "success" | "failure" | "cancelled" | "timed_out"; title: string; summary: string; text?: string; annotations?: CheckAnnotation[] };
 
 /**
- * The check's output at the end of a task: `failedTail` is the failed step's log tail (empty when none failed). Only a step
- * that ran and failed is a `failure`; a build that could not run (a lost pod, no environment, no room before its deadline), a
- * timeout, running out of memory or a failed networked fetch is `timed_out`, which the pipeline reads as transient: it reruns
- * the check before it considers fixing the code.
+ * The check's output at the end of a task: `failedTail` is the failed step's log tail (empty when none failed), `reruns` the run's
+ * reruns at its head so far. A step that ran and failed is a `failure`, and so is a fetch that the tree broke (its source check
+ * refused a package source, or cargo or pnpm refused a stale lock file) and a later step that timed out or ran out of memory on a
+ * run after OWN_CI_RERUNS reruns, so a CI fix reads its log. A build that could not run (a lost pod, no environment, no room
+ * before its deadline), a networked fetch that failed otherwise, and an earlier timeout or out-of-memory are `timed_out`, which the
+ * pipeline reads as no verdict on the code: it runs the check again (src/item/next.ts check 17), never fixing the code for it.
  */
-export function finalOutput(t: Pick<TaskRecord, "state" | "results" | "summary" | "plan">, failedTail: string): FinalOutput {
+export function finalOutput(t: Pick<TaskRecord, "state" | "results" | "summary" | "plan">, failedTail: string, reruns = 0): FinalOutput {
   const lines = t.results.map((r) => `- ${r.step}: ${r.oomKilled ? "out of memory" : r.timedOut ? "timed out" : r.exitCode === 0 ? "passed" : `failed (exit code ${r.exitCode ?? "none"})`}, ${secs(r.durationMs)}`);
   const steps = lines.length ? `\n\n${lines.join("\n")}` : "";
   if (t.state === "done") return { conclusion: "success", title: "All steps passed", summary: `All steps passed.${steps}` };
@@ -47,9 +52,12 @@ export function finalOutput(t: Pick<TaskRecord, "state" | "results" | "summary" 
   if (!bad) return { conclusion: "timed_out", title: "The build could not run", summary: `The build could not run${t.summary ? `: ${t.summary.slice(0, 500)}` : "."}${steps}` };
   const how = bad.oomKilled ? "ran out of memory" : bad.timedOut ? "timed out" : "failed";
   const annotations = annotationsOf(failedTail);
-  const fetch = t.plan.find((p) => p.name === bad.step)?.network === "fetch";
+  const tail = failedTail.replace(ANSI, "");
+  const network = t.plan.find((p) => p.name === bad.step)?.network === "fetch"
+    && !(bad.exitCode === LOCK_SOURCE_EXIT && tail.includes(`${SOURCE_REFUSED}\t`)) && !LOCKED_REFUSAL.test(tail);
+  const unrun = network || ((bad.oomKilled || bad.timedOut) && reruns < OWN_CI_RERUNS);
   return {
-    conclusion: bad.oomKilled || bad.timedOut || fetch ? "timed_out" : "failure", title: `${bad.step} ${how}`, summary: `The ${bad.step} step ${how}.${steps}`,
+    conclusion: unrun ? "timed_out" : "failure", title: `${bad.step} ${how}`, summary: `The ${bad.step} step ${how}.${steps}`,
     ...(failedTail.trim() ? { text: fenced(failedTail) } : {}), ...(annotations.length ? { annotations } : {}),
   };
 }

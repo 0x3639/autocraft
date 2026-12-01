@@ -21,7 +21,7 @@ import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_S
 import { endsMergeBreaker, mergeBreakerEnds, mergeBreakerKey, type BreakerEnds } from "./merge-breaker.ts";
 import { ACTIVE_BATCH, BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, countMerges, loadBatches, loadBatchMembership, loadFailedBatches, loadMainFailures, loadReleasedHeads, loadRunApprovals, RUNS_DENIED, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
 import { loadPermissions, loadUserTokenStatus, permKey } from "../data/access/index.ts";
-import { BUILD_CHECK_STEP, ciRunKey, loadCiRunsAt, loadEnvs, loadStepTasks, loadWorkspaces, POD_STATES, type EnvRecord, type TaskRecord, type WorkspaceStateName } from "../data/build/index.ts";
+import { BUILD_CHECK_STEP, ciRunKey, loadCiRunsAt, loadEnvs, loadTasks, loadStepTasks, loadWorkspaces, POD_STATES, type EnvRecord, type TaskRecord, type WorkspaceStateName } from "../data/build/index.ts";
 import { readBuildTest, readKnownBuild, type BuildTestRead, type KnownBuildRead } from "../task/build-check.ts";
 import { buildManifestOf, repoToolchain } from "../build/toolchain-choice.ts";
 import type { MadePush } from "../data/control/types.ts";
@@ -524,16 +524,28 @@ export function ciSummary(o: { head: string; stored: StoredChecksRow | null; opt
   };
 }
 
+/** Conclusions of an AutoCraft CI run that ended without a verdict on the code: its build could not run, or was cancelled. */
+const UNRUN_CONCLUSIONS: ReadonlySet<string> = new Set(["timed_out", "cancelled"]);
+
 /**
- * AutoCraft CI's failing check at `head` ended timed_out (no verdict on the code): the first line of its run's summary and when the
- * run ended (CiFacts.ownCiUnrun). Nothing when the check is not failing so, or is on the repo's optional list.
+ * AutoCraft CI's failing check at `head`, read against its run's row, which decides. `running`: the run went on after the check
+ * GitHub shows (a rerun restarted it, or its new end is not posted yet), so the check is pending, never rerun again. `unrun`
+ * (CiFacts.ownCiUnrun): the check and the run ended timed_out or cancelled, without a verdict on the code; `tries` counts the
+ * reruns at the head since the item's tries were last reset (`triesSince`, an answer), and `noEnv` says its build failed before
+ * any step ran (no environment can take it). Nothing when the check is not failing, or is on the repo's optional list.
  */
-async function ownCiUnrunAt(db: Db, item: ItemKey, head: string, sum: Pick<CiFacts, "failingChecks">, checks: readonly StoredCheck[], fetchedAt: string | null, now: string): Promise<Pick<CiFacts, "ownCiUnrun">> {
-  if (!sum.failingChecks.includes(CI_CHECK_NAME) || !checks.some((c) => c.name === CI_CHECK_NAME && c.state === "failure" && c.conclusion === "timed_out")) return {};
+async function ownCiAt(db: Db, item: ItemKey, head: string, sum: Pick<CiFacts, "failingChecks">, checks: readonly StoredCheck[], o: { effects: readonly EffectRow[]; triesSince: string | null }): Promise<{ running?: true; unrun?: NonNullable<CiFacts["ownCiUnrun"]> }> {
+  const shown = checks.find((c) => c.name === CI_CHECK_NAME && c.state === "failure");
+  if (!sum.failingChecks.includes(CI_CHECK_NAME) || !shown) return {};
   const at = { repo: item.repo, number: item.number, head };
   const run = (await loadCiRunsAt(db, [at])).get(ciRunKey(at));
-  const reason = (run?.summary ?? "").split("\n")[0]!.trim().replace(/\.$/, "").slice(0, 300) || "the build could not run";
-  return { ownCiUnrun: { reason, at: run?.endedAt ?? fetchedAt ?? now } };
+  if (!run) return {};
+  if (run.state === "active" || (shown.conclusion !== undefined && run.conclusion !== null && run.conclusion !== shown.conclusion)) return { running: true };
+  if (run.superseded || run.conclusion === null || !UNRUN_CONCLUSIONS.has(run.conclusion) || !run.endedAt) return {};
+  const task = run.taskId === null ? undefined : (await loadTasks(db, [run.taskId])).get(run.taskId);
+  const reason = (run.summary ?? "").split("\n")[0]!.trim().replace(/\.$/, "").slice(0, 300) || "the build could not run";
+  const tries = o.effects.filter((e) => e.effect.kind === "rerun-failed" && e.effect.head === head && (o.triesSince === null || e.createdAt > o.triesSince)).length;
+  return { unrun: { reason, at: run.endedAt, tries, ...(task?.state === "failed" && task.results.length === 0 ? { noEnv: true as const } : {}) } };
 }
 
 /** The stored check list (JSON text or parsed); none when unreadable. */
@@ -1355,10 +1367,12 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const known = noCi.has(k.repo) && row.goal === "merge" && !parseStoredChecks(atHead?.checks).length ? await knownBuildAt(k.repo, head) : false;
     const build = known === "unread" ? UNREAD_BUILD
       : known ? await buildCheckOf(db, { head, builds: builds.get(key) ?? [], effects, made: madeHere, tasks }) : undefined;
-    const sum = build ? buildSummary(head, build) : withRerun(ciSummary({
+    const raw = build ? null : ciSummary({
       head, optional: optionalOf(k.repo), noCi: noCi.has(k.repo), approvedRunsPending: !!approval?.approved.length,
       stored: stored ? { head: stored.head_oid, overall: stored.overall, checks: parseStoredChecks(stored.checks) } : null,
-    }), rerunInFlight);
+    });
+    const own = raw && atHead ? await ownCiAt(db, k, head, raw, parseStoredChecks(atHead.checks), { effects, triesSince: row.triesSince }) : {};
+    const sum = raw ? withRerun(raw, rerunInFlight || own.running === true) : buildSummary(head, build!);
     const fails = mainFails.get(key);
     const redMain = isRedMain ? (fails ? failuresOf(fails.keys) : []) : null;
     const redMainChange = isRedMain ? redMainChangeOf(it, mainNows.get(k.repo) ?? null, fails ?? null, optionalOf(k.repo)) : undefined;
@@ -1371,7 +1385,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const ci: CiFacts = {
       ...sum,
       rerunsAtHead: reruns,
-      ...(build || !atHead ? {} : await ownCiUnrunAt(db, k, head, sum, parseStoredChecks(atHead.checks), atHead.fetched_at, new Date(nowMs).toISOString())),
+      ...(own.unrun ? { ownCiUnrun: own.unrun } : {}),
       // Logs are read only once every check at the head ended (check 15 waits until then): GitHub serves no log of a run in progress.
       // A repo with no CI has no default-branch failures to compare with: a failed build and test is new.
       noNewFailures: sum.state !== "red" ? true : build ? false : sum.running > 0 ? "unknown" : await noNew(db, k.repo, head, sum.failing, sum.failingChecks, redMain, deps.readHead, deferred ? {
@@ -1437,7 +1451,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const facts: PrFacts = {
       ...base, kind: "pr",
       github: {
-        state: prState(it.state), draft: !!(atHead ? atHead.is_draft : it.is_draft), head, base: it.base_ref ?? "", defaultBranch, author,
+        state: prState(it.state), draft: !!(atHead ? atHead.is_draft : it.is_draft), head, base: it.base_ref ?? "", defaultBranch, defaultHead: latestMain.get(k.repo)?.head_sha ?? null, author,
         authorActiveAt: maxIso(pushedAt, commented), fork: isFork({ repo: k.repo, head_repo: it.head_repo }),
         maintainerCanModify: !!(atHead ? atHead.maintainer_can_modify : it.maintainer_can_modify),
       },
@@ -1559,14 +1573,16 @@ export async function ciFacts(db: Db, item: ItemKey, head: string, redMain: Fail
   const stored = checks.get(keyOf(item));
   const approval = approvals.get(headOf(item.repo, item.number, head));
   const { reruns, rerunInFlight, refused } = ciEffects(effects, head, stored?.head_oid === head ? stored.fetched_at : null);
-  const sum = withRerun(ciSummary({
+  const raw = ciSummary({
     head, optional: optionalOf(item.repo), noCi: noCi.has(item.repo), approvedRunsPending: !!approval?.approved.length,
     stored: stored ? { head: stored.head_oid, overall: stored.overall, checks: parseStoredChecks(stored.checks) } : null,
-  }), rerunInFlight);
+  });
+  const own = stored?.head_oid === head ? await ownCiAt(db, item, head, raw, parseStoredChecks(stored.checks), { effects, triesSince: null }) : {};
+  const sum = withRerun(raw, rerunInFlight || own.running === true);
   const fork = forkRuns(approval, head);
   return {
     ...sum, rerunsAtHead: reruns,
-    ...(stored?.head_oid === head ? await ownCiUnrunAt(db, item, head, sum, parseStoredChecks(stored.checks), stored.fetched_at, new Date().toISOString()) : {}),
+    ...(own.unrun ? { ownCiUnrun: own.unrun } : {}),
     noNewFailures: sum.state !== "red" ? true : sum.running > 0 ? "unknown" : await noNew(db, item.repo, head, sum.failing, sum.failingChecks, redMain, read),
     fresh: "unknown", forkRunsAwaiting: fork.awaiting, forkApprovalRefused: refused ?? fork.denied, touchesWorkflows: false,
   };

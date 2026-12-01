@@ -2,7 +2,8 @@
 // into the default branch (fork PRs too: a build pod has no credentials and no network after its fetch step) and on every new
 // default-branch head, as a build task of the repo's gate build (src/build/toolchain-choice.ts buildTestPlanOf), and reports it
 // as the "AutoCraft CI" check run at that head. The runner runs one pass every CI_EVERY_MS (src/runner/runner.ts):
-//  1. each target head without a run gets one; a run whose head is no longer its PR's or branch's is superseded (cancelled);
+//  1. each target head without a run gets one; a run whose head is no longer its PR's or branch's is superseded (cancelled); the
+//     default branch's run that ended without a verdict runs again on a bounded series (mainRunDue);
 //  2. runs without a task get one while the repo has fewer than ACTIVE_MAX tasks going; a run whose task ended ends with it;
 //  3. the check run follows: in progress with the log's tail (at most every LIVE_EVERY_MS), then success, failure or cancelled.
 // On the default branch the oldest running run is kept while no run there has completed since it was queued, so a branch that
@@ -25,6 +26,7 @@ import { buildTestPlanOf, isNodeToolchain, repoToolchain } from "../build/toolch
 import { envVar } from "../env.ts";
 import { knownOwner } from "../owners.ts";
 import { itemPath } from "../../web/src/lib/links.ts";
+import { OWN_CI_BACKOFF_MS, OWN_CI_RERUNS } from "../item/contract.ts";
 import { CI_CHECK_NAME, CI_RERUN_ID, finalOutput, liveOutput, type FinalOutput } from "./report.ts";
 import { ciPlanOf, ciScriptsOf, setCiScripts } from "./scripts.ts";
 import { extraScriptsText } from "../worker/node.ts";
@@ -117,7 +119,7 @@ export function ciDetailsUrl(run: Pick<CiRunRow, "id" | "repo" | "number">, isPu
 // ---- the pass ----------------------------------------------------------------------------------------------------------------
 
 export type CiDeps = { exec?: Exec; mint?: Writer["mint"]; now?: () => number; log?: (line: string) => void };
-export type CiPassReport = { created: number; queued: number; superseded: number; ended: number; posted: number };
+export type CiPassReport = { created: number; rerun: number; queued: number; superseded: number; ended: number; posted: number };
 
 type Target = { repo: string; number: number; head: string };
 
@@ -170,7 +172,7 @@ export function supersededRuns(active: readonly CiRunRow[], o: { on: ReadonlySet
 
 /** One pass (see the head of this file). Never throws for one run's failure: it is logged, and the next pass tries again. */
 export async function ciPass(db: Db, deps: CiDeps = {}): Promise<CiPassReport> {
-  const report: CiPassReport = { created: 0, queued: 0, superseded: 0, ended: 0, posted: 0 };
+  const report: CiPassReport = { created: 0, rerun: 0, queued: 0, superseded: 0, ended: 0, posted: 0 };
   const log = deps.log ?? (() => {});
   const nowMs = (): number => deps.now?.() ?? Date.now();
   const iso = (): string => new Date(nowMs()).toISOString();
@@ -193,7 +195,7 @@ export async function ciPass(db: Db, deps: CiDeps = {}): Promise<CiPassReport> {
     const at = iso();
     if (row) {
       await restartCiRun(db, row.id, at);
-      runs.set(row.id, { ...row, taskId: null, attempts: 0, state: "active", conclusion: null, summary: null, superseded: false, checkId: null, posted: null, postedBytes: 0, postedTitle: null, postedAt: null, createdAt: at, endedAt: null });
+      runs.set(row.id, restarted(row, at));
       report.created++;
       continue;
     }
@@ -202,6 +204,17 @@ export async function ciPass(db: Db, deps: CiDeps = {}): Promise<CiPassReport> {
       runs.set(id, { id, ...t, taskId: null, attempts: 0, state: "active", conclusion: null, summary: null, superseded: false, checkId: null, posted: null, postedBytes: 0, postedTitle: null, postedAt: null, createdAt: at, endedAt: null });
       report.created++;
     }
+  }
+
+  // The default branch's run that ended without a verdict runs again (no item reruns it, as check 17 does a PR's).
+  for (const t of targets) {
+    const row = t.number === 0 ? known.get(ciRunKey(t)) : undefined;
+    if (!row || !(await mainRunDue(db, row, nowMs()))) continue;
+    const at = iso();
+    const r = await rerunCi(db, t, ACTOR, at);
+    if ("refused" in r) { log(`autocraft ci: ${t.repo}'s default branch at ${short(t.head)}: not run again: ${r.refused}`); continue; }
+    runs.set(row.id, restarted(row, at));
+    report.rerun++;
   }
 
   // 2. Runs whose head is not run any more end cancelled, with their tasks.
@@ -227,7 +240,7 @@ export async function ciPass(db: Db, deps: CiDeps = {}): Promise<CiPassReport> {
       if (await patch(r, { state: "ended", conclusion: "cancelled", summary: `Cancelled${t.summary ? `: ${clip(t.summary)}` : "."}`, endedAt: iso() })) report.ended++;
       continue;
     }
-    const out = await finalOf(db, t);
+    const out = await finalOf(db, t, r);
     finals.set(r.id, out);
     if (await patch(r, { state: "ended", conclusion: out.conclusion, summary: out.summary, endedAt: iso() })) report.ended++;
   }
@@ -262,11 +275,41 @@ export async function ciPass(db: Db, deps: CiDeps = {}): Promise<CiPassReport> {
   return report;
 }
 
-/** The check's output at the end of task `t`, with the failed step's log tail. */
-async function finalOf(db: Db, t: TaskRecord): Promise<FinalOutput> {
+/**
+ * The check's output at the end of task `t`, with the failed step's log tail. With its run `r`, a step that timed out or ran out
+ * of memory reads the run's reruns at its head (finalOutput); without it only the conclusion can differ, which the run's row keeps.
+ */
+async function finalOf(db: Db, t: TaskRecord, r?: CiRunRow): Promise<FinalOutput> {
   const bad = t.results.find((x) => x.exitCode !== 0 || x.timedOut || x.oomKilled);
   const tail = bad ? (await loadLogTails(db, [{ id: t.id, step: bad.step }], { maxBytes: FAILED_TAIL_BYTES })).get(t.id)?.text ?? "" : "";
-  return finalOutput(t, tail);
+  return finalOutput(t, tail, r && bad && (bad.timedOut || bad.oomKilled) ? await rerunsOf(db, r) : 0);
+}
+
+/** A run as it restarts at `at` (restartCiRun). */
+const restarted = (row: CiRunRow, at: string): CiRunRow => ({
+  ...row, taskId: null, attempts: 0, state: "active", conclusion: null, summary: null, superseded: false, checkId: null, posted: null, postedBytes: 0, postedTitle: null, postedAt: null, createdAt: at, endedAt: null,
+});
+
+/** The reruns of run `r` at its head: its `ci-rerun` audit rows. */
+async function rerunsOf(db: Db, r: Pick<CiRunRow, "id" | "repo" | "number" | "head">): Promise<number> {
+  const rows = await listAudit(db, { targets: [r.number > 0 ? `${r.repo}#${r.number}` : r.repo], actions: ["ci-rerun"], order: "desc", limit: 100 });
+  return rows.filter((a) => a.details?.run === r.id && a.details.head === r.head).length;
+}
+
+/** Conclusions of a run that ended without a verdict on the code. */
+const UNRUN: ReadonlySet<CiConclusion> = new Set(["timed_out", "cancelled"]);
+
+/**
+ * Whether the default branch's run `row` at its current head runs again: it ended without a verdict (not superseded) and its end
+ * is on GitHub. It runs again OWN_CI_RERUNS times at once, then once after each period of OWN_CI_BACKOFF_MS from its end; past
+ * those the head stays red.
+ */
+async function mainRunDue(db: Db, row: CiRunRow, nowMs: number): Promise<boolean> {
+  if (row.number !== 0 || row.state !== "ended" || row.superseded || row.conclusion === null || !UNRUN.has(row.conclusion) || row.posted !== "completed" || !row.endedAt) return false;
+  const n = (await rerunsOf(db, row)) - OWN_CI_RERUNS;
+  if (n < 0) return true;
+  const wait = OWN_CI_BACKOFF_MS[n];
+  return wait !== undefined && nowMs >= Date.parse(row.endedAt) + wait;
 }
 
 /** Queues the run's build task: the repo's gate build in its toolchain and its extra scripts (ciPlanOf), with the CI gate read at the default branch's head. */
