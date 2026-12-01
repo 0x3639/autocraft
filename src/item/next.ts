@@ -395,6 +395,8 @@ export function nextPr(f: PrFacts): Next {
   const batch = f.merge.batch;
   const why = batch ? `In merge car ${batch.id}` : resolved ? "The conflict is resolved on AutoCraft's side: the next car merges the head with it"
     : ownSide ? "The branch cannot take the default branch's merge from AutoCraft: the next car tests it on the current one"
+    : ci.state === "red" && (ci.fromDefault || ci.onDefault?.newer)
+      ? `CI fails only with the default branch's failures at ${short(ci.fromDefault ?? ci.onDefault?.sha ?? head)}, which it has moved past: the next car tests it on the current head`
     : "CI is green: the next car";
   return { type: "merge", head, hold: mergeHold(f), why };
 }
@@ -423,7 +425,11 @@ function ownCi(f: PrFacts, ownSide: boolean): Next | null {
   if (ci.state === "red") {
     // 16. A red-main PR's targets count as red: it exists to fix them.
     const targetsFail = f.redMain ? ci.failing.some((t) => isTarget(t, f.redMain ?? [])) : false;
-    const batchDecides = ownSide && !ci.onDefault && !targetsFail;
+    // A car tests the PR on the current default head, so its own red CI gets no fix and waits for nothing: a branch that cannot
+    // take that head from AutoCraft (13), and failures that are all the default branch's at a head it has since moved past,
+    // green now (fromDefault) or with its CI still running (onDefault `newer`). The car's own run decides, as for any member.
+    const pastDefault = !!ci.fromDefault || !!ci.onDefault?.newer;
+    const batchDecides = ((ownSide && !ci.onDefault) || pastDefault) && !targetsFail;
     if (!(ci.noNewFailures === true && !targetsFail) && !batchDecides) {
       // 17
       // A rerun the mirror has not seen yet reads as pending (15), so the failure counted here is the newest one. AutoCraft CI
@@ -453,19 +459,15 @@ function ownCi(f: PrFacts, ownSide: boolean): Next | null {
       }
       // Whether the failures are new is unknown while a log is unread (design 4.3).
       if (ci.noNewFailures === "unknown" && !targetsFail) return githubWait(f, { what: "log", reason: ci.failingChecks.join(", ") || undefined }, "A failing check's log is not read yet");
-      // The failures came in with the default branch, which is green again: merging it clears them (once per head; an
-      // update that finds the branch already holding it leaves them to ci-fix).
-      if (ci.fromDefault && workTries(f.tries.update) === 0) {
-        return start(f, "update", null, {}, `CI is red with failures of the default branch at ${short(ci.fromDefault)}, which is green again`);
-      }
-      // The failures are the default branch's, which is still red: no CI fix of this PR clears them (its red-main PR does).
+      // The failures are the default branch's, which is still red at its current head: no CI fix of this PR clears them (its
+      // red-main PR does).
       if (ci.onDefault) return wait(mainWait(f, ci.onDefault), [], `CI is red with failures of the default branch, red at ${short(ci.onDefault.sha)}`);
       // 18
       const held = reviewHold(f);
       if (held) return held;
       return start(f, "ci-fix", null, {
         failingChecks: ci.failingChecks.filter((c) => c !== unrunCheck), failingTests: ci.failing.filter((t) => t.check === undefined || t.check !== unrunCheck).map((t) => t.id),
-        ...(ci.fromDefault ? { fromDefault: ci.fromDefault } : {}), ...(f.redMain ? { redMain: true as const } : {}),
+        ...(f.redMain ? { redMain: true as const } : {}),
         ...(ci.build?.state === "failed" && ci.build.taskId !== null ? { buildTask: ci.build.taskId } : {}),
       }, `CI is red: ${ci.failingChecks.join(", ") || "failing checks"}`);
     }
@@ -1084,9 +1086,7 @@ export function failedTwiceAsk(task: Pick<Task, "kind" | "scope" | "instruction"
   // A ci-fix for a batch the PR failed alone in: a yes sets that batch aside and the queue tests the PR again (reduce.ts).
   const batch = task.kind === "ci-fix" ? task.trigger.failedBatch : undefined;
   const at = task.headAtStart ? short(task.headAtStart) : "the head";
-  const fromDefault = task.kind === "ci-fix" ? task.trigger.fromDefault : undefined;
-  const whose = (fromDefault ? ` The failures are the default branch's: they also failed there at ${short(fromDefault)}.` : "")
-    + (own ? " Both failures were AutoCraft's own, not the work's: a new AutoCraft version tries again by itself." : "");
+  const whose = own ? " Both failures were AutoCraft's own, not the work's: a new AutoCraft version tries again by itself." : "";
   return {
     kind: "failed-twice",
     text: batch
@@ -1140,7 +1140,7 @@ function ciWait(f: PrFacts, reruns?: number, extra: Pick<CiWait["detail"], "repo
   return { kind: "ci", ref, since: since(f, "ci", ref), detail: { head: f.github.head, running: f.ci.running, total: f.ci.total, reruns, ...(f.ci.build ? { build: true as const } : {}), ...extra } };
 }
 
-/** The wait for the default branch whose red head `sha` fails the head's `checks` too (CiFacts.onDefault); its `main-ci` event re-checks it. */
+/** The wait for the default branch whose red head `sha` fails the head's `checks` too (CiFacts.onDefault); its `main-ci` and `main-moved` events re-check it. */
 function mainWait(f: PrFacts, on: { sha: string; checks: string[] }): Wait {
   const ref = refs.main(f.item.repo);
   return { kind: "ci", ref, since: since(f, "ci", ref), detail: { head: f.github.head, running: f.ci.running, total: f.ci.total, main: on } };

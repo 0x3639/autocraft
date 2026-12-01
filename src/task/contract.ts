@@ -68,8 +68,6 @@ export type TaskTrigger = {
    * them as the person's.
    */
   chose?: string;
-  /** `ci-fix`: the earlier red default-branch head whose failures are these (`CiFacts.fromDefault`); its failed-twice question says so. */
-  fromDefault?: string;
   /** `ci-fix` in a repo with no CI: the build task of AutoCraft's build and test whose log is the failure (CiFacts.build). */
   buildTask?: number;
   /** `ci-fix` on the repo's red-main PR: the failure is its task, so it never ends "not the PR's". */
