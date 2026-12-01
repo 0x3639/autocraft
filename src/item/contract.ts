@@ -86,6 +86,14 @@ export type Parked = { kind: ParkedKind; by: string; at: string };
  * will not hold it, the item goes on hold (`parked` by `by`) with `why` and `at`, until a person's next command (src/commands/apply.ts).
  */
 export type UpdateFirst = { key: string; by: string; why?: string; at?: string };
+/**
+ * Work a person asked for in their own words (a `do` that pushes, an answer run again, work after an `update`) that ended without
+ * running on an item approved for merge: dropped, cancelled, withdrawn by someone else or failed (src/item/reduce.ts step). The
+ * item does not merge while one is recorded: next() asks the person (Cause rule `dropped-work`). `words`: what they asked, as they
+ * wrote it; `afterUpdate`: it was asked after an `update`, so sending it again updates first. A person's merge, new work or answer
+ * to that question ends it (src/commands/apply.ts).
+ */
+export type DroppedWork = { by: string; words: string; why: string; at: string; afterUpdate?: true };
 
 // ---- parts (2.1) ----------------------------------------------------------------------------------------------------------
 
@@ -351,9 +359,10 @@ export type Cause =
   /**
    * `taskId` null: carried over at the cut-over, a later head of a rule-approved PR has sensitive content (2.7), or `rule`
    * names a decision about the PR's dependency links. `rule` `uncovered`: the newest review (`taskId`) of a rule-approved head
-   * did not read every changed file (ReviewFacts.uncovered); a later review ends it.
+   * did not read every changed file (ReviewFacts.uncovered); a later review ends it. `dropped-work`: work a person asked for did
+   * not run on the approved item (ItemRow.droppedWork); a person's merge, new work or answer ends it.
    */
-  | { kind: "decision"; head: string | null; taskId: number | null; rule?: LinkRule | "uncovered"; detail?: string }
+  | { kind: "decision"; head: string | null; taskId: number | null; rule?: LinkRule | "uncovered" | "dropped-work"; detail?: string }
   | { kind: "author-work"; head: string; from: string; taskId: number }
   | { kind: "failed-twice"; head: string | null; task: TaskKind; taskId: number; trigger?: string }
   /**
@@ -453,7 +462,7 @@ export type Carry = {
   off?: string;
 };
 /** What the carrying pull request takes over from the carried one, as it was when the carry was sent. */
-export type Carried = Pick<ItemRow, "goal" | "fullReview" | "afterReview" | "started" | "approved" | "acceptedHead" | "seenHead" | "weight" | "parts" | "requests" | "updateFirst">;
+export type Carried = Pick<ItemRow, "goal" | "fullReview" | "afterReview" | "started" | "approved" | "acceptedHead" | "seenHead" | "weight" | "parts" | "requests" | "updateFirst" | "droppedWork">;
 /**
  * The PR a carrying PR carries, and its author, whom AutoCraft addresses on the carrying PR in place of itself (facts.ts prAuthor);
  * null when GitHub named none, so AutoCraft addresses no author there.
@@ -498,6 +507,8 @@ export type ItemRow = {
   parked: Parked | null;
   /** Goal work a person set in the same message after an `update`: it waits for that update's merge (UpdateFirst). */
   updateFirst?: UpdateFirst | null;
+  /** A person's asked work that did not run on the approved item (DroppedWork), oldest first; absent or null: none. */
+  droppedWork?: DroppedWork[] | null;
   /** An issue's implementation PR. */
   prNumber: number | null;
   /** A red-main PR's targets, set by the reducer from `PrFacts.redMain`; null for any other item. `queueOf` reads it. */

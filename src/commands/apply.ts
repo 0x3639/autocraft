@@ -92,6 +92,9 @@ export function seenHeadOf(x: object): string | null {
   return typeof head === "string" && head ? head : null;
 }
 
+/** Commands after which the merge no longer waits for asked work that did not run: a merge, or new work in the person's words. */
+const endsDropped = (c: Command): boolean => c.word === "merge" || c.word === "answer" || c.word === "implement" || (c.word === "do" && c.form === "push");
+
 /** Commands that leave an open question open: they change the priority, park the item, take it over, or only ask about it. */
 const ASIDE: ReadonlySet<Command["word"]> = new Set(["weight", "hold", "backlog", "take", "update"]);
 
@@ -616,6 +619,13 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         lines.push(t("Released by {login}; nothing is started.", who));
         break;
     }
+  }
+  // Work a person asked for that did not run holds the merge (ItemRow.droppedWork) until a person merges, sends work, or answers
+  // its question.
+  const answersDropped = o.question?.cause.kind === "decision" && o.question.cause.rule === "dropped-work" && answersQuestion(commands);
+  if (r.droppedWork?.length && by.login !== AUTO_RULE && (answersDropped || list.some(endsDropped))) {
+    r.droppedWork = null;
+    lines.push(t("The merge no longer waits for the work that did not run."));
   }
   // Set after the loop: a merge in the same message ("fix-up and merge") starts its goal after the fix-up. An item approved for
   // merge plans the review's blocking and recommended findings anyway (reduce.ts addFindings), and the rest are follow-ups.
