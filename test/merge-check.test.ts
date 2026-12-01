@@ -8,7 +8,9 @@ import type { MergeDeps } from "../src/merge/index.ts";
 import type { ExecResult } from "../src/github/exec.ts";
 import { mergeCheckDeniedSince, mergeCheckUnseen } from "../src/data/merge/index.ts";
 import { AUTO_RULE } from "../src/item/contract.ts";
-import { installFactsDeps } from "../src/item/facts.ts";
+import { installFactsDeps, loadFacts } from "../src/item/facts.ts";
+import { next } from "../src/item/next.ts";
+import { waitLine } from "../src/item/line.ts";
 import { queueMergeCheckEffects, writeMergeCheck } from "../src/merge/check.ts";
 import type { EffectRow } from "../src/effects/contract.ts";
 import { T0, T1, world, type World } from "./world-db.ts";
@@ -191,4 +193,56 @@ test("a merge check pass does no work per queued PR where no repo has the check 
   }
   assert.equal(counts[1]!.off, counts[0]!.off, "with the check off everywhere, more queued PRs cost no more reads");
   assert.equal(counts[1]!.still, counts[0]!.still, "with no row changed since the mark, more queued PRs cost no more reads");
+});
+
+test("a car whose check cannot be posted is tried again after a growing backoff, and its members' waits name the reason and the time", async () => {
+  const w = (current = await (await world()).repo());
+  installFactsDeps({ freshness: async () => ({ fresh: false, why: "main moved" }), sensitive: async () => [] });
+  for (const n of [2, 3]) {
+    await w.pr(n);
+    await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app' AND number = ?").run(n);
+    await w.db.prepare(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, accepted_head, wait_kind, wait_ref, wait_since, merge_head, merge_mode, merge_queued_at, updated_at)
+      VALUES ('app', ?, 'pr', 'waiting', 'merge', ?, ?, ?, 'ci', 'queue:app', ?, ?, 'batch', ?, ?)`).run(n, AUTO_RULE, T0, `sha${n}`, T0, `sha${n}`, T0, T0);
+    await w.db.prepare(`INSERT INTO tasks (repo, number, kind, scope, pushes, trigger, head_at_start, state, outcome, created_at, ended_at)
+      VALUES ('app', ?, 'review', 'final', 0, '{}', ?, 'done', 'replied', ?, ?)`).run(n, `sha${n}`, T0, T0);
+  }
+  await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1'), ('merge_check:app', 'on')").run();
+  let clock = Date.parse(T1);
+  let posts = 0;
+  const base = w.gh.batchDeps();
+  const batch: typeof base = {
+    ...base, now: () => new Date(clock), writer: { mint: async () => "installation-token" },
+    exec: async (cmd, args, opts) => {
+      if (cmd === "gh" && args.some((a) => a.includes("/check-runs"))) { posts++; return { code: 1, stdout: "", stderr: "HTTP 502: Bad Gateway" }; }
+      return await base.exec(cmd, args, opts);
+    },
+  };
+  const deps = { merge: { ...w.gh.mergeDeps(), now: () => new Date(clock) }, batch, log: () => {} };
+  await runQueue(w.db, "app", { id: 1, resumes: 0 }, deps);
+  const events: MergeEvent[] = [];
+  await runQueue(w.db, "app", { id: 2, resumes: 0 }, { ...deps, apply: async (e) => { events.push(e); } });
+  assert.equal(posts, 1, "the car that is ready to land posts its check first");
+  const first = events.filter((e): e is Extract<MergeEvent, { kind: "refused" }> => e.kind === "refused");
+  assert.deepEqual(first.map((e) => e.item.number).sort(), [2, 3], "each member is told why the car did not merge");
+  assert.ok(first.every((e) => e.canClear && e.reason.includes("could not be posted") && e.retryAt! > T1 && e.batch !== undefined));
+  assert.equal(w.gh.writesOf("merge").length, 0, "no merge call without the check");
+
+  // Within the backoff the car is not tried again; once it passed, the next failure waits longer.
+  await runQueue(w.db, "app", { id: 3, resumes: 0 }, deps);
+  assert.equal(posts, 1);
+  clock = Date.parse(first[0]!.retryAt!);
+  const again: MergeEvent[] = [];
+  await runQueue(w.db, "app", { id: 4, resumes: 0 }, { ...deps, apply: async (e) => { again.push(e); } });
+  assert.equal(posts, 2);
+  const second = again.find((e): e is Extract<MergeEvent, { kind: "refused" }> => e.kind === "refused")!;
+  assert.ok(Date.parse(second.retryAt!) - clock > Date.parse(first[0]!.retryAt!) - Date.parse(T1), "the second backoff is longer than the first");
+
+  // The member's wait, as next() reads that refusal while it is in that car: the car is tried again at a named time.
+  const at = new Date(clock).toISOString();
+  await w.db.prepare("UPDATE item_state SET merge_refused = ? WHERE repo = 'app' AND number = 2").run(JSON.stringify({ head: "sha2", at, reason: second.reason, canClear: true, missingToken: false, retryAt: second.retryAt, batch: second.batch }));
+  const n = next((await loadFacts(w.db, { repo: "app", number: 2 }, at))!);
+  assert.equal(n.type, "merge", "the member stays in the merge queue, in its car");
+  const hold = (n as Extract<typeof n, { type: "merge" }>).hold;
+  assert.match(waitLine(hold), /tried again at/);
+  assert.match(waitLine(hold), /could not be posted/);
 });

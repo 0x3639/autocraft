@@ -68,7 +68,7 @@ export type MergeEvent =
    * with `main`, the checks GitHub's branch protection requires that fail only where the default branch fails. `conflict`: the PR's
    * conflict resolution `commit` does not merge with the default branch at `main`, so the core makes a new one.
    */
-  | { kind: "refused"; item: ItemKey; head: string; reason: string; canClear: boolean; missingToken?: boolean; retryAt?: string; stale?: true; main?: string; required?: string[]; conflict?: ResolutionConflict }
+  | { kind: "refused"; item: ItemKey; head: string; reason: string; canClear: boolean; missingToken?: boolean; retryAt?: string; stale?: true; main?: string; required?: string[]; conflict?: ResolutionConflict; batch?: number }
   | { kind: "merge-started"; item: ItemKey; head: string; call: MergeCall }
   | { kind: "joined-batch"; item: ItemKey; batch: number; ref: string }
   /** A fresh PR kept from merging directly while car `batch` lands, because the merge would make that car's CI stale (directHold). */
@@ -297,10 +297,23 @@ async function onePass(db: Db, queue: MergeQueue, job: MergeJob, apply: ApplyMer
   const refusedLandings = after.filter((x) => train.landing.includes(x.id));
   // GitHub's refusal for our own check while the repo's check is off: nothing posts it, so a person turns it on or changes the ruleset.
   const checkOff = refusedLandings.some((b) => OWN_CHECK_REFUSAL.test(why(b))) && !(await mergeCheckOn(db, repo));
+  // A car held for our own merge check is tried again at its time, which its members' waits name; past OWN_CHECK_TRIES they ask.
+  const checkHeld = new Map(train.checkHeld.map((h) => [h.batch, h]));
   for (const b of refusedLandings) {
     const own = OWN_CHECK_REFUSAL.test(why(b));
+    const held = checkHeld.get(b.id);
     const reason = `the batch PR did not merge: ${why(b)}${own && checkOff ? `; the repository's merge check is off, so AutoCraft does not post it (merge-check ${repo} on)` : ""}`;
-    for (const m of b.members) await apply({ kind: "refused", item: key(m.number), head: m.head_oid, reason, canClear: !(own && checkOff) && !personRefusal(reason) });
+    for (const m of b.members) {
+      await apply({ kind: "refused", item: key(m.number), head: m.head_oid, reason, canClear: !(own && checkOff) && !personRefusal(reason) && !held?.ask, batch: b.id, ...(held?.retryAt ? { retryAt: held.retryAt } : {}) });
+    }
+  }
+  // A car whose check could not be posted made no merge call: its members still wait in it, until the time it is tried again.
+  for (const h of train.checkHeld) {
+    const b = after.find((x) => x.id === h.batch);
+    if (!b || train.landing.includes(b.id)) continue;
+    for (const m of b.members) {
+      await apply({ kind: "refused", item: key(m.number), head: m.head_oid, reason: `the batch PR did not merge: ${h.reason}`, canClear: true, batch: b.id, ...(h.retryAt ? { retryAt: h.retryAt } : {}) });
+    }
   }
   // PRs whose conflict resolution no longer merges with the default branch: the core resolves the conflict again.
   for (const u of train.unresolved) {

@@ -154,7 +154,7 @@ type WaitBase<K extends WaitKind, D> = { kind: K; ref: WaitRefs[K]; since: strin
  * head (MergeRefused `main`); the PR's next checks or the default branch's `main-ci` event re-checks it. `required`: with `refused`,
  * the checks GitHub's branch protection requires that fail only where the default branch fails.
  */
-export type CiWait = WaitBase<"ci", { head: string; running: number; total: number; batch?: number; reruns?: number; reportBy?: string; restart?: true; build?: true; main?: { sha: string; checks: string[]; redMainPr?: true }; refused?: string; required?: string[] }>;
+export type CiWait = WaitBase<"ci", { head: string; running: number; total: number; batch?: number; held?: string; until?: string; reruns?: number; reportBy?: string; restart?: true; build?: true; main?: { sha: string; checks: string[]; redMainPr?: true }; refused?: string; required?: string[] }>;
 /** Why a runner wait waits: busy means every slot of a ready runner is in use. */
 /** `no-model`: the runner offers no accepted model of a tier the task needs. */
 export type RunnerWhy = "offline" | "busy" | "quota-held" | "login-refresh" | "not-ready" | "no-model" | "not-opted-in" | "manual-only";
@@ -356,7 +356,7 @@ export type MergeStarted = { head: string; at: string; call: MergeCall };
  * the PR's conflict resolution `commit` (`Landing.resolution`; null for a head that merged cleanly then) no longer merging with the
  * default branch at `main`.
  */
-export type MergeRefused = { head: string; at: string; reason: string; canClear: boolean; missingToken: boolean; retryAt?: string; stale?: boolean; main?: string; required?: string[]; conflict?: ResolutionConflict };
+export type MergeRefused = { head: string; at: string; reason: string; canClear: boolean; missingToken: boolean; retryAt?: string; stale?: boolean; main?: string; required?: string[]; conflict?: ResolutionConflict; batch?: number };
 /**
  * A fresh PR the merge pass kept from merging directly at `head` while car `batch` lands (MergeEvent `held`): its merge would make that
  * car's CI stale. It counts while that car is in flight.
@@ -612,7 +612,7 @@ export type MergeFacts = {
    * A CI refusal (`main`) counts only while the default branch reads as it did then: the PR's checks changing clears it (reduce.ts),
    * and so does the branch's next head or state, which its `main-ci` event re-checks.
    */
-  refused: { reason: string; canClear: boolean; at: string; missingToken: boolean; retryAt?: string; stale?: boolean; main?: string; required?: string[]; conflict?: ResolutionConflict } | null;
+  refused: { reason: string; canClear: boolean; at: string; missingToken: boolean; retryAt?: string; stale?: boolean; main?: string; required?: string[]; conflict?: ResolutionConflict; batch?: number } | null;
   /**
    * GitHub kept reporting the mergeable state as unknown at this head, and the REST read that asks it to compute the state
    * answered nothing either (src/item/ci-poll.ts): the branch is updated once, then the PR waits `github` for the state. Absent: false.

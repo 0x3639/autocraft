@@ -1354,7 +1354,9 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     // A missing-token refusal stops counting once the approver has a token again (they signed in since).
     // A CI refusal stops counting once the default branch's head or state moved from the one it was judged against.
     const r = row.mergeRefused && row.mergeRefused.head === head && !(row.mergeRefused.missingToken && tokenOk)
-      && (row.mergeRefused.main === undefined || row.mergeRefused.main === mainMark(latestMain.get(k.repo))) ? row.mergeRefused : null;
+      && (row.mergeRefused.main === undefined || row.mergeRefused.main === mainMark(latestMain.get(k.repo)))
+      // A refusal of a car's merge holds only while the PR is in that car.
+      && (row.mergeRefused.batch === undefined || row.mergeRefused.batch === membership?.batchId) ? row.mergeRefused : null;
     const mergeable = atHead?.mergeable ?? it.mergeable;
     const batchRow = membership ? batchRows.get(membership.batchId) : undefined;
     const merge: MergeFacts = {
@@ -1368,7 +1370,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
         ? { batch: heldCar.id, pr: heldCar.pr_number != null ? { repo: k.repo, number: heldCar.pr_number } : null, reason: row.mergeHeld.reason } : null,
       mergeable: mergeable === "MERGEABLE" ? "mergeable" : mergeable === "CONFLICTING" ? "conflicting" : "unknown",
       inFlight,
-      refused: r ? { reason: r.reason, canClear: r.canClear, at: r.at, missingToken: r.missingToken, ...(r.retryAt ? { retryAt: r.retryAt } : {}), ...(r.stale ? { stale: true } : {}), ...(r.main !== undefined ? { main: r.main } : {}), ...(r.required?.length ? { required: r.required } : {}), ...(r.conflict ? { conflict: r.conflict } : {}) } : null,
+      refused: r ? { reason: r.reason, canClear: r.canClear, at: r.at, missingToken: r.missingToken, ...(r.retryAt ? { retryAt: r.retryAt } : {}), ...(r.stale ? { stale: true } : {}), ...(r.main !== undefined ? { main: r.main } : {}), ...(r.required?.length ? { required: r.required } : {}), ...(r.conflict ? { conflict: r.conflict } : {}), ...(r.batch !== undefined ? { batch: r.batch } : {}) } : null,
       mergeableStuck: stuck.has(key),
       // A permission not yet read counts as kept: the merge's own check refuses it if it is gone.
       approverCanWrite: as === null || !perm || WRITE.has(perm.permission),

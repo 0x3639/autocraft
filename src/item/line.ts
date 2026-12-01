@@ -150,6 +150,10 @@ function waitSaid(wait: Wait): Said {
           t("Waiting for {checks} to pass on the default branch: GitHub requires them to merge", { checks: plain(checks) }));
       }
       if (d.refused) return said(t("The merge found CI not ready ({reason}); ends when the PR's checks or the default branch's CI change.", { reason: oneLine(d.refused, 120) }), t("The merge found CI not ready"));
+      if (d.batch !== undefined && d.held && d.until) {
+        const until = when(d.until);
+        return said(t("Batch {batch} did not merge ({reason}); it is tried again at {until}.", { batch: d.batch, reason: oneLine(d.held, 160), until }), t("Batch {batch} is tried again at {until}", { batch: d.batch, until }));
+      }
       if (d.batch !== undefined && d.reruns && !wait.ref.startsWith("queue:")) {
         return said(t("Rerunning batch {batch}'s failed CI once; ends when the rerun finishes.", { batch: d.batch }), t("Rerunning batch {batch}'s failed CI once", { batch: d.batch }));
       }
