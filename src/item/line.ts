@@ -121,8 +121,11 @@ export function stateSaid(row: ItemRow, o: { question: Question | null; task: Ta
         return row.parked?.kind === "backlog"
           ? said(t("In the backlog (put there by {login}); ends when a maintainer starts it.", { login: row.parked.by }), t("In the backlog"))
           : said(t("On hold (held by {login}); ends when a maintainer says resume.", { login: row.parked?.by ?? "a maintainer" }), t("On hold"));
-      case "merged":
-        return said(t("Merged."), t("Merged"));
+      case "merged": {
+        if (!o.task) return said(t("Merged."), t("Merged"));
+        const doing = taskPhrase(o.task, o.runner, o.held ?? null);
+        return said(t("Merged; {what}", { what: doing.line }), t("Merged; {what}", { what: doing.head }));
+      }
       case "closed":
         return said(t("Closed."), t("Closed"));
     }
