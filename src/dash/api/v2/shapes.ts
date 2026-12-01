@@ -241,4 +241,4 @@ export type StatsResponse = { now: string; days: number; kinds: StatsTaskKind[];
 
 export type GithubComment = { id: string; kind: string | null; author: string | null; at: string | null; body: string; /** A review's verdict. */ reviewState: string | null };
 /** `GET /api/v2/items/:repo/:n/github`: the item's text and conversation as GitHub shows them, from the mirror. Empty text for a reader who may not see the item's text. */
-export type ItemGithubResponse = { item: ItemKey; url: string | null; author: string | null; body: string; /** The mirror's CI summary of the head; pull requests only. */ ci: string | null; comments: GithubComment[] };
+export type ItemGithubResponse = { item: ItemKey; url: string | null; author: string | null; body: string; /** The mirror's CI summary of the head; pull requests only. */ ci: string | null; /** The path of the head's AutoCraft CI log, in a public repo whose CI AutoCraft runs. */ ciLog: string | null; comments: GithubComment[] };
