@@ -81,7 +81,22 @@ export async function setCi(db: Db, by: string, repo: string, value: "autocraft"
   const on = (await ciRepos(db)).has(repo);
   if (on === (value === "autocraft")) return false;
   await saveSettings(db, [{ key: REPO_SETTINGS.ci.name, repo, value: value === "autocraft" ? "autocraft" : null }], by, { action: "ci-setting", target: repo, details: { ci: value } });
+  await replanRepo(db, repo);
   return true;
+}
+
+/**
+ * Re-plans the repo's working, waiting and asking items after its CI changed hands: which checks their heads wait for, and
+ * whether the repo counts as having no CI, follow the setting. A failed re-plan is logged; the sweep re-runs every such item.
+ */
+async function replanRepo(db: Db, repo: string): Promise<void> {
+  // Loaded here: the item core sits above this module.
+  const [{ recheckItem }, { itemsInStates }, { SWEPT_STATES, itemId }] = await Promise.all([import("../item/reduce.ts"), import("../data/item/index.ts"), import("../item/contract.ts")]);
+  const at = new Date().toISOString();
+  for (const item of await itemsInStates(db, SWEPT_STATES, { repo })) {
+    await recheckItem(db, item, at, "recheck", { event: "checks-changed" })
+      .catch((e: unknown) => console.error(`autocraft ci: ${itemId(item)} not re-planned after the ci setting changed: ${e instanceof Error ? e.message : String(e)}`));
+  }
 }
 
 // ---- links -------------------------------------------------------------------------------------------------------------------
