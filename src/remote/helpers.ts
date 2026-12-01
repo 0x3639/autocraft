@@ -8,12 +8,15 @@ import { isTier } from "./mode.ts";
 import { READINESS, type HarnessId, type HelperInfo, type HelperStatus, type Machine, type Readiness, type Tier, type UsageReading, type UsageWindow } from "./protocol.ts";
 import type { Db } from "../db/index.ts";
 import * as runners from "../data/runners/index.ts";
+import { MAX_CALLS_MAX } from "../data/runners/calls-shared.ts";
 import { readConfig, SETTINGS } from "../data/control/index.ts";
 
 /** A status this old no longer counts: one report interval and a minute of slack. */
 export const STATUS_FRESH_MS = runners.STATUS_FRESH_MS;
 
 const HARNESSES: HarnessId[] = ["claude", "codex"];
+/** A runner at the highest Max calls at once reports its slots plus the fast lane, own lane and interactive lanes (worker MAC_MAX_SLOTS). */
+const SLOTS_MAX = MAX_CALLS_MAX + 6;
 const REASON_MAX = 300;
 
 const isoTime = (v: unknown): v is string => typeof v === "string" && v.length <= 40 && Number.isFinite(Date.parse(v));
@@ -50,7 +53,7 @@ export function parseStatus(raw: unknown): HelperStatus {
   }
   const reason = typeof s.reason === "string" ? s.reason.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, REASON_MAX) : "";
   const count = (v: unknown, name: string): number => {
-    if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > 64) throw new HttpError(400, `${name} must be a whole number from 0 to 64`);
+    if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > SLOTS_MAX) throw new HttpError(400, `${name} must be a whole number from 0 to ${SLOTS_MAX}`);
     return v;
   };
   const slots = count(s.slots, "slots"), busy = count(s.busy, "busy");
