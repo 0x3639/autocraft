@@ -110,11 +110,26 @@ const WORK: ReadonlySet<Command["word"]> = new Set(["fix", "drop", "do", "implem
  */
 export function expandAnswer(commands: readonly Command[], q: Question | null): Command[] {
   if (!q) return commands.filter((c) => c.word !== "yes");
-  const out = commands.flatMap((c) => (c.word === "yes" ? q.recommendation : [c]));
+  // A proposal is the router's reading of a person's own message: its instructions are their words. Any other recommendation is
+  // a model's, so its instructions are chosen, not said (Command `chosen`).
+  const rec = proposalOf(q) ? q.recommendation : q.recommendation.map(chosen);
+  const out = commands.flatMap((c) => (c.word === "yes" ? rec : [c]));
   const deciding = commands.filter((c) => c.word !== "weight");
-  if (q.kind === "recommendation" && !proposalOf(q) && deciding.length === 1 && deciding[0]!.word === "merge") return [...q.recommendation.filter((c) => WORK.has(c.word)), ...out];
+  if (q.kind === "recommendation" && !proposalOf(q) && deciding.length === 1 && deciding[0]!.word === "merge") return [...rec.filter((c) => WORK.has(c.word)), ...out];
   return out;
 }
+
+/** A command a yes took from a model's recommendation: its instructions, when it has any, are marked as the model's. */
+function chosen(c: Command): Command {
+  switch (c.word) {
+    case "do": case "answer": return { ...c, chosen: true };
+    case "implement": case "plan": return c.instructions ? { ...c, chosen: true } : c;
+    default: return c;
+  }
+}
+
+/** The instruction of a task a chosen command runs: the person's choice, never the option's words (TaskTrigger.chose). */
+export const choiceLine = (login: string): string => `${login} chose the recommended option of the open question.`;
 
 /** Task kinds whose decision question a person answers in their own words: the same task runs again with them. */
 export const ANSWERED_KINDS: ReadonlySet<TaskKind> = new Set<TaskKind>(["fix", "ci-fix", "conflict", "implement", "plan", "do"]);
@@ -129,13 +144,19 @@ export function taskAgain(q: Question | null | undefined, asker: Task | null | u
  * (TaskTrigger.asked): it is the model's text, and the gate reads the instruction as the person's.
  */
 export function answeredInstruction(given: string | null, login: string, words: string): string {
-  const answer = `The answer of ${login} to the question this task asked:\n${words}`;
-  return given?.trim() ? `${given.trim()}\n\n${answer}` : answer;
+  return withLine(given, `The answer of ${login} to the question this task asked:\n${words}`);
 }
 
-/** What a task run again keeps of the asking task's trigger: the work it names, not who asked, how it was routed or the update it waited on. */
+/** A task's own instructions, then `line`. */
+const withLine = (given: string | null, line: string): string => (given?.trim() ? `${given.trim()}\n\n${line}` : line);
+
+/**
+ * What a task run again keeps of the asking task's trigger: the work it names, not who asked, how it was routed or the update it
+ * waited on. An update's conflict keeps its key: it is the same update, and the work asked for after it waits on this run's merge
+ * (facts.ts updateHeld).
+ */
 function againTrigger(trigger: TaskTrigger): TaskTrigger {
-  const { said: _said, replyTo: _replyTo, questionId: _q, asked: _asked, update: _update, afterUpdate: _after, routeAs: _route, ...kept } = trigger;
+  const { said: _said, replyTo: _replyTo, questionId: _q, asked: _asked, chose: _chose, afterUpdate: _after, routeAs: _route, ...kept } = trigger;
   return kept;
 }
 
@@ -305,9 +326,13 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
     pushingPlaced = true;
   };
   const replyTo = { via: by.via, ...(o.replyRef ? { ref: o.replyRef } : {}) };
-  const doSpec = (instruction: string | null, form: "push" | "read-only", preset?: "autorepin"): TaskSpec => ({
+  /** A command's words as a task takes them: the person's as its instruction, a chosen option's on the trigger only (TaskTrigger.chose). */
+  const wordsOf = (c: { instructions: string; chosen?: true }): { instruction: string; chose?: string } =>
+    c.chosen ? { instruction: choiceLine(by.login), chose: c.instructions } : { instruction: c.instructions };
+  const doSpec = (instruction: string | null, form: "push" | "read-only", preset?: "autorepin", chose?: string): TaskSpec => ({
     item: row.item, kind: "do", scope: form, pushes: pushesOf("do", form), instruction,
-    trigger: { ...(preset ? { preset, ...repinOf(instruction, o.tracked) } : {}), replyTo, ...(o.said ? { said: o.said } : {}) }, requestedBy: by, headAtStart: o.head,
+    trigger: { ...(preset ? { preset, ...repinOf(instruction, o.tracked) } : {}), replyTo, ...(o.said ? { said: o.said } : {}), ...(chose !== undefined ? { chose } : {}) },
+    requestedBy: by, headAtStart: o.head,
   });
   // A hold, backlog, release or close also stops a carry that has not ended (ItemRow.carry); an ended one stays at its head.
   const clearWork = (): void => {
@@ -392,9 +417,11 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           lines.push(t("Task {id} is implementing the current plan, so the plan is not changed. Send your change on its pull request once it is open.", { id: implementing.task.id }));
           break;
         }
+        const words = c.instructions ? wordsOf({ instructions: c.instructions, ...(c.chosen ? { chosen: true as const } : {}) }) : null;
         const spec: TaskSpec = {
-          item: row.item, kind: "plan", scope: null, pushes: false, instruction: c.instructions ?? null,
-          trigger: { replyTo: { via: by.via, ...(o.replyRef ? { ref: o.replyRef } : {}) }, ...(o.said ? { said: o.said } : {}) }, requestedBy: by, headAtStart: o.head,
+          item: row.item, kind: "plan", scope: null, pushes: false, instruction: words?.instruction ?? null,
+          trigger: { replyTo: { via: by.via, ...(o.replyRef ? { ref: o.replyRef } : {}) }, ...(o.said ? { said: o.said } : {}), ...(words?.chose !== undefined ? { chose: words.chose } : {}) },
+          requestedBy: by, headAtStart: o.head,
         };
         if (implementing && implementing.task.requestedBy === null) replaced.push(implementing.task.id);
         const planning = o.live.readOnly.find((x) => x.task.kind === "plan");
@@ -460,7 +487,8 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         break;
       }
       case "do": {
-        const spec = doSpec(c.instructions, c.form);
+        const words = wordsOf(c);
+        const spec = doSpec(words.instruction, c.form, undefined, words.chose);
         if (c.form === "read-only") {
           tasks.push(spec);
           lines.push(t("Asked: {what}", { what: c.instructions }));
@@ -470,14 +498,18 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
       case "answer": {
         // The task that asked runs again with the answer; an answer to a question no such task asked is free-form work in its words.
         const again = taskAgain(o.question, o.asker);
+        const words = wordsOf(c);
         if (!again) {
-          placePushing(doSpec(c.instructions, "push"), c.instructions);
+          placePushing(doSpec(words.instruction, "push", undefined, words.chose), c.instructions);
           break;
         }
-        const instruction = answeredInstruction(again.instruction, by.login, c.instructions);
+        const instruction = c.chosen ? withLine(again.instruction, words.instruction) : answeredInstruction(again.instruction, by.login, c.instructions);
         const spec: TaskSpec = {
           item: row.item, kind: again.kind, scope: again.scope, pushes: pushesOf(again.kind, again.scope), instruction,
-          trigger: { ...againTrigger(again.trigger), replyTo, ...(o.question ? { questionId: o.question.id, asked: o.question.text } : {}), ...(o.said ? { said: o.said } : {}) },
+          trigger: {
+            ...againTrigger(again.trigger), replyTo, ...(o.question ? { questionId: o.question.id, asked: o.question.text } : {}), ...(o.said ? { said: o.said } : {}),
+            ...(words.chose !== undefined ? { chose: words.chose } : {}),
+          },
           requestedBy: by, headAtStart: o.head,
         };
         const what = t("{kind} again with the answer of {login}", { kind: again.kind, login: by.login });

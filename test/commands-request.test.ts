@@ -409,7 +409,7 @@ test("an answer in words to the question a task asked runs that task again with 
   assert.ok(again.instruction?.includes(words), "the answer reaches the task as written");
   assert.ok(!again.instruction?.includes(question.text), "the model's question is no part of the instruction the gate reads");
   assert.equal(again.trigger.asked, question.text);
-  assert.equal(again.trigger.update, undefined, "the run again is no new update that other work waits on");
+  assert.equal(again.trigger.update, "github:mira:1", "the run again is the same update, which the work asked for after it waits on");
   assert.equal(again.requestedBy?.login, "mira");
 
   // A bare yes, through the reducer: the recommended option runs the same task again, and the answer is not refused.
@@ -418,5 +418,6 @@ test("an answer in words to the question a task asked runs that task again with 
   assert.equal(yes.refused, null);
   const run = [...yes.tasks, ...yes.row.requests][0];
   assert.equal(run?.kind, "conflict");
-  assert.ok(run.instruction?.endsWith("Allow the deletion and move the new test into an existing file"));
+  assert.ok(!run.instruction?.includes("Allow the deletion"), "the option's words are the model's: never the instruction the gate reads");
+  assert.equal(run.trigger.chose, "Allow the deletion and move the new test into an existing file");
 });

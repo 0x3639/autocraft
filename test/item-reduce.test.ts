@@ -565,6 +565,29 @@ test("work asked after an update starts only on a head that holds its merge, and
   }
 });
 
+test("work asked after an update waits on the question the update's conflict asked, and runs once the answer's merge lands", () => {
+  const by = { login: "mira", at: at(1), via: "github" as const };
+  const applied = applyCommands(rowOf(5), [{ word: "update" }, { word: "do", instructions: "rework it", form: "push" }], by, { question: null, head: "h1", live: { pushing: null, readOnly: [] } });
+  const k = applied.tasks[0]!.trigger.update!;
+  const row = { ...applied.row, state: "asking" as const };
+  const taskOf = (id: number, spec: TaskSpec, end: Partial<Task>): Task => ({
+    ...spec, id, state: "done", outcome: null, result: null, pushedHead: null, tries: 1, infraFailures: 0, notBefore: null, sessionId: null, createdAt: at(2), endedAt: at(3), ...end,
+  });
+  const asker = taskOf(10, applied.tasks[0]!, { outcome: "needs-decision", result: { summary: "main renamed the file this PR changes" } });
+  const question: Question = { id: 3, item: key(5), kind: "decision", text: "Keep the rename?", recommendation: [], options: [], cause: { kind: "decision", head: "h1", taskId: 10 }, taskId: 10, askedAt: at(3), inbox: ["mira"], state: "open" };
+  assert.equal(afterUpdateOf(row, [asker], [], "h1", null, 10)?.[k]?.state, "running", "an open question of the update holds its work, not drops it");
+  assert.equal(afterUpdateOf(row, [asker], [], "h1", null, null)?.[k]?.state, "dropped", "once nobody answers with a merge, the work is dropped");
+
+  const answered = applyCommands(row, [{ word: "answer", instructions: "keep main's rename and apply the change there" }], by, { question, head: "h1", live: { pushing: null, readOnly: [] }, asker });
+  const again = [...answered.tasks, ...answered.row.requests].find((t) => t.kind === "conflict")!;
+  assert.equal(again.trigger.update, k, "the answer runs the same update again");
+  assert.equal(afterUpdateOf(answered.row, [asker], [], "h1", null, null)?.[k]?.state, "running", "queued behind other work, it is running");
+  const merged = taskOf(11, again, { outcome: "pushed", headAtStart: "h1", pushedHead: "h2", result: { summary: "merged main", mergedDefault: "m1" } });
+  const tasks = [asker, merged];
+  const started = { ...answered.row, requests: answered.row.requests.filter((r) => r.kind !== "conflict") };
+  assert.equal(afterUpdateOf(started, tasks, ownEdges([], tasks), "h2", null, null)?.[k]?.state, "holds", "the newest run of the update decides: its merge holds");
+});
+
 test("a run's end and a review move only what they prove", () => {
   const head = "h3";
   const task = (kind: Task["kind"], trigger: Task["trigger"]): Task => ({

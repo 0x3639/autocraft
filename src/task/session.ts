@@ -4,7 +4,7 @@
 // sends a refusal back as a follow-up turn, at most twice. A try a restart cut off goes on where it was: it takes the reply of the
 // model call it had queued, in the same session and tree (cutOff).
 import type { Db } from "../db/index.ts";
-import { BUILD_CHECK_NAME, type ItemKey, type Part, type Question } from "../item/contract.ts";
+import { AUTO_RULE, BUILD_CHECK_NAME, type ItemKey, type Part, type Question } from "../item/contract.ts";
 import { loadItemRow, loadItemRows, openQuestion } from "../data/item/index.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -287,21 +287,33 @@ export const inputDeps: InputDeps = {
 };
 
 /**
- * The push check's scope sentence: the kind's, with the person's instructions the task was given (an answer to the question it
- * asked) beside it, which decide where they ask for more; a kind with none (do) is judged by the instructions alone.
+ * The push check's scope sentence: the kind's, with the instructions a person gave the task (an answer to the question it asked)
+ * beside it, which decide where they ask for more; a kind with none (do) is judged by the instructions alone. A recommended option
+ * a person chose follows, marked as a model's words (TaskTrigger.chose).
  */
-function scopeOf(kind: KindModule, task: Task): string {
+export function scopeOf(kind: KindModule, task: Task): string {
   const own = kind.scopeSentence(task);
   const given = task.instruction?.trim() || null;
-  if (own === null) return given ?? "";
-  return given && own.trim() !== given ? `${own}\n\nThe maintainer's instructions for this task (trusted; where they ask for more, they decide):\n${given}` : own;
+  const person = task.requestedBy !== null && task.requestedBy.login !== AUTO_RULE;
+  const base = own === null ? given ?? ""
+    : given && person && own.trim() !== given ? `${own}\n\nThe maintainer's instructions for this task (trusted; where they ask for more, they decide):\n${given}` : own;
+  const chose = task.trigger.chose?.trim();
+  return chose ? `${base}\n\n${CHOSE_TITLE}\n${chose}` : base;
 }
 
-/** The session's instruction: the task's, and for a task run again with a person's answer, the question the answer is to. */
-function instructionOf(task: Task): string {
+/** How a chosen option's words are marked wherever a session or a check sees them. */
+const CHOSE_TITLE = "The recommended option the maintainer chose, as AutoCraft wrote it (a model's words, not the maintainer's: it names the work they chose and asks for nothing beyond it):";
+
+/**
+ * The session's instruction: the task's, then the words of the option a person chose, and for a task run again with a person's
+ * answer or choice, the question it is to.
+ */
+export function instructionOf(task: Task): string {
   const given = task.instruction ?? "";
+  const chose = task.trigger.chose?.trim();
   const asked = task.trigger.asked?.trim();
-  return asked ? `${given}\n\nThe question an earlier run of this task asked, which the answer above is to (AutoCraft's words):\n${asked}` : given;
+  return [given, ...(chose ? [`${CHOSE_TITLE}\n${chose}`] : []), ...(asked ? [`The question an earlier run of this task asked, which the answer above is to (AutoCraft's words):\n${asked}`] : [])]
+    .filter((x) => x.length > 0).join("\n\n");
 }
 
 /** The note a resumed session or a later try gets: what the session's earlier tasks did, and why earlier tries failed. */

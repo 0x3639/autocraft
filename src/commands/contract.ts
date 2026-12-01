@@ -6,7 +6,9 @@ export type CloseReason = { as: "completed" | "not-planned" } | { as: "duplicate
 
 /**
  * One command as applied (design 7.1). Commands combine ("fix 1, drop 2, then merge"); a command for several items is
- * applied to each separately.
+ * applied to each separately. `chosen` marks a command a yes took from an open question's recommendation (apply.ts
+ * expandAnswer): its instructions are a model's words, not the person's, so they never become the task's instruction, which the
+ * gate and the push check read as the person's (TaskTrigger.chose). A person's own command never carries it.
  */
 export type Command =
   | { word: "yes" }
@@ -19,25 +21,25 @@ export type Command =
    * (`review and implement`): the issue is reviewed first, and implemented when the review recommends it. `instructions`: the
    * person's words for the implementation (`implement: <words>`).
    */
-  | { word: "implement"; thenMerge: boolean; reviewFirst?: true; instructions?: string }
+  | { word: "implement"; thenMerge: boolean; reviewFirst?: true; instructions?: string; chosen?: true }
   /**
    * An issue's implementation plan. `reviewFirst` (`review and plan`): the issue is reviewed first, planned when the review
    * recommends implementing it, and comes back with the plan; `thenMerge` (`review and plan and merge`) approves the merge too,
    * so a yes to the plan implements and merges it. Without `reviewFirst`: a new revision of the plan that follows
    * `instructions`, a maintainer's changes to it (their free text on a planned issue, or a chosen option of a plan's question).
    */
-  | { word: "plan"; reviewFirst?: true; thenMerge?: true; instructions?: string }
+  | { word: "plan"; reviewFirst?: true; thenMerge?: true; instructions?: string; chosen?: true }
   /** `fix <n…>` plans those parts; `fix-up` (parts omitted) plans every listed part, or what the next full review finds. */
   | { word: "fix"; parts: number[] | null }
   /** A part named by number, or by words from its title. */
   | { word: "drop"; part: number | string }
   /** `fix <instructions>`, `do <instructions>` (form push), `ask <question>` or a message that is a question (form read-only). */
-  | { word: "do"; instructions: string; form: "push" | "read-only" }
+  | { word: "do"; instructions: string; form: "push" | "read-only"; chosen?: true }
   /**
    * A person's own words answering the open question a task asked (`answer: <words>`, or the router's reading): that task runs
    * again with the words as their instructions (apply.ts taskAgain).
    */
-  | { word: "answer"; instructions: string }
+  | { word: "answer"; instructions: string; chosen?: true }
   | { word: "ask-author"; words?: string }
   | { word: "hold" }
   | { word: "backlog" }

@@ -303,9 +303,9 @@ export const readingRuns = (r: Reading, read: Pick<ReadText, "text" | "approved"
   if (r.fit !== "own" || (r.lead !== undefined && r.lead < READ_MARGIN)) return false;
   if (onlyHolds(r.plan)) return r.score >= READ_BARS.low;
   // On an item approved for merge the work merges after it, so words about the merge beside a plan that does not ask for it ("fix
-  // what you find, leave the merge to me") may say not to: the plan is proposed. An answer to a task's question speaks of that
-  // task's work (a conflict task's merge of the default branch), not of the approval.
-  if (read.approved && r.plan.kind !== "question" && r.plan.kind !== "answer" && !approvesMerge(r.plan) && namesTheMerge(read.text)) return false;
+  // what you find, leave the merge to me") may say not to: the plan is proposed. The merge of the default branch into the pull
+  // request ("merge main", "merge conflicts") is no word about the merge (namesTheMerge).
+  if (read.approved && r.plan.kind !== "question" && !approvesMerge(r.plan) && namesTheMerge(read.text)) return false;
   return r.source === "jev" && r.score >= READ_BARS[r.risk] &&
     (r.plan.kind === "question" || (r.agreed === true && r.risk !== "high") || asInstructions(r.plan, read) || !hedged(withoutAccepted(read.text, { merges: approvesMerge(r.plan), reviews: reviews(r.plan) })));
 };

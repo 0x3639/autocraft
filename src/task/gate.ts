@@ -388,6 +388,9 @@ export async function changeContext(tree: TreeReader, input: GateInput, o: { nod
 const sentences = (t: string): string[] => t.split(/[.;!?](?=\s|$)|\n/);
 /** A negation just before a verb: "do not allow", "never ignore", "don't remove the". */
 const NEGATED = /\b(not|never|don'?t|no|without)\s+(?:\w+\s+){0,2}$/i;
+/** Before a noun (deletion, removal), verbs that keep the thing also negate it: "avoid the deletion of", "revert the removal of". */
+const NOUN_NEGATED = /\b(not|never|don'?t|no|without|avoid(?:s|ing)?|prevent(?:s|ing)?|revert(?:s|ing)?|undo(?:es|ing)?|restor(?:e|es|ing)|keep(?:s|ing)?|stop(?:s|ping)?)\s+(?:\w+\s+){0,2}$/i;
+const NOUN = /^(deletion|removal)$/i;
 const ALLOW_VERB = /\b(allow|expect|silence|suppress)\b/gi;
 const IGNORE_VERB = /\bignored?\b/gi;
 const DELETE_VERB = /\b(delete|deletion|remove|removal|drop|rename)\b/gi;
@@ -403,7 +406,7 @@ function said(instruction: string, verb: RegExp, name: string): boolean {
 
 /** Whether one sentence of the instruction has the verb, not negated, and matches `named`. */
 function saidAs(instruction: string, verb: RegExp, named: RegExp): boolean {
-  return sentences(instruction).some((s) => named.test(s) && [...s.matchAll(verb)].some((m) => !NEGATED.test(s.slice(0, m.index))));
+  return sentences(instruction).some((s) => named.test(s) && [...s.matchAll(verb)].some((m) => !(NOUN.test(m[0]) ? NOUN_NEGATED : NEGATED).test(s.slice(0, m.index))));
 }
 
 const QUOTED = (name: string): string => `[\`'"]${escape(name)}[\`'"]`;
@@ -433,7 +436,7 @@ const lintNames = (lint: string): string[] => {
  * changed test configuration the test or `mod <name>` it guards beside `cfg`; a guarded package.json setting as packageKeyNamed
  * reads it beside change, edit, update, add, set, remove, rename, replace or modify; a protected file its exact path beside one
  * of those verbs or delete or drop (`path`, which only a person's instruction carries: see mechanical). Each in one sentence,
- * the verb not negated.
+ * the verb not negated (NEGATED; NOUN_NEGATED before deletion or removal).
  */
 function asked(instruction: string | null) {
   const t = instruction ?? "";

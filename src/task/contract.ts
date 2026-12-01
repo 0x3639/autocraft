@@ -62,6 +62,12 @@ export type TaskTrigger = {
    * session sees it beside the instruction, which holds only the person's words, so the gate and the push check read only theirs.
    */
   asked?: string;
+  /**
+   * The words of the recommended option a person's yes chose (Command `chosen`), as the model wrote them. Only the session's prompt
+   * and the push check's scope carry them, marked as AutoCraft's; the instruction names only the choice, so the gate never reads
+   * them as the person's.
+   */
+  chose?: string;
   /** `ci-fix`: the earlier red default-branch head whose failures are these (`CiFacts.fromDefault`); its failed-twice question says so. */
   fromDefault?: string;
   /** `ci-fix` in a repo with no CI: the build task of AutoCraft's build and test whose log is the failure (CiFacts.build). */

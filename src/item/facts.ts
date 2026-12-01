@@ -306,22 +306,27 @@ const UPDATE_WHY_CHARS = 300;
  * PrFacts.afterUpdate: for each update the row's requests or goal work wait on (TaskTrigger.afterUpdate, ItemRow.updateFirst),
  * whether `head` holds the merge of the default branch it made. The update's task carries the same key (TaskTrigger.update), and its result the default-branch head the
  * branch holds after it (`mergedDefault`), at its pushed head or, when the branch held it already, its start head. `readAt`: the
- * start of the mirror's last read of the item (aheadOfMirror). Undefined when nothing waits on an update.
+ * start of the mirror's last read of the item (aheadOfMirror). `asking`: the task the item's open question came from. Undefined when
+ * nothing waits on an update.
  */
-export function afterUpdateOf(row: ItemRow, tasks: readonly Task[], edges: readonly OwnEdge[], head: string, readAt: string | null): Record<string, AfterUpdate> | undefined {
+export function afterUpdateOf(row: ItemRow, tasks: readonly Task[], edges: readonly OwnEdge[], head: string, readAt: string | null, asking: number | null = null): Record<string, AfterUpdate> | undefined {
   const keys = new Set(row.requests.flatMap((s) => (s.trigger.afterUpdate ? [s.trigger.afterUpdate] : [])));
   if (row.updateFirst && row.updateFirst.why === undefined) keys.add(row.updateFirst.key);
   if (!keys.size) return undefined;
   const out: Record<string, AfterUpdate> = {};
-  for (const key of keys) out[key] = updateHeld(key, row, tasks, edges, head, readAt);
+  for (const key of keys) out[key] = updateHeld(key, row, tasks, edges, head, readAt, asking);
   return out;
 }
 
-function updateHeld(key: string, row: ItemRow, tasks: readonly Task[], edges: readonly OwnEdge[], head: string, readAt: string | null): AfterUpdate {
+/**
+ * The update's newest task decides: an answer to the question an update's conflict asked runs it again under the same key
+ * (apply.ts againTrigger), and while that question is open the update waits on it.
+ */
+function updateHeld(key: string, row: ItemRow, tasks: readonly Task[], edges: readonly OwnEdge[], head: string, readAt: string | null, asking: number | null): AfterUpdate {
   if (row.requests.some((s) => s.trigger.update === key)) return { state: "running" };
-  const u = tasks.find((t) => t.trigger.update === key);
+  const u = tasks.reduce<Task | null>((newest, t) => (t.trigger.update === key && (newest === null || t.id > newest.id) ? t : newest), null);
   if (!u) return { state: "dropped", why: "the update did not run" };
-  if (u.state === "queued" || u.state === "running") return { state: "running" };
+  if (u.state === "queued" || u.state === "running" || (u.outcome === "needs-decision" && u.id === asking)) return { state: "running" };
   const at = (sha: string) => sha.slice(0, 7);
   if (u.state === "cancelled") {
     return { state: "dropped", why: u.headAtStart !== null && u.headAtStart !== head ? `the head moved to ${at(head)} before the update merged anything` : "the update was cancelled" };
@@ -1428,7 +1433,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       ...(cfg.repo(k.repo).mergeDryRun ? { dryRun: true } : {}),
     };
     const pushedAt = maxIso(...(commits.get(key) ?? []).filter((c) => c.author === author).map((c) => c.first_seen_at ?? c.committed_at));
-    const afterUpdate = afterUpdateOf(row, tasks, edges, head, readAt);
+    const afterUpdate = afterUpdateOf(row, tasks, edges, head, readAt, question?.state === "open" ? question.taskId ?? null : null);
     const facts: PrFacts = {
       ...base, kind: "pr",
       github: {

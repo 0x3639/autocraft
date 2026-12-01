@@ -83,6 +83,18 @@ test("when Jev's choice and Haiku's plan run the same steps, a negation beside w
   assert.equal((await route("no, close it", skills({ skill: "close" }), 0.99, { close: 0.98, hold: 0.02 }, asked)).ran, false);
 });
 
+test("on an item approved for merge, an answer to a task's question that names the merge is proposed; the default branch's merge is no such word", async () => {
+  const asked: ReadContext = { ...ctx, choice: [{ ...ctx.choice[0]!, approved: true, rec: { text: "How should the merge handle the old API?", merges: false, again: "conflict" } }] };
+  const answer = async (text: string): Promise<boolean> => {
+    const deps: ReadDeps = { choose: async () => ({ "answer as written": 0.96, "none of these": 0.02 }), translate: async () => null, score: async () => null };
+    const read: ReadText = { text, own: [ITEM], named: false, repo: "photocraft", approved: true, deps };
+    const r = (await routeMessage(null as never, "mira", read, { ...asked, ask: { ...asked.ask, message: text } })).reading;
+    return !!r && readingRuns(r, read);
+  };
+  for (const text of ["Remove the old API, but don't merge yet", "Remove the old API and leave the merge to me", "Remove the old API. I will merge it myself."]) assert.equal(await answer(text), false, text);
+  assert.equal(await answer("Keep main's version of the old API and resolve the merge conflicts around it"), true);
+});
+
 test("drops alone answer the open question with the rest of its recommendation, so they carry its merge's risk", () => {
   const drop: RunPlan = { kind: "skills", skills: [{ skill: "drop", parts: [3] }], weight: null, answersQuestion: true };
   assert.equal(planRisk(drop, { text: "Fix all four, then merge.", merges: true }), "high");

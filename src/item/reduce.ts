@@ -663,7 +663,9 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
       reviewEnds(row, task, result, false);
       const body = result.reply ?? (task.kind === "do" ? result.summary : null);
       if (body) postReply(it, task, result, body);
-      if (task.kind === "conflict" && task.requestedBy && result.landing) {
+      // A person's update (its key: an answer that runs it again keeps it) is carried or answered. A conflict next() started, run
+      // again with a person's answer, stays AutoCraft's: its landing refusal sends the PR to a merge batch, as before the answer.
+      if (task.kind === "conflict" && task.trigger.update !== undefined && task.requestedBy && result.landing) {
         if (carries(row, task, result.landing.why, carry)) carryOut(it, task, landingWhy(result.landing), at, { kind: "update", landing: result.landing, model: result.model ?? null });
         else updateRefused(it, task, result.model ?? null, result.landing);
       }

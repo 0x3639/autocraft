@@ -21,7 +21,10 @@ import { FORK_WORKFLOWS_REASON } from "../src/github/push-error.ts";
 import { reloadRepoOwners } from "../src/repos.ts";
 import type { TreeReader } from "../src/task/protected.ts";
 import type { GateInput, Task, TaskKind } from "../src/task/contract.ts";
-import type { By, ItemRow } from "../src/item/contract.ts";
+import type { By, ItemRow, Question } from "../src/item/contract.ts";
+import type { SessionReport } from "../src/task/contract.ts";
+import { applyCommands } from "../src/commands/apply.ts";
+import { fixKind } from "../src/task/kinds/fix.ts";
 
 const BASE = "a".repeat(40), MOVED = "b".repeat(40), PUSHED = "c".repeat(40);
 const AT = "2026-11-29T00:00:00Z";
@@ -135,6 +138,9 @@ test("an exception holds only for the lint, test, file or module the instruction
   await refused("do", "do not allow dead_code", rs("@@ -1,0 +1,1 @@\n+#[allow(dead_code)]"), {}, ["allow-attribute src/lib.rs"]);
   await refused("do", "fix the test; ignore the formatting nits", rs(LIB), {}, ["test-ignored src/lib.rs"]);
   await refused("do", "remove the unused import in the tests module", [...rs(LIB), ROUNDTRIP], {}, ["test-deleted tests/roundtrip.rs", "test-deleted"]);
+  // A noun asks for the deletion only when no verb before it keeps the file.
+  for (const keep of ["avoid the deletion of tests/roundtrip.rs", "revert the removal of tests/roundtrip.rs", "prevent any deletion of tests/roundtrip.rs"])
+    await refused("do", keep, [ROUNDTRIP], {}, ["test-deleted tests/roundtrip.rs"]);
   // Tests switched off without deleting them: a conditional ignore, an unlisted test module, a test cfg rewritten.
   await refused("fix", "fix part 1", rs("@@ -1,3 +1,4 @@\n #[test]\n+#[cfg_attr(windows, ignore)]\n fn parses_long() {\n }"), {}, ["test-ignored src/lib.rs"]);
   await refused("fix", "fix part 1", rs("@@ -1,2 +1,1 @@\n pub fn parse() {}\n-mod tests;"), {}, ["test-deleted"]);
@@ -314,4 +320,32 @@ test("a Node lint script red on the base too refuses only the errors the change 
   const eslint = (rows: string) => `/src/src/a.ts\n${rows}\n\n✖ 1 problem (1 error, 0 warnings)\n`;
   assert.deepEqual(newErrors(errorLines(eslint("  4:1  error  Unexpected console statement  no-console")), errorLines(eslint("  2:1  error  Unexpected console statement  no-console"))), []);
   assert.equal(newErrors(errorLines(eslint("  4:1  error  Unexpected console statement  no-console\n  6:3  error  'y' is defined but never used  no-unused-vars")), errorLines(eslint("  2:1  error  Unexpected console statement  no-console"))).length, 1);
+});
+
+test("a yes to a task question's recommended option is the maintainer's choice, never their words: a deletion the option names is still refused", async () => {
+  const asker: Task = { ...taskOf("fix", null, MIRA), id: 40, state: "done", outcome: "needs-decision", trigger: { parts: [1] } };
+  const report: SessionReport = { outcome: "needs-decision", summary: "Part 1 needs the old round-trip test gone.", question: { kind: "decision", text: "How should part 1 go?", recommendation: [], options: [
+    { label: "Delete tests/roundtrip.rs, which the new parser test replaces", commands: [] }, { label: "Keep tests/roundtrip.rs and adapt it", commands: [] },
+  ] } };
+  const end = fixKind.end(asker, report);
+  assert.ok(end.end === "outcome" && end.outcome === "needs-decision" && end.result.question);
+  const question: Question = { id: 9, item: asker.item, ...end.result.question, cause: { kind: "decision", head: BASE, taskId: 40 }, taskId: 40, askedAt: AT, inbox: ["mira"], state: "open" };
+  const row = { item: asker.item, kind: "pr", state: "asking", goal: "merge", fullReview: false, started: MIRA, approved: MIRA, acceptedHead: BASE, seenHead: null, weight: 5, parts: [],
+    authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, ignored: [],
+    carry: null, afterReview: null, version: 1, updatedAt: AT } as unknown as ItemRow;
+  const answered = async (commands: Parameters<typeof applyCommands>[1]) => {
+    const a = applyCommands(row, commands, MIRA, { question, head: BASE, seenHead: null, live: { pushing: null, readOnly: [] }, asker });
+    const spec = [...a.tasks, ...a.row.requests][0]!;
+    assert.equal(spec.kind, "fix");
+    const ran: Task = { ...taskOf("fix", spec.instruction, spec.requestedBy), trigger: spec.trigger };
+    const i = input(ran, [ROUNDTRIP]);
+    return { ran, codes: codes(mechanical(i, await changeContext(tree({}), i))) };
+  };
+  const yes = await answered([{ word: "yes" }]);
+  assert.ok(!yes.ran.instruction?.includes("roundtrip"), "the option's words stay out of the instruction the gate reads");
+  assert.equal(yes.ran.trigger.chose, "Delete tests/roundtrip.rs, which the new parser test replaces");
+  assert.ok(yes.codes.includes("test-deleted tests/roundtrip.rs"), yes.codes.join(", "));
+  // The maintainer's own words asking for it pass the same check.
+  const own = await answered([{ word: "answer", instructions: "Delete tests/roundtrip.rs; the new parser test replaces it." }]);
+  assert.ok(!own.codes.includes("test-deleted tests/roundtrip.rs"), own.codes.join(", "));
 });
