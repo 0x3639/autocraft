@@ -42,7 +42,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.7.1";
+export const HELPER_VERSION = "1.9.0";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -4796,7 +4796,7 @@ export function contentText(content) {
   const c = content ?? [];
   const texts = c.filter((x) => x.type !== "image").map((x) => x.text ?? "");
   const images = c.length - texts.length;
-  return [...texts, ...(images ? [`[${images} image${images === 1 ? "" : "s"} not shown: this command prints text only]`] : [])].join("\n");
+  return [...texts, ...(images ? [`[${images} image${images === 1 ? "" : "s"} not shown: this command prints text only; workspace commands save them with --save DIR]`] : [])].join("\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -5205,6 +5205,10 @@ class UsageError extends Error {}
 const commandWhy = (has) => (has.has("my_items")
   ? "this Task Runner cannot send commands: allow commands for it on the Connect page, and use a maintainer or operator login"
   : "the server did not offer it");
+/** @param {Set<string>} has */
+const workspaceWhy = (has) => (has.has("my_items")
+  ? "only operators, and maintainers with write access to the repository, open workspaces, with the workspaces permission an operator grants and a credential that sends commands (allow commands for this Task Runner on the Connect page), and only where a kubernetes environment takes them"
+  : "the server did not offer it");
 const LOCAL_WHY = "model calls run on the server's accounts here: the server is not in the user-local inference mode";
 /** @param {Set<string>} has */
 const repoWhy = (has) => (has.has("my_items")
@@ -5217,7 +5221,7 @@ const pickWhy = (has) => (has.has("list_model_calls") ? "only maintainers and op
  * A server command. `args`: the tool arguments its positional words fill, in order; `flags`: CLI flag → tool argument;
  * `files`: CLI flag → tool argument filled with the text of the local file the flag names;
  * `why`: one line on why the credential is not offered the tool. Options not named here pass through as `--<argument>`.
- * @typedef {{ path: string[], tool: string, usage: string, summary: string, args?: string[], flags?: Record<string, string>, files?: Record<string, string>, why?: (has: Set<string>) => string }} CliCommand
+ * @typedef {{ path: string[], tool: string, usage: string, summary: string, args?: string[], rest?: string, images?: boolean, flags?: Record<string, string>, files?: Record<string, string>, why?: (has: Set<string>) => string }} CliCommand
  */
 /** @type {readonly CliCommand[]} */
 export const CLI_COMMANDS = [
@@ -5229,6 +5233,26 @@ export const CLI_COMMANDS = [
   { path: ["calls", "mine"], tool: "my_work", usage: "", summary: "today's calls on your machine, and your Task Runners", why: () => "needs one of your Task Runners reporting in, while the server is in the user-local inference mode" },
   { path: ["settings"], tool: "my_settings", usage: "", summary: "your reserve, repos, calls at once, interactive slots, manual only and Fix red main", why: () => "only maintainers and operators have settings" },
   { path: ["settings", "set"], tool: "set_my_settings", usage: "[--reserve <5h> <weekly>] [--max-calls N | --no-max-calls] [--repos <a,b>|all] [--interactive-slots N] [--manual-only on|off] [--fix-red-main on|off] [--fix-red-main-repos <a,b>|all]", summary: "change them, as the Connect page does", why: () => "only maintainers and operators have settings" },
+  { path: ["workspace"], tool: "list_workspaces", usage: "[--repo R] [--all] [--all-users] [--limit N]", summary: "your live workspaces (--all adds ended ones; --all-users: an operator sees every user's, audited)", why: workspaceWhy },
+  { path: ["workspace", "base"], tool: "workspace_base", args: ["repo"], usage: "<repo>", summary: "the default-branch commit a workspace checks out by default", why: workspaceWhy },
+  { path: ["workspace", "open"], tool: "workspace_open", args: ["repo"], files: { "patch-file": "patch" }, usage: "<repo> [--base SHA] [--patch-file F] [--hours N] [--env ID]", summary: "open a workspace on a default-branch commit; --patch-file: a git diff against it, applied first", why: workspaceWhy },
+  { path: ["workspace", "build"], tool: "workspace_build", args: ["workspace"], rest: "steps", images: true, usage: "<id> \"<command>\"... [--files G] [--step-minutes N] [--log-lines N] [--save DIR]", summary: "run command lines one after another: each line's exit code, the end of its log and the files --files matches (incremental after the first)", why: workspaceWhy },
+  { path: ["workspace", "shell"], tool: "workspace_shell", args: ["workspace", "command"], files: { "stdin-file": "stdin" }, usage: "<id> \"<command>\" [--cwd D] [--timeout-sec N] [--background] [--stdin-file F]", summary: "run one bash command in the checkout", why: workspaceWhy },
+  { path: ["workspace", "shell-status"], tool: "workspace_shell_status", args: ["workspace", "id"], usage: "<id> <shell call> [--wait-sec N]", summary: "a background command's state and its new output", why: workspaceWhy },
+  { path: ["workspace", "shell-kill"], tool: "workspace_shell_kill", args: ["workspace", "id"], usage: "<id> <shell call>", summary: "stop a running command, a build's line too", why: workspaceWhy },
+  { path: ["workspace", "read"], tool: "workspace_read", args: ["workspace", "path"], images: true, usage: "<id> <path> [--offset N] [--limit N] [--save DIR]", summary: "read a file (an image with --save)", why: workspaceWhy },
+  { path: ["workspace", "write"], tool: "workspace_write", args: ["workspace", "path"], files: { file: "content" }, usage: "<id> <path> --file F", summary: "write a file with the content of local file F", why: workspaceWhy },
+  { path: ["workspace", "edit"], tool: "workspace_edit", args: ["workspace", "path"], flags: { old: "old_string", new: "new_string" }, usage: "<id> <path> --old T --new T [--replace-all]", summary: "replace exact text in a file", why: workspaceWhy },
+  { path: ["workspace", "glob"], tool: "workspace_glob", args: ["workspace", "pattern"], usage: "<id> <glob> [--path D]", summary: "list files matching a glob", why: workspaceWhy },
+  { path: ["workspace", "grep"], tool: "workspace_grep", args: ["workspace", "pattern"], usage: "<id> <pattern> [--path D] [--glob G] [--output-mode M] [--context N]", summary: "search file contents", why: workspaceWhy },
+  { path: ["workspace", "app-start"], tool: "workspace_app_start", args: ["workspace", "binary"], usage: "<id> <binary> [--args A,B] [--scale N] [--env JSON]", summary: "start a built GUI app on the display", why: workspaceWhy },
+  { path: ["workspace", "app-stop"], tool: "workspace_app_stop", args: ["workspace", "app"], usage: "<id> <app> [--force]", summary: "stop an app", why: workspaceWhy },
+  { path: ["workspace", "screenshot"], tool: "workspace_screenshot", args: ["workspace"], images: true, usage: "<id> [--app N] [--max-edge N] [--save DIR]", summary: "a PNG of an app's window or the screen (--save writes it)", why: workspaceWhy },
+  { path: ["workspace", "fetch-deps"], tool: "workspace_fetch_dependencies", args: ["workspace"], usage: "<id> [--path D]", summary: "fetch dependencies after a Cargo.toml or package.json change", why: workspaceWhy },
+  { path: ["workspace", "result"], tool: "workspace_result", args: ["workspace", "call"], images: true, usage: "<id> <call> [--wait-sec N] [--save DIR]", summary: "the result of a call that outlived its wait; a running build's lines", why: workspaceWhy },
+  { path: ["workspace", "status"], tool: "workspace_status", args: ["workspace"], usage: "<id>", summary: "a workspace's state, patch and last calls", why: workspaceWhy },
+  { path: ["workspace", "diff"], tool: "workspace_diff", args: ["workspace"], usage: "<id> [--format json]", summary: "its changes against the base, as a patch", why: workspaceWhy },
+  { path: ["workspace", "close"], tool: "workspace_close", args: ["workspace"], usage: "<id>", summary: "end it; what workspace diff did not save is lost", why: workspaceWhy },
   { path: ["do"], tool: "command", args: ["item", "text"], usage: "<item> \"<command>\" [--asked Q]", summary: "send AutoCraft a command on an item, as on GitHub: \"fix-up and merge\", \"yes\", \"stop\"; --asked: the question id `item` showed, so an answer to a question replaced since runs nothing", why: commandWhy },
   { path: ["skill"], tool: "run_skill", args: ["item", "skill"], flags: { merge: "approveMerge" }, usage: "<item> <skill> [--instructions T] [--parts 1,3] [--merge]", summary: "start one skill on an item without free text, with its instructions, part numbers and merge approval; `commands` lists the skills", why: commandWhy },
   { path: ["withdraw"], tool: "withdraw_message", args: ["item"], usage: "<item> [--message K]", summary: "withdraw your message on an item while its work still waits for a Task Runner (--message: its key from `history`; default your newest such message)", why: commandWhy },
@@ -5314,7 +5338,8 @@ export function mcpClient(server, credential) {
         ...(session && { "Mcp-Session-Id": session, "MCP-Protocol-Version": MCP_PROTOCOL }),
       },
       body: JSON.stringify({ jsonrpc: "2.0", ...(id !== undefined && { id }), method, ...(params !== undefined && { params }) }),
-      signal: AbortSignal.timeout(10 * 60_000),
+      // A workspace tool call may wait up to 15 minutes on the server (wait_sec) while it keeps the reply open.
+      signal: AbortSignal.timeout(16 * 60_000),
     });
     session = res.headers.get("mcp-session-id") ?? session;
     const text = await res.text();
@@ -5463,7 +5488,7 @@ export function parseToolArgs(tool, argv, cmd) {
   };
   // A boolean flag may take a separate on/off value; such a word is the flag's value only while there are more bare words than
   // positional arguments, so `<cmd> --flag on` sets the flag and a positional on/off after a boolean flag stays positional.
-  const slots = cmd ? (cmd.args?.length ?? 0) : positionalOf(tool.inputSchema) ? 1 : 0;
+  const slots = cmd?.rest ? Infinity : cmd ? (cmd.args?.length ?? 0) : positionalOf(tool.inputSchema) ? 1 : 0;
   let spare = -slots;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -5510,6 +5535,9 @@ export function parseToolArgs(tool, argv, cmd) {
   }
   if (cmd) {
     const names = cmd.args ?? [];
+    // The words past the named ones, each one value of the `rest` array as written (no comma split).
+    const extra = cmd.rest ? positional.splice(names.length) : [];
+    if (cmd.rest && extra.length) args[cmd.rest] = [...(Array.isArray(args[cmd.rest]) ? /** @type {unknown[]} */ (args[cmd.rest]) : []), ...extra];
     if (positional.length > names.length) throw new UsageError(`${name} takes ${names.length ? names.map((k) => `<${k}>`).join(" ") : "no argument"}; quote a value with spaces (${usage})`);
     positional.forEach((v, i) => {
       const k = /** @type {string} */ (names[i]);
@@ -5553,8 +5581,39 @@ async function cmdServer(group, argv) {
     console.error(`autocraft ${cmd.path.join(" ")}: ${cmd.why ? cmd.why(has) : `the server does not offer ${cmd.tool} to this credential`}`);
     return 1;
   }
-  const { args, json } = parseToolArgs(tool, sub ? argv.slice(1) : argv, cmd);
-  return printResult(await client.call(tool.name, args), json);
+  const { argv: rest, dir } = cmd.images ? takeSave(sub ? argv.slice(1) : argv) : { argv: sub ? argv.slice(1) : argv, dir: null };
+  const { args, json } = parseToolArgs(tool, rest, cmd);
+  const r = await client.call(tool.name, args);
+  if (dir && !json) {
+    const files = saveImages(r?.content, dir, tool.name.replace(/^workspace_/, ""));
+    (r?.isError ? console.error : console.log)([contentText((r?.content ?? []).filter((/** @type {any} */ c) => c.type !== "image")), ...files.map((f) => `image saved: ${f}`)].join("\n"));
+    return r?.isError ? 1 : 0;
+  }
+  return printResult(r, json);
+}
+
+/** Takes `--save DIR` out of a command line. @param {string[]} argv */
+function takeSave(argv) {
+  const i = argv.findIndex((a) => a === "--save" || a.startsWith("--save="));
+  if (i < 0) return { argv, dir: null };
+  const inline = argv[i].startsWith("--save=");
+  const dir = inline ? argv[i].slice("--save=".length) : argv[i + 1];
+  if (!dir) throw new UsageError("--save needs a directory");
+  return { argv: argv.filter((_, j) => j !== i && (inline || j !== i + 1)), dir };
+}
+
+/** Writes a reply's images into `dir` as `<stem>-<time>-<n>.<ext>`; their paths. @param {any[] | undefined} content @param {string} dir @param {string} stem */
+function saveImages(content, dir, stem) {
+  /** @type {Record<string, string>} */
+  const ext = { "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp" };
+  const images = (content ?? []).filter((c) => c?.type === "image" && typeof c.data === "string");
+  if (images.length) mkdirSync(dir, { recursive: true });
+  const at = new Date().toISOString().replace(/[-:]/g, "").replace(/\..*/, "");
+  return images.map((c, i) => {
+    const file = join(dir, `${stem}-${at}-${i + 1}.${ext[c.mimeType] ?? "img"}`);
+    writeFileSync(file, Buffer.from(c.data, "base64"));
+    return file;
+  });
 }
 
 /** `call`: lists the tools; `call --guide`: the server's instructions; `call <tool> [args]`: calls it. @param {string[]} argv */
@@ -5654,7 +5713,7 @@ const TASK_HELP = [
   ["autocraft config reserve <5h> <weekly> | off", "runner reserve"],
 ];
 
-const GROUP_TITLES = /** @type {const} */ ({ queue: "Merge queue", calls: "Model calls", settings: "Settings", prompts: "Prompts" });
+const GROUP_TITLES = /** @type {const} */ ({ queue: "Merge queue", calls: "Model calls", settings: "Settings", prompts: "Prompts", workspace: "Workspaces" });
 
 /** The workflow commands: send a command, read an item, list your items, list the commands. */
 const ITEM_GROUPS = ["do", "skill", "withdraw", "item", "history", "notes", "items", "commands"];

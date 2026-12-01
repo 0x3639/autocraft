@@ -48,8 +48,11 @@ const NO_OUTPUT = "999999999999";
 
 /** The call that clones a workspace's upstream repositories (src/task/upstreams.ts). */
 export const UPSTREAM_CLONE_TOOL = "upstream-clone";
-/** The launcher's, the operator's and a job's own calls (execWs); every other row is a session tool call that counts. */
-export const OWN_CALLS = ["seed", UPSTREAM_CLONE_TOOL, "checkpoint", "cli", "report"];
+/**
+ * The launcher's, the operator's and a job's own calls (execWs), and an agent workspace's patch setup, diff and build
+ * (src/build/agent-workspaces.ts); every other row is a session tool call that counts.
+ */
+export const OWN_CALLS = ["seed", UPSTREAM_CLONE_TOOL, "checkpoint", "cli", "report", "agent-setup", "agent-diff", "agent-build"];
 /** A killed command's process group gets this long after SIGTERM. */
 const KILL_GRACE_MS = 5_000;
 /** app_start's exec: the helper waits 30 s for the window, after up to 15 s for a display that had to start again. */
@@ -172,7 +175,7 @@ export class WorkspaceSession {
       try {
         if (!isToolName(name)) throw new Refused(`there is no workspace tool ${JSON.stringify(name.slice(0, 64))}`);
         const checked = checkArgs(name, args);
-        await (this.ready ??= this.untilReady().finally(() => { this.ready = null; }));
+        await this.whenReady();
         out = await this.run(name, checked, row);
       } catch (e) {
         if (e instanceof Refused || e instanceof ArgError) out = { text: `refused: ${e.message}`, isError: true };
@@ -188,6 +191,11 @@ export class WorkspaceSession {
     this.startedAt.delete(row);
     await this.touch();
     return result;
+  }
+
+  /** Returns once the workspace is ready, resuming a parked one; throws when it cannot come back. Calls that wait at once share one wait. */
+  async whenReady(): Promise<void> {
+    await (this.ready ??= this.untilReady().finally(() => { this.ready = null; }));
   }
 
   /** The budget of the run of call row `row`. */

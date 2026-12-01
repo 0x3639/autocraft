@@ -13,7 +13,7 @@ export type Sealed = string & { readonly __sealed: true };
 export type AccessRow = Omit<Selectable<DB["access"]>, "role"> & { role: Role };
 export type PermRow = Selectable<DB["repo_permissions"]>;
 export type PermEntry = { permission: string; checkedAt: string };
-export type RemovedSummary = { role: string | null; sessions: number; tokens: number; userTokens: number; links: number };
+export type RemovedSummary = { login: string; role: string | null; sessions: number; tokens: number; userTokens: number; links: number };
 
 export type ActFacts = { login: string | null; role: Role | null; githubId: number | null; perm: PermEntry | null };
 export type ActRefusal = "no-login" | "no-role" | "no-write" | "box-identity";
@@ -36,7 +36,7 @@ export type McpTokenRow = Pick<Selectable<DB["mcp_tokens"]>, "id" | "login" | "l
 export type TokenScopes = { canAnswer?: boolean; canAgent?: boolean; canRun?: boolean };
 export type NewToken = { login: string; hash: string; label: string | null; kind: string; scopes: TokenScopes; expiresAt: string; parentId?: number | null };
 export type RunnerTokenRow = Pick<McpTokenRow, "id" | "label" | "created_at" | "expires_at" | "can_agent" | "can_answer">;
-export type McpCaller = McpTokenRow & { role: Role | null };
+export type McpCaller = McpTokenRow & { role: Role | null; workspaces: number };
 export type RunnerLoginRow = Selectable<DB["runner_logins"]>;
 export type NewRunnerLogin = Pick<RunnerLoginRow, "user_code" | "secret_hash" | "label" | "machine" | "ip" | "helper_version" | "created_at" | "expires_at" | "want_agent" | "want_answer">;
 export type LoginState = { state: string; token?: string };

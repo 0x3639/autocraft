@@ -71,7 +71,7 @@ class Waker {
 }
 
 /** The model-facing part of a settled row's result (the session's bookkeeping stays in the row). */
-function parseResult(text: string): WorkspaceToolResult {
+export function parseResult(text: string): WorkspaceToolResult {
   try {
     const o = JSON.parse(text) as WorkspaceToolResult;
     if (typeof o?.text === "string") {
@@ -152,7 +152,7 @@ async function abandon(db: Db, workspaceId: number, runId: number | null, id: nu
  * Once the session has a result's images, the row keeps their bytes while the session has kept fewer than KEPT_IMAGES;
  * past that it keeps only their type, size and hash. The rest of the result stays as the record.
  */
-async function settleImages(db: Db, workspaceId: number, runId: number | null, id: number, stored: string): Promise<void> {
+export async function settleImages(db: Db, workspaceId: number, runId: number | null, id: number, stored: string): Promise<void> {
   if (await countKeptImages(db, workspaceId, runId, id) < KEPT_IMAGES) return;
   const stubbed = stubbedImages(stored, "session image limit");
   if (stubbed !== null) await stubRows(db, [{ id, stored, stubbed }]);

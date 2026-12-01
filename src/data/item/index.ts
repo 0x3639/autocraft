@@ -5,7 +5,7 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import {
   INFRA_RECHECK_MS, UPSTREAM_POLL_MS, type AfterReview, type By, type Carry, type CarriedFrom, type Cause, type EventKind, type EventLine, type FailingTest, type Ignored, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
-  type MergeRefused, type MergeStarted, type Parked, type Part, type UpdateFirst, type Question, type QuestionKind, type QuestionOption, type RecheckKey,
+  type MergeRefused, type MergeStarted, type Parked, type Part, type UpdateFirst, type DroppedWork, type Question, type QuestionKind, type QuestionOption, type RecheckKey,
   type State, type Via, type Wait,
 } from "../../item/contract.ts";
 import type { Effect, EffectRow } from "../../effects/contract.ts";
@@ -38,7 +38,7 @@ type StateDbRow = {
   accepted_head: string | null; seen_head: string | null; weight: number | string; parts: string;
   author_ask_by: string | null; author_ask_at: string | null; author_ask_via: string | null; author_ask_text: string | null;
   requests: string; merge_head: string | null; merge_mode: string | null; merge_queued_at: string | null;
-  merge_started_head: string | null; merge_started_at: string | null; merge_started_call: string | null; merge_refused: string | null; merge_held: string | null; update_first: string | null;
+  merge_started_head: string | null; merge_started_at: string | null; merge_started_call: string | null; merge_refused: string | null; merge_held: string | null; update_first: string | null; dropped_work: string | null;
   tries_since: string | null; wait_kind: string | null; wait_ref: string | null; wait_since: string | null; wait_until: string | null;
   wait_detail: string | null; parked_kind: string | null; parked_by: string | null; parked_at: string | null;
   pr_number: number | string | null; red_main: string | null; ignored: string | null; carry: string | null; carried_from: string | null; version: number | string; updated_at: string;
@@ -75,6 +75,7 @@ function itemRowOf(r: StateDbRow): ItemRow {
     mergeStarted: started,
     mergeRefused: parse<MergeRefused | null>(r.merge_refused, null),
     updateFirst: parse<UpdateFirst | null>(r.update_first, null),
+    droppedWork: parse<DroppedWork[] | null>(r.dropped_work, null),
     triesSince: r.tries_since,
     wait,
     parked,
@@ -106,6 +107,7 @@ function stateCols(row: ItemRow) {
     merge_refused: jsonOrNull(row.mergeRefused),
     merge_held: null,
     update_first: jsonOrNull(row.updateFirst ?? null),
+    dropped_work: row.droppedWork?.length ? json(row.droppedWork) : null,
     tries_since: row.triesSince,
     wait_kind: w?.kind ?? null, wait_ref: w?.ref ?? null, wait_since: w?.since ?? null, wait_until: w?.until ?? null,
     wait_detail: w ? json(w.detail) : null,

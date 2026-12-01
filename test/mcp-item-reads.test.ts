@@ -18,15 +18,18 @@ await db.write(async () => {
     itemRow("photocraft", 2, { kind: "issue", author: "alice_b", updated_at: "2026-11-02T00:00:00Z", title: "Sepia looks wrong" }),
     itemRow("photocraft", 3, { kind: "issue", author: "bob", updated_at: "2026-11-01T00:00:00Z" }),
     itemRow("secretcraft", 4, { kind: "issue", author: "alice", updated_at: "2026-11-04T00:00:00Z" }),
+    itemRow("photocraft", 5, { kind: "pr", author: "carol", updated_at: "2026-10-01T00:00:00Z", title: "Quiet landing fix" }),
   ] as never));
+  // photocraft#5 lands a security finding by the quiet route.
+  await db.run(db.k.insertInto("main.security_findings").values({ repo: "photocraft", number: 1, scan_id: 1, area: "a", title: "t", severity: "high", state: "landing", refs: "[]", reach: "r", impact: "i", fingerprint: "f", created_at: "x", updated_at: "x", fix_pr: 5 }));
   await db.run(db.k.insertInto("main.item_reads").values({ repo: "photocraft", number: 1, synced_at: "2026-11-03T00:00:00Z" }));
 });
 
-const env: McpEnv = {
+const as = (login: string, role: "maintainer" | "viewer"): McpEnv => ({
   db, baseUrl: null, credential: "connector", canAnswer: false, expensive: () => 0,
-  user: async () => ({ login: "mia", role: "maintainer", canWrite: async () => true, canRead: async () => true }) as never,
-};
-const call = async (name: string, args: unknown) => {
+  user: async () => ({ login, role, canWrite: async () => role !== "viewer", canRead: async () => true }) as never,
+});
+const call = async (name: string, args: unknown, env = as("mia", "maintainer")) => {
   const r = await handleMcp(env, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) as { result: { isError?: boolean; content: { text: string }[] } };
   return { isError: r.result.isError === true, text: r.result.content[0]!.text };
 };
@@ -43,6 +46,15 @@ test("search_items finds tracked items only, the author as a login and never a p
   assert.ok(first.next);
   const second = data((await call("search_items", { limit: 2, cursor: first.next })).text);
   assert.equal(second.items.some((x: { item: string }) => first.items.some((y: { item: string }) => y.item === x.item)), false);
+});
+
+test("search_items finds a quiet PR for a maintainer, and for a viewer by no filter and in no total", async () => {
+  const found = (args: object, env?: McpEnv) => call("search_items", args, env).then((r) => data(r.text) as { total: number; items: { item: string }[] });
+  assert.deepEqual((await found({ query: "quiet" })).items.map((x) => x.item), ["photocraft#5"]);
+  const viewer = as("vic", "viewer");
+  assert.equal((await found({ query: "quiet" }, viewer)).total, 0);
+  assert.equal((await found({ author: "carol" }, viewer)).total, 0);
+  assert.equal((await found({ state: "all", limit: 25 }, viewer)).total, (await found({ state: "all", limit: 25 })).total - 1);
 });
 
 test("read_item without a refresh asks GitHub for nothing; with max_age_minutes a copy older than that is read again", async () => {

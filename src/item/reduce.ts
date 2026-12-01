@@ -3,7 +3,7 @@
 import type { Db } from "../db/index.ts";
 import { AUTO_RULE, itemId, proposalOf, startedByPerson, triesKey } from "./contract.ts";
 import { t } from "../i18n/index.ts";
-import type { Ask, Carry, Cause, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, Reduced, State, Tries, UpdateFirst, Via, Wait } from "./contract.ts";
+import type { Ask, Carry, Cause, DroppedWork, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, Reduced, State, Tries, UpdateFirst, Via, Wait } from "./contract.ts";
 import { askedBy, DIFF_UNREAD_MAX, HARNESS_KINDS, INFRA_LAYERS, WORK_TRIES_MAX, type CannotBlock, type FailedEnd, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState, type TaskTrigger, type UnreadEnd } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import * as itemData from "../data/item/index.ts";
@@ -209,6 +209,8 @@ export type Intent = {
    * ci-fix found the failure is not the PR's, or a person answered yes on that ci-fix's failed-twice question.
    */
   release: { batch: number; head: string; by: string; why: string } | null;
+  /** Why the requests this intent takes out did not run, when the event alone does not say (a refused update). */
+  dropWhy?: string;
 };
 
 /** What applyIntent reads beside the row: the facts before the event, and for a run's end its task and how the run ended. */
@@ -345,7 +347,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       if (!startedByPerson(row)) {
         Object.assign(row, {
           goal: m.goal, fullReview: m.fullReview, afterReview: m.afterReview, started: m.started, approved: m.approved, acceptedHead: m.acceptedHead, seenHead: m.seenHead,
-          weight: m.weight, parts: m.parts, updateFirst: first,
+          weight: m.weight, parts: m.parts, updateFirst: first, droppedWork: m.droppedWork ?? null,
         });
       }
       Object.assign(row, { requests: [...requests, ...row.requests], triesSince: event.at });
@@ -783,6 +785,7 @@ function updateRefused(it: Intent, task: Pick<Task, "id" | "kind" | "trigger">, 
   const after = it.row.requests.filter(tied);
   it.row.requests = it.row.requests.filter((s) => !tied(s));
   const why = landingWhy(landing);
+  if (after.length) it.dropWhy = t("the default branch was not merged into the pull request first: {why}", { why });
   const body = after.length
     ? t("The default branch was not merged into the pull request: {why}. The work asked for after the update did not run, as it needs the merged head. A person must push this: the author can merge the default branch into their branch; send the work again after that.", { why })
     : t("The default branch was not merged into the pull request: {why}. A person must push this: the author can merge the default branch into their branch.", { why });
@@ -1005,6 +1008,57 @@ function sameRow(a: ItemRow, b: ItemRow): boolean {
   return JSON.stringify(strip(a)) === JSON.stringify(strip(b));
 }
 
+/**
+ * Work a person asked for in their own words (DroppedWork): a pushing task or request of theirs with instructions, or asked after
+ * an update. An autorepin is a preset, not their words.
+ */
+function askedWork(s: Pick<TaskSpec, "pushes" | "requestedBy" | "instruction" | "trigger">): boolean {
+  return s.pushes && s.requestedBy !== null && s.requestedBy.login !== AUTO_RULE && !s.trigger.preset && (s.instruction !== null || s.trigger.afterUpdate !== undefined);
+}
+
+function droppedOf(s: Pick<TaskSpec, "requestedBy" | "instruction" | "trigger">, why: string, at: string): DroppedWork {
+  return { by: s.requestedBy!.login, words: s.trigger.chose ?? s.instruction ?? "", why, at, ...(s.trigger.afterUpdate !== undefined ? { afterUpdate: true as const } : {}) };
+}
+
+/** The row with `drops` recorded, on an item approved for merge only (the row itself when nothing is recorded). */
+function withDropped(row: ItemRow, drops: readonly DroppedWork[]): ItemRow {
+  if (!drops.length || row.approved === null) return row;
+  return { ...row, droppedWork: [...(row.droppedWork ?? []), ...drops] };
+}
+
+/**
+ * The asked work (askedWork) the event's intent ended without running: requests taken out, live tasks cancelled, and tasks that
+ * failed for good. A person's own command, answer or withdraw of their own message ends their work on purpose: only its failures
+ * count. A request a task's end put back (a carry) is not dropped.
+ */
+function intentDrops(original: ItemRow, row: ItemRow, it: Intent, event: ItemEvent | null, live: readonly Task[], task: Task | null, cancelled: readonly number[], at: string): DroppedWork[] {
+  const deliberate = event?.kind === "command" || event?.kind === "answer" || (event?.kind === "withdraw" && event.from.toLowerCase() === event.by.login.toLowerCase());
+  const why = it.dropWhy ?? dropWhyOf(event);
+  const out: DroppedWork[] = [];
+  if (!deliberate) {
+    for (const s of original.requests) if (askedWork(s) && !row.requests.some((r) => sameSpec(r, s))) out.push(droppedOf(s, why, at));
+    for (const t of live) if (cancelled.includes(t.id) && askedWork(t)) out.push(droppedOf(t, dropWhyOf(event), at));
+  }
+  const tasks = task ? [task, ...live.filter((t) => t.id !== task.id)] : live;
+  for (const m of it.moves) {
+    if (m.patch.state !== "done" || m.patch.outcome !== "failed") continue;
+    const failed = tasks.find((t) => t.id === m.id);
+    if (!failed || !askedWork(failed) || row.requests.some((r) => sameSpec(r, failed))) continue;
+    const summary = (m.patch.result?.summary ?? "").split("\n")[0]!.trim();
+    out.push(droppedOf(failed, summary ? t("it failed: {summary}", { summary: summary.length > 200 ? `${summary.slice(0, 199)}…` : summary }) : t("it failed"), at));
+  }
+  return out;
+}
+
+function dropWhyOf(event: ItemEvent | null): string {
+  switch (event?.kind) {
+    case "withdraw": return t("{login} withdrew it", { login: event.by.login });
+    case "head-moved": return event.pusher ? t("{login} pushed {head} to the branch before it ran", { login: event.pusher, head: short(event.head) }) : t("the branch moved to {head} before it ran", { head: short(event.head) });
+    case "carry-ended": return t("the pull request could not be carried to a branch of AutoCraft's own: {why}", { why: event.why });
+    default: return t("it was dropped before it ran");
+  }
+}
+
 const sameSpec = (a: TaskSpec, b: TaskSpec) =>
   a.kind === b.kind && a.scope === b.scope && a.instruction === b.instruction && a.requestedBy?.login === b.requestedBy?.login && a.requestedBy?.at === b.requestedBy?.at;
 
@@ -1120,6 +1174,7 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     const cancelled: number[] = [];
     for (const id of cancelIds) if (await d.moveTask(db, id, LIVE, { state: "cancelled", at })) { wrote = true; cancelled.push(id); }
     for (const m of it.moves) if (await d.moveTask(db, m.id, m.from, m.patch)) { wrote = true; if (m.patch.state === "cancelled") cancelled.push(m.id); }
+    row1 = withDropped(row1, intentDrops(original, row1, it, event, liveList(facts0), task, cancelled, at));
     if (event?.kind === "withdraw") {
       // A Task Runner claimed a queued task between the facts and the move: that task runs on, and a withdraw that ended nothing is refused.
       const claimed = it.moves.filter((m) => !cancelled.includes(m.id)).map((m) => m.id);
@@ -1156,7 +1211,16 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     }
     const facts1 = wrote ? await d.loadFacts(db, item, at, factsDeps) : facts0;
     // next() reads the event's row: the stored row's state and wait may be provisional.
-    const facts: Facts = withMergeEvent(facts1 ? ({ ...facts1, row: { ...facts1.row, state: row1.state, wait: row1.wait } } as Facts) : { ...facts0, row: row1 }, event);
+    let facts: Facts = withMergeEvent(facts1 ? ({ ...facts1, row: { ...facts1.row, state: row1.state, wait: row1.wait } } as Facts) : { ...facts0, row: row1 }, event);
+    // Work asked for after an update whose merge the head will not hold: next() leaves it out, and the step drops it below. On an
+    // approved item it is recorded first, so this next() already holds the merge for it.
+    const gone = afterUpdateDropped(facts);
+    const goneDrops = gone.filter((g) => askedWork(g.request)).map((g) => droppedOf(g.request, t("it needed the default branch merged into the pull request first: {why}", { why: g.why }), at));
+    const withGone = withDropped(row1, goneDrops);
+    if (withGone !== row1) {
+      row1 = withGone;
+      facts = { ...facts, row: { ...facts.row, droppedWork: row1.droppedWork } } as Facts;
+    }
 
     // 3. next().
     let n = d.next(facts);
@@ -1178,7 +1242,6 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     const effects: Effect[] = [...it.effects];
     // Work asked for after an update whose merge the head will not hold: next() left the queued work out, and it is dropped; the
     // goal work set with it holds (next() parks the item). One reply per update says which, and why.
-    const gone = afterUpdateDropped(facts);
     const held = n.type === "done" && n.state === "parked" && !row2.parked ? afterUpdateHeld(facts) : null;
     if (gone.length) row2 = { ...row2, requests: row2.requests.filter((r) => !gone.some((g) => sameSpec(g.request, r))) };
     if (held) row2 = { ...row2, parked: { kind: "hold", by: held.tie.by, at }, updateFirst: { ...held.tie, why: held.why, at } };

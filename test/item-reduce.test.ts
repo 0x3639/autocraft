@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { itemId } from "../src/item/contract.ts";
-import type { Facts, ItemEvent, ItemKey, ItemRow, Next, Question, Recommendation, Wait } from "../src/item/contract.ts";
+import type { Ask, Facts, ItemEvent, ItemKey, ItemRow, Next, Question, Recommendation, Wait } from "../src/item/contract.ts";
 import type { RunEnd, SessionReport, Task, TaskRun, TaskSpec } from "../src/task/contract.ts";
 import { doKind } from "../src/task/kinds/do.ts";
 import type { Effect } from "../src/effects/contract.ts";
@@ -560,6 +560,44 @@ test("work asked after an update starts only on a head that holds its merge, and
       const after = s.rows.get(itemId(key(4)))!;
       assert.ok(after.parked === null && !after.updateFirst, "a new command lifts the hold");
     }
+  } finally {
+    await db.close();
+  }
+});
+
+test("an approved PR does not merge without the work a person asked for: it asks, and a merge or the work sent again ends the hold", async () => {
+  const db = await testDb();
+  try {
+    const by = { login: "mira", at: at(1), via: "github" as const };
+    const applied = applyCommands(rowOf(1), [{ word: "merge", fullReview: false }, { word: "update" }, { word: "do", instructions: "rework the parser", form: "push" }], by, { question: null, head: "h1", live: { pushing: null, readOnly: [] } });
+    const { s, deps } = world([applied.row], next);
+    deps.applyCommands = applyCommands;
+    const asked: Ask[] = [];
+    const ask0 = deps.ask!;
+    deps.ask = async (d, item, a, when) => { asked.push(a); return ask0(d, item, a, when); };
+    const merge = await deps.insertTask!(db, applied.tasks[0]!, at(1));
+    s.tasks.get(merge.id)!.state = "running";
+    s.runs.set(50, { id: 50, taskId: merge.id, try: 1, runner: { login: "mira", helper: null }, callId: null, workspaceId: null, claimedAt: at(2), endedAt: at(3), gate: [], turns: 0, cost: 0, transcript: null,
+      end: { end: "outcome", outcome: "nothing-to-do", result: { summary: "Nothing was pushed", landing: { why: "push-denied", detail: "the fork allows no edits by maintainers" } } } });
+    await reduceItem(db, { item: key(1), at: at(3), kind: "run-ended", taskId: merge.id, runId: 50 }, deps);
+
+    const held = s.rows.get(itemId(key(1)))!;
+    assert.equal(held.state, "asking", "the merge waits for a person");
+    assert.ok(asked.length === 1 && /mira asked for did not run/.test(asked[0]!.text) && /rework the parser/.test(asked[0]!.text) && /no edits by maintainers/.test(asked[0]!.text), "the question names the work and why it did not run");
+    assert.deepEqual(asked[0]!.inbox, ["mira"], "it goes to the person who asked");
+
+    // A yes sends the work again as it was asked: after an update, and the hold ends.
+    const question = { id: 1, item: key(1), kind: asked[0]!.kind, text: asked[0]!.text, recommendation: asked[0]!.recommendation, options: [], cause: asked[0]!.cause, taskId: null, askedAt: at(3), inbox: ["mira"], state: "open" } as Question;
+    const again = applyCommands(held, [{ word: "yes" }], { ...by, at: at(4) }, { question, head: "h1", live: { pushing: null, readOnly: [] } });
+    assert.deepEqual(again.tasks.map((t) => t.kind), ["conflict"], "the update runs again first");
+    assert.ok(again.row.requests.some((r) => r.kind === "do" && r.trigger.afterUpdate === again.tasks[0]!.trigger.update), "the work waits for it");
+    assert.ok(!again.row.droppedWork, "the hold ends");
+
+    // A person's merge merges without it: the merge path goes on.
+    await reduceItem(db, { item: key(1), at: at(5), key: "comment:m1", kind: "command", by: { ...by, at: at(5) }, commands: [{ word: "merge", fullReview: false }], text: "merge" }, deps);
+    const after = s.rows.get(itemId(key(1)))!;
+    assert.ok(!after.droppedWork && after.state !== "asking", "the merge no longer waits for the work");
+    assert.equal(asked.length, 1, "nothing more is asked");
   } finally {
     await db.close();
   }

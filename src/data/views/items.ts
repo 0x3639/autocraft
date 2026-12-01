@@ -1,4 +1,4 @@
-// reads: mirror.items
+// reads: mirror.items, security.security_findings
 // Top-bar search and the hover card of an item.
 import type { Expression, SqlBool } from "kysely";
 import type { Db } from "../../db/index.ts";
@@ -6,6 +6,7 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { parseSearch, type Search } from "../../db/search.ts";
 import { hiddenRepos, trackedRepo } from "../control/fragments.ts";
+import { quietPrExpr } from "../security/fragments.ts";
 import type { Scope } from "./types.ts";
 
 /** The item's rowid is among the full-text hits of the search; needs the items table aliased `i`. */
@@ -70,15 +71,17 @@ const STATES = { open: ["OPEN"], closed: ["CLOSED"], merged: ["MERGED"], all: nu
 
 /**
  * One page of the tracked items the scope may see, newest update first: `text` through the full-text index, `author` as the exact login
- * (case aside, never a pattern), `since` an update on or after that time. `total` counts every match. One wave.
+ * (case aside, never a pattern), `since` an update on or after that time. A reader without staff rights finds no quiet PR, by any
+ * filter or in the total. `total` counts every match. One wave.
  */
-export async function loadItemSearch(db: Db, scope: Pick<Scope, "hidden">, f: ItemSearch): Promise<{ rows: ItemSearchRow[]; total: number }> {
+export async function loadItemSearch(db: Db, scope: Pick<Scope, "hidden" | "staff">, f: ItemSearch): Promise<{ rows: ItemSearchRow[]; total: number }> {
   const fts = f.text?.trim() ? parseSearch(f.text.trim().slice(0, 200)) : null;
   if (f.text?.trim() && !fts) return { rows: [], total: 0 };
   const q = queryDb(db);
   const states = STATES[f.state];
   const where = (eb: kx.AnyEb): Expression<SqlBool> => eb.and([
     trackedRepo(eb, "i.repo"), hiddenRepos(db, "i.repo", scope.hidden),
+    ...(scope.staff ? [] : [eb.not(quietPrExpr(eb, "i.repo", "i.number"))]),
     ...(f.repo ? [eb("i.repo", "=", f.repo)] : []),
     ...(f.kind ? [eb("i.kind", "=", f.kind)] : []),
     ...(states ? [kx.inList(db, "i.state", [...states])] : []),

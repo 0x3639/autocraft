@@ -67,6 +67,8 @@ function common(f: Facts): Next | null {
   }
   const first = updateFirstHold(f);
   if (first) return first;
+  const unran = droppedWorkAsk(f);
+  if (unran) return { type: "ask", ask: unran, why: "Work a person asked for did not run on the approved item" };
   if (!f.row.goal) {
     // An item with no goal has nothing else to wait on, so a queued chat holds it (idle has no live task, I5).
     const chat = queuedChat(f);
@@ -118,6 +120,33 @@ export function afterUpdateHeld(f: Facts): { tie: UpdateFirst; why: string } | n
   if (!tie || tie.why !== undefined) return null;
   const after = updateState(f, tie.key);
   return after.state === "dropped" ? { tie, why: after.why } : null;
+}
+
+/**
+ * The question an item approved for merge asks while work a person asked for did not run (ItemRow.droppedWork): it does not merge
+ * without that work unless a person says so. A yes sends the work again as it was asked (after an update when it was asked after
+ * one); `merge` merges without it. Null: nothing dropped, or no merge approval (the item comes back to a person anyway).
+ */
+function droppedWorkAsk(f: Facts): Ask | null {
+  const dropped = f.row.droppedWork ?? [];
+  if (!dropped.length || f.row.approved === null) return null;
+  const quote = (w: string): string => {
+    const line = w.split("\n")[0]!.trim();
+    return line.length > 160 ? `${line.slice(0, 159)}…` : line;
+  };
+  const lines = dropped.map((d) => `The work ${d.by} asked for did not run ("${quote(d.words)}"): ${d.why}.`);
+  const again: Command[] = dropped.flatMap((d): Command[] => [...(d.afterUpdate ? [{ word: "update" } as Command] : []), { word: "do", instructions: d.words, form: "push" }]);
+  return {
+    kind: "decision",
+    text: `${lines.join(" ")} The merge waits: send it again (a yes sends it as it was asked), or reply merge to merge without it.`,
+    recommendation: again,
+    options: [
+      { label: "Send it again", commands: again }, { label: "Merge without it", commands: [{ word: "merge", fullReview: f.row.fullReview }] },
+      { label: "Hold", commands: [{ word: "hold" }] },
+    ],
+    cause: { kind: "decision", head: null, taskId: null, rule: "dropped-work" },
+    inbox: [...new Set(dropped.map((d) => d.by))],
+  };
 }
 
 /** The requests next() leaves out because their head will not hold their update's merge, each with why (afterUpdateOf). */
@@ -684,6 +713,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "dependency-cycle": return !!f.links?.cycle?.asks;
         // Until a later review, which reads the files again (next() asks once more when it too left some unread).
         case "uncovered": return f.kind === "pr" && f.review.lastReviewTaskId === c.taskId;
+        // Until a person's merge, new work or answer ends the record (src/commands/apply.ts), or the merge approval goes.
+        case "dropped-work": return !!f.row.droppedWork?.length && f.row.approved !== null;
         default: return true;
       }
     case "author-work":

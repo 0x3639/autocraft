@@ -389,6 +389,14 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["build_sizes", "warm_target", "TEXT NOT NULL DEFAULT 'auto'"],
   // Whether a repository's memory row is an operator's size, an OOM floor, or unused (src/build/sizing.ts).
   ["build_sizes", "memory_source", "TEXT NOT NULL DEFAULT 'operator'"],
+  // Who queued a workspace call through the MCP Connector's workspace tools (src/build/agent-workspaces.ts); the runner's agent server runs only these.
+  ["workspace_calls", "agent_login", "TEXT"],
+  // A build call on an agent workspace: each line's state as the runner moves through them (JSON BuildProgress), and on the
+  // shell rows the build runs, the build's own row (src/build/agent-workspaces.ts).
+  ["workspace_calls", "progress", "TEXT"],
+  ["workspace_calls", "parent_id", "INTEGER"],
+  // The login's workspaces permission, which an operator grants (`access workspaces`): the MCP Connector's workspace tools need it.
+  ["access", "workspaces", "INTEGER NOT NULL DEFAULT 0"],
   // The login whose own Task Runners run a try session's model call (src/build/workspace-session.ts).
   ["workspace_sessions", "for_login", "TEXT COLLATE NOCASE"],
   // Maintainer workflow (src/workflow): which model a repo runs (legacy | new, set by `workflow flip`), the parsed answer of a
@@ -448,6 +456,8 @@ const BASE_INDEXES = [
   "CREATE INDEX IF NOT EXISTS main.agent_runs_refused ON agent_runs(id) WHERE refusal IS NOT NULL",
   "CREATE INDEX IF NOT EXISTS main.agent_runs_call ON agent_runs(call_id, id) WHERE call_id IS NOT NULL",
   "CREATE INDEX IF NOT EXISTS main.workspaces_call ON workspaces(remote_call_id) WHERE remote_call_id IS NOT NULL",
+  // The runner's agent server polls the queued calls of agent workspaces every second (src/build/agent-workspaces.ts).
+  "CREATE INDEX IF NOT EXISTS main.workspace_calls_agent_queued ON workspace_calls(id) WHERE state = 'queued' AND agent_login IS NOT NULL",
   // Covers the claims' read of the queued remote calls (src/remote/calls.ts queuedCalls) and the room count, so neither walks the overflow pages of each row's bundle.
   // remote_calls_queued, the same index without the pick columns, stays while the previous release may still read it
   // (INDEXED BY) during a rollout: the deploy migrates the database before the old processes restart. The next release drops it.
@@ -583,6 +593,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // The head a person's start and merge approval were given at (src/item/contract.ts By.head); a carry needs it at the carried head.
   ["item_state", "started_head", "TEXT"],
   ["item_state", "approved_head", "TEXT"],
+  // JSON DroppedWork[]: a person's asked work that did not run on an item approved for merge (src/item/contract.ts ItemRow.droppedWork).
+  ["item_state", "dropped_work", "TEXT"],
   // Whose fault a run's failure was: 'own' for AutoCraft's own (FaultEnd, FailedEnd.own), null otherwise.
   ["task_runs", "fault", "TEXT"],
   // The lane a call runs on: 'interactive' on its user's Interactive slots (CallLane), null in the ordinary slots.
@@ -634,6 +646,8 @@ export const DROPPED_COLUMNS: [table: string, column: string][] = [
   ["item_event_inbox", "linked_head"], ["item_event_inbox", "linked_body"], ["item_event_inbox", "linked_at"],
   // An autorepin's upstream is its task's trigger (TaskTrigger.upstream), not a link row.
   ["item_links", "task_id"],
+  // Builds from agents run on their workspaces (src/build/agent-workspaces.ts), not as build tasks.
+  ["build_tasks", "started_by"],
 ];
 
 /** Appends the stored review rows that the history does not hold yet. */
