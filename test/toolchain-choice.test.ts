@@ -89,6 +89,10 @@ test("the fetch's source check reads the lockfile as YAML: a quoted tarball key 
   assert.match(bad.stderr, /AUTOCRAFT-REFUSED\tpnpm-lock\.yaml\thttps:\/\/packages\.example\.net\/ui-1\.0\.0\.tgz\t/);
   writeFileSync(join(dir, "pnpm-workspace.yaml"), "packages:\n  - 'packages/*'\nregistries:\n  '@acme': https://packages.example.net/\n");
   assert.equal(check("pre").status, LOCK_SOURCE_EXIT, "a pnpm-workspace.yaml registry is refused before pnpm runs");
+  for (const setting of ["configDependencies:\n  hooks: 1.0.0+sha512-abc\n", "pnpmfile: .pnpmfile.cjs\n"]) {
+    writeFileSync(join(dir, "pnpm-workspace.yaml"), `packages:\n  - 'packages/*'\n${setting}`);
+    assert.equal(check("pre").status, LOCK_SOURCE_EXIT, `pnpm-workspace.yaml code pnpm would load is refused: ${setting}`);
+  }
 });
 
 test("the fetch script takes the hardening flags", () => {

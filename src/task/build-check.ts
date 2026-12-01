@@ -202,7 +202,7 @@ export async function judgeSourceRefusal(tree: TreeReader, input: GateInput, log
     const was = await at(base, r.file);
     if (was === null || !(r.value ? was.includes(r.value) : was === await at(input.commit, r.file))) fresh.push(r);
   }
-  const allowed = "AutoCraft fetches packages only from the default registry (https://registry.npmjs.org/), https://registry.yarnpkg.com/, GitHub and paths inside the repository, and with no pnpm-workspace.yaml setting for registries, proxies, TLS or another lockfile";
+  const allowed = "AutoCraft fetches packages only from the default registry (https://registry.npmjs.org/), https://registry.yarnpkg.com/, GitHub and paths inside the repository, and with no pnpm-workspace.yaml setting for registries, proxies, TLS, another lockfile, config dependencies or a pnpmfile";
   if (!refused.length) return [{ step, code: "package-source", detail: `The package fetch was refused before it ran. ${allowed}:\n${log.trim().split("\n").slice(-10).join("\n") || "(no output)"}`.slice(0, 6000) }];
   if (fresh.length) return [{ step, code: "package-source", path: fresh[0]!.file, detail: `The change names package sources or settings AutoCraft does not fetch with. ${allowed}:\n${fresh.map(line).join("\n")}`.slice(0, 6000) }];
   throw new GateCannot({ rule: "package-sources", detail: `the default branch already names package sources or settings AutoCraft does not fetch with, so AutoCraft cannot install this repository's packages (${refused.map(line).join("; ")})`.slice(0, 1000) });

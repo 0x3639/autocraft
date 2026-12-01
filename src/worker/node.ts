@@ -42,7 +42,8 @@ export const SOURCE_REFUSED = "AUTOCRAFT-REFUSED";
  * `node -e SOURCE_CHECK_JS <phase> <repository root>` in a project's directory. Phase `pre` reads every package.json (the
  * dependency groups, overrides and resolutions) and pnpm-workspace.yaml (catalogs and overrides) of the tree and refuses a
  * specifier that names a source other than the default registry, https://registry.yarnpkg.com/, GitHub or a path inside the
- * repository, and a pnpm-workspace.yaml that sets lockfileDir, sharedWorkspaceLockfile, registries, a proxy or strictSsl.
+ * repository, and a pnpm-workspace.yaml that sets lockfileDir, sharedWorkspaceLockfile, registries, a proxy, strictSsl,
+ * configDependencies or a pnpmfile.
  * Phase `lock` parses the directory's pnpm-lock.yaml as YAML and checks every `resolution` (tarball, repo, url, directory,
  * type) and every importer's specifier the same way. A YAML form it does not read (anchors, aliases, tags, block or
  * multi-line scalars) is refused too, never guessed at. A refusal prints SOURCE_REFUSED lines and exits LOCK_SOURCE_EXIT;
@@ -242,13 +243,14 @@ function walk(dir, name, out) {
 }
 const read = (file) => { try { return fs.readFileSync(file, "utf8"); } catch { return null; } };
 const yamlOf = (file) => { const t = read(file); if (t === null) return null; try { return parseYaml(t); } catch (e) { if (e instanceof Bad) { refuse(file, "", "it uses YAML AutoCraft does not read (" + e.message + ")"); return undefined; } throw e; } };
-// Settings of pnpm-workspace.yaml that move the lockfile or point the fetch at another registry or host.
-const FORBIDDEN = (k) => { const n = k.toLowerCase().replace(/[-_]/g, ""); return ["lockfiledir", "sharedworkspacelockfile", "registries", "strictssl"].includes(n) || n.includes("proxy") || n.endsWith(":registry"); };
+// Settings of pnpm-workspace.yaml that move the lockfile, point the fetch at another registry or host, or load code into pnpm
+// (config dependencies and pnpmfiles: refused here whatever --ignore-pnpmfile covers).
+const FORBIDDEN = (k) => { const n = k.toLowerCase().replace(/[-_]/g, ""); return ["lockfiledir", "sharedworkspacelockfile", "registries", "strictssl", "configdependencies"].includes(n) || n.includes("proxy") || n.includes("pnpmfile") || n.endsWith(":registry"); };
 
 if (phase === "pre") {
   for (const f of walk(root, "pnpm-workspace.yaml", [])) {
     const y = objs(yamlOf(f));
-    for (const k of Object.keys(y)) if (FORBIDDEN(k)) refuse(f, k, "a pnpm-workspace.yaml setting AutoCraft does not fetch with (it moves the lockfile or names another registry, proxy or TLS setting)");
+    for (const k of Object.keys(y)) if (FORBIDDEN(k)) refuse(f, k, "a pnpm-workspace.yaml setting AutoCraft does not fetch with (it moves the lockfile, names another registry, proxy or TLS setting, or loads a config dependency or pnpmfile)");
     specMap(f, path.dirname(f), y.catalog);
     for (const c of Object.values(objs(y.catalogs))) specMap(f, path.dirname(f), c);
     specMap(f, path.dirname(f), y.overrides);
