@@ -40,6 +40,8 @@ test("only a message that is commands in the registry's words is an exact match;
   for (const prose of ["fix the UV seam normals, then merge", "please merge it", "The export path is wrong on Windows; fix the separator handling, then merge.", "sure, fix the typo", "do not close this"]) {
     assert.equal(parse(prose).kind, "ambiguous", prose);
   }
+  // A model's own recommendation names parts by title words; a person's text never does.
+  assert.deepEqual(words(parse("fix the UV seam normals, drop export dialog, then merge", { titles: true })), ["fix", "drop", "merge"]);
 });
 
 test("after a command word's colon, a clause that puts the merge off keeps the work from merging, and any other clause about the process runs nothing", () => {

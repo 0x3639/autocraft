@@ -128,7 +128,7 @@ export function conflictsOf(v: unknown, statements: readonly string[]): Statemen
 export function commandsFrom(v: unknown, repo: string): Command[] | null {
   const s = Array.isArray(v) && v.every((x) => typeof x === "string") ? v.join(", ") : typeof v === "string" ? v : null;
   if (!s?.trim()) return null;
-  const p = parse(s.slice(0, 500), { repo });
+  const p = parse(s.slice(0, 500), { repo, titles: true });
   if (p.kind === "ambiguous") return null;
   const c = commandsOf(p, { repo, parts: null });
   return c.length && !c.some((x) => x.word === "yes") ? c : null;

@@ -12,7 +12,7 @@ const ints = (v: unknown): v is number[] => Array.isArray(v) && v.every((n) => N
 /** One command as the session wrote it: text a maintainer would type ("drop 2"), read by the parser, or a command object. */
 function commandsOfOne(v: unknown, repo: string): Command[] {
   if (str(v)) {
-    const p = parse(v, { repo });
+    const p = parse(v, { repo, titles: true });
     return p.kind === "ambiguous" ? [] : commandsOf(p, { repo, parts: null });
   }
   if (!v || typeof v !== "object") return [];

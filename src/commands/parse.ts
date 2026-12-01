@@ -29,6 +29,11 @@ export type ParseOptions = {
   slug?: string | readonly string[];
   /** The repo of the item the text was written on: a bare number before any `repo#n` in a list, or an inline `#n`, takes it. */
   repo?: string;
+  /**
+   * The text is a model's own recommendation (review and report tasks), never a person's: `fix <words>` and `drop <words>` name a part
+   * by words from its title, which commandsOf matches against the plan.
+   */
+  titles?: boolean;
 };
 
 /** GitHub caps a comment body at 65536 characters. */
@@ -113,7 +118,7 @@ export function parse(text: string, opts: ParseOptions = {}): Parsed {
   }
   const colon = /^([^:\n]*?):(?!\/\/)([\s\S]*)$/.exec(s);
   if (colon) return colonForm(colon[1]!.trim(), colon[2]!.trim(), s, opts.repo);
-  const r = readList(s, opts.repo);
+  const r = readList(s, opts.repo, opts.titles === true);
   if (r.kind !== "read") return r.parsed;
   if (!r.parts.length && r.yes) return { kind: "yes", ...(r.items.length ? { items: r.items } : {}), ...(r.weight === null ? {} : { weight: r.weight }) };
   if (!r.parts.length && r.weight === null) return ambiguous("", s);
@@ -149,7 +154,7 @@ function colonForm(head: string, tail: string, whole: string, repo: string | und
 type ListRead = { kind: "read"; parts: CommandPart[]; items: ItemRef[]; yes: boolean; weight: number | null; last: string | null } | { kind: "unread"; parsed: Parsed };
 
 /** Commands separated by commas, semicolons, new lines, full stops, `and` or `then`; any segment that is no command leaves it unread. */
-function readList(text: string, repo: string | undefined): ListRead {
+function readList(text: string, repo: string | undefined, titles = false): ListRead {
   const inline = pullItems(text, repo);
   const parts: CommandPart[] = [];
   const unknown: string[] = [];
@@ -160,7 +165,7 @@ function readList(text: string, repo: string | undefined): ListRead {
   for (const raw of inline.text.split(/\s*[,;\n]\s*|[.!]+\s+|\s+(?:and\s+then|then|and|&)\s+/i)) {
     const seg = raw.trim().replace(/^(?:(?:and then|then|and) )+/i, "").replace(/[.!]+$/, "").trim();
     if (!seg) continue;
-    const ok = readSegment(seg, parts, push, weights, () => { yes = true; });
+    const ok = readSegment(seg, parts, push, weights, () => { yes = true; }, titles);
     firstRead ??= ok;
     if (!ok) unknown.push(seg);
   }
@@ -170,7 +175,7 @@ function readList(text: string, repo: string | undefined): ListRead {
 }
 
 /** One segment of a command list; false when it is no command. */
-function readSegment(seg: string, parts: CommandPart[], push: (p: CommandPart) => void, weights: Set<number>, sayYes: () => void): boolean {
+function readSegment(seg: string, parts: CommandPart[], push: (p: CommandPart) => void, weights: Set<number>, sayYes: () => void, titles: boolean): boolean {
   const low = norm(seg);
   if (YES_WORDS.includes(low)) { sayYes(); return true; }
   if (isWeightWord(low)) { weights.add(WEIGHT_WORDS[low]); return true; }
@@ -188,6 +193,11 @@ function readSegment(seg: string, parts: CommandPart[], push: (p: CommandPart) =
   if (named && numbers) {
     const word = /^fix$/i.test(named[1]!) ? "fix" : "drop";
     for (const n of numbers) push({ word, part: n });
+    return true;
+  }
+  if (named && titles && !/^(?:up|all|everything)$/i.test(named[2]!.trim())) {
+    const words = named[2]!.trim();
+    push(/^fix$/i.test(named[1]!) ? { word: "fix", part: words, text: words } : { word: "drop", part: words });
     return true;
   }
   if (!named && numbers) {
