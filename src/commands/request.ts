@@ -603,8 +603,9 @@ async function applyReading(db: Db, req: Request, by: By, s: RequestStore, o: Re
     if (!ok.ok) { results.push({ item: key, ok: false, code: "not-applicable", line: ok.line }); continue; }
     const question = facts.question?.state === "open" ? facts.question : null;
     const head = facts.kind === "pr" ? facts.github.head : null;
-    // The head the person saw is the one a start accepts; without the surface's, the head when the request arrived.
-    const seen = facts.kind === "pr" ? req.head ?? head : null;
+    // The head the person saw is the one a start accepts and records (By.head); a surface that gives none (Discord, an agent)
+    // accepts the head in the facts and records none.
+    const seen = facts.kind === "pr" ? req.head ?? null : null;
     const applied = applyCommands(row, reading.commands, by, {
       question, head, seenHead: seen, live: facts.live, author: facts.github.author, linked, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(facts),
       ...(req.replyTo ? { replyRef: req.replyTo } : {}),

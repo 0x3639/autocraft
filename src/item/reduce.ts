@@ -373,7 +373,10 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
     case "carry-back": {
       // The carrying PR closed while this one stayed open: the work goes on here. This PR kept its own work through the carry
       // (the carry moved a copy), so the moved work comes back only when it has none any more, and never as a second line of it.
+      // A carry a person stopped (a hold, backlog, release or close clears it) gets nothing back.
       const m = event.moved;
+      const c = row.carry;
+      if (!c || c.head !== event.head || c.at !== event.since || c.off !== undefined) break;
       if (row.kind !== "pr" || row.goal !== null || startedByPerson(row) || row.parked !== null || !startedByPerson(m)) break;
       const requests = m.requests.map(({ taskId: _, ...spec }): TaskSpec => ({ ...spec, item: row.item, headAtStart: null }));
       Object.assign(row, {

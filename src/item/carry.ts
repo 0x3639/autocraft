@@ -98,6 +98,10 @@ export const movedOf = (row: ItemRow): Carried => ({
 export const backText = (from: number, why: string): string => `The work goes on in #${from}: ${why}.`;
 /** Its text when the author pushed to the carried PR again before it was closed. */
 export const pushedAgainText = (from: number): string => `The author pushed again; the work goes on in #${from}.`;
+/** Its text when a person stopped the carry (a hold, backlog, release or close): the work goes on nowhere. */
+export const stoppedText = (from: number, why: string): string => `AutoCraft stopped carrying #${from}: ${why}.`;
+/** Its text when the carried PR was closed by someone other than this carry. */
+export const closedText = (from: number): string => `#${from} was closed, and the work it carried here stops with it.`;
 
 /**
  * Opens the carrying PR, moves the work there and closes the carried PR. Nothing is written once the PR is no longer carried by
@@ -107,8 +111,10 @@ export const pushedAgainText = (from: number): string => `The author pushed agai
  * has not taken yet is retried, so the carried PR is closed only once its work is on the new one.
  *
  * One line of work, never two: a carrying PR whose carry stops after it was opened (on any later try, or this one's last) is
- * closed. When it holds the work already while the carried PR stays open (the author pushed again, or the close failed for
- * good), the work goes on in the carried PR, which gets it back only if it has none (ItemEvent `carry-back`).
+ * closed, and it stays open only once this carry's own close closed the carried PR. When it holds the work already while the
+ * carried PR stays open and still holds this carry (the author pushed again, or the close failed for good), the work goes on in
+ * the carried PR, which gets it back only if it has none (ItemEvent `carry-back`). A carry a person stopped (a hold, backlog,
+ * release or close) gives nothing back.
  */
 export async function writeCarry(db: Db, e: CarryEffect, effect: EffectRow, d: CarryDeps): Promise<{ skipped: string } | CarryOpened> {
   const name = itemId(e.item);
@@ -123,25 +129,41 @@ export async function writeCarry(db: Db, e: CarryEffect, effect: EffectRow, d: C
   const stops = (r: ItemRow): string | null =>
     r.parked ? (r.parked.kind === "hold" ? "it is on hold" : "it is in the backlog") : !startedByPerson(r) ? "nobody started or approved it any more" : null;
   /**
-   * Closes the carrying PR an earlier step of this carry opened at its head, when the carry stops (`why`): one that never took
-   * the work, or one that took it while the carried PR stays open, whose work goes back there. One that took the work of a
-   * carried PR no longer open goes on.
+   * This carry's open PRs on its branch: one that took this carry (its `carried` event applied), at whatever head AutoCraft
+   * pushed there since, first; then one at the carried head an earlier try opened. An open PR at another head that took no
+   * carry of this head is an earlier carry's.
+   */
+  const ownOn = async (open: { pr: CarryOpened; head: string }[]): Promise<CarryOpened[]> => {
+    const took: CarryOpened[] = [];
+    const atHead: CarryOpened[] = [];
+    for (const p of open) {
+      if (await d.applied(db, { repo: e.item.repo, number: p.pr.number }, key)) took.push(p.pr);
+      else if (p.head === e.head) atHead.push(p.pr);
+    }
+    return [...took, ...atHead];
+  };
+  /**
+   * Closes the carrying PR of this carry when the carry stops (`why`) before this carry's own close closed the carried PR. One
+   * that took the work while the carried PR stays open and still holds this carry gives the work back there; a carry a person
+   * stopped, or a carried PR someone else closed, gives nothing back.
    */
   const unwind = async (why: string, opened?: CarryOpened): Promise<void> => {
-    const prs = opened ? [opened] : (await gh.openOn(db, e.item, e.branch)).filter((p) => p.head === e.head).map((p) => p.pr);
+    const prs = opened ? [opened] : await ownOn(await gh.openOn(db, e.item, e.branch));
     for (const pr of prs) {
       const to: ItemKey = { repo: e.item.repo, number: pr.number };
-      if (!(await d.applied(db, to, key))) {
+      const taken = (await d.applied(db, to, key)) ? await loadItemRow(db, to) : null;
+      if (!taken?.carriedFrom || itemId(taken.carriedFrom.item) !== name) {
         await gh.closeOwn(db, e.item, to, `AutoCraft did not carry #${e.item.number}: ${why}.`);
         continue;
       }
       const live = await gh.liveHead(db, e.item);
-      if (live === null) continue;
-      const taken = await loadItemRow(db, to);
-      if (taken?.carriedFrom && itemId(taken.carriedFrom.item) === name) {
-        await d.send(db, { kind: "carry-back", item: e.item, at: d.now().toISOString(), key: `carry-back:${itemId(to)}@${e.head}@${e.at}`, to, moved: movedOf(taken) });
+      const now = await loadItemRow(db, e.item);
+      const holds = !!now && ours(now) !== null && stops(now) === null;
+      if (live !== null && holds) {
+        await d.send(db, { kind: "carry-back", item: e.item, at: d.now().toISOString(), key: `carry-back:${itemId(to)}@${e.head}@${e.at}`, to, head: e.head, since: e.at, moved: movedOf(taken) });
       }
-      await gh.closeOwn(db, e.item, to, live === e.head ? backText(e.item.number, why) : pushedAgainText(e.item.number));
+      const text = live === null ? closedText(e.item.number) : live !== e.head ? pushedAgainText(e.item.number) : holds ? backText(e.item.number, why) : stoppedText(e.item.number, why);
+      await gh.closeOwn(db, e.item, to, text);
     }
   };
   /** A skip; a carrying PR an earlier try may have opened is unwound first. */
@@ -180,9 +202,10 @@ export async function writeCarry(db: Db, e: CarryEffect, effect: EffectRow, d: C
     const ci = (await gh.authorChanges(db, e.item, e.head)).filter((f) => CARRY_REFUSED_PATHS.test(f));
     if (ci.length) return await end(`the author's commits change ${ci.slice(0, 3).join(", ")}${ci.length > 3 ? ` and ${ci.length - 3} more` : ""}, which AutoCraft's branch would run with the repository's secrets`);
     const open = await gh.openOn(db, e.item, e.branch);
-    let opened = open.find((p) => p.head === e.head)?.pr;
+    // A PR that took this carry already is this carry's at whatever head AutoCraft pushed there since.
+    let opened = (await ownOn(open))[0];
     if (!opened) {
-      // An open carrying PR at another head is an earlier carry's, with that carry's work: this one is not pushed over it.
+      // Any other open carrying PR is an earlier carry's, with that carry's work: this one is not pushed over it.
       if (open.length) return await end(`AutoCraft's branch ${e.branch} holds an open pull request at another head (#${open[0]!.pr.number})`);
       const before = await moved();
       if (before) return await skip(before);
@@ -207,7 +230,11 @@ export async function writeCarry(db: Db, e: CarryEffect, effect: EffectRow, d: C
     }
     // The carried PR closes only once the carrying PR holds its work: an event applied there that moved nothing would lose it.
     const taken = (await loadItemRow(db, to))?.carriedFrom;
-    if (!taken || itemId(taken.item) !== name) return await end(`${itemId(to)} did not take its work`);
+    if (!taken || itemId(taken.item) !== name) {
+      const why = `${itemId(to)} did not take its work`;
+      await unwind(why, opened);
+      return await end(why);
+    }
     const closed = await gh.close(db, e.item, e.head, closeText(opened, carry.why));
     if (typeof closed === "object") {
       // The author pushed again: the work goes on in the carried PR, and the carrying PR closes.

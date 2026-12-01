@@ -30,7 +30,8 @@ export type ApplyContext = {
   head: string | null;
   /**
    * The pull request's head the person saw when they wrote the command (the comment's head, the dashboard's view). A start
-   * accepts this head, so commits after it get a delta review (next() 8). Absent: the head in the facts.
+   * accepts this head, so commits after it get a delta review (next() 8). Absent: the head in the facts, and a start or approval
+   * records no head (By.head), since the surface did not say which head the person saw.
    */
   seenHead?: string | null;
   live: LiveTasks;
@@ -210,7 +211,9 @@ export function applicable(row: ItemRow, commands: Command[], linked: readonly L
  * Applies one person's commands to the row; an answer's commands run against the open question. A pushing task (`do` push
  * form, `autorepin`) meets `live.pushing` by the rule of TaskSpec.pushes. Pure.
  */
-export function applyCommands(row: ItemRow, commands: Command[], by: By, o: ApplyContext): Applied {
+export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: ApplyContext): Applied {
+  // A By arriving with the command names no head of its own: only the surface's head (ApplyContext.seenHead) is recorded.
+  const { head: _sent, ...by } = sender;
   const r: ItemRow = { ...row, parts: row.parts.map((p) => ({ ...p })), requests: [...row.requests] };
   const tasks: TaskSpec[] = [];
   const effects: Effect[] = [];
@@ -243,8 +246,10 @@ export function applyCommands(row: ItemRow, commands: Command[], by: By, o: Appl
   const fixUpBlind = r.kind === "pr" && list.some((c) => c.word === "fix" && c.parts === null) && !r.parts.some(isOpen);
   // A yes to "the approver lost write access" approves in the answerer's name: keeping the old approver would ask it again.
   const reapproves = o.question !== null && answersQuestion(commands) && o.question.cause.kind === "cannot" && o.question.cause.rule === "approver-access";
-  // A person's start or merge approval on a PR records the head they gave it at (By.head); a carry needs it at the carried head.
-  const atSeen = (b: By): By => (seen ? { ...b, head: seen } : b);
+  // A person's start or merge approval on a PR records the head their surface showed them (By.head); a carry needs it at the
+  // carried head.
+  const given = by.login !== AUTO_RULE && r.kind === "pr" ? o.seenHead ?? null : null;
+  const atSeen = (b: By): By => (given ? { ...b, head: given } : b);
   const keepApproval = (): By => atSeen(r.approved && r.approved.login !== AUTO_RULE && !reapproves ? r.approved : by);
   const start = (goal: Goal): void => {
     if (r.goal === null || r.started === null || r.started.login === AUTO_RULE) r.started = by;

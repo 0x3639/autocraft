@@ -317,11 +317,11 @@ test("a carrying PR that holds the work while the carried PR stays open is close
     const kept = (await loadItemRow(db, key(7)))!;
     assert.equal(kept.approved?.login, "mira");
     assert.deepEqual(kept.requests.map((s) => s.kind), row.requests.map((s) => s.kind), "its requests are its own, not doubled");
-    // A carried PR that lost its work gets it back.
-    const lost = applyIntent(rowOf(7, { state: "idle" }), back, { facts: null }).row;
-    assert.equal(lost.goal, "merge");
-    assert.equal(lost.approved?.login, "mira");
-    assert.ok(lost.requests.length > 0 && lost.requests.every((s) => itemId(s.item) === itemId(key(7))), "the moved work runs on the carried PR");
+    // A carried PR a person released, which holds the carry no more, gets nothing back.
+    const released = applyIntent(rowOf(7, { state: "idle" }), back, { facts: null }).row;
+    assert.equal(released.goal, null);
+    assert.equal(released.approved, null);
+    assert.deepEqual(released.requests, []);
   });
 
   // The close of the carried PR fails on the last try: the carrying PR closes too, and the outbox ends the carry.
@@ -367,5 +367,59 @@ test("a hold while the carrying PR is opened, or a carry gone before a retry, cl
     const first = writer(db, { open: [{ number: 8, head: HEAD }] });
     await writeCarry(db, send, effectRow(send), first.deps);
     assert.equal(first.closedOwn.length, 0);
+  });
+});
+
+/** A person's command on PR 7's row in the database. */
+async function personSays(db: Db, command: Extract<ItemEvent, { kind: "command" }>["commands"][number]): Promise<void> {
+  const now = (await loadItemRow(db, key(7)))!;
+  const said = applyIntent(now, { item: key(7), at: T0, key: `comment:${command.word}`, kind: "command", by: mira, commands: [command], text: command.word }, { facts: factsOf(now, null) }).row;
+  assert.ok(await writeItemRow(db, { ...said, state: said.goal ? "working" : "idle" }, now.version));
+}
+
+test("a retry finds the carrying PR that took this carry at whatever head AutoCraft pushed since, and gives back only a carry the carried PR still holds", async () => {
+  const row = carriedRow();
+  const send = carrySend(row)!;
+  const pushed = "f".repeat(40);
+  /** The first try moves the work to PR 8 and fails to close PR 7; AutoCraft then pushes to PR 8. */
+  const firstTry = async (db: Db, o: Parameters<typeof writer>[1] = {}) => {
+    const opts: NonNullable<Parameters<typeof writer>[1]> = { ...o, closeFails: true };
+    const w = writer(db, opts);
+    await assert.rejects(writeCarry(db, send, effectRow(send), w.deps));
+    assert.ok(w.sent.some((e) => e.kind === "carried"), "PR 8 took the work");
+    opts.closeFails = false;
+    opts.open = [{ number: 8, head: pushed }];
+    return w;
+  };
+
+  // The carry goes on: the retry adopts PR 8 at its new head and closes the carried PR, rather than ending with both open.
+  await withPr(row, async (db) => {
+    const w = await firstTry(db);
+    const out = await writeCarry(db, send, effectRow(send, 1), w.deps);
+    assert.equal("number" in out && out.number, 8);
+    assert.equal(w.closed.length, 1, "the carried PR is closed");
+    assert.ok(!w.sent.some((e) => e.kind === "carry-ended"));
+  });
+
+  // A person releases PR 7 before the retry: PR 8 is closed at its new head, and the released work is not given back.
+  await withPr(row, async (db) => {
+    const w = await firstTry(db);
+    await personSays(db, { word: "release" });
+    assert.ok("skipped" in (await writeCarry(db, send, effectRow(send, 1), w.deps)));
+    assert.deepEqual(w.closedOwn.map((c) => c.pr.number), [8]);
+    assert.match(w.closedOwn[0]!.text, /^AutoCraft stopped carrying #7: /);
+    assert.ok(!w.sent.some((e) => e.kind === "carry-back"), "nothing is given back");
+    const after = (await loadItemRow(db, key(7)))!;
+    assert.equal(after.goal, null, "the release stands");
+  });
+
+  // A person closes PR 7 before the retry: PR 8 does not go on alone with the approval.
+  await withPr(row, async (db) => {
+    const w = await firstTry(db);
+    await personSays(db, { word: "close" });
+    w.setLive(null);
+    assert.ok("skipped" in (await writeCarry(db, send, effectRow(send, 1), w.deps)));
+    assert.deepEqual(w.closedOwn.map((c) => [c.pr.number, c.text]), [[8, "#7 was closed, and the work it carried here stops with it."]]);
+    assert.ok(!w.sent.some((e) => e.kind === "carry-back"));
   });
 });

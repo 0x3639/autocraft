@@ -1014,10 +1014,11 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
    */
   | { kind: "carry-ended"; head: string; since: string; why: string }
   /**
-   * The carrying PR `to` was closed without this PR closing (the author pushed again, or the close failed): the work goes on here.
-   * The work `to` took (`moved`) comes back only when this PR has none any more; otherwise it keeps its own.
+   * The carrying PR `to` of this PR's carry at `head` from `since` (Carry.at) was closed without this PR closing (the author pushed
+   * again, or the close failed): the work goes on here. The work `to` took (`moved`) comes back only while this PR still holds
+   * that carry and has no work any more; otherwise it keeps its own, and a carry a person stopped gets nothing back.
    */
-  | { kind: "carry-back"; to: ItemKey; moved: Carried }
+  | { kind: "carry-back"; to: ItemKey; head: string; since: string; moved: Carried }
   | { kind: "run-claimed"; taskId: number; runId: number; runner: string | null }
   | { kind: "run-ended"; taskId: number; runId: number }
   | { kind: "run-lost"; taskId: number; runId: number; layer: InfraLayer; error: string }
