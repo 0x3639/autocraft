@@ -22,9 +22,10 @@ const EFFORTS: readonly Effort[] = ["low", "medium", "high", "xhigh", "max"];
 export type VariantConfig = {
   /**
    * The specialist passes: their model, how many, and whether each takes one lens (`split`) or all of them in its own order.
-   * `lensSet: "fine"` splits by FINE_LENSES, narrower lenses inside the checklist's, instead of the checklist's own.
+   * `lensSet: "fine"` splits by FINE_LENSES, narrower lenses inside the checklist's, instead of the checklist's own. `models`
+   * gives the passes of some lenses (with a fine set, their parent lens) another model than `model`.
    */
-  specialists: { model: VariantModel; count: number; lenses: "split" | "all"; lensSet?: "fine" } | null;
+  specialists: { model: VariantModel; count: number; lenses: "split" | "all"; lensSet?: "fine"; models?: Partial<Record<ReviewLens, VariantModel>> } | null;
   /** The integrator's model, and whether it reviews the change itself beyond the candidates. */
   integrator: { model: VariantModel; ownPass: boolean };
   effort: Effort;
@@ -113,7 +114,12 @@ export function variantOf(raw: string): Variant | { error: string } {
     if (!Number.isInteger(sp.count) || (sp.count as number) < 1 || (sp.count as number) > SPECIALISTS_MAX) return { error: `specialist count must be 1 to ${SPECIALISTS_MAX}` };
     if (sp.lenses !== "split" && sp.lenses !== "all") return { error: "specialist lenses must be split or all" };
     if (sp.lensSet !== undefined && sp.lensSet !== "fine") return { error: "specialist lensSet must be fine when given" };
-    specialists = { model: sp.model, count: sp.count as number, lenses: sp.lenses, ...(sp.lensSet === "fine" && { lensSet: "fine" as const }) };
+    const models = sp.models === undefined ? undefined : obj(sp.models);
+    if (sp.models !== undefined && (!models || Object.entries(models).some(([l, m]) => !(REVIEW_LENSES as readonly string[]).includes(l) || !isModel(m)))) {
+      return { error: `specialist models must map lenses (${REVIEW_LENSES.join(", ")}) to models` };
+    }
+    specialists = { model: sp.model, count: sp.count as number, lenses: sp.lenses, ...(sp.lensSet === "fine" && { lensSet: "fine" as const }),
+      ...(models && { models: models as Partial<Record<ReviewLens, VariantModel>> }) };
   }
   const ip = o.integrator === undefined ? {} : obj(o.integrator);
   if (!ip) return { error: "review_variant's integrator is not an object" };
@@ -331,7 +337,8 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule): Pr
   const lists: Candidate[][] = [], unread: string[][] = [];
   const specs = conf.specialists ? passSpecs(conf.specialists, input.diff !== null ? diffIndex(input.diff).map((e) => e.path) : []) : [];
   const pass = async (spec: (typeof specs)[number]): Promise<{ call: PassCall; got?: Candidate[]; unread?: string[] }> => {
-    const as: TurnAs = { promptId: "task.review.find", model: conf.specialists!.model, effort: conf.effort };
+    const sp = conf.specialists!;
+    const as: TurnAs = { promptId: "task.review.find", model: (spec.lens && sp.models?.[spec.lens]) || sp.model, effort: conf.effort };
     let r = await c.turn(turnText("task.review.find", item, reviewBlock("full", input, context, [passSection(spec)])), as);
     const call: PassCall = { step: "specialist", ...(spec.lens && { lens: spec.focus ? `${spec.lens}/${spec.focus.name}` : spec.lens }), model: as.model, effort: conf.effort, ms: r.ms, cost: r.cost };
     if (!r.stopped && !r.report) {
