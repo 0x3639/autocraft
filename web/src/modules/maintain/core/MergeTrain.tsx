@@ -10,7 +10,9 @@ import { Badge, type Tone } from "../../../ui/atoms/Badge";
 import { TextLink } from "../../../ui/atoms/TextLink";
 import { cn } from "../../../ui/cn";
 import { ItemRef } from "../../../ui/molecules/ItemRef";
+import { DisclosurePanel } from "../../../ui/molecules/DisclosurePanel";
 import { RowList } from "../../../ui/molecules/RowList";
+import { CarDetail, Feed } from "./CarDetail";
 
 type Repo = QueueResponse["repos"][number];
 
@@ -68,7 +70,8 @@ function Car({ c, repo, byNumber, now }: { c: QueueCarShape; repo: string; byNum
         <Badge tone={PHASE_TONE[c.phase]}>{phaseText(c, now)}</Badge>
         {c.pr !== null && c.prUrl && <TextLink href={c.prUrl} className="code text-xs" aria-label={t("Integration PR #{n} on GitHub", { n: c.pr })}>PR #{c.pr}</TextLink>}
       </div>
-      {c.members.length > 0 && <ul className="mt-1">{c.members.map((n) => <Member key={n} e={byNumber.get(n)} number={n} repo={repo} />)}</ul>}
+      <CarDetail c={c} now={now} />
+      {c.members.length > 0 && <ul aria-label={t("PRs in car {n}", { n: c.index })} className="mt-1">{c.members.map((n) => <Member key={n} e={byNumber.get(n)} number={n} repo={repo} />)}</ul>}
     </li>
   );
 }
@@ -127,6 +130,11 @@ export function MergeTrain({ r }: { r: Repo }) {
               <ul>{c.members.map((m) => (
                 <li key={m.item.number} className="py-0.5"><ItemRef repo={m.item.repo} number={m.item.number} kind="pr" state="merged" title={m.title} github={false} /></li>
               ))}</ul>
+              {c.feed.length > 0 && (
+                <DisclosurePanel title={t("Timeline")} className="mt-1 border-0 bg-transparent">
+                  <div className="px-1 py-2"><Feed feed={c.feed} label={t("Timeline of the landed car")} /></div>
+                </DisclosurePanel>
+              )}
             </li>
           ))}</RowList>
         </div>

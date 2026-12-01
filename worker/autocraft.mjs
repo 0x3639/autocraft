@@ -5267,6 +5267,8 @@ export const CLI_COMMANDS = [
   { path: ["history"], tool: "item_history", args: ["item"], usage: "<item> [--github] [--limit N] [--before C]", summary: "an item's history, oldest first (--before: the page before); --github: its body, comments and CI", example: `autocraft history designcraft#1557 --github` },
   { path: ["notes", "read"], tool: "mark_notes_read", args: ["item"], usage: "<item>", summary: "mark the notes to you on an item read", example: `autocraft notes read designcraft#1557` },
   { path: ["items"], tool: "my_items", usage: "", summary: "items waiting for your answer, and the ones you started or approved", example: `autocraft items` },
+  { path: ["items", "search"], tool: "search_items", usage: "[--query Q] [--view V] [--repo R] [--kind K] [--state S] [--step S] [--label L] [--author A] [--since D] [--limit N] [--cursor C]", summary: "issues and PRs as the Items page lists them: a view, state, step, label, author or title words", example: `autocraft items search --repo designcraft --view waiting` },
+  { path: ["items", "show"], tool: "read_item", args: ["item"], usage: "<item> [--refresh | --max-age-minutes M] [--wait-seconds S]", summary: "one issue or PR as GitHub shows it; --refresh reads it from GitHub again first, --max-age-minutes only when the copy is older", example: `autocraft items show designcraft#1557` },
   { path: ["commands"], tool: "help", usage: "", summary: "the commands AutoCraft takes, what each does and when it comes back to you", example: `autocraft commands` },
   { path: ["repos"], tool: "list_repos", usage: "", summary: "tracked repositories with their switch; for maintainers and operators, their settings" },
   { path: ["repos", "switch"], tool: "set_repo_switch", args: ["repo", "on"], usage: "<repo> on|off", summary: "switch automatic work on or off for a repository: off, only what people start runs there", why: repoWhy, needs: N_REPO, example: `autocraft repos switch designcraft off` },
@@ -5762,6 +5764,16 @@ const entry = (c, example) => [
   ...(example && c.example ? [`      e.g. ${c.example}`] : []),
 ].join("\n");
 
+const ITEMS_SEARCH_GUIDE = `\`items search\` lists issues and PRs as the Items page does. Combine the options:
+  --view V     start from a view: needs, mine, all, new, hot, discord, bugs, ready, running,
+               waiting, duplicates
+               autocraft items search --view ready
+  --query Q    words in the title
+               autocraft items search --query "crash on export" --repo designcraft
+  --step S     only items whose live work is at a step (review, fix-up, merge, ...)
+               autocraft items search --step fix-up --state running
+  Also --state, --kind, --label, --author, --since and --limit; --cursor continues a long list.`;
+
 const WORKSPACE_GUIDE = `Prefer a workspace to building on this machine, which is always busy. A workspace is a pod on
 AutoCraft's cluster with a checkout of a default-branch commit. It needs the workspaces permission,
 which an operator grants. An idle workspace parks after 30 minutes and resumes on the next call.
@@ -5807,11 +5819,12 @@ What it is
 
 The loop (an item is a GitHub issue or PR, written repo#number)
   1. Find work
-       autocraft items
-       autocraft items --repo designcraft --view waiting
-  2. Read one: its state, the open recommendation, who it asks and how to answer
-       autocraft item designcraft#1557
-       autocraft history designcraft#1557 --github
+       autocraft items                  your items and the ones waiting for your answer
+       autocraft items search --repo designcraft --view waiting
+  2. Read one
+       autocraft item designcraft#1557          state, open recommendation, who it asks
+       autocraft history designcraft#1557       its history (--github: the conversation)
+       autocraft items show designcraft#1557    the GitHub copy: body, comments, CI
   3. Act: send a command in plain words
        autocraft do designcraft#1557 "review and merge"
        autocraft do designcraft#1557 "yes"        (accepts the open recommendation)
@@ -5852,6 +5865,7 @@ function topicText(name) {
   const docs = COMMAND_DOCS.filter((c) => c.topic === name);
   const parts = [t.title, ...wrap(t.intro, HELP_WIDTH)];
   if (name === "commands") parts.push("", COMMAND_WORDS);
+  if (name === "items") parts.push("", ITEMS_SEARCH_GUIDE);
   if (name === "workspaces") parts.push("", WORKSPACE_GUIDE);
   if (docs.length) parts.push("", docs.map((c) => entry(c, true)).join("\n"));
   if (docs.some((c) => c.server)) parts.push("", SERVER_NOTE);

@@ -8,7 +8,7 @@
 // AutoCraft's build and test of the tip is the check (src/merge/no-ci.ts).
 import { cancelTasks } from "../../data/build/index.ts";
 import { loadItemRows } from "../../data/item/index.ts";
-import { loadCarRuns, loadCars, loadPrHeadFailures, loadRunApprovals, recordCarRuns, RUNS_DENIED, savePrHeadFailures, tipBuildPassed, updateCars, type CarPatch, type CheckFailures } from "../../data/merge/index.ts";
+import { loadCarRuns, loadCars, loadPrHeadFailures, loadRunApprovals, recordCarChecks, recordCarRuns, RUNS_DENIED, savePrHeadFailures, tipBuildPassed, updateCars, type CarPatch, type CheckFailures } from "../../data/merge/index.ts";
 import type { Db } from "../../db/index.ts";
 import { cloneTask, createTask, getTask, TERMINAL, warmKeyOf } from "../../build/tasks.ts";
 import { outcomeOf } from "../../build/outcome.ts";
@@ -29,7 +29,7 @@ import { BatchGit } from "../batch-git.ts";
 import { getBatch, MAX_BUILD_TRIES, updateBatch } from "../batch-store.ts";
 import { approveBatchRuns, markReread } from "../ci-approval.ts";
 import { repoHasNoCi } from "../no-ci.ts";
-import type { Car, CarCi, CarCiReading, CarCiState, CarRun, FirstFailure, TipGreen, TrainDeps } from "./types.ts";
+import type { Car, CarCheck, CarCi, CarCiReading, CarCiState, CarRun, FirstFailure, TipGreen, TrainDeps } from "./types.ts";
 
 /** The audit login of the train's CI writes (the login of the cars' `batch-start` rows). */
 const ACTOR = "batch";
@@ -50,9 +50,9 @@ const oneLine = (s: string, n = 300): string => s.replace(/\s+/g, " ").trim().sl
 // ---- what the tip reports, and the pure judgement --------------------------------
 
 /** A check run on the tip (one job of an Actions run, or another app's check). `runId`: its Actions run, when it is one. */
-export type TipCheck = { name: string; status: string; conclusion: string | null; at: string | null; runId: number | null };
+export type TipCheck = { name: string; status: string; conclusion: string | null; at: string | null; runId: number | null; startedAt?: string | null; url?: string | null };
 /** A commit status on the tip (the newest per context). */
-export type TipStatus = { context: string; state: string; at: string | null };
+export type TipStatus = { context: string; state: string; at: string | null; createdAt?: string | null; url?: string | null };
 /** A workflow run on the tip. `key`: the workflow and event it runs for; the newest run per key decides. */
 export type TipRun = { id: number; name: string; key: string; status: string; conclusion: string | null; createdAt: string; startedAt: string | null; completedAt: string | null };
 /** A job of a workflow run (its newest attempt). */
@@ -155,6 +155,24 @@ export function judgeTip(f: TipFacts, rules: TipRules, now: string): TipJudgemen
   return { state: "green", first: null, why: null, ended };
 }
 
+/** The checks and statuses of a tip as the car's stored rows: required ones by the rules, optional ones by the repo's setting. Pure. */
+export function carChecksOf(f: TipFacts, rules: TipRules): CarCheck[] {
+  const runIds = new Set(latestRuns(f.runs).map((r) => r.id));
+  const roleOf = (name: string): CarCheck["role"] => (rules.optional.has(name) ? "optional" : rules.required?.has(name) ? "required" : "other");
+  const out = new Map<string, CarCheck>();
+  for (const c of f.checks) {
+    // A check of a run a newer run replaced is not the tip's current check.
+    if (c.name === MERGE_CHECK_NAME || (c.runId !== null && f.runs.some((r) => r.id === c.runId) && !runIds.has(c.runId))) continue;
+    out.set(c.name, { name: c.name, role: roleOf(c.name), status: c.status || "queued", conclusion: c.conclusion, startedAt: c.startedAt ?? null, completedAt: c.status === "completed" ? c.at : null, url: c.url ?? null });
+  }
+  for (const s of f.statuses) {
+    if (s.context === MERGE_CHECK_NAME || out.has(s.context)) continue;
+    const done = s.state !== "pending";
+    out.set(s.context, { name: s.context, role: roleOf(s.context), status: done ? "completed" : "in_progress", conclusion: done ? s.state : null, startedAt: s.createdAt ?? null, completedAt: done ? s.at : null, url: s.url ?? null });
+  }
+  return [...out.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
+
 // ---- failing sets -----------------------------------------------------------------
 
 /** A failing check whose log names nothing to compare: it is identified by its name and always counts as new. */
@@ -202,7 +220,7 @@ export function silentCar(car: Pick<Car, "prAt" | "createdAt" | "silentRebuilt">
 // ---- GitHub ------------------------------------------------------------------------
 
 type RunJson = { id: number; name?: string | null; workflow_id?: number | null; event?: string; status?: string | null; conclusion?: string | null; head_sha?: string; created_at?: string; run_started_at?: string | null; updated_at?: string | null };
-type CheckJson = { name?: string; head_sha?: string; status?: string; conclusion?: string | null; completed_at?: string | null; details_url?: string | null };
+type CheckJson = { name?: string; head_sha?: string; status?: string; conclusion?: string | null; started_at?: string | null; completed_at?: string | null; details_url?: string | null; html_url?: string | null };
 type JobJson = { name?: string; status?: string; conclusion?: string | null; completed_at?: string | null };
 
 /** The jobs of a run are read while it goes on (to find a failed job before it ends) and when it did not pass. */
@@ -264,16 +282,16 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     const slug = slugOf(repo);
     const runsReply = await json<{ workflow_runs?: RunJson[] }>(["api", `repos/${slug}/actions/runs?head_sha=${sha}&per_page=100`]);
     const checksReply = await json<{ check_runs?: CheckJson[] }>(["api", `repos/${slug}/commits/${sha}/check-runs?per_page=100&filter=latest`]);
-    const statusReply = await json<{ statuses?: { context?: string; state?: string; updated_at?: string | null }[] }>(["api", `repos/${slug}/commits/${sha}/status`]);
+    const statusReply = await json<{ statuses?: { context?: string; state?: string; created_at?: string | null; updated_at?: string | null; target_url?: string | null }[] }>(["api", `repos/${slug}/commits/${sha}/status`]);
     const runs: TipRun[] = (runsReply.workflow_runs ?? []).filter((r) => r.head_sha === sha).map((r) => ({
       id: r.id, name: r.name ?? "", key: `${r.workflow_id ?? r.name ?? r.id}/${r.event ?? ""}`, status: r.status ?? "", conclusion: r.conclusion ?? null,
       createdAt: r.created_at ?? "", startedAt: r.run_started_at ?? null, completedAt: r.status === "completed" ? r.updated_at ?? null : null,
     }));
     const checks: TipCheck[] = (checksReply.check_runs ?? []).filter((c) => !c.head_sha || c.head_sha === sha).map((c) => {
       const id = Number(/\/actions\/runs\/(\d+)/.exec(c.details_url ?? "")?.[1]);
-      return { name: c.name ?? "?", status: c.status ?? "", conclusion: c.conclusion ?? null, at: c.completed_at ?? null, runId: id || null };
+      return { name: c.name ?? "?", status: c.status ?? "", conclusion: c.conclusion ?? null, at: c.completed_at ?? null, runId: id || null, startedAt: c.started_at ?? null, url: c.details_url ?? c.html_url ?? null };
     });
-    const statuses: TipStatus[] = (statusReply.statuses ?? []).map((s) => ({ context: s.context ?? "?", state: s.state ?? "", at: s.updated_at ?? null }));
+    const statuses: TipStatus[] = (statusReply.statuses ?? []).map((s) => ({ context: s.context ?? "?", state: s.state ?? "", at: s.updated_at ?? null, createdAt: s.created_at ?? null, url: s.target_url ?? null }));
     const jobs = new Map<number, TipJob[]>();
     for (const r of latestRuns(runs).filter(readsJobs)) {
       const reply = await json<{ jobs?: JobJson[] }>(["api", `repos/${slug}/actions/runs/${r.id}/jobs?per_page=100&filter=latest`]);
@@ -282,10 +300,11 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     return { sha, checks, statuses, runs, jobs };
   }
 
-  async function judgeAt(repo: string, sha: string): Promise<{ facts: TipFacts; judged: TipJudgement }> {
+  async function judgeAt(repo: string, sha: string): Promise<{ facts: TipFacts; judged: TipJudgement; rules: TipRules }> {
     const facts = await factsAt(repo, sha);
     const [optional, required] = await Promise.all([optionalChecks(db, repo), requiredOf(repo)]);
-    return { facts, judged: judgeTip(facts, { optional: new Set(optional), required }, at()) };
+    const rules = { optional: new Set(optional), required };
+    return { facts, judged: judgeTip(facts, rules, at()), rules };
   }
 
   /** The repo-level grant for the car's writes: every member is in the merge queue at its car head (a person approved its merge). */
@@ -439,7 +458,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     },
 
     async read(car) {
-      const { facts, judged } = await judgeAt(car.repo, car.tip);
+      const { facts, judged, rules } = await judgeAt(car.repo, car.tip);
       if (judged.state === "none" && await repoHasNoCi(db, car.repo)) return tipBuild(car);
       if (judged.state === "approval") await approveRuns(car);
       const runs: CarRun[] = facts.runs.map((r) => ({
@@ -447,10 +466,13 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
         conclusion: r.status === "completed" ? r.conclusion : null, cancelled: r.conclusion === "cancelled",
       }));
       await recordCarRuns(db, car.repo, car.id, runs);
+      await recordCarChecks(db, car.repo, car.id, carChecksOf(facts, rules));
       const ids = latestRuns(facts.runs).map((r) => r.id).sort((a, b) => a - b);
       const set: CarPatch = {};
       if (ids.join() !== [...car.runIds].sort((a, b) => a - b).join()) set.runIds = ids;
       if (judged.first && car.firstFailedAt === null) { set.firstFailedAt = judged.first.at; set.failedJob = judged.first.job; }
+      // A note about a check that did not report is true until one does: the first check that reports takes it off.
+      if (judged.state !== "none" && !judged.unreported && (car.summary?.startsWith(SILENT_NOTE) || car.summary?.startsWith(UNREPORTED_NOTE))) set.summary = null;
       if (Object.keys(set).length) await updateCars(db, [{ id: car.id, at: at(), set }]);
       return { state: judged.state, runs, first: judged.first, at: at(), ended: judged.ended, ...(judged.unreported ? { unreported: judged.unreported } : {}) };
     },
