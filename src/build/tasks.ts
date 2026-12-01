@@ -9,6 +9,7 @@ import {
   LOG_TAIL_BYTES, LOST_AFTER_MS, loadTaskSummary, MAX_CHUNK_BYTES, warmKeyOfRepo,
 } from "../data/build/index.ts";
 import type { ClaimInputs, ClaimPick, NewTask, TaskRecord, TaskState, Warm } from "../data/build/index.ts";
+import { WARM_TOOLCHAINS } from "../data/build/index.ts";
 import { readConfig, type Config } from "../data/control/index.ts";
 import { removeArtifactDirs } from "./artifacts.ts";
 import { BuildError, envSettings } from "./envs.ts";
@@ -165,7 +166,7 @@ export async function pickTasks(
     // A warm writer's claim reads the warm facts of its toolchain image.
     const env = (await loadEnvs(db, { ids: [envId] }))[0];
     const s = env?.kind === "kubernetes" ? envSettings(env) : null;
-    if (s?.warmWriter) warm = { version: autocraftVersion(), rev: WARM_PRODUCER_REV, image: toolchainImage(s, ["rust-stable"]) };
+    if (s?.warmWriter) warm = { version: autocraftVersion(), rev: WARM_PRODUCER_REV, image: toolchainImage(s, [...WARM_TOOLCHAINS]) };
   }
   const read = o.inputs ?? await loadClaimInputs(db, envId, nowMs, warm);
   const config = o.config ?? await readConfig(db, claimConfigKeys(read));

@@ -3,7 +3,7 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { EndpointStatus, StoredCaches, UpdateSpec, WorkerUpdate } from "./types.ts";
-import { ENDPOINT_KEY, PENDING_UPDATE_KEY, UPDATE_FAILURES_KEY, WARM_GC_KEY, WARM_REPORT_KEY, WARM_TRIMMED_KEY, mirrorSourcesKey, warmBytesKey, warmReflinkKey } from "./warm-key.ts";
+import { ENDPOINT_KEY, PENDING_UPDATE_KEY, UPDATE_FAILURES_KEY, WARM_GC_KEY, WARM_REPORT_KEY, WARM_TRIMMED_KEY, mirrorSourcesKey, repoToolchainKey, warmBytesKey, warmReflinkKey } from "./warm-key.ts";
 
 /** The warm gc runs in one producer pod at most this often, and a failed one is due again after `WARM_GC_RETRY_MS`. */
 export const WARM_GC_EVERY_MS = 24 * 3600_000;
@@ -189,4 +189,24 @@ export async function loadMirrorSources(db: Db, repos: string[]): Promise<Map<st
 /** Stores repos' git sources. 1 statement. */
 export async function saveMirrorSources(db: Db, rows: { repo: string; sources: MirrorSources }[]): Promise<void> {
   await put(db, rows.map((r) => ({ key: mirrorSourcesKey(r.repo), value: JSON.stringify(r.sources) })), iso(Date.now()));
+}
+
+/** The toolchain a repo's default branch asks for, as read at `sha` (src/build/toolchain-choice.ts); `toolchain` null: no signal. */
+/** `scripts`: the gate scripts its root package.json defines (absent: no package.json). */
+export type StoredToolchain = { sha: string; toolchain: string | null; why: string; scripts?: string[] };
+
+/** The stored toolchain reads of `repos`; a repo without a valid row is absent. 1 statement. */
+export async function loadRepoToolchains(db: Db, repos: string[]): Promise<Map<string, StoredToolchain>> {
+  const out = new Map<string, StoredToolchain>();
+  const byKey = new Map(repos.map((r) => [repoToolchainKey(r), r]));
+  for (const [key, v] of await values(db, [...byKey.keys()])) {
+    const s = parse<StoredToolchain>(v);
+    if (s && typeof s.sha === "string" && (s.toolchain === null || typeof s.toolchain === "string") && typeof s.why === "string") out.set(byKey.get(key)!, { sha: s.sha, toolchain: s.toolchain, why: s.why, ...(Array.isArray(s.scripts) ? { scripts: s.scripts.filter((x) => typeof x === "string") } : {}) });
+  }
+  return out;
+}
+
+/** Stores repos' toolchain reads. 1 statement. */
+export async function saveRepoToolchains(db: Db, rows: { repo: string; read: StoredToolchain }[]): Promise<void> {
+  await put(db, rows.map((r) => ({ key: repoToolchainKey(r.repo), value: JSON.stringify(r.read) })), iso(Date.now()));
 }

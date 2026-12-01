@@ -6,7 +6,7 @@
 import { closeSync, openSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import type { CacheReport, EnvKind, KubeSettings } from "../../web/src/api/types.ts";
 import { envVar } from "../env.ts";
-import { addWorkspaceCalls, claimSession, loadCheckpoint, loadSessions, loadToolCalls, loadWorkspaceCalls, loadWorkspacePage, loadWorkspaces, patchSessions } from "../data/build/index.ts";
+import { addWorkspaceCalls, claimSession, loadCheckpoint, loadRepoToolchains, loadSessions, loadToolCalls, loadWorkspaceCalls, loadWorkspacePage, loadWorkspaces, patchSessions } from "../data/build/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { loadRepos } from "../data/mirror/index.ts";
 import { loadCallReply } from "../data/runners/index.ts";
@@ -23,6 +23,8 @@ import { inClusterApi } from "./kube-api.ts";
 import { gateConfig, setExtCheckouts, setGateWorkflow } from "./gate-settings.ts";
 import { changeWarmRepos, rebuildWarm, setWarmMinInterval, warmCoverage, WARM_INTERVAL_KEY, warmMinInterval, type WarmCoverage } from "./warm-queue.ts";
 import { FETCH_SCRIPT } from "../worker/rust.ts";
+import { nodePlan } from "../worker/node.ts";
+import { isNodeToolchain, repoToolchain, repoToolchains, setRepoToolchain } from "./toolchain-choice.ts";
 import { WorkspaceSession } from "./workspace-tools.ts";
 import { LAYOUT_CI, warmOf } from "./workspace-layout.ts";
 import { listHelpers } from "../remote/helpers.ts";
@@ -50,6 +52,8 @@ const USAGE = `usage: autocraft-server envs list
        autocraft-server envs ext-checkouts ['<json list>' | none]   (the gate's extra read-only checkouts; each entry
          {"repo","refInput"|"refFile","mount","dirEnv","requiredEnv","requiredInput"?}; their order is part of the warm CI env hash)
        autocraft-server envs caches [--json]   (warm versions per node, placement, warm state per repo, crate mirror allowlist)
+       autocraft-server envs toolchains [<repo>]   (the toolchain each tracked repo builds in, why, and what its default branch asks for)
+       autocraft-server envs toolchain <repo> <name>|auto   (override the repo's detected toolchain, e.g. node-24; auto: use the detected one)
        autocraft-server tasks list [--state S] [--env ID] [--repo NAME] [--limit N]
        autocraft-server tasks show <id>
        autocraft-server tasks cancel <id>
@@ -240,6 +244,25 @@ async function envs(args: string[]): Promise<void> {
     const r = await cacheReport(db, []);
     if (opt.has("json")) console.log(JSON.stringify(r, null, 2));
     else printCaches(r);
+  } else if (sub === "toolchains") {
+    if (rest.length > 1) die(USAGE);
+    const tracked = [...(await loadTrackedRepos(db)).keys()].sort();
+    if (rest[0] !== undefined && !tracked.includes(rest[0])) die(`${rest[0]} is not a tracked repo`);
+    const repos = rest[0] !== undefined ? [rest[0]] : tracked;
+    const [choices, reads] = [await repoToolchains(db, repos), await loadRepoToolchains(db, repos)];
+    for (const r of repos) {
+      const c = choices.get(r)!, read = reads.get(r);
+      const detected = read ? `detected ${read.toolchain ?? "none"} at ${read.sha.slice(0, 12)}${read.scripts?.length ? `, scripts ${read.scripts.join(" ")}` : ""}` : "not read yet";
+      console.log(`${r.padEnd(28)} ${c.toolchain.padEnd(14)} ${c.source.padEnd(8)} ${safe(c.why)}${c.source === "setting" ? ` (${detected})` : read?.scripts?.length ? ` (scripts ${read.scripts.join(" ")})` : ""}`);
+    }
+  } else if (sub === "toolchain") {
+    if (rest.length !== 2) die(USAGE);
+    const [repo, name] = rest as [string, string];
+    if (!(await loadTrackedRepos(db, [repo])).has(repo)) die(`${repo} is not a tracked repo`);
+    let v: string | null;
+    try { v = await setRepoToolchain(db, repo, name, "cli"); } catch (e) { die((e as Error).message); }
+    const c = await repoToolchain(db, repo);
+    console.log(`${repo}: ${v === null ? "no override" : `override ${v}`}; builds in ${c.toolchain} (${c.source}: ${safe(c.why)})`);
   } else if (sub === "warm-interval") {
     if (rest.length > 1) die(USAGE);
     if (rest[0] !== undefined) await run(async () => await setWarmMinInterval(db, rest[0]!, "cli"));
@@ -405,8 +428,9 @@ async function tasks(args: string[]): Promise<void> {
 }
 
 /**
- * A smoke-test task: system facts with no network, then the cargo version. `--build` instead fetches the crates and builds
- * the workspace's tests (`cargo test --no-run`) in the rust-stable toolchain with the CI gate of that commit, as the pipeline's builds do.
+ * A smoke-test task: system facts with no network, then the cargo version. `--build` instead runs, in the repo's toolchain
+ * (src/build/toolchain-choice.ts) with the CI gate of that commit as the pipeline's builds do: for Rust, the crate fetch and
+ * the workspace's test build (`cargo test --no-run`); for Node, the package fetch and the repo's gate scripts.
  */
 async function enqueueTest(db: Db, args: string[]): Promise<void> {
   const { opt } = options(args, ["build"]);
@@ -419,11 +443,14 @@ async function enqueueTest(db: Db, args: string[]): Promise<void> {
   const vis = (await loadRepos(db, { names: [repo], all: true })).get(repo)?.visibility;
   if (vis?.toLowerCase() !== "public") die(`${repo} is not public; workers fetch source anonymously`);
   const build = opt.has("build");
+  const tc = build ? await repoToolchain(db, repo) : null;
   const id = await run(async () => await createTask(db, {
     // A build reads the CI gate at the commit itself, so it gets the gate's env and compile cache as CI's run of that commit.
-    step: "smoke-test", repo, headSha: sha, ...(build ? { baseSha: sha } : {}), requires: { os: os as "linux" | "macos" | "windows", ...(build ? { toolchains: ["rust-stable"] } : {}) },
-    plan: build
-      ? [
+    step: "smoke-test", repo, headSha: sha, ...(build ? { baseSha: sha } : {}), requires: { os: os as "linux" | "macos" | "windows", ...(tc ? { toolchains: [tc.toolchain] } : {}) },
+    plan: tc
+      ? isNodeToolchain(tc.toolchain)
+        ? nodePlan(tc.scripts)
+        : [
           { name: "fetch deps", cmd: ["sh", "-c", FETCH_SCRIPT], network: "fetch", timeoutSec: 900 },
           { name: "build tests", cmd: ["cargo", "test", "--workspace", "--no-run", "--offline", "--locked"], network: "none", timeoutSec: 7200 },
         ]
@@ -570,7 +597,7 @@ async function workspace(args: string[]): Promise<void> {
 }
 
 export const commands = {
-  envs: { summary: "build environments: list | add <id> | set <id> | rotate-key <id> | warm-repos | warm-interval [<minutes>] | gate-workflow | ext-checkouts | caches", run: async (args: string[]) => await envs(args) },
+  envs: { summary: "build environments: list | add <id> | set <id> | rotate-key <id> | warm-repos | warm-interval [<minutes>] | gate-workflow | ext-checkouts | caches | toolchains | toolchain <repo> <name>|auto", run: async (args: string[]) => await envs(args) },
   tasks: { summary: "build tasks: list | show <id> | cancel <id> | mem | sizes list|set|clear | enqueue-test", run: async (args: string[]) => await tasks(args) },
   workspace: { summary: "workspace pods: start <repo> <sha> | list | show <id> | run <id> -- <cmd> | tool <id> <tool> <json> | try <repo> <sha> | end <id>", run: async (args: string[]) => await workspace(args) },
 };

@@ -12,6 +12,7 @@ import { envSettings } from "./envs.ts";
 import { MIRROR_WAIT_CONTAINER, PULL_REASONS } from "./pods.ts";
 import { cutMiddle, seconds } from "./workspace-tool-specs.ts";
 import { ciLayoutOf, workspaceImages } from "./workspace-launch.ts";
+import { isRustToolchain, repoToolchain } from "./toolchain-choice.ts";
 import {
   FETCH_CONTAINER, FETCH_DEADLINE_SEC, FETCH_LIMIT_SEC, FETCH_LOG_TAIL, FETCH_START_MS, fetchCommand, fetchPodName, fetchSelector, workspaceFetchPodSpec,
 } from "./workspace-pods.ts";
@@ -41,6 +42,11 @@ const terminated = (p: KPod, name: string) =>
 
 /** Runs cargo fetch in `dir` (a path in the workspace) for workspace call `row`; never throws for an outcome of the fetch. */
 export async function fetchDependencies(db: Db, api: KubeApi, workspaceId: number, row: number, dir: string, o: FetchOptions = {}): Promise<FetchResult> {
+  const w = await getWorkspace(db, workspaceId);
+  const tc = w ? await repoToolchain(db, w.repo) : null;
+  if (tc && !isRustToolchain(tc.toolchain)) {
+    return refused(`${w!.repo} builds in ${tc.toolchain}, and fetching its packages needs a package registry the workspace's pods cannot reach (the crate mirror serves crates.io and GitHub only); if the change needs a package that is not in the workspace, report blocked with "needs dependencies"`);
+  }
   const r = await runMirrorPod(db, api, workspaceId, row, fetchCommand(dir), o);
   if ("text" in r) return r;
   if (r.pod.status?.phase !== "Succeeded") return failed(failure(r.pod, r.log, r.ms));
@@ -63,7 +69,7 @@ export async function runMirrorPod(db: Db, api: KubeApi, workspaceId: number, ro
     return refused(`the environment ${w.env_id} has no crate mirror (its crateMirror setting is unset), so nothing can be fetched; if the change needs a crate that is not in the workspace, report blocked with "needs dependencies"`);
   }
   if (w.state !== "ready" || !w.pod || !w.pvc) return refused(`the workspace is ${w.state}`);
-  const images = workspaceImages(s, o.defaultImage === undefined ? envVar("IMAGE") ?? null : o.defaultImage);
+  const images = workspaceImages(s, o.defaultImage === undefined ? envVar("IMAGE") ?? null : o.defaultImage, (await repoToolchain(db, w.repo)).toolchain);
   if (typeof images === "string") return failed(images);
   const ns = s.namespace;
   const name = fetchPodName(w.pod, o.stable ?? row);

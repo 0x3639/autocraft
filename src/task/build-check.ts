@@ -15,7 +15,7 @@ import { InfraError } from "../effects/infra.ts";
 import { slugOf } from "../owners.ts";
 import { gh } from "./review/diff.ts";
 import { artifactText, changedRsFiles, FETCH_STEP, lintPlan, LOCKED_REFUSAL, readLint, STEP_TAIL_BYTES } from "./lint/index.ts";
-import { rustPlan } from "../worker/rust.ts";
+import { buildManifestOf, buildTestPlanOf, DEFAULT_TOOLCHAIN, isRustToolchain, repoToolchain, type ToolchainChoice } from "../build/toolchain-choice.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
 
 /** The build step names of the gate's tasks. */
@@ -69,12 +69,12 @@ async function patchOf(tree: TreeReader, input: GateInput): Promise<string> {
  * Queues a gate build task on the change's tree, in the repo's CI environment as the default branch's latest head defines it
  * (the pod reads the CI gate at `baseSha`, never at the PR's own commits). A full build queue is the lint layer's failure, which passes.
  */
-async function queue(db: Db, input: GateInput, step: string, plan: BuildPlan, tree: TreeReader): Promise<number> {
+async function queue(db: Db, input: GateInput, step: string, plan: BuildPlan, tree: TreeReader, toolchain: string): Promise<number> {
   const main = (await loadLatestMainHeads(db, [input.repo])).get(input.repo)?.head_sha ?? await remoteHead(tree, input.repo);
   const patch = await patchOf(tree, input);
   try {
     return await createTask(db, {
-      step, repo: input.repo, number: input.task.item.number, headSha: podBaseOf(input), baseSha: main, requires: { os: "linux", toolchains: ["rust-stable"] },
+      step, repo: input.repo, number: input.task.item.number, headSha: podBaseOf(input), baseSha: main, requires: { os: "linux", toolchains: [toolchain] },
       warm: { key: warmKeyOf(input.repo), role: "use" }, plan, ...(patch && { patch }),
     });
   } catch (e) {
@@ -85,25 +85,22 @@ async function queue(db: Db, input: GateInput, step: string, plan: BuildPlan, tr
 
 type BuildPlan = NonNullable<ReturnType<typeof lintPlan>>;
 
-/** Fetch, build and test of the whole workspace: what CI would run, in the repo's CI environment. */
-const buildTestPlan = (): BuildPlan => rustPlan({ cargoArgs: ["--workspace"] });
+/** The Rust lint and licence steps run in the repo's toolchain when it is a Rust one, else in the default Rust toolchain. */
+const rustToolchainOf = (c: ToolchainChoice): string => (isRustToolchain(c.toolchain) ? c.toolchain : DEFAULT_TOOLCHAIN);
 
 /**
- * The manifest of the one build AutoCraft knows how to run (buildTestPlan): a tree without it at the root has no build and test
- * of AutoCraft's, so in a repo with no CI it has no check at all.
+ * Whether `commit` in AutoCraft's clone has the build AutoCraft runs in `toolchain` (buildTestPlanOf): a tree without its manifest
+ * at the root has no build and test of AutoCraft's, so in a repo with no CI it has no check at all.
  */
-const BUILD_MANIFEST = "Cargo.toml";
-
-/** Whether `commit` in AutoCraft's clone has the build AutoCraft runs. */
-export async function hasKnownBuild(tree: TreeReader, commit: string): Promise<boolean> {
-  return (await tree.git(["cat-file", "-e", `${commit}:${BUILD_MANIFEST}`])).code === 0;
+export async function hasKnownBuild(tree: TreeReader, commit: string, toolchain: string): Promise<boolean> {
+  return (await tree.git(["cat-file", "-e", `${commit}:${buildManifestOf(toolchain)}`])).code === 0;
 }
 
-/** Whether a commit has the build AutoCraft runs, from GitHub; null when GitHub could not be read now. */
-export type KnownBuildRead = (repo: string, head: string) => Promise<boolean | null>;
+/** Whether a commit has `manifest` (buildManifestOf) at its root, from GitHub; null when GitHub could not be read now. */
+export type KnownBuildRead = (repo: string, head: string, manifest: string) => Promise<boolean | null>;
 
-export const readKnownBuild: KnownBuildRead = async (repo, head) => {
-  const r = await gh(["api", `repos/${slugOf(repo)}/contents/${BUILD_MANIFEST}?ref=${head}`, "--jq", ".type"]);
+export const readKnownBuild: KnownBuildRead = async (repo, head, manifest) => {
+  const r = await gh(["api", `repos/${slugOf(repo)}/contents/${manifest}?ref=${head}`, "--jq", ".type"]);
   if (r.code === 0) return r.out.trim() === "file";
   return /\b404\b|Not Found/i.test(r.err) ? false : null;
 };
@@ -118,10 +115,11 @@ export async function queueBuildCheck(db: Db, item: ItemKey, head: string): Prom
   if (open) return open.id;
   const main = (await loadLatestMainHeads(db, [item.repo])).get(item.repo)?.head_sha;
   if (!main) throw new InfraError("github", `the default branch head of ${item.repo} is not read yet`);
+  const tc = await repoToolchain(db, item.repo);
   try {
     return await createTask(db, {
-      step: BUILD_CHECK_STEP, repo: item.repo, number: item.number, headSha: head, baseSha: main, requires: { os: "linux", toolchains: ["rust-stable"] },
-      warm: { key: warmKeyOf(item.repo), role: "use" }, plan: buildTestPlan(),
+      step: BUILD_CHECK_STEP, repo: item.repo, number: item.number, headSha: head, baseSha: main, requires: { os: "linux", toolchains: [tc.toolchain] },
+      warm: { key: warmKeyOf(item.repo), role: "use" }, plan: buildTestPlanOf(tc),
     });
   } catch (e) {
     if (e instanceof BuildError && e.status === 429) throw new InfraError("pod", e.message, { cause: e });
@@ -171,8 +169,9 @@ export async function buildTestLog(db: Db, id: number, maxBytes: number): Promis
  * A changed tree without the build AutoCraft runs has nothing to build.
  */
 export async function buildTestOnPod(db: Db, input: GateInput, tree: TreeReader): Promise<GateProblem[]> {
-  if (!(await hasKnownBuild(tree, input.commit))) return [];
-  const id = await queue(db, input, BUILD_CHECK_STEP, buildTestPlan(), tree);
+  const tc = await repoToolchain(db, input.repo);
+  if (!(await hasKnownBuild(tree, input.commit, tc.toolchain))) return [];
+  const id = await queue(db, input, BUILD_CHECK_STEP, buildTestPlanOf(tc), tree, tc.toolchain);
   await awaitBuildTask(db, id);
   const t = (await loadTasks(db, [id])).get(id);
   if (!t) throw new InfraError("pod", `build task ${id} is gone`);
@@ -204,7 +203,7 @@ export async function lintOnPod(db: Db, input: GateInput, tree: TreeReader): Pro
   const own = input.diff.map((f) => f.patch).join("");
   const plan = lintPlan(changedRsFiles(own));
   if (!plan) return [];
-  const id = await queue(db, input, LINT_STEP, plan, tree);
+  const id = await queue(db, input, LINT_STEP, plan, tree, rustToolchainOf(await repoToolchain(db, input.repo)));
   await awaitBuildTask(db, id);
   // Findings count on the session's own lines: for a conflict those of its resolution, not the merge's.
   const r = await readLint(db, id, { against: own });
@@ -227,7 +226,7 @@ type Package = { name?: unknown; license?: unknown };
  */
 export async function licencesOnPod(db: Db, input: GateInput, crates: string[], tree: TreeReader, allowed: (spdx: string) => boolean): Promise<Map<string, string | null> | { failed: string }> {
   const plan = [{ name: "metadata", cmd: ["sh", "-c", METADATA_SCRIPT], network: "fetch" as const, timeoutSec: 900, artifacts: [METADATA_ARTIFACT, METADATA_ERR_ARTIFACT] }];
-  const id = await queue(db, input, LICENCES_STEP, plan, tree);
+  const id = await queue(db, input, LICENCES_STEP, plan, tree, rustToolchainOf(await repoToolchain(db, input.repo)));
   await awaitBuildTask(db, id);
   const t = (await loadTasks(db, [id])).get(id);
   if (!t || t.results.length === 0 || t.state === "cancelled" || t.state === "lost") throw new InfraError("lint", `licence task ${id} ${t ? `${t.state} before it ran` : "is gone"}`);

@@ -1164,6 +1164,32 @@ What the cluster must provide:
 
 The health check `worker:<env id>` fails when the runner is not in a cluster, the API does not answer, the service account lacks a permission (checked with SelfSubjectAccessReview every minute), no AutoCraft image is known, or a pod could not be created. It warns when a pod has waited more than 3 minutes to start and when no toolchain image is set.
 
+### Repository toolchains
+
+Each repo's build tasks, workspaces and fetch pods run in one toolchain image, chosen per repo (`src/build/toolchain-choice.ts`). The sync's default-branch poll reads the root files of each moved head with its dependency manifests and stores what they ask for (`build_state` rows `repo_toolchain:<repo>`):
+
+| Root files | Toolchain |
+|---|---|
+| `rust-toolchain.toml` or `rust-toolchain` naming a channel | `rust-nightly` for a `nightly…` channel, else `rust-stable` |
+| `Cargo.toml` (with or without a `package.json`) | `rust-stable` |
+| `package.json` without `Cargo.toml` | `node-<major>`: the major of `engines.node`, else `.nvmrc`, else `.node-version`, else 24. A lower bound only (`>=20`) that 24 meets gives 24. |
+| none of these | no signal |
+
+A detected toolchain counts only when an enabled environment that takes builds has an image for it (`--toolchain-image`, or a worker's `images`); otherwise, with no signal and before the first read, the repo builds in `rust-stable`. An operator overrides the choice per repo:
+
+```
+autocraft-server envs toolchains [<repo>]          # toolchain, source (setting, detected, default) and why, per tracked repo
+autocraft-server envs toolchain <repo> node-24     # override (the repo setting `toolchain`); `auto` clears it
+```
+
+What follows from the toolchain:
+
+- Build tasks name it in `requires.toolchains`. A Node repo's build and test (no-CI gate builds, batch builds, `tasks enqueue-test --build`) is `fetch deps` (`pnpm fetch --frozen-lockfile` into a pnpm store on the task volume, network `fetch`, with the repo's pnpmfile removed and scripts off), then one offline step per `check`, `lint`, `build` and `test` script that the default branch's `package.json` defines, each `pnpm install --offline --frozen-lockfile` from the store and `pnpm run <script>`. The Rust lint and licence steps run only on Rust changes, in `rust-stable` for a Node repo.
+- Workspace pods and fetch pods use the toolchain's image. A Node repo's workspace uses the plain layout (no CI paths, no warm target); `fetch_dependencies` refuses for it, because the crate mirror serves crates.io and GitHub only.
+- Only `rust-stable` repos get warm builds.
+
+Build the Node image with `deploy/container/build-push.sh --toolchain node-24` (or the publish workflow's `node-24` choice) and register it with `envs set <env> --toolchain-image node-24=<ref>`.
+
 ### Workspace tools
 
 A session's `work` tools (shell, shell_status, shell_kill, read, write, edit, glob, grep, app_start, app_stop, screenshot, and fetch_dependencies below) run in its workspace pod through the helper `ws`; the job checks the arguments and the per-session limits (2,000 calls, 3 h of shell time by the job's clock and 300 images for each model run, so a run that goes on in a stopped run's workspace has its own; 4 execs at once and 4 background commands for the workspace). A call that no job takes within 5 minutes is refused, and the shell commands of a run that ended without its reply are killed before the next run's calls start, each kill recorded with the time charged. The call files under `/work/.ws` are writable by the session, so what they say about a command only informs those limits: the hard bounds are the pod's own (`activeDeadlineSeconds`, CPU and memory limits, the pid limit). In a workspace at the CI paths the session's commands run with the gate's step env but `CARGO_INCREMENTAL=1`, so a rebuild after an edit reuses the crate's earlier compilation; cargo turns incremental off for non-local packages, so the warm dependencies stay fresh, and the dev profile stays the gate's for the same reason. Seeding writes a cargo config into the workspace's CARGO_HOME that builds the repository's own crates (its workspace members, read with `cargo metadata --no-deps`) at opt-level 0 through a named profile override each, so every other package keeps its settings and its warm build; a CARGO_HOME that already has a config of its own keeps it. The gate's checks before a push run on a fresh build pod with the CI env unchanged. `autocraft-server workspace tool <id> <tool> '<json args>'`, in the runner container, makes one call as a session would and prints its result; `--out FILE` writes the result's image (a screenshot, or `read` of an image) to FILE, and `--out -` writes it to stdout with the text on stderr, so `kubectl exec` can carry it whole (`... --out - > shot.png`). Output read back through `workspace run` is text cut to 30 KiB in the middle, so it cannot carry an image.
