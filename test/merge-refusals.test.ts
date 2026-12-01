@@ -4,10 +4,8 @@
 // event that may never come.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
-import { runQueue, type MergeEvent } from "../src/merge/adapter.ts";
-import type { MergeDeps } from "../src/merge/index.ts";
 import { freeMergeRoom, holdMergeRoom } from "../src/merge/day-limit.ts";
-import { noteUnknown, requestUnknown, stuckHeads, READS_BEFORE_REQUEST } from "../src/merge/mergeable.ts";
+import { noteUnknown, requestUnknown, READS_BEFORE_REQUEST } from "../src/merge/mergeable.ts";
 import type { PrChecks } from "../src/github/pr-checks.ts";
 import { next } from "../src/item/next.ts";
 import { AUTO_RULE, type ItemRow, type PrFacts } from "../src/item/contract.ts";
@@ -38,35 +36,6 @@ async function queue(w: World, numbers: number[]): Promise<void> {
   await w.db.prepare("UPDATE item_state SET merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL WHERE repo = 'app'").run();
   for (const n of numbers) await w.db.prepare("UPDATE item_state SET merge_head = ?, merge_mode = 'direct', merge_queued_at = ? WHERE repo = 'app' AND number = ?").run(`sha${n}`, T0, n);
 }
-
-/** One pass with the merge command answering `stderr` (exit 1), or merging when it is null; returns the refusals it reported. */
-async function pass(w: World, numbers: number[], stderr: string | null, over: Partial<MergeDeps> = {}) {
-  const events: MergeEvent[] = [];
-  const merge: MergeDeps = { ...w.gh.mergeDeps(), ...(stderr === null ? {} : { run: async () => ({ code: 1, stdout: "", stderr }) }), ...over };
-  await queue(w, numbers);
-  await runQueue(w.db, "app", { id: 1, resumes: 0 }, { merge, batch: w.gh.batchDeps(), log: () => {}, apply: async (e) => { events.push(e); } });
-  return events.filter((e): e is Extract<MergeEvent, { kind: "refused" }> => e.kind === "refused");
-}
-
-test("a rule only a person can satisfy asks; GitHub's own failure is tried again later; an unclear refusal never asks", async () => {
-  const w = await setup([1, 2, 3]);
-  const [person] = await pass(w, [1], "safe-merge: gh pr merge failed: At least 1 approving review is required by reviewers with write access.");
-  assert.equal(person?.canClear, false, "a required review is a person's to clear");
-  assert.equal(person?.retryAt, undefined);
-
-  const [transient] = await pass(w, [2], "safe-merge: gh pr merge failed: HTTP 502: Bad Gateway");
-  assert.ok(transient?.canClear && transient.retryAt && transient.retryAt > new Date(T1).toISOString(), "a 502 is tried again at a later time");
-  const [again] = await pass(w, [2], "safe-merge: gh pr merge failed: HTTP 502: Bad Gateway");
-  assert.ok(again?.retryAt && again.retryAt > transient.retryAt, "and later each time it repeats at the head");
-
-  const [unclear] = await pass(w, [3], "safe-merge: something new");
-  assert.ok(unclear?.canClear && unclear.retryAt, "a reason that says nothing yet is tried again at a time");
-  const [repeated] = await pass(w, [3], "safe-merge: something new");
-  assert.ok(repeated?.canClear && repeated.retryAt && repeated.retryAt > unclear.retryAt!, "the same refusal again is tried again later, not taken for a person's rule");
-  await pass(w, [3], "safe-merge: something new");
-  const [past] = await pass(w, [3], "safe-merge: something new");
-  assert.ok(past?.canClear && past.retryAt === undefined, "past its series it waits on GitHub for any change to the PR, still no question");
-});
 
 test("passes merging at the same moment share the day's merge limit", async () => {
   const w = await setup([]);
@@ -100,15 +69,12 @@ test("an unknown mergeable state is requested once after a run of reads, and the
   assert.deepEqual(r.stuck.map((s) => s.number), [9]);
   assert.deepEqual(await noteUnknown(w.db, "app", read("UNKNOWN"), T1), [], "once per head");
   assert.equal(asked, 1);
-  assert.ok((await stuckHeads(w.db, new Map([["app#9", "sha9"]]))).has("app#9"));
-  assert.equal((await stuckHeads(w.db, new Map([["app#9", "sha10"]]))).size, 0, "a new head is not stuck");
 
   // The train builds its cars with git: GitHub's unknown state holds no PR out of the merge queue.
   const unknown = next(facts({ merge: { ...MERGE, mergeable: "unknown" } }));
   assert.equal(unknown.type, "merge", unknown.why);
 
   await noteUnknown(w.db, "app", read("MERGEABLE"), T1);
-  assert.equal((await stuckHeads(w.db, new Map([["app#9", "sha9"]]))).size, 0, "a known state drops the mark");
 });
 
 // ---- next() facts -------------------------------------------------------------------------------------------------------------

@@ -13,7 +13,7 @@ import { release, take } from "../runner/leases.ts";
 import { compareQueueRank } from "./rank.ts";
 import { mergeDryRun } from "./dry-run.ts";
 import { trainPass, type PassOptions } from "./train/pass.ts";
-import type { CarChange, MergeCall, MergeEvent, MergeJob } from "./train/events.ts";
+import type { CarChange, MergeCall, MergeEvent, MergeJob, TrainPassResult } from "./train/events.ts";
 import type { TrainDeps, Waiting } from "./train/types.ts";
 
 export type { MergeCall, MergeEvent, MergeJob };
@@ -107,8 +107,9 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
  * The pass as the simulator drives it: one `runQueue` round set over the repo's queue, read under the repo's lease, with the train's
  * outside world (`deps`) and failure seams given.
  */
-export async function runTrainPass(p: { db: Db; repo: string; job: MergeJob; apply: ApplyMergeEvent; deps: TrainDeps; failure?: PassOptions["failure"]; log?: (line: string) => void }): Promise<MergePass> {
-  return await runQueue(p.db, p.repo, p.job, { train: p.deps, apply: p.apply, ...(p.failure ? { failure: p.failure } : {}), ...(p.log ? { log: p.log } : {}) });
+export async function runTrainPass(p: { db: Db; repo: string; job: MergeJob; apply: ApplyMergeEvent; deps: TrainDeps; failure?: PassOptions["failure"]; log?: (line: string) => void }): Promise<TrainPassResult> {
+  const r = await runQueue(p.db, p.repo, p.job, { train: p.deps, apply: p.apply, ...(p.failure ? { failure: p.failure } : {}), ...(p.log ? { log: p.log } : {}) });
+  return { events: r.events, cars: r.batches.map((b) => ({ repo: b.repo, car: b.batch, change: b.change })) };
 }
 
 /**

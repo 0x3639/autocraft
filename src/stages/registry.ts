@@ -208,12 +208,6 @@ export function zeroOnlySteps(): string[] {
  * keeps them equal), and `pnpm docs` prints this table under the wait kinds.
  */
 /**
- * A red batch with no PR traced waits for its CI runs to finish before its one rerun, at most this long from its first red reading (then
- * the runs that finished are rerun and the others left out), and after the rerun at most this long for new results before it splits.
- */
-export const BATCH_RERUN_WAIT_MS = 45 * 60_000;
-
-/**
  * A call whose person's own Task Runner is its fallback (started work, NewCall.fallbackLogin) waits this long for a shared runner
  * while the shared runners report room; then the person's own runner may take it too (src/remote/calls.ts claimOrder).
  */
@@ -244,7 +238,6 @@ export type CoreTimer = { name: string; why: string; everyMs: number | readonly 
 export const CORE_TIMERS: CoreTimer[] = [
   { name: "Merge queue poll", why: "A merge queue or batch waits on CI or mergeable state, which move outside AutoCraft; the effects job polls them", everyMs: 60_000, showsAs: "The item's `ci` or `github` wait" },
   { name: "CI read", why: "The checks of a PR with a goal change on GitHub; the effects job reads them when none are stored at its head, and at most once a period while the mirror's CI state differs from the stored one, the item waits `ci` on its head, or GitHub has not computed its mergeable state", everyMs: 60_000, showsAs: "The item's `ci` or `github` wait" },
-  { name: "Batch rerun wait", why: "A red batch with no PR traced waits for its CI runs to finish before its one rerun of the failed runs, at most this long from its first red reading; then the finished failed runs are rerun and runs still going are left out. After the rerun it waits at most this long for new results, then splits", everyMs: BATCH_RERUN_WAIT_MS, showsAs: "The batch's summary; the item's `ci` wait on the batch" },
   { name: "Train quiet time", why: "Approved PRs wait in the repo's merge queue while approvals keep arriving: the next car closes once none arrived for the repo's quiet time (setting merge_quiet_minutes, 0 to 30), so a burst goes into one car. The hold limit bounds it", everyMs: TRAIN_QUIET_DEFAULT_MS, showsAs: "The item's `ci` wait on the queue (quiet, until …)" },
   { name: "Train hold limit", why: "A car closes once the oldest waiting PR has waited this long, even while approvals keep arriving: the repo's setting merge_hold_minutes (1 to 120), or by default its CI time / 6, between 5 and 15 minutes", everyMs: [...TRAIN_HOLD_AUTO_MS], showsAs: "The item's `ci` wait on the queue (hold, until …)" },
   { name: "Train pace", why: "With cars in flight, the next car starts at least the repo's CI time / K after the last one started (K: merge_runs, default 4), so stacked runs spread over the CI time. Shown at the fallback CI time of 30 minutes. A car landing or ending re-checks it", everyMs: TRAIN_CI_FALLBACK_MS / TRAIN_RUNS_DEFAULT, showsAs: "The item's `ci` wait on the queue (pace, until …)" },

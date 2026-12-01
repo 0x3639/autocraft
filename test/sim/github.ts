@@ -485,13 +485,13 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
       if (batch && clock.ms() >= batch.ciDoneAt) {
         if (batch.red) {
           const [first, ...rest] = batch.members;
-          if (first) events.push({ kind: "failed-alone", item: first.item, batch: batch.id, failing: [{ id: "test sim::batch", check: SIM_CHECK }] });
-          for (const m of rest) events.push({ kind: "left-batch", item: m.item, batch: batch.id, reason: "The batch's CI failed." });
+          if (first) events.push({ kind: "ejected", item: first.item, head: first.head, car: batch.id, source: "split", reason: "The car's CI failed.", failing: [{ id: "test sim::batch", check: SIM_CHECK }] });
+          for (const m of rest) events.push({ kind: "left-car", item: m.item, car: batch.id, reason: "The car's CI failed." });
           moved.push({ repo, batch: batch.id, change: "dissolved" });
         } else {
           for (const m of batch.members) {
             const e = inQueue.get(itemId(m.item));
-            if (!e || e.head !== m.head || itemOf(m.item).state !== "open") { events.push({ kind: "left-batch", item: m.item, batch: batch.id, reason: "It left the queue." }); continue; }
+            if (!e || e.head !== m.head || itemOf(m.item).state !== "open") { events.push({ kind: "left-car", item: m.item, car: batch.id, reason: "It left the queue." }); continue; }
             events.push({ kind: "merge-started", item: m.item, head: m.head, call: { by: "batch", batch: batch.id } });
             const mergeSha = await mergeItem(m.item, m.head, e.approver);
             events.push({ kind: "merged", item: m.item, head: m.head, sha: mergeSha, by: e.approver });
@@ -510,18 +510,14 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
           events.push({ kind: "refused", item: e.item, head: e.head, reason: "GitHub says the pull request has conflicts.", canClear: true });
           continue;
         }
-        if (e.fresh) {
-          events.push({ kind: "merge-started", item: e.item, head: e.head, call: { by: "job", job: { id: 0, resumes: 0 } } });
-          const mergeSha = await mergeItem(e.item, e.head, e.approver);
-          events.push({ kind: "merged", item: e.item, head: e.head, sha: mergeSha, by: e.approver });
-        } else stale.push(e);
+        stale.push(e);
       }
-      if (batch) for (const m of batch.members) if (!inQueue.has(itemId(m.item))) events.push({ kind: "left-batch", item: m.item, batch: batch.id, reason: "It left the queue." });
+      if (batch) for (const m of batch.members) if (!inQueue.has(itemId(m.item))) events.push({ kind: "left-car", item: m.item, car: batch.id, reason: "It left the queue." });
       if (!batch && stale.length) {
         const r = repoOf(repo);
         const b: BatchSim = { id: ++batchSeq, repo, members: stale.map((e) => ({ item: e.item, head: e.head })), ciDoneAt: clock.ms() + r.ciMs, red: failBatch.delete(repo) };
         batches.set(repo, b);
-        for (const m of b.members) events.push({ kind: "joined-batch", item: m.item, batch: b.id, ref: `sim-batch-${b.id}` });
+        for (const m of b.members) events.push({ kind: "joined-car", item: m.item, head: m.head, car: b.id, place: { in: "car", car: b.id, index: 1, of: 1, minutesLeft: null } });
         moved.push({ repo, batch: b.id, change: "formed" }, { repo, batch: b.id, change: "ci-started" });
         // The batch's CI ends here: the clock stops so the steps run the merge pass that lands or dissolves it.
         clock.at(b.ciDoneAt, async () => {});

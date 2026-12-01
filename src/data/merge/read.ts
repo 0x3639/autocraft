@@ -4,7 +4,6 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { resolveKeys, type KeySource } from "../keys.ts";
 import type { BatchMember, BatchState, BatchView, MergedInfo } from "./types.ts";
-import { BLOCKED_BY_REVIEW, CLOSED_BY_PERSON, PUBLISH_FAILED } from "./types.ts";
 
 export const refOf = (repo: string, number: number): string => `${repo}#${number}`;
 export const headOf = (repo: string, number: number, head: string): string => `${repo}#${number}@${head}`;

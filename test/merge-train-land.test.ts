@@ -173,7 +173,7 @@ test("an outside push cancels the cars and rebuilds every queued PR on the new h
   const build = async (_git: unknown, input: BuildInput) => {
     built.push(input);
     const tip = (await w.commit(`car on ${input.base.slice(0, 7)}`, input.base, ...input.prs.map((p) => p.head)));
-    return { tip, merged: input.prs.map((p) => ({ number: p.number, head: p.head, commit: tip, resolved: false })), unresolved: [] };
+    return { tip, merged: input.prs.map((p) => ({ number: p.number, head: p.head, commit: tip, resolved: false })), unresolved: [], later: [] };
   };
   // PR 2 left the queue (its head moved): it is not rebuilt.
   const ctx = ctxOf(w, waiting.slice(0, 1), heads, ci, events);

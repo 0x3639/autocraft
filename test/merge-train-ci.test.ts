@@ -59,7 +59,7 @@ test("a tip is green only when every run and check on that exact commit ended an
     [sha("d")]: { runs: [run(4, "completed", "success")], checks: [check("test", "completed", "skipped", 4), check("lint", "completed", "success", 4)] },
     [sha("e")]: { runs: [run(5, "completed", "cancelled")], checks: [check("test", "completed", "cancelled", 5), check("lint", "completed", "success", 5)],
       jobs: { 5: [job("test", "completed", "cancelled"), job("lint", "completed", "success")] } },
-    [sha("g")]: { runs: [run(6, "completed", "success")], checks: [check("lint", "completed", "success", 6)] },
+    [sha("8")]: { runs: [run(6, "completed", "success")], checks: [check("lint", "completed", "success", 6)] },
   };
   const { db, deps } = await setup(tips, ["test"]);
   const ci = githubCarCi(db, deps);
@@ -70,7 +70,7 @@ test("a tip is green only when every run and check on that exact commit ended an
   const failed = await ci.tipGreen("app", sha("c"));
   assert.ok(!failed.green && !failed.pending, "a failed required run is not green and not pending");
   assert.equal((await ci.tipGreen("app", sha("d"))).green, true, "a required check that was skipped passes, as on GitHub");
-  const unreported = await ci.tipGreen("app", sha("g"));
+  const unreported = await ci.tipGreen("app", sha("8"));
   assert.ok(!unreported.green && unreported.pending, "a required check that never reported holds the tip as pending, not failed");
   assert.equal((await ci.tipGreen("app", sha("e"))).green, false, "a cancelled run is not green");
   assert.equal((await ci.tipGreen("app", sha("f"))).green, false, "a commit nothing reported on is not green");

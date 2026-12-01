@@ -18,7 +18,7 @@ import { type Note, withNote } from "./note.ts";
 import { isUnsent, markUnsent, rateLimited, refusedWrite, unclearWrite } from "./unsent.ts";
 import { byUs, commentMade, issueMade, type GhRead } from "./made.ts";
 import { scrub } from "../runner/scrub.ts";
-import { knownOwner, ownerOf, slugOf, splitSlug } from "../owners.ts";
+import { knownOwner, ownerOf, slugOf } from "../owners.ts";
 import { AppError, appJwt, call, GITHUB_API } from "./app.ts";
 import type { AppOwner, AppSecrets } from "../dash/server/config.ts";
 import { currentJobId } from "../agents/call.ts";
@@ -41,8 +41,6 @@ type Retry = <T>(f: () => Promise<T>) => Promise<T>;
 
 const oneLine = (s: string): string => s.replace(/\s+/g, " ").trim().slice(0, 300);
 const direct: Retry = (f) => f();
-/** The bare repo name of a `owner/repo` slug, as audit targets and items name it. */
-const repoName = (slug: string): string => splitSlug(slug).name;
 const refOf = (repo: string, number: number): string => `${repo}#${number}`;
 
 /** Every grant a write takes; a filing grant only createBotIssue and labelBotIssue take. */
