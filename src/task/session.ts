@@ -286,6 +286,24 @@ export const inputDeps: InputDeps = {
   quiet: async (db, item) => (await loadQuiet(db, [refKey(item.repo, item.number)])).size > 0,
 };
 
+/**
+ * The push check's scope sentence: the kind's, with the person's instructions the task was given (an answer to the question it
+ * asked) beside it, which decide where they ask for more; a kind with none (do) is judged by the instructions alone.
+ */
+function scopeOf(kind: KindModule, task: Task): string {
+  const own = kind.scopeSentence(task);
+  const given = task.instruction?.trim() || null;
+  if (own === null) return given ?? "";
+  return given && own.trim() !== given ? `${own}\n\nThe maintainer's instructions for this task (trusted; where they ask for more, they decide):\n${given}` : own;
+}
+
+/** The session's instruction: the task's, and for a task run again with a person's answer, the question the answer is to. */
+function instructionOf(task: Task): string {
+  const given = task.instruction ?? "";
+  const asked = task.trigger.asked?.trim();
+  return asked ? `${given}\n\nThe question an earlier run of this task asked, which the answer above is to (AutoCraft's words):\n${asked}` : given;
+}
+
 /** The note a resumed session or a later try gets: what the session's earlier tasks did, and why earlier tries failed. */
 async function earlierNote(db: Db, task: Task, session: ItemSession, run: TaskRun): Promise<string | null> {
   const lines: string[] = [];
@@ -348,7 +366,7 @@ export async function sessionInput(db: Db, task: Task, session: ItemSession, o: 
   if (context) files.push(...context.files);
   files.push(...docFiles(docs));
   const input: SessionInput = {
-    task, item, diff, ciLogs: logs.map((l, i) => ({ check: l.check, path: files[i]!.path })), instruction: task.instruction ?? "",
+    task, item, diff, ciLogs: logs.map((l, i) => ({ check: l.check, path: files[i]!.path })), instruction: instructionOf(task),
     parts, ownerStatements, earlier, question, context, standing, reference: task.kind === "review" && d.reference(task.item.repo),
     ...(o.upstreams && { upstreams: o.upstreams }),
   };
@@ -747,7 +765,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     }
     const input: GateInput = {
       task, repo: task.item.repo, base: task.headAtStart ?? c.seed.ref, ...(c.seed.parents && { parents: c.seed.parents }), commit: change.commit, diff: change.diff,
-      scopeSentence: kind.scopeSentence(task) ?? task.instruction ?? "", ...(c.quiet && { quiet: true }),
+      scopeSentence: scopeOf(kind, task), ...(c.quiet && { quiet: true }),
     };
     await c.stopIfEnded();
     const g = await c.gateOf(db, input);

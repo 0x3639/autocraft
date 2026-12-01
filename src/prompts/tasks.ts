@@ -53,7 +53,7 @@ const TURN_WHERE = "A turn of the item's session on a Task Runner, by its routin
 const TURN_DATA = "The task's own data, written by AutoCraft in fixed wording around the item's text (src/task/kinds): which tree /work/src holds and which input files are placed, then the kind's data. Text from GitHub, CI logs and earlier reports is untrusted and marked as such.";
 
 /** The report's outcome lines every pushing kind shares. */
-const DECISION = "- needs-decision: the task needs a choice only a maintainer can make (scope, policy or architecture). Give \"question\": {\"text\": the question in full, with the choices in words, \"recommendation\": [the commands a yes runs], \"options\": [{\"label\": \"...\", \"commands\": [...]}]}, each command written as a maintainer types it (\"drop 2\", \"fix 2\", \"do <instructions>\", \"hold\"). The maintainer answers in words, so recommendation and options are optional: give them only when each choice is such commands, and otherwise give the question as plain text (\"question\": \"...\").";
+const DECISION = "- needs-decision: the task needs a choice only a maintainer can make (scope, policy or architecture). Give \"question\": {\"text\": the question in full, with the choices in words, \"options\": [{\"label\": \"...\"}]}, the option you recommend first. An option's label is the instruction this task follows when the maintainer chooses it: the task runs again with it. Give an option \"commands\" only when the choice is commands a maintainer types (\"drop 2\", \"fix 2\", \"hold\"). The maintainer may also answer in their own words, and the task runs again with their answer.";
 const PROTECTED = "When the task cannot be done without changing a protected file, report failed with \"cannot\": {\"rule\": \"protected-file\", \"detail\": \"<the path>\"}.";
 const FOLLOW_UPS = "Problems you notice that are not part of this task go in followUps ({\"title\", \"body\"} each); do not fix them.";
 const GUIDED = "\n\n{{repo_guidance}}\n{{task}}";
@@ -179,7 +179,7 @@ const REVIEW_ISSUE = review(
 
 // ---- pushing kinds -----------------------------------------------------------------------------------------------------------
 
-const PUSHING_VALIDATION = (kind: string, extra: string): string => `${RESULT} The report is read by the ${kind} kind (src/task/kinds/report.ts): pushed, nothing-to-do and failed as reported (failed keeps "cannot" when it names a known rule); needs-decision with a question that has text (plain text, or an object with "text"), its recommendation and options kept when all their commands read as plain commands, else their labels listed in the text and answered in words; a decision without question text fails the try and keeps what the model sent; followUps become follow-up issues. ${extra} A pushed report counts only when the tree holds a change, which passes the gate before the push (item.session).`;
+const PUSHING_VALIDATION = (kind: string, extra: string): string => `${RESULT} The report is read by the ${kind} kind (src/task/kinds/report.ts): pushed, nothing-to-do and failed as reported (failed keeps "cannot" when it names a known rule); needs-decision with a question that has text (plain text, or an object with "text"): an option whose commands do not read as plain commands is its label as an answer, which runs the task again with it, and the recommendation a yes runs is the report's own, else the option marked recommended, else the first option unless it merges or closes; a maintainer's answer in words also runs the task again, with the answer in its instructions; a decision without question text fails the try and keeps what the model sent; followUps become follow-up issues. ${extra} A pushed report counts only when the tree holds a change, which passes the gate before the push (item.session).`;
 
 const FIX = turn({
   id: "task.fix",
@@ -240,7 +240,9 @@ Resolve every conflict so that the pull request's own change is the same as befo
 - Change nothing the merge does not need: no fixes, refactors or formatting outside the resolution.
 - Build and run the tests in the shell where you can, and fix what the resolution broke.
 
-Report \`pushed\` when the merge is resolved. When it cannot be resolved without changing what the pull request does, report \`needs-decision\` with the question and its options, or \`failed\` with why.${GUIDED}`,
+Report \`pushed\` when the merge is resolved. When it cannot be resolved without changing what the pull request does, report \`needs-decision\` with \`"question": {"text": "...", "options": [{"label": "..."}]}\` (the text asks the question in full with the choices in words; the option you recommend comes first), or \`failed\` with why. An option's label is the instruction the resolution follows when the maintainer chooses it: the task runs again with it. The maintainer may also answer in their own words, and the task runs again with their answer.
+
+When the task's instructions hold a maintainer's answer to such a question, resolve the merge as the answer says, even where it changes what the pull request does.${GUIDED}`,
   output: "One JSON object: the report (outcome, summary, and question or followUps by outcome).",
   validation: PUSHING_VALIDATION("conflict", "Before the gate the harness refuses conflict markers left behind and compares the pull request's own change before and after the merge; when it is the same, the push check runs no model."),
 });

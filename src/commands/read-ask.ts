@@ -2,6 +2,7 @@
 // unclear), and Jev scores whether the message asks for exactly that plan. The server side is read.ts. Pure; no Node imports
 // (the Prompts page imports it).
 import { SKILLS, type Risk } from "../skills/registry.ts";
+import type { TaskKind } from "../task/contract.ts";
 import { COMMANDS, WEIGHT_HELP, YES_WORDS } from "./vocab.ts";
 
 /**
@@ -26,6 +27,13 @@ export const READ_ITEMS_MAX = 5;
 export const READ_PARTS_MAX = 20;
 export const READ_TITLE_CHARS = 160;
 
+/** What runs again when a person answers the question a task of this kind asked, as an answer choice names it. */
+export const AGAIN: Record<TaskKind, string> = {
+  conflict: "the merge of the default branch into the pull request is resolved again", update: "the merge of the default branch runs again",
+  fix: "the fix-up runs again", "ci-fix": "the CI fix runs again", implement: "the implementation runs again", plan: "the plan is written again",
+  do: "the requested work runs again", review: "the review runs again",
+};
+
 /** An item the message was written on or names, as the call sees it. */
 export type ReadItem = {
   ref: string;
@@ -36,6 +44,8 @@ export type ReadItem = {
   planned?: true;
   /** The open question's recommendation, when one is open. */
   question?: string;
+  /** The open question was asked by a task, and an answer in words runs it again: what runs (AGAIN). */
+  answerRuns?: string;
   /** The parts of its plan (the review's findings) by number, with or without an open question. */
   parts?: { n: number; title: string }[];
 };
@@ -57,6 +67,7 @@ export const READ_VOCABULARY = [
   "Plan kinds (the \"kind\" field):",
   "- skills: run these skills in order. Each is {\"skill\": name, \"instructions\": the message's own words for it or null, \"parts\": plan part numbers or null}; close may carry \"reason\" (completed, not planned, duplicate of #n), autorepin and ignore a \"target\" pull request. A merge in the list approves the merge. \"weight\" sets the priority, else null. \"answersQuestion\": true when the message answers the open question.",
   `- answer-yes: run the open recommendation as it stands (yes, ${YES_WORDS.filter((w) => w !== "yes").slice(0, 6).join(", ")} and the like). Only when a question is open.`,
+  "- answer: the message answers the open question of an item with \"answerRuns\" in its own words: it picks one of the question's choices or says how to go on, and that task runs again with the message as its instructions; \"text\" is the message. On such an item an answer in words is answer, not request.",
   "- question: the message only asks a question about the item and asks for nothing to be done; \"text\" is the message.",
   "- request: the message asks for a change no skill covers; \"text\" is the message. On an item with \"planned\": true, words about what to build or how to build it are changes to its plan: plan, with the message as its instructions, unless the message asks to implement.",
   "- unclear: the message hedges, sets a condition AutoCraft cannot check, mixes a question with a request, or says only what not to do. A message that says what not to do and also what to do asks for what to do: \"address the comments, no merge\" is fix-up, \"skip the merge, look at it again\" is review.",
@@ -66,6 +77,8 @@ export const READ_QUESTION = "Does the message ask AutoCraft to run this command
 
 /** The answer-yes plan's meaning, which the score's state gives as it gives a command word's. */
 const YES_MEANING = "Do what AutoCraft recommends for the item, as it stands.";
+/** The answer plan's meaning, given as the yes plan's is. */
+const ANSWER_MEANING = "Answer the open question a task of AutoCraft asked with the words after the colon: that task runs again following them.";
 
 /**
  * What a plan's workflow does anyway, which a condition in the message may name without doubting the plan (doubt.ts withoutAccepted
@@ -99,7 +112,7 @@ export const readState = (a: ReadAsk): string => safe({
 /** Jev's request state: the message, the plan as a person would type it, the meanings of the command words it uses, and its workflow. */
 export function scoreState(a: ScoreAsk): string {
   const words = COMMANDS.filter((c) => [c.word, ...c.aliases].some((w) => new RegExp(`(?<![\\w-])${w.replace(/[- ]/g, "[-\\s]?")}(?![\\w-])`, "i").test(a.command)));
-  const meanings = Object.fromEntries([...(/^yes(?![\w-])/i.test(a.command) ? [["yes", YES_MEANING]] : []), ...words.map((c) => [c.word, c.short])]);
+  const meanings = Object.fromEntries([...(/^yes(?![\w-])/i.test(a.command) ? [["yes", YES_MEANING]] : []), ...(/^answer:/i.test(a.command) ? [["answer", ANSWER_MEANING]] : []), ...words.map((c) => [c.word, c.short])]);
   return safe({ message: cut(a.message, READ_TEXT_CHARS), command: a.command, meanings, ...(a.workflow?.length ? { workflow: a.workflow } : {}) });
 }
 

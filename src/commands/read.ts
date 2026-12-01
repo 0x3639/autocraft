@@ -258,7 +258,7 @@ async function planned(db: Db, login: string, read: ReadText, ctx: ReadContext, 
   const tr = await (read.deps?.translate ?? translate)(db, ctx.ask, login, { ownOnly: ctx.quiet, ...(read.takeWaitMs !== undefined && { takeWaitMs: read.takeWaitMs }) });
   if (tr === "no-runner") return tr;
   if (!tr || tr.plan.kind === "unclear") return null;
-  const plan: RunPlan = tr.plan.kind === "question" || tr.plan.kind === "request" ? { ...tr.plan, text: read.text.trim() } : tr.plan;
+  const plan: RunPlan = tr.plan.kind === "question" || tr.plan.kind === "request" || tr.plan.kind === "answer" ? { ...tr.plan, text: read.text.trim() } : tr.plan;
   if (validatePlan(plan, { message: read.text, items: ctx.choice, named: [...read.own, ...refsIn(read.text, read.repo)], repo: read.repo ?? read.own[0]?.repo ?? "" }) !== null) return null;
   const command = describePlan(plan, READ_TEXT_CHARS);
   const field = plan.kind === "question" ? "question" : "exact";
@@ -274,19 +274,19 @@ export const within = <T>(ms: number, p: Promise<T>): Promise<T | null> => {
   return Promise.race([p.catch(() => null), new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), ms); })]).finally(() => clearTimeout(timer));
 };
 
-/** Steps that carry out the message's own words: a fix or fix-up with instructions, an implementation. */
+/** Steps that carry out the message's own words: a fix or fix-up with instructions, an implementation, an answer to a task's question. */
 const carriesWords = (p: RunPlan): boolean =>
-  p.kind === "request" ||
+  p.kind === "request" || p.kind === "answer" ||
   (p.kind === "skills" && p.skills.some((s) => !!s.instructions) && p.skills.every((s) => s.skill === "implement" || ((s.skill === "fix" || s.skill === "fix-up") && !s.parts?.length)));
 
 /**
  * A plan that only carries out the message as instructions (a fix or an implementation in its words, no merge): the message's own
  * "not", "if" or "when" inside clauses about the code say what the code should do, so they doubt nothing. A question, a hedge, a later
  * time or a clause about the process still does (instructionsInDoubt). On an item approved for merge the fix merges after it, so it
- * never counts there.
+ * never counts there, except for an answer to the question a task asked: its words are that task's instructions.
  */
 const asInstructions = (p: RunPlan, read: Pick<ReadText, "text" | "approved">): boolean =>
-  carriesWords(p) && !read.approved && !instructionsInDoubt(read.text);
+  carriesWords(p) && (!read.approved || p.kind === "answer") && !instructionsInDoubt(read.text);
 
 /** Whether the plan's workflow holds a review before its merge, so "if the review is clean" is a condition it meets. */
 const reviews = (p: RunPlan): boolean => p.kind === "skills" && p.skills.some((s) => s.skill === "review" || s.skill === "fix-up" || s.skill === "implement");
@@ -303,8 +303,9 @@ export const readingRuns = (r: Reading, read: Pick<ReadText, "text" | "approved"
   if (r.fit !== "own" || (r.lead !== undefined && r.lead < READ_MARGIN)) return false;
   if (onlyHolds(r.plan)) return r.score >= READ_BARS.low;
   // On an item approved for merge the work merges after it, so words about the merge beside a plan that does not ask for it ("fix
-  // what you find, leave the merge to me") may say not to: the plan is proposed.
-  if (read.approved && r.plan.kind !== "question" && !approvesMerge(r.plan) && namesTheMerge(read.text)) return false;
+  // what you find, leave the merge to me") may say not to: the plan is proposed. An answer to a task's question speaks of that
+  // task's work (a conflict task's merge of the default branch), not of the approval.
+  if (read.approved && r.plan.kind !== "question" && r.plan.kind !== "answer" && !approvesMerge(r.plan) && namesTheMerge(read.text)) return false;
   return r.source === "jev" && r.score >= READ_BARS[r.risk] &&
     (r.plan.kind === "question" || (r.agreed === true && r.risk !== "high") || asInstructions(r.plan, read) || !hedged(withoutAccepted(read.text, { merges: approvesMerge(r.plan), reviews: reviews(r.plan) })));
 };

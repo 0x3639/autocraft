@@ -40,6 +40,7 @@ export function commandText(c: Command): string {
     case "fix": return c.parts ? `fix ${c.parts.join(", ")}` : "fix-up";
     case "drop": return `drop ${c.part}`;
     case "do": return `${c.form === "push" ? "do" : "ask"} ${oneLine(c.instructions, 80)}`;
+    case "answer": return `answer: ${oneLine(c.instructions, 80)}`;
     case "ask-author": return c.words ? `ask author ${oneLine(c.words, 80)}` : "ask author";
     case "weight": return `weight ${c.weight}`;
     case "ignore": return `ignore ${c.target}`;

@@ -4,7 +4,7 @@ import { t } from "../i18n/index.ts";
 import { parsePrRef, repinTarget, trackedDep } from "../task/kinds/repin-manifest.ts";
 import { AUTO_RULE, itemId, proposalOf, WEIGHT_MAX, WEIGHT_MIN, type By, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type Part, type Question, type Recommendation } from "../item/contract.ts";
 import type { Effect } from "../effects/contract.ts";
-import { pushesOf, type TaskSpec } from "../task/contract.ts";
+import { pushesOf, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
 import type { Command } from "./contract.ts";
 import { partsMatching } from "./parts.ts";
 
@@ -49,6 +49,8 @@ export type ApplyContext = {
   reviewed?: Reviewed;
   /** The update the row's goal work waits on (ItemRow.updateFirst) will not reach the head (PrFacts.afterUpdate dropped). */
   updateDropped?: boolean;
+  /** The task whose end asked the open question (Facts.asker): what an `answer` runs again. */
+  asker?: Task | null;
 };
 
 /** Commands that set or change an item's goal work, which waits for an `update` earlier in the same message (ItemRow.updateFirst). */
@@ -112,6 +114,29 @@ export function expandAnswer(commands: readonly Command[], q: Question | null): 
   const deciding = commands.filter((c) => c.word !== "weight");
   if (q.kind === "recommendation" && !proposalOf(q) && deciding.length === 1 && deciding[0]!.word === "merge") return [...q.recommendation.filter((c) => WORK.has(c.word)), ...out];
   return out;
+}
+
+/** Task kinds whose decision question a person answers in their own words: the same task runs again with them. */
+export const ANSWERED_KINDS: ReadonlySet<TaskKind> = new Set<TaskKind>(["fix", "ci-fix", "conflict", "implement", "plan", "do"]);
+
+/** The task an `answer` to `q` runs again: the task whose end asked it, when it asked a decision and is of ANSWERED_KINDS. */
+export function taskAgain(q: Question | null | undefined, asker: Task | null | undefined): Task | null {
+  return q && asker && q.cause.kind === "decision" && q.taskId === asker.id && ANSWERED_KINDS.has(asker.kind) ? asker : null;
+}
+
+/**
+ * The instructions a task runs again with: its own, then the person's answer as they wrote it. The question stays out
+ * (TaskTrigger.asked): it is the model's text, and the gate reads the instruction as the person's.
+ */
+export function answeredInstruction(given: string | null, login: string, words: string): string {
+  const answer = `The answer of ${login} to the question this task asked:\n${words}`;
+  return given?.trim() ? `${given.trim()}\n\n${answer}` : answer;
+}
+
+/** What a task run again keeps of the asking task's trigger: the work it names, not who asked, how it was routed or the update it waited on. */
+function againTrigger(trigger: TaskTrigger): TaskTrigger {
+  const { said: _said, replyTo: _replyTo, questionId: _q, asked: _asked, update: _update, afterUpdate: _after, routeAs: _route, ...kept } = trigger;
+  return kept;
 }
 
 const refText = (row: ItemRow): string => `${row.item.repo}#${row.item.number}`;
@@ -440,6 +465,27 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           tasks.push(spec);
           lines.push(t("Asked: {what}", { what: c.instructions }));
         } else placePushing(spec, c.instructions);
+        break;
+      }
+      case "answer": {
+        // The task that asked runs again with the answer; an answer to a question no such task asked is free-form work in its words.
+        const again = taskAgain(o.question, o.asker);
+        if (!again) {
+          placePushing(doSpec(c.instructions, "push"), c.instructions);
+          break;
+        }
+        const instruction = answeredInstruction(again.instruction, by.login, c.instructions);
+        const spec: TaskSpec = {
+          item: row.item, kind: again.kind, scope: again.scope, pushes: pushesOf(again.kind, again.scope), instruction,
+          trigger: { ...againTrigger(again.trigger), replyTo, ...(o.question ? { questionId: o.question.id, asked: o.question.text } : {}), ...(o.said ? { said: o.said } : {}) },
+          requestedBy: by, headAtStart: o.head,
+        };
+        const what = t("{kind} again with the answer of {login}", { kind: again.kind, login: by.login });
+        if (spec.pushes) placePushing(spec, what);
+        else {
+          tasks.push(spec);
+          lines.push(t("Queued: {what}.", { what }));
+        }
         break;
       }
       case "update": {

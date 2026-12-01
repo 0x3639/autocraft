@@ -390,7 +390,7 @@ const sentences = (t: string): string[] => t.split(/[.;!?](?=\s|$)|\n/);
 const NEGATED = /\b(not|never|don'?t|no|without)\s+(?:\w+\s+){0,2}$/i;
 const ALLOW_VERB = /\b(allow|expect|silence|suppress)\b/gi;
 const IGNORE_VERB = /\bignored?\b/gi;
-const DELETE_VERB = /\b(delete|remove|drop|rename)\b/gi;
+const DELETE_VERB = /\b(delete|deletion|remove|removal|drop|rename)\b/gi;
 const CHANGE_VERB = /\b(change|edit|update|add|set|remove|rename|replace|modify)\b/gi;
 const CFG_WORD = /\bcfg\b/gi;
 const escape = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -429,7 +429,7 @@ const lintNames = (lint: string): string[] => {
 /**
  * What a task's instruction asks for in so many words: the one way past the attribute and test checks, per named target. A
  * silenced lint needs its name beside allow, expect, silence or suppress; an ignored test its name beside ignore; a deleted
- * test its name, a test file its path or file name, a test module `mod <name>`, beside delete, remove, drop or rename; a
+ * test its name, a test file its path or file name, a test module `mod <name>`, beside delete, deletion, remove, removal, drop or rename; a
  * changed test configuration the test or `mod <name>` it guards beside `cfg`; a guarded package.json setting as packageKeyNamed
  * reads it beside change, edit, update, add, set, remove, rename, replace or modify; a protected file its exact path beside one
  * of those verbs or delete or drop (`path`, which only a person's instruction carries: see mechanical). Each in one sentence,

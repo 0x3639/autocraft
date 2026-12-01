@@ -57,6 +57,11 @@ export type TaskTrigger = {
   /** The review task whose findings a fix makes, or the question an answer came from. */
   taskId?: number;
   questionId?: number;
+  /**
+   * A task run again with a person's answer (apply.ts taskAgain): the question its earlier run asked, as the model wrote it. The
+   * session sees it beside the instruction, which holds only the person's words, so the gate and the push check read only theirs.
+   */
+  asked?: string;
   /** `ci-fix`: the earlier red default-branch head whose failures are these (`CiFacts.fromDefault`); its failed-twice question says so. */
   fromDefault?: string;
   /** `ci-fix` in a repo with no CI: the build task of AutoCraft's build and test whose log is the failure (CiFacts.build). */

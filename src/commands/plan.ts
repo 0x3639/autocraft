@@ -4,6 +4,7 @@
 // the reading must clear (planRisk), and planCommands turns it into the commands apply.ts runs. Pure; no Node imports.
 import { wholeReplyJson } from "../core/reply-json.ts";
 import { REGISTRY, SKILLS, entryNamed, type Risk, type SkillDef, type SkillId } from "../skills/registry.ts";
+import type { TaskKind } from "../task/contract.ts";
 import type { Command } from "./contract.ts";
 import { WEIGHT_MAX, WEIGHT_MIN, WEIGHT_WORDS, type CloseReason, type ItemRef } from "./parsed.ts";
 
@@ -15,6 +16,8 @@ export type RunPlan =
   | { kind: "question"; text: string }
   | { kind: "request"; text: string }
   | { kind: "answer-yes"; weight?: number | null }
+  /** The message answers the open question a task asked, in its own words: that task runs again with them (`text`). */
+  | { kind: "answer"; text: string }
   | { kind: "unclear" };
 
 /** An item of the message as a plan is checked against it. `rec`: the open question's recommendation; `parts`: its planned parts. */
@@ -23,7 +26,11 @@ export type PlanItem = {
   live: boolean;
   held: boolean;
   approved: boolean;
-  rec: { text: string | null; merges: boolean } | null;
+  /**
+   * `again`: the kind of the task that asked the question, which runs again with an answer in words (apply.ts taskAgain). `empty`:
+   * such a question's recommendation runs nothing, so a yes is no answer to it.
+   */
+  rec: { text: string | null; merges: boolean; again?: TaskKind; empty?: true } | null;
   /** An issue with a current plan and no implementation yet: words that are no command change the plan. */
   planned?: boolean;
   parts: { n: number; title: string }[];
@@ -62,6 +69,8 @@ export function planRisk(p: RunPlan, rec: PlanItem["rec"] = null, approved = fal
       return riskiest(p.skills.map((s) => skillDef(s.skill)?.risk ?? "high"));
     case "question": return "low";
     case "request": return approved ? "high" : "medium";
+    // The asking task's work goes through its own gate; an approval it carries was given before the question.
+    case "answer": return "medium";
     case "answer-yes": return rec === null || recEnds(rec) ? "high" : "medium";
     case "unclear": return "high";
   }
@@ -98,7 +107,8 @@ export type PlanCheck = { message: string; items: readonly PlanItem[]; named: re
 export function validatePlan(p: RunPlan, c: PlanCheck): string | null {
   const one = c.items.length === 1 ? c.items[0]! : null;
   if (p.kind === "unclear") return "unclear";
-  if (p.kind === "answer-yes") return c.items.length && c.items.every((i) => i.rec) ? null : "no open question";
+  if (p.kind === "answer-yes") return c.items.length && c.items.every((i) => i.rec && !i.rec.empty) ? null : "no open question";
+  if (p.kind === "answer") return !one?.rec?.again ? "no question a task asked" : p.text.trim() ? null : "no text";
   if (p.kind === "question" || p.kind === "request") return p.text.trim() ? null : "no text";
   if (!p.skills.length) return "no skill";
   if (p.weight !== null && !(Number.isInteger(p.weight) && p.weight >= WEIGHT_MIN && p.weight <= WEIGHT_MAX)) return "weight out of range";
@@ -176,6 +186,7 @@ export function planCommands(p: RunPlan, o: { repo: string } = { repo: "" }): Co
   if (p.kind === "answer-yes") return [{ word: "yes" }, ...(p.weight == null ? [] : [{ word: "weight", weight: p.weight } as const])];
   if (p.kind === "question") return [{ word: "do", instructions: p.text, form: "read-only" }];
   if (p.kind === "request") return [{ word: "do", instructions: p.text, form: "push" }];
+  if (p.kind === "answer") return [{ word: "answer", instructions: p.text }];
   if (p.kind === "unclear") return [];
   const has = (id: SkillId): boolean => p.skills.some((s) => s.skill === id);
   const order = p.skills.map((s) => s.skill);
@@ -225,6 +236,7 @@ export function describePlan(p: RunPlan, max = 200): string {
   if (p.kind === "answer-yes") return p.weight == null ? "yes" : `yes, ${WORD_OF[p.weight] ?? `weight ${p.weight}`}`;
   if (p.kind === "question") return `ask ${cut(p.text)}`;
   if (p.kind === "request") return `do ${cut(p.text)}`;
+  if (p.kind === "answer") return `answer: ${cut(p.text)}`;
   if (p.kind === "unclear") return "";
   const heads: string[] = [];
   let words: string | null = null;
@@ -262,6 +274,7 @@ export function planOf(v: Record<string, unknown>): RunPlan | null {
     case "unclear": return { kind: "unclear" };
     case "question": return str(v.text) ? { kind: "question", text: v.text } : null;
     case "request": return str(v.text) ? { kind: "request", text: v.text } : null;
+    case "answer": return str(v.text) ? { kind: "answer", text: v.text } : null;
     case "answer-yes": return { kind: "answer-yes", weight: typeof v.weight === "number" ? v.weight : null };
     case "skills": {
       if (!Array.isArray(v.skills)) return null;

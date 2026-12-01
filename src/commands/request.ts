@@ -3,8 +3,8 @@
 // It has no rule of its own for any surface: each caller declares what its surface does (RequestOptions), and `via` is only
 // recorded.
 //
-// Reading: what the text is without a model comes from classifyText (classify.ts): a note, `ask <question>` and `do
-// <instructions>`, the exact match's plain commands, or text for the chat router (read.ts routeMessage), which reads it into a
+// Reading: what the text is without a model comes from classifyText (classify.ts): a note, `ask <question>`, `do
+// <instructions>` and `answer: <words>`, the exact match's plain commands, or text for the chat router (read.ts routeMessage), which reads it into a
 // run plan over the skills registry: Jev first, Haiku when Jev is unsure. A plan runs only when Jev's score clears the bar of
 // its risk; anything else runs nothing and the reply says what was understood. On one item with no other open question, a
 // reading the router proposes is recorded as a `proposal` event and becomes the item's open question, so a yes runs exactly its
@@ -36,14 +36,14 @@ import { loadRouteView, ownRunner, talkFor } from "../runner/core-route.ts";
 import { view } from "../item/view.ts";
 import { itemId, proposalOf, type By, type Facts, type ItemEvent, type ItemKey, type ItemRow, type Part, type Question, type Reduced, type ReplyLine, type RunnerFacts, type RunnerWhy, type Surface, type Talk, type View } from "../item/contract.ts";
 import type { CommandPart, Parsed } from "./parsed.ts";
-import { answersQuestion, applicable, applyCommands, expandAnswer, reviewedOf } from "./apply.ts";
+import { answersQuestion, applicable, applyCommands, expandAnswer, reviewedOf, taskAgain } from "./apply.ts";
 import type { Command, ItemResult, ReadRecord, Reading, RefusedCode, Request, RequestResult } from "./contract.ts";
 import { classifyText, type Classified } from "./classify.ts";
 import { parse, withoutMention } from "./parse.ts";
 import { planCommands, validatePlan } from "./plan.ts";
 import { refsIn, readRecordOf, routeMessage, readingRuns, READ_BACKGROUND_WAIT_MS, READ_OWN_MAX, READ_TAKE_WAIT_MS, READ_WAIT_MS, within, type ReadContext, type ReadDeps, type ReadText } from "./read.ts";
 import type { ChoiceItem } from "./read-choice.ts";
-import type { ReadItem } from "./read-ask.ts";
+import { AGAIN, type ReadItem } from "./read-ask.ts";
 import { partsMatching } from "./parts.ts";
 
 /** The data request() reads and the reducer it hands events to; tests replace them. */
@@ -270,11 +270,15 @@ function readItemOf(f: Facts, veiled: boolean): { read: ReadItem; choice: Choice
   const row = f.row;
   const q = f.question?.state === "open" ? f.question : null;
   const parts = veiled ? [] : row.parts.filter((p) => p.state === "planned" || p.state === "listed").map((p) => ({ n: p.n, title: p.title }));
+  const again = taskAgain(q, f.asker);
   return {
-    read: { ref: refOf(f.item), kind: row.kind === "pr" ? "pull request" : "issue", work: row.goal === null ? "not started" : row.state, ...(plannedIssue(f) ? { planned: true as const } : {}), ...(q && !veiled ? { question: q.text } : {}), ...(parts.length ? { parts } : {}) },
+    read: {
+      ref: refOf(f.item), kind: row.kind === "pr" ? "pull request" : "issue", work: row.goal === null ? "not started" : row.state, ...(plannedIssue(f) ? { planned: true as const } : {}),
+      ...(q && !veiled ? { question: q.text } : {}), ...(again ? { answerRuns: AGAIN[again.kind] } : {}), ...(parts.length ? { parts } : {}),
+    },
     choice: {
       kind: row.kind, live: row.goal !== null && row.state !== "merged" && row.state !== "closed", held: row.parked !== null, approved: row.approved !== null, planned: plannedIssue(f),
-      rec: q ? { text: veiled ? null : q.text, merges: q.recommendation.some((c) => c.word === "merge") } : null, parts,
+      rec: q ? { text: veiled ? null : q.text, merges: q.recommendation.some((c) => c.word === "merge"), ...(again ? { again: again.kind, ...(q.recommendation.length ? {} : { empty: true as const }) } : {}) } : null, parts,
     },
   };
 }
@@ -346,6 +350,7 @@ async function readTargets(db: Db, req: Request, s: RequestStore, o: RequestOpti
   const repo = targets[0]?.key.repo ?? req.on?.repo;
   const plain = classifyOf(req.text, { ...o, notes: false }, repo);
   if (plain.kind === "do") return { kind: "commands", commands: [{ word: "do", instructions: plain.instructions, form: plain.form }], items: [], reader: "parser" };
+  if (plain.kind === "answer") return { kind: "commands", commands: [{ word: "answer", instructions: plain.instructions }], items: [], reader: "parser" };
   if (plain.kind === "parsed") {
     const one = targets.length === 1 ? targets[0]!.facts.row.parts : null;
     const items = plain.items.map((i) => ({ repo: i.repo.split("/").pop()!, number: i.number }));
@@ -374,7 +379,7 @@ async function questionRefusal(db: Db, s: RequestStore, req: Request, f: Facts, 
   if (open && proposalOf(open) && f.kind === "pr" && open.cause.head !== f.github.head && commands.some((c) => c.word === "yes")) {
     return { code: "not-applicable", line: t("The proposal on {ref} is stale: the pull request changed after it was made. Send your message again.", { ref: refOf(f.item) }) };
   }
-  if (!open && !f.row.parked && commands.some((c) => c.word === "yes")) {
+  if (!open && ((!f.row.parked && commands.some((c) => c.word === "yes")) || commands.some((c) => c.word === "answer"))) {
     const last = (await s.questions(db, f.item)).at(-1);
     return (last && gone(last)) ?? { code: "not-applicable", line: t("There is no open question on {ref} to answer.", { ref: refOf(f.item) }) };
   }
@@ -607,7 +612,7 @@ async function applyReading(db: Db, req: Request, by: By, s: RequestStore, o: Re
     // accepts the head in the facts and records none.
     const seen = facts.kind === "pr" ? req.head ?? null : null;
     const applied = applyCommands(row, reading.commands, by, {
-      question, head, seenHead: seen, live: facts.live, author: facts.github.author, linked, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(facts),
+      question, head, seenHead: seen, live: facts.live, author: facts.github.author, linked, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(facts), asker: facts.asker ?? null,
       ...(req.replyTo ? { replyRef: req.replyTo } : {}),
     });
     const base = { item: key, at: now, key: said, ...(seen ? { head: seen } : {}), by, text: req.text, commands: reading.commands, read: readOf(reading) };

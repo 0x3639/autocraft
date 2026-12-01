@@ -188,7 +188,7 @@ export function reportEnd(r: SessionReport, repo: string): RunEnd {
   const followUps = followUpsOf(r);
   const result: TaskResult = { summary: r.summary, ...(r.reply && { reply: r.reply }), ...(followUps && { followUps }) };
   if (r.outcome !== "needs-decision") return { end: "outcome", outcome: r.outcome, result };
-  const question = questionOf(r, repo);
+  const question = questionOf(r, repo, { again: true });
   if (!question) return unreadQuestionEnd(r, result);
   return { end: "outcome", outcome: "needs-decision", result: { ...result, question } };
 }

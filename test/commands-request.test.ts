@@ -4,6 +4,9 @@ import { applyCommands, seenHeadOf } from "../src/commands/apply.ts";
 import { readMessage, request, type RequestOptions, type RequestStore } from "../src/commands/request.ts";
 import type { Request } from "../src/commands/contract.ts";
 import type { Facts, ItemEvent, ItemRow, Part, Question, Reduced, View } from "../src/item/contract.ts";
+import type { SessionReport, Task, TaskSpec } from "../src/task/contract.ts";
+import { conflictKind } from "../src/task/kinds/conflict.ts";
+import { applyIntent } from "../src/item/reduce.ts";
 
 const ITEM = { repo: "photocraft", number: 12 };
 const AT = "2026-11-29T10:00:00.000Z";
@@ -25,19 +28,20 @@ function recommendation(): Question {
   };
 }
 
-const factsOf = (row: ItemRow, question: Question | null): Facts =>
-  ({ item: ITEM, kind: "pr", row, question, live: { pushing: null, readOnly: [] }, github: { head: "h1", author: "dev" }, review: { fullCovered: false, recommendation: null } }) as unknown as Facts;
+const factsOf = (row: ItemRow, question: Question | null, asker: Task | null = null): Facts =>
+  ({ item: ITEM, kind: "pr", row, question, asker, live: { pushing: null, readOnly: [] }, github: { head: "h1", author: "dev" }, review: { fullCovered: false, recommendation: null } }) as unknown as Facts;
 
 /** A store over one item; the reducer stand-in applies a command or answer the way the reducer does and records the event. */
-function world(row: ItemRow, question: Question | null, o: { asked?: Question } = {}) {
+function world(row: ItemRow, question: Question | null, o: { asked?: Question; asker?: Task } = {}) {
   const events: ItemEvent[] = [];
+  const tasks: TaskSpec[] = [];
   const notes: string[][] = [];
   const queued: { item: { repo: string; number: number }; key: string }[] = [];
   let state = { row, question };
   const store: Partial<RequestStore> = {
     enabled: async () => true,
     tracked: async () => new Set(["photocraft"]),
-    facts: async () => factsOf(state.row, state.question),
+    facts: async () => factsOf(state.row, state.question, o.asker),
     question: async (_db, id) => (o.asked?.id === id ? o.asked : null),
     questions: async () => (o.asked ? [o.asked] : []),
     quiet: async () => new Set(),
@@ -46,7 +50,9 @@ function world(row: ItemRow, question: Question | null, o: { asked?: Question } 
       events.push(e);
       if ((e.kind === "command" || e.kind === "answer") && e.commands) {
         const q = e.kind === "answer" ? state.question : null;
-        state = { row: applyCommands(state.row, e.commands, e.by, { question: q, head: "h1", seenHead: seenHeadOf(e), live: { pushing: null, readOnly: [] } }).row, question: e.kind === "answer" ? null : state.question };
+        const applied = applyCommands(state.row, e.commands, e.by, { question: q, head: "h1", seenHead: seenHeadOf(e), live: { pushing: null, readOnly: [] }, asker: o.asker ?? null });
+        tasks.push(...applied.tasks);
+        state = { row: applied.row, question: e.kind === "answer" ? null : state.question };
       }
       return {} as Reduced;
     },
@@ -62,7 +68,7 @@ function world(row: ItemRow, question: Question | null, o: { asked?: Question } 
     write: async (_db, fn) => await fn(),
     slug: async () => [],
   };
-  return { store, events, notes, queued, now: () => state };
+  return { store, events, notes, queued, tasks, now: () => state };
 }
 
 /** The dashboard's options (src/dash/api/v2/request.ts). */
@@ -372,4 +378,45 @@ test("steps asked for in order run as the sequence they make, keep how they were
   const reordered = world(rowOf(), null);
   assert.equal((await send("merge it, then review it", reordered, {}, { readers: readers([{ skill: "merge" }, { skill: "review" }], { "none of these": 0.9 }) })).kind, "ambiguous");
   assert.equal(reordered.now().row.goal, null);
+});
+
+test("an answer in words to the question a task asked runs that task again with the words; a bare yes runs its recommended option", async () => {
+  const mira = { login: "mira", at: AT, via: "github" as const };
+  const asker: Task = {
+    id: 40, item: ITEM, kind: "conflict", scope: null, pushes: true, instruction: null, trigger: { update: "github:mira:1", replyTo: { via: "github" } }, requestedBy: mira,
+    headAtStart: "h1", state: "done", outcome: "needs-decision", result: null, pushedHead: null, tries: 1, infraFailures: 0, notBefore: null, sessionId: null, createdAt: AT, endedAt: AT,
+  };
+  // The conflict session's options are prose: each becomes the task run again with it, the first the recommendation.
+  const report: SessionReport = { outcome: "needs-decision", summary: "main deleted test/mcp.test.ts, which this PR changes.", question: { kind: "decision",
+    text: "How should this merge handle test/mcp.test.ts?", recommendation: [], options: [
+      { label: "Allow the deletion and move the new test into an existing file", commands: [] }, { label: "Keep the file", commands: [] },
+    ] } };
+  const end = conflictKind.end(asker, report);
+  assert.ok(end.end === "outcome" && end.outcome === "needs-decision" && end.result.question);
+  const asked = end.result.question;
+  assert.deepEqual(asked.recommendation, [{ word: "answer", instructions: "Allow the deletion and move the new test into an existing file" }]);
+  const question: Question = { id: 21, item: ITEM, ...asked, cause: { kind: "decision", head: "h1", taskId: 40 }, taskId: 40, askedAt: AT, inbox: ["mira"], state: "open" };
+
+  // The maintainer's own words: the router's answer choice, which runs the conflict task again with them as written.
+  const words = "A: allow the deletion of test/mcp.test.ts, since main removed it; move the pull request's 1 MiB request body test into an existing test file that covers MCP request handling.";
+  const w = world(rowOf({ goal: "merge", state: "asking" }), question, { asker });
+  const readers = { choose: async () => ({ "answer as written": 0.93, "none of these": 0.04 }), translate: async () => null, score: async () => null };
+  const r = await send(words, w, {}, { readers });
+  assert.equal(r.kind, "applied");
+  assert.equal(w.events[0]!.kind === "answer" && w.events[0]!.questionId, 21, "the words answer the question, which closes");
+  const [again] = w.tasks;
+  assert.equal(again?.kind, "conflict");
+  assert.ok(again.instruction?.includes(words), "the answer reaches the task as written");
+  assert.ok(!again.instruction?.includes(question.text), "the model's question is no part of the instruction the gate reads");
+  assert.equal(again.trigger.asked, question.text);
+  assert.equal(again.trigger.update, undefined, "the run again is no new update that other work waits on");
+  assert.equal(again.requestedBy?.login, "mira");
+
+  // A bare yes, through the reducer: the recommended option runs the same task again, and the answer is not refused.
+  const facts = factsOf(rowOf({ goal: "merge", state: "asking" }), question, asker);
+  const yes = applyIntent(facts.row, { item: ITEM, at: AT, kind: "answer", by: mira, questionId: 21, text: "yes", commands: [{ word: "yes" }] }, { facts });
+  assert.equal(yes.refused, null);
+  const run = [...yes.tasks, ...yes.row.requests][0];
+  assert.equal(run?.kind, "conflict");
+  assert.ok(run.instruction?.endsWith("Allow the deletion and move the new test into an existing file"));
 });

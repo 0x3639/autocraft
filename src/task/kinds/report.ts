@@ -53,8 +53,11 @@ export const RECOMMENDED = /^\(?recommended\)?\s*[:.\-–—]?\s*/i;
 /**
  * `doOptions`: the options are the model's own next instructions, the recommended one first, as the do prompt asks: an option
  * whose commands do not read is `do <label>` in the task's form, and with nothing marked the first option is the recommendation.
+ * `again`: the options are instructions for the asking task itself, the recommended one first: an option whose commands do not read
+ * is `answer <label>`, which runs the task again with it (apply.ts taskAgain), and with nothing marked the first option is the
+ * recommendation.
  */
-export type QuestionRead = { doOptions?: "push" | "read-only" };
+export type QuestionRead = { doOptions?: "push" | "read-only"; again?: true };
 
 /** Commands that end the item's work for good: a yes runs them only when the model marked their option (questionOf). */
 const FINAL: ReadonlySet<Command["word"]> = new Set(["merge", "close"]);
@@ -63,10 +66,10 @@ const final = (commands: readonly Command[]): boolean => commands.some((c) => FI
 /**
  * The report's question, checked. Maintainers answer in words (owner, 11-24), so a question is read whenever it has text: given
  * as plain text it is a decision with no options. An option's commands are its own, else its label read as plain commands, else
- * (`doOptions`) `do <label>`; a label reads as merge or close only on the marked option. When every option reads, the options are kept, so a later yes runs what they say; otherwise the
+ * (`doOptions`) `do <label>`, else (`again`) `answer <label>`; a label reads as merge or close only on the marked option. When every option reads, the options are kept, so a later yes runs what they say; otherwise the
  * question lists the options' labels in its text and the maintainer answers in words. The recommendation, which a yes runs, is the
  * report's own when it reads, else the option marked recommended (a `recommended` flag or a label that starts with Recommended),
- * else (`doOptions`) the first option unless it merges or closes. Null only when the question has no text.
+ * else (`doOptions`, `again`) the first option unless it merges or closes. Null only when the question has no text.
  */
 export function questionOf(r: SessionReport, repo: string, o: QuestionRead = {}): Question | null {
   const raw: unknown = r.question;
@@ -95,7 +98,7 @@ export function questionOf(r: SessionReport, repo: string, o: QuestionRead = {})
     if (i === 0) first = commands;
     if (!marked && isMarked) marked = commands;
   }
-  const fallback = o.doOptions && first && !final(first) ? first : null;
+  const fallback = (o.doOptions || o.again) && first && !final(first) ? first : null;
   const recommendation = own?.length ? own : marked ?? fallback ?? own ?? [];
   if (readable) return { kind, text, recommendation, options };
   return { kind, text: labels.length ? `${text}\n\n${labels.map((l) => `- ${l}`).join("\n")}` : text, recommendation, options: [] };
@@ -111,6 +114,7 @@ function optionCommands(v: unknown, label: string, repo: string, o: QuestionRead
   const said = commandsFrom(label, repo);
   if (said?.length) return final(said) && !marked ? null : said;
   if (o.doOptions) return [{ word: "do", instructions: label, form: o.doOptions }];
+  if (o.again) return [{ word: "answer", instructions: label }];
   return own;
 }
 
@@ -153,7 +157,7 @@ export function pushingEnd(r: SessionReport, repo: string, pushed: Omit<TaskResu
     case "replied":
     case "nothing-to-do": return { end: "outcome", outcome: "nothing-to-do", result: { ...base, ...quiet } };
     case "needs-decision": {
-      const question = questionOf(r, repo);
+      const question = questionOf(r, repo, { again: true });
       if (!question) return unreadQuestionEnd(r, base);
       return { end: "outcome", outcome: "needs-decision", result: { ...base, question } };
     }

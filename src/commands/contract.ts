@@ -33,6 +33,11 @@ export type Command =
   | { word: "drop"; part: number | string }
   /** `fix <instructions>`, `do <instructions>` (form push), `ask <question>` or a message that is a question (form read-only). */
   | { word: "do"; instructions: string; form: "push" | "read-only" }
+  /**
+   * A person's own words answering the open question a task asked (`answer: <words>`, or the router's reading): that task runs
+   * again with the words as their instructions (apply.ts taskAgain).
+   */
+  | { word: "answer"; instructions: string }
   | { word: "ask-author"; words?: string }
   | { word: "hold" }
   | { word: "backlog" }

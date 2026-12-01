@@ -1,11 +1,12 @@
 // The router's Jev tier: the code lists what the message's items can run now, from the skills registry (each runnable skill and
 // listed sequence that applies, with its routerHint as the meaning), the open recommendation as written with its plan parts dropped
-// or fixed, the message as instructions for a fix-up, an implementation or free-form work, a question, and "none of these"; Jev gives
+// or fixed, the message as instructions for a fix-up, an implementation or free-form work (or, when a task asked the open question,
+// as the answer that runs that task again), a question, and "none of these"; Jev gives
 // each a probability (command.read.jev, question `command`). Each choice carries the run plan it stands for. The server side is
 // read.ts. Pure; no Node imports.
 import { availableEntries, type RegistryEntry, type SkillId } from "../skills/registry.ts";
 import { describePlan, planCommands, type PlanItem, type RunPlan } from "./plan.ts";
-import { NONE_CHOICE } from "./read-ask.ts";
+import { AGAIN, NONE_CHOICE } from "./read-ask.ts";
 import { WEIGHT_WORDS, type WeightWord } from "./parsed.ts";
 
 /** The label of the choice that the message is only a question. */
@@ -71,9 +72,13 @@ export function candidatesFor(items: readonly ChoiceItem[], message: string, o: 
   const one = items.length === 1 ? items[0]! : null;
   const text = message.trim();
 
+  // An answer in words to the question a task asked runs that task again with them: the message's words go to it, not to other work.
+  const again = text && one?.rec?.again ? one.rec.again : null;
+  if (again) add("answer as written", `Answer AutoCraft's open question with the message's own words: ${AGAIN[again]}, following them as the maintainer's instructions. A message that picks one of the question's choices, or says in its own words how to go on, means this choice.`, { kind: "answer", text });
   if (one?.rec) {
     const same = "Words that ask for the same thing in other terms (fix what it names, then merge, land or ship it) mean this choice.";
-    add("yes", one.rec.text ? `Do what AutoCraft recommends, as it stands: ${quote(one.rec.text, REC_CHARS)} ${same}` : `Do what AutoCraft recommends, as it stands. ${same}`, { kind: "answer-yes" });
+    // A recommendation that runs nothing is no choice: a yes to it would run nothing.
+    if (!one.rec.empty) add("yes", one.rec.text ? `Do what AutoCraft recommends, as it stands: ${quote(one.rec.text, REC_CHARS)} ${same}` : `Do what AutoCraft recommends, as it stands. ${same}`, { kind: "answer-yes" });
     const answer = (p: RunPlan): RunPlan => (p.kind === "skills" ? { ...p, answersQuestion: true } : p);
     for (const p of one.parts.slice(0, CHOICE_PARTS_MAX)) {
       const title = quote(p.title, TITLE_CHARS);
@@ -92,7 +97,7 @@ export function candidatesFor(items: readonly ChoiceItem[], message: string, o: 
     for (const p of shown) add(`drop ${p.n}`, `Leave part ${p.n} (${quote(p.title, TITLE_CHARS)}) out of the plan; nothing is fixed or merged yet.`, skills(["drop", { parts: [p.n] }]));
   }
   const prs = all((i) => i.kind === "pr"), issues = all((i) => i.kind === "issue");
-  if (text && prs) {
+  if (text && prs && !again) {
     // A fix keeps the merge approval an item has: an approved item merges on green CI after it.
     const then = all((i) => i.approved) ? "then AutoCraft merges it on green CI, as it is approved for merge already."
       : items.some((i) => i.approved) ? "then the items approved for merge already merge on green CI, and the others are reviewed again, with no merge yet."
@@ -101,14 +106,14 @@ export function candidatesFor(items: readonly ChoiceItem[], message: string, o: 
     add("fix as written and merge", "Make only the change the message describes, in its own words, then merge.", skills(["fix", { instructions: text }], "merge"));
     add("update, then fix as written", "First merge the default branch (main or master) into the pull request's branch, keeping its commits, as the message asks; then make the rest of the change the message describes, in its own words, on the merged head. No merge of the pull request yet.", skills(["update", { instructions: text }]));
   }
-  if (text && one?.planned) {
+  if (text && one?.planned && !again) {
     add("change the plan", "Write the issue's plan again with the changes the message asks for, in its own words, and come back with it; nothing is implemented yet.", skills(["plan", { instructions: text }]));
   }
-  if (text && issues && all((i) => !i.live || i.planned === true)) {
+  if (text && issues && !again && all((i) => !i.live || i.planned === true)) {
     add("implement as written", "Write the change the message describes, following its words, in a new pull request, then review and fix it; it does not merge: the pull request comes back with one recommendation.", skills(["implement", { instructions: text }]));
     add("implement as written and merge", "Write the change the message describes, following its words, in a new pull request, review and fix it, then merge.", skills(["implement", { instructions: text }], "merge"));
   }
-  if (text && issues) add("do as written", "Do a piece of work on the issue the message describes in its own words that is not implementing it (a note, a reproduction, a check), and come back.", { kind: "request", text });
+  if (text && issues && !again) add("do as written", "Do a piece of work on the issue the message describes in its own words that is not implementing it (a note, a reproduction, a check), and come back.", { kind: "request", text });
   for (const e of availableEntries()) {
     if (!offered(e, items)) continue;
     const plan = e.kind === "sequence" ? skills(...e.of) : e.kind === "skill" ? skills(e.id) : null;

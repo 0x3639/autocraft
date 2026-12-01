@@ -773,6 +773,8 @@ type FactsBase = {
   /** The item's pending effects held back by GitHub's write budget or rate limit; absent or empty: none. */
   paced?: PacedEffect[];
   question: Question | null;
+  /** The task whose end asked the open question (Question.taskId), from the item's tasks; absent or null when there is none. */
+  asker?: Task | null;
   live: LiveTasks;
   /** Retry counts at the current head since `row.triesSince`, by `triesKey`. */
   tries: Partial<Record<TriesKey, Tries>>;
