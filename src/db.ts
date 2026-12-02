@@ -634,6 +634,11 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["task_runs", "job_ends", "INTEGER NOT NULL DEFAULT 0"],
   // When an outbox run's claim of a pending effect ends (src/effects/outbox.ts): while it holds, the item's later effects wait.
   ["effects", "leased_until", "TEXT"],
+  // A parked job (state `waiting`, src/runner/park.ts): the keys whose events wake it (`|call:5|task:9|`), the time the runner
+  // tick wakes it anyway, and how many times it parked (each park is also a resume: `resumes` counts it).
+  ["jobs", "wake_key", "TEXT"],
+  ["jobs", "wake_at", "TEXT"],
+  ["jobs", "waits", "INTEGER NOT NULL DEFAULT 0"],
 ];
 
 const STATE_INDEXES = [

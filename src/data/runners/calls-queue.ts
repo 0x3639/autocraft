@@ -4,7 +4,7 @@ import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { batches, greatest, inList, least, schemaEb, tupleIn, valuesTable, ref, type Eb } from "../../db/kx.ts";
 import { approvedLaneJob, openRunCall, resumingJobs } from "../jobs/fragments.ts";
-import { loadJobs } from "../jobs/index.ts";
+import { loadJobs, wakeJobs, wakeKey } from "../jobs/index.ts";
 import { adoptableCall } from "./fragments.ts";
 import { finishCalls } from "./calls-unlease.ts";
 import { DECLARED_CALLS_MAX, ITEM_WITHDRAWN_PREFIX, callDomain, callsWrite, dropQueueCache, jobCallsDomain, laneOfPrompt, queuedMsAfter } from "./calls-shared.ts";
@@ -165,6 +165,7 @@ async function withdrawWhere(db: Db, reason: string, now: number, where: (eb: Eb
     const rows = await q.all(q.k.updateTable("main.remote_calls").set((eb) => ({ state: "failed", error: reason, ended_at: now, queued_ms: queuedMsAfter(db, eb, now), queued_since: null }) as any)
       .where((eb) => where(eb)).$if(ids !== null, (b) => b.where(inList(db, "id", ids!, "bigint"))).returning(["id", "run_id"]));
     await finishCalls(db, rows.filter((r) => r.run_id !== null).map((r) => ({ id: r.run_id!, state: "failed" as const, error: reason, summary: "withdrawn" })));
+    await wakeCallJobs(db, rows.map((r) => Number(r.id)));
     return rows;
   });
   if (ended.length) dropQueueCache(db);
@@ -187,6 +188,7 @@ export async function withdrawCalls(db: Db, rows: { id: number; reason: string }
       out.push(...got.map((r: any) => ({ id: Number(r.id), run_id: r.run_id as number | null })));
     }
     await finishCalls(db, out.filter((r) => r.run_id !== null).map((r) => ({ id: r.run_id!, state: "failed" as const, error: reasons.get(r.id)!, summary: "withdrawn" })));
+    await wakeCallJobs(db, out.map((r) => r.id));
     return out;
   });
   if (ended.length) dropQueueCache(db);
@@ -280,6 +282,27 @@ export async function setCallLevels(db: Db, rows: { ref: string; level: number }
 }
 
 /** Stamps `seen_at` on the calls a process awaits. */
+/**
+ * Of calls `ids`, those still queued; inside a write on Postgres their rows are locked for share, so a write that takes or ends
+ * one waits for the caller's transaction (a park, src/data/jobs/park.ts).
+ */
+export async function queuedCallsOf(db: Db, ids: number[]): Promise<number[]> {
+  if (!ids.length) return [];
+  const q = queryDb(db);
+  const sel = q.k.selectFrom("main.remote_calls").select(["id", "state"]).where(inList(db, "id", ids, "bigint")).orderBy("id");
+  const rows = await q.all(db.dialect === "postgres" && db.inTransaction("write") ? sel.forShare() : sel);
+  return rows.filter((r) => r.state === "queued").map((r) => Number(r.id));
+}
+
+/** Whether job `jobId` has a call a Task Runner holds: its process serves that call's workspace tools, so it does not park. */
+export async function jobHasLeasedCall(db: Db, jobId: number): Promise<boolean> {
+  const q = queryDb(db);
+  return (await q.get(q.k.selectFrom("main.remote_calls").select((eb) => eb.lit(1).as("one")).where("job_id", "=", jobId).where("state", "=", "leased").limit(1))) !== undefined;
+}
+
+/** Wakes the parked jobs that wait for calls `ids` (taken, ended or given back); inside the transaction that moved them. */
+export const wakeCallJobs = (db: Db, ids: readonly number[]): Promise<number> => wakeJobs(db, ids.map((id) => wakeKey.call(id)));
+
 export async function markCallersSeen(db: Db, ids: number[], now: number): Promise<void> {
   if (!ids.length) return;
   const q = queryDb(db);

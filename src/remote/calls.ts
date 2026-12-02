@@ -1078,6 +1078,11 @@ type AwaitOptions = {
   onProgress?: (line: string) => void; maxWaitMs?: number; log?: (line: string) => void; workspace?: (db: Db, workspaceId: number) => ToolSession;
   /** Asked on each poll while the call is queued: a reason withdraws it and throws a GivenBackError (its bound runner can no longer take it). */
   giveBack?: (nowMs: number) => Promise<string | null>;
+  /**
+   * Asked on each poll while the call is queued, after the checks above, with the time the next of them that a wait alone can make
+   * due falls due (the follow-up's stick, `maxWaitMs`; Infinity for none): it may throw to park the caller's job (src/runner/park.ts).
+   */
+  park?: (due: number) => Promise<void>;
 };
 
 const parseJson = (v: string | null): unknown => {
@@ -1156,9 +1161,15 @@ async function pollCall(db: Db, id: number, opts: AwaitOptions, ws: WorkspaceSer
           continue;
         }
         // Only time in the queue counts; a helper running the call is not waiting.
-        if (opts.maxWaitMs !== undefined && queued.queuedMs + (queued.queuedSince === null ? 0 : nowMs - queued.queuedSince) >= opts.maxWaitMs) {
+        const inQueue = queued.queuedMs + (queued.queuedSince === null ? 0 : nowMs - queued.queuedSince);
+        if (opts.maxWaitMs !== undefined && inQueue >= opts.maxWaitMs) {
           if (await withdrawCall(db, id, "no helper took the call in time", ["queued"])) throw new WaitLimitError(CALL_WAIT_LIMIT);
           continue;
+        }
+        if (opts.park) {
+          const since = queued.queuedSince ?? queued.since;
+          await opts.park(Math.min(opts.maxWaitMs === undefined ? Infinity : nowMs + opts.maxWaitMs - inQueue,
+            queued.parentId === null ? Infinity : since + (poll.parentLive ? STICKY_CAP_MS : STICKY_MS)));
         }
         if (nowMs - lastLog >= allocation.logEveryMs) {
           lastLog = nowMs;

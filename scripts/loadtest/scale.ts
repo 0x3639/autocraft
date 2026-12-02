@@ -6,11 +6,12 @@
 // when a fail condition holds. No model call and no GitHub request is made.
 //
 //   pnpm loadtest:scale [--smoke] [--dir D] [--tasks N] [--repos N] [--runners N] [--slots N] [--runner-jobs N]
-//                       [--time-scale S] [--max-minutes M] [--no-faults] [--domains LIST] [--pool STEPS] [--tool-host job|pool]
+//                       [--time-scale S] [--max-minutes M] [--no-faults] [--domains LIST] [--pool STEPS] [--tool-host job|pool] [--park]
 //
 // --domains seeds the setting `writer_lock_domains` (a comma list of classes, src/db/domains.ts) before the processes start.
 // --pool seeds `runner_pool_steps` (none, core, task, all or step names, src/runner/pool-steps.ts): those steps' jobs run in the worker pool.
 // --tool-host seeds `workspace_tool_host` (src/build/workspace-host.ts): `pool` serves workspace tool calls from the serve lease holders.
+// --park seeds `runner_park` on (src/runner/park.ts): task runs that only wait park their jobs.
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createWriteStream, mkdirSync, readFileSync, writeFileSync, chmodSync, existsSync, symlinkSync } from "node:fs";
 import { createServer } from "node:http";
@@ -27,7 +28,7 @@ const { values: a } = parseArgs({
     smoke: { type: "boolean", default: false }, dir: { type: "string" },
     tasks: { type: "string" }, repos: { type: "string" }, runners: { type: "string" }, slots: { type: "string" },
     "runner-jobs": { type: "string" }, "time-scale": { type: "string" }, "max-minutes": { type: "string" }, "no-faults": { type: "boolean", default: false },
-    domains: { type: "string" }, pool: { type: "string" }, "tool-host": { type: "string" },
+    domains: { type: "string" }, pool: { type: "string" }, "tool-host": { type: "string" }, park: { type: "boolean", default: false },
   },
 });
 const smoke = a.smoke;
@@ -43,6 +44,7 @@ const cfg = {
   domains: a.domains ?? null,
   pool: a.pool ?? null,
   toolHost: a["tool-host"] ?? null,
+  park: a.park,
 };
 if (cfg.toolHost !== null && cfg.toolHost !== "job" && cfg.toolHost !== "pool") throw new Error("--tool-host is job or pool");
 const S = cfg.scale;
@@ -162,7 +164,7 @@ async function main(): Promise<number> {
   const { saveUserSettings } = await import("../../src/data/runners/user-settings.ts");
   const { saveRunnerMaxCalls } = await import("../../src/data/runners/helpers.ts");
   const now = () => new Date().toISOString();
-  await saveSettings(db, [{ key: "core_v2", value: "1" }, { key: "github_identity", value: "box" }, ...(cfg.domains ? [{ key: "writer_lock_domains", value: cfg.domains }] : []), ...(cfg.pool ? [{ key: "runner_pool_steps", value: cfg.pool }] : []), ...(cfg.toolHost ? [{ key: "workspace_tool_host", value: cfg.toolHost }] : [])], "loadtest");
+  await saveSettings(db, [{ key: "core_v2", value: "1" }, { key: "github_identity", value: "box" }, ...(cfg.domains ? [{ key: "writer_lock_domains", value: cfg.domains }] : []), ...(cfg.pool ? [{ key: "runner_pool_steps", value: cfg.pool }] : []), ...(cfg.toolHost ? [{ key: "workspace_tool_host", value: cfg.toolHost }] : []), ...(cfg.park ? [{ key: "runner_park", value: "1" }] : [])], "loadtest");
   await q.run(q.k.insertInto("main.build_envs").values({ id: "lt-k8s", label: "load test cluster", kind: "kubernetes", enabled: 1, slots: cfg.tasks + 20, key_hash: "none", created_at: now(),
     settings: JSON.stringify({ image: "loadtest/autocraft:fake", toolchainImages: { "rust-stable": "loadtest/toolchain:fake" }, workspaceSlots: cfg.tasks + 20, workspaceCpuRequest: "100m", workspaceMemoryRequest: "256Mi", cpuRequest: "100m", memoryRequest: "256Mi" }) }));
   for (const repo of repos) {
@@ -280,7 +282,7 @@ async function main(): Promise<number> {
   // ---- sampling --------------------------------------------------------------------------------------------------------------
   const { sampleLocks } = await import("../../src/db/lock-sample.ts");
   const { scaleOf } = await import("../../src/runner/scale.ts");
-  type Sample = { t: number; waiters: number; oldestWaitMs: number | null; connections: number; byApp: Record<string, number>; running: number; queued: number; done: number; slots: number; runningJobs: number; taskJobs: number; heldWaiting: number };
+  type Sample = { t: number; waiters: number; oldestWaitMs: number | null; connections: number; byApp: Record<string, number>; running: number; queued: number; done: number; slots: number; runningJobs: number; taskJobs: number; heldWaiting: number; parked: number };
   const samples: Sample[] = [];
   const marks = new Map<string, ReturnType<typeof scaleOf>>();
   const heldSince = new Map<number, number>();
@@ -289,13 +291,14 @@ async function main(): Promise<number> {
     const t = Date.now();
     const [lock, counts, held, mark] = await Promise.all([
       sampleLocks(db).catch(() => null),
-      raw<{ running: unknown; queued: unknown; done: unknown; slots: unknown; jobs: unknown; taskjobs: unknown }>(`SELECT
+      raw<{ running: unknown; queued: unknown; done: unknown; slots: unknown; jobs: unknown; taskjobs: unknown; parked: unknown }>(`SELECT
         (SELECT count(*) FROM task_runs WHERE ended_at IS NULL) AS running,
         (SELECT count(*) FROM tasks WHERE state = 'queued') AS queued,
         (SELECT count(*) FROM tasks WHERE state IN ('done', 'cancelled')) AS done,
         (SELECT count(*) * ${cfg.slots} FROM remote_helpers WHERE readiness = 'ready' AND reported_at > ${Date.now() - 60_000}) AS slots,
         (SELECT count(*) FROM jobs WHERE state = 'running') AS jobs,
-        (SELECT count(*) FROM jobs WHERE state = 'running' AND step = 'task') AS taskjobs`),
+        (SELECT count(*) FROM jobs WHERE state = 'running' AND step = 'task') AS taskjobs,
+        (SELECT count(*) FROM jobs WHERE state = 'waiting') AS parked`),
       // A running task job whose run has no call yet or a call no Task Runner holds: it waits (a pod, a runner) holding a job.
       raw<{ id: unknown }>(`SELECT j.id FROM jobs j JOIN task_runs r ON r.ended_at IS NULL AND r.task_id::text = j.params::json->>'task'
         LEFT JOIN remote_calls c ON c.id::text = r.call_id
@@ -309,7 +312,7 @@ async function main(): Promise<number> {
     samples.push({
       t, waiters: lock?.waiters ?? 0, oldestWaitMs: lock?.oldestWaitMs ?? null, connections: lock?.connections ?? 0,
       byApp: Object.fromEntries(Object.entries(lock?.byApp ?? {}).map(([k, v]) => [k.replace(/^autocraft-/, ""), v.n])),
-      running: Number(c.running), queued: Number(c.queued), done: Number(c.done), slots: Number(c.slots), runningJobs: Number(c.jobs), taskJobs: Number(c.taskjobs), heldWaiting: ids.size,
+      running: Number(c.running), queued: Number(c.queued), done: Number(c.done), slots: Number(c.slots), runningJobs: Number(c.jobs), taskJobs: Number(c.taskjobs), heldWaiting: ids.size, parked: Number(c.parked),
     });
     const m = scaleOf(mark[0]?.value);
     if (m) marks.set(m.at, m);
@@ -471,7 +474,7 @@ async function main(): Promise<number> {
   console.log(`  writer waits (server, longest waiter per 1 s sample): p50 ${fmt(pct(waitsMs, 50))}, p99 ${fmt(pct(waitsMs, 99))}, max ${fmt(Math.max(0, ...waitsMs))}`);
   console.log(`  writer waits (runner process, scale marks): p50 ${fmt(pct(markWaitP50, 50))}, p99 of p99 ${fmt(pct(markWaitP99, 99))}, max ${fmt(Math.max(0, ...markWaitMax))}`);
   console.log(`  waiters peak ${Math.max(0, ...samples.map((s) => s.waiters))}; connections peak ${peakConn} (${Object.entries(appPeak).sort((x, y) => y[1] - x[1]).map(([k, v]) => `${k} ${v}`).join(", ")})`);
-  console.log(`  tasks ${n(final as never)}; run ends ${n(runEnds as never)}`);
+  console.log(`  tasks ${n(final as never)}; run ends ${n(runEnds as never)}; parked jobs peak ${Math.max(0, ...samples.map((s) => s.parked))}`);
   if (runErrors.length) console.log(`  infra run ends: ${runErrors.map((r) => `${Number(r.n)}x ${r.error}`).join(" | ")}`);
   console.log(`  calls ${n(calls as never)}; harness started ${ledger.started}, answered ${ledger.answered}; failed: ${failedCalls.map((r) => `${Number(r.n)}x ${r.error || "(no error)"}`).join(" | ") || "none"}`);
   console.log(`  RSS per running task: p50 ${Math.round(pct(rssPerTask, 50) ?? 0)} MB, max ${Math.round(Math.max(0, ...rssPerTask))} MB; pods created ${cluster.counts().podCreates}, execs ${cluster.counts().execs}`);

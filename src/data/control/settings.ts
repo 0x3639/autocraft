@@ -89,6 +89,12 @@ export const SETTINGS = {
    */
   workspaceToolHost: reg<"job" | "pool">("workspace_tool_host", "text", "job", { live: true, owner: "jobs", shown: false }, (r) => (r === "pool" ? "pool" : "job")),
   writerLockDomains: reg("writer_lock_domains", "text", "none", { live: true, owner: "control", shown: false }, (r) => [...parseDomainClasses(r)].join(",") || "none"),
+  /**
+   * Whether a task run that only waits (a model call no Task Runner took yet, a workspace pod starting) parks its job: the job
+   * gives up its process as `waiting` and an event or the runner tick wakes it (src/runner/park.ts). Read when a job starts;
+   * "1" parks, anything else keeps every wait in the job's process. `autocraft-server runner unpark` wakes the parked jobs.
+   */
+  runnerPark: reg("runner_park", "bool", false, { live: true, owner: "jobs", shown: false }, (r) => r === "1"),
   /** The `now` of the core's last time-due re-check (src/runner/core-steps.ts itemStep): the next one re-checks the waits due after it. */
   coreDueAt: reg<string | null>("core_due_at", "text", null, { live: true, owner: "core", shown: false }, (r) => r ?? null),
   /** AutoCraft's own faults in item core tasks (src/runner/core-health.ts). */

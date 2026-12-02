@@ -614,9 +614,9 @@ const GIVE_BACK_CHECK_MS = 15_000;
  * the interactive lane a runner that no longer runs one, or a user who set their Interactive slots to 0, gives it back. Given back, the run ends as infra on the
  * runner layer, and after the retry rule's backoff the task is bound again to whichever runner can take it then.
  */
-export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, lane: ReturnType<typeof runLane> = "slots"): (nowMs: number) => Promise<string | null> {
+export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, lane: ReturnType<typeof runLane> = "slots"): GiveBack {
   let since: number | null = null, checked = -Infinity, why: RunnerWhy | null = null;
-  return async (nowMs) => {
+  return Object.assign(async (nowMs: number) => {
     if (nowMs - checked >= GIVE_BACK_CHECK_MS) {
       checked = nowMs;
       const [snapshot, accepted] = await db.together(() => Promise.all([loadRunnerSnapshot(db, nowMs), acceptedModels(db)]));
@@ -626,5 +626,8 @@ export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, l
       else since ??= nowMs;
     }
     return why !== null && since !== null && nowMs - since >= GIVE_BACK_AFTER_MS ? `${login}'s Task Runner can no longer take it (${why})` : null;
-  };
+  }, { unable: () => why !== null || checked === -Infinity });
 }
+
+/** giveBackCheck's check; `unable`: the bound runner could not take the call at the last look (or none was made yet), so the wait may end in a give-back. */
+export type GiveBack = ((nowMs: number) => Promise<string | null>) & { unable: () => boolean };
