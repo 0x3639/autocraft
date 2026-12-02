@@ -2657,6 +2657,8 @@ export interface RemoteRunnerCooloffs {
   reason: string | null;
   failures: Generated<number>;
   failures_since: number | null;
+  drop_cooloffs: Generated<number>;
+  drop_cooloff_at: number | null;
 }
 
 export interface RepoDeps {
@@ -4061,7 +4063,7 @@ export const COLUMNS = {
   remote_liveness: ["id", "alive_at", "since"],
   remote_no_taker: ["repo", "since"],
   remote_passages: ["id", "call_id", "run_id", "user_login", "repo", "passage_id", "page", "at"],
-  remote_runner_cooloffs: ["token_id", "login", "until", "reason", "failures", "failures_since"],
+  remote_runner_cooloffs: ["token_id", "login", "until", "reason", "failures", "failures_since", "drop_cooloffs", "drop_cooloff_at"],
   repo_deps: ["repo", "upstream", "sha", "pins", "read_at"],
   repo_permissions: ["login", "repo", "permission", "checked_at"],
   repo_step_approvals: ["repo", "step", "by", "at"],

@@ -6,7 +6,7 @@ import { earlierRunCall } from "../jobs/fragments.ts";
 import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { noteDrops } from "./cooloffs.ts";
 import { deleteOrphanHelpers } from "./cross.ts";
-import { ALIVE_STALE_MS, CALLER_GONE_MS, DROP_WINDOW_MS, FAILURE_WINDOW_MS, KEEP_MS, LEASE_PREFIX, dropQueueCache, lostLeaseExpr, lostReasonExpr, queuedMsAfter, sha256hex } from "./calls-shared.ts";
+import { ALIVE_STALE_MS, CALLER_GONE_MS, DROP_COOLOFF_RESET_MS, DROP_WINDOW_MS, FAILURE_WINDOW_MS, KEEP_MS, LEASE_PREFIX, dropQueueCache, lostLeaseExpr, lostReasonExpr, queuedMsAfter, sha256hex } from "./calls-shared.ts";
 import { bury, finishCalls } from "./calls-unlease.ts";
 import type { ClaimFacts, ExpiryResult } from "./types.ts";
 
@@ -100,7 +100,8 @@ export async function pruneRemote(db: Db, now: number): Promise<void> {
     await q.run(q.k.deleteFrom("main.remote_passages").where("at", "<", old));
     await q.run(q.k.deleteFrom("main.remote_lease_drops").where("at", "<", now - DROP_WINDOW_MS));
     await q.run(q.k.deleteFrom("main.remote_runner_cooloffs").where((eb) => eb.and([eb(eb.fn.coalesce("until", eb.lit(0)), "<=", now),
-      eb.or([eb("failures", "=", 0), eb("failures_since", "<", now - FAILURE_WINDOW_MS)])])));
+      eb.or([eb("failures", "=", 0), eb("failures_since", "<", now - FAILURE_WINDOW_MS)]),
+      eb.or([eb("drop_cooloff_at", "is", null), eb("drop_cooloff_at", "<", now - DROP_COOLOFF_RESET_MS)])])));
     await deleteOrphanHelpers(db);
   });
 }
