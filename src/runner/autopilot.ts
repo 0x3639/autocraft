@@ -26,7 +26,7 @@ import { enqueueJobs, loadDeadlineStops, loadLastJobPerStep, loadLaneInputs, loa
 import { loadTakerSignature } from "../data/runners/index.ts";
 import { trackedNames } from "../repos.ts";
 import { refreshOutsideHolds } from "../outside.ts";
-import { triageDue } from "../triage/select.ts";
+import { loadTriage, triageRefusal } from "../triage/select.ts";
 import type { Db } from "../db/index.ts";
 
 /** Fallback only: the planner normally runs on a content change, a finished job or a wait coming due. */
@@ -157,7 +157,12 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
     detect: async (db, ctx) => {
       // Only repos with an item due for labels: the lane's idle hold compares global topic counters, which move with any change on
       // any repo, so it cannot keep a repo with nothing to label from being queued again.
-      const due = new Set((await triageDue(db, "label")).map((p) => p.facts.repo));
+      if (!ctx.tracked.length) return [];
+      // The set of repos only: loadTriage with the pipeline's refusal check, without the ordering triageDue reads items for.
+      const due = new Set<string>();
+      for (const { facts, actions } of await loadTriage(db)) {
+        if (actions.some((a) => a.kind === "label" && triageRefusal(facts, a, "pipeline") === null)) due.add(facts.repo);
+      }
       const repos = ctx.tracked.filter((repo) => due.has(repo));
       return (await withWriteRoom(db, ctx, "labels-apply", "labels-apply", repos)).map((repo) => ({ step: "labels-apply", params: { repo } }));
     },
