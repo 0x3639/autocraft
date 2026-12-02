@@ -27,6 +27,7 @@ import { loadTakerSignature } from "../data/runners/index.ts";
 import { trackedNames } from "../repos.ts";
 import { refreshOutsideHolds } from "../outside.ts";
 import type { Db } from "../db/index.ts";
+import { JOBS_DOMAIN } from "../db/domains.ts";
 
 /** Fallback only: the planner normally runs on a content change, a finished job or a wait coming due. */
 export const PLAN_EVERY_MS = 5 * 60_000;
@@ -654,7 +655,7 @@ export async function applyProposals(db: Db, proposals: Proposal[], opts: PlanOp
     await saveLaneState(db, [...marks, ...fps]);
     if (!opts.wakeAt) await removeLaneState(db, [{ kind: "mark", step: MARK_WAKE_AT }]);
     return queued;
-  });
+  }, { locks: [JOBS_DOMAIN] });
   for (const [i, { p, params }] of accepted.entries()) {
     log(ids.has(i) ? `autopilot: job ${ids.get(i)}: ${p.step} ${JSON.stringify(params)}` : `autopilot: ${p.step}: not queued: ${p.step} with these settings is already queued`);
   }

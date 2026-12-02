@@ -3,6 +3,7 @@ import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
+import { JOBS_DOMAIN } from "../../db/domains.ts";
 import { lastLeaseOf, remoteQueuedOf } from "../runners/fragments.ts";
 import { resumingJobs } from "./fragments.ts";
 import { hasFilter, nowIso, numberOf, octets, perItemOf, repoVisible } from "./sql.ts";
@@ -13,11 +14,11 @@ const CALLER_STALE_MS = 75_000;
 
 /**
  * One `INSERT ... SELECT ... WHERE NOT EXISTS` (a queued job with the same step and params) `RETURNING id`; maps input index to job id, refused indexes are duplicates. Validation stays in feature code.
- * A repeat of the same step and params within `jobs` is refused too: the first one is queued.
+ * A repeat of the same step and params within `jobs` is refused too: the first one is queued. Under the job queue's domain, so
+ * two enqueues of the same job cannot both find none queued.
  */
 export async function enqueueJobs(db: Db, jobs: NewJob[]): Promise<{ queued: Map<number, number>; refused: number[] }> {
-  const queued = new Map<number, number>();
-  if (!jobs.length) return { queued, refused: [] };
+  if (!jobs.length) return { queued: new Map(), refused: [] };
   const q = queryDb(db);
   const at = nowIso();
   const keyOf = (step: string, params: string): string => `${step}\0${params}`;
@@ -29,7 +30,7 @@ export async function enqueueJobs(db: Db, jobs: NewJob[]): Promise<{ queued: Map
     first.set(key, idx);
     rows.push({ idx, step: j.step, params, repo: j.repo, by: j.by, at });
   });
-  const insert = async (chunk: typeof rows): Promise<void> => {
+  const insert = async (chunk: typeof rows, queued: Map<number, number>): Promise<void> => {
     const v = kx.valuesTable(db, chunk, { idx: "bigint", step: "text", params: "text", repo: "text", by: "text", at: "text" }, "v");
     const out = await q.all(q.k.insertInto("jobs").columns(["step", "params", "repo", "requested_by", "requested_at", "state"])
       .expression((eb) => eb.selectFrom(v).select(["v.step", "v.params", "v.repo", "v.by", "v.at", kx.literal("queued").as("state")])
@@ -42,8 +43,12 @@ export async function enqueueJobs(db: Db, jobs: NewJob[]): Promise<{ queued: Map
     }
   };
   const parts = kx.chunks(rows);
-  if (parts.length === 1) await insert(parts[0]!);
-  else await db.write(async () => { for (const p of parts) await insert(p); });
+  // A fresh map per try: the write runs again after a deadlock.
+  const queued = await db.write(async () => {
+    const out = new Map<number, number>();
+    for (const p of parts) await insert(p, out);
+    return out;
+  }, { locks: [JOBS_DOMAIN] });
   return { queued, refused: jobs.map((_, i) => i).filter((i) => !queued.has(i)) };
 }
 
@@ -125,12 +130,13 @@ function limitOf(params: string): number | null {
  * (the same work running, the step already working `cap` repos, a running job of a mutex step) are the SQL twin of
  * `jobBlock` with `states: ["running"]`. `lane`: the job's lane param; a per-item job (`approved` or `item`) is one per PR
  * `number`, outside the repo count, and an `item` job also clashes with a job of its repo without a lane. A core `task` job is
- * one per `task`.
+ * one per `task`. Under the job queue's domain: under READ COMMITTED two claims whose rules clash would each find the other's
+ * job still queued.
  */
 export async function claimJob(db: Db, c: { id: number; step: string; repo: string | null; number: number | null; task?: number | null; lane?: string | null; cap: number | null; mutexSteps: string[]; logPath: string }): Promise<boolean> {
   const q = queryDb(db);
   const running = (eb: kx.AnyEb, alias: string): any => (kx.schemaEb(eb) as any).selectFrom(`jobs as ${alias}`).where(`${alias}.state`, "=", "running");
-  const res = await q.run(q.k.updateTable("jobs").set({ state: "running", started_at: nowIso(), log_path: c.logPath })
+  const res = await db.write(() => q.run(q.k.updateTable("jobs").set({ state: "running", started_at: nowIso(), log_path: c.logPath })
     .where("id", "=", c.id).where("state", "=", "queued")
     .where((eb) => {
       const same = running(eb, "s").where("s.step", "=", c.step).select(eb.lit(1).as("one"));
@@ -157,7 +163,7 @@ export async function claimJob(db: Db, c: { id: number; step: string; repo: stri
       }
       if (c.mutexSteps.length) conds.push(eb.not(eb.exists(running(eb, "m").where("m.step", "in", c.mutexSteps).select(eb.lit(1).as("one")))));
       return eb.and(conds);
-    }));
+    })), { locks: [JOBS_DOMAIN] });
   return res.changes > 0;
 }
 
@@ -174,17 +180,19 @@ export async function failQueued(db: Db, rows: { id: number; error: string }[]):
   if (!rows.length) return 0;
   const q = queryDb(db);
   const at = nowIso();
-  let n = 0;
-  for (const part of kx.batches(rows)) {
-    n += (await q.run(q.k.updateTable("jobs").set({ state: "failed", ended_at: at, error: kx.caseOf("id", part.map((r) => [r.id, r.error] as const)) })
-      .where(kx.inList(q, "id", part.map((r) => r.id), "bigint")).where("state", "=", "queued"))).changes;
-  }
-  return n;
+  return await db.write(async () => {
+    let n = 0;
+    for (const part of kx.batches(rows)) {
+      n += (await q.run(q.k.updateTable("jobs").set({ state: "failed", ended_at: at, error: kx.caseOf("id", part.map((r) => [r.id, r.error] as const)) })
+        .where(kx.inList(q, "id", part.map((r) => r.id), "bigint")).where("state", "=", "queued"))).changes;
+    }
+    return n;
+  }, { locks: [JOBS_DOMAIN] });
 }
 
 /**
  * A command-line run: inserts the `running` row and sets its log file `<logDir>/job-<id>.log` (the id names it). The
- * caller opens the gate and this insert in one `db.write`; the pid follows through `setPids`.
+ * caller opens the gate and this insert in one `db.write` under the job queue's domain (JOBS_DOMAIN); the pid follows through `setPids`.
  */
 export async function claimCliJob(db: Db, o: { step: string; params: Record<string, unknown>; repo: string | null; logDir: string }): Promise<CliJob> {
   const q = queryDb(db);
@@ -194,5 +202,5 @@ export async function claimCliJob(db: Db, o: { step: string; params: Record<stri
     const logPath = `${o.logDir}/job-${id}.log`;
     await q.run(q.k.updateTable("jobs").set({ log_path: logPath }).where("id", "=", id));
     return { id, logPath };
-  });
+  }, { locks: [JOBS_DOMAIN] });
 }
