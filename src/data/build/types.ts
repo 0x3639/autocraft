@@ -81,6 +81,8 @@ export type NewTask = {
   /** Unified git diff applied to the checkout before the plan runs. */
   patch?: string;
   warm?: Warm; warmImage?: string; warmVersion?: string; warmRev?: number;
+  /** Hash of the task's whole input (src/build/tasks.ts inputKeyOf), for tasks a caller reuses (createTaskOnce). */
+  inputKey?: string;
 };
 export type CancelOutcome = { id: number; repo: string; was: TaskState; result: "cancelled" | "already" | "missing" };
 export type PodRun = Selectable<DB["build_pod_runs"]>;
@@ -185,7 +187,7 @@ export type CallActivity = {
 };
 export type WorkspacePass = { rows: WorkspaceRow[]; calls: Map<number, CallActivity>; bound: Map<number, "queued" | "leased"> };
 /** `agent_login`, `progress` and `parent_id` are set only by the MCP Connector's workspace tools. */
-export type NewWorkspaceCall = Omit<WorkspaceCallRow, "id" | "agent_login" | "progress" | "parent_id"> & { agent_login?: string | null; progress?: string | null; parent_id?: number | null };
+export type NewWorkspaceCall = Omit<WorkspaceCallRow, "id" | "agent_login" | "progress" | "parent_id" | "held_by"> & { agent_login?: string | null; progress?: string | null; parent_id?: number | null; held_by?: string | null };
 export type ToolCallQuery = { tool?: string; n?: number; id?: number; ids?: number[] };
 /** A tool call's bookkeeping: its `acct` numbers (from the result) and the background flag and time limit of its arguments. */
 export type CallAccounting = {

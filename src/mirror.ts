@@ -19,6 +19,8 @@ import { classifyFailure, clearRepoFailure, recordRepoFailure } from "./sync-err
 import { exclusive } from "./async-seq.ts";
 import { isFenced } from "./db/fence.ts";
 import { emitMirrorChanges, mirrorBefore } from "./mirror-events.ts";
+import { itemDomain } from "./db/domains.ts";
+import { domainWrite } from "./db/domain-write.ts";
 import { formalReviews, gateRow, writerReviews } from "./merge/writer-reviews.ts";
 import { readGate } from "./merge/changes-requested.ts";
 import type { Db } from "./db/index.ts";
@@ -47,7 +49,7 @@ export const REPOS_QUERY = `
 query($login: String!, $after: String) {
   rateLimit { cost remaining resetAt }
   repositoryOwner(login: $login) {
-    repositories(first: 100, after: $after, isArchived: false) {
+    repositories(first: 25, after: $after, isArchived: false) {
       pageInfo { hasNextPage endCursor }
       nodes {
         name visibility defaultBranchRef { name }
@@ -387,13 +389,18 @@ async function writeNodes(db: Db, nodes: readonly NodeWrite[], opts: { force?: b
     return [gateRow(w.repo, w.n.number, writerReviews(o.nodes), w.readAt ?? readAt)];
   });
   // What the write changed, compared and handed to the item core in its own transaction: the events commit with the items.
-  await db.write(async () => {
+  // Under the page's item domains, which hold its mirror rows, so pages of other items and the item core's steps for them run
+  // alongside. A new author binding or another item's links run it again under the writer lock; the queued calls of items it
+  // ends are withdrawn in it, by compare-and-sets on their state, as the item core's steps withdraw theirs.
+  const write = async (): Promise<void> => {
     const before = await mirrorBefore(db, keys, entries.filter((e) => e.detail === "full").map((e) => ({ repo: e.repo, number: e.row.number })));
     if (entries.length) await saveItems(db, entries, { readAt, force: opts.force });
     if (gates.length) await saveGates(db, gates);
     if (opts.inside) await opts.inside();
     await emitMirrorChanges(db, keys, before);
-  });
+  };
+  if (keys.length) await domainWrite(db, keys.map(itemDomain), "the mirror rows of other items", write);
+  else await db.write(write);
   if (opts.client) for (const t of truncated) await readTruncatedGate(db, opts.client, t.repo, t.number);
 }
 
@@ -1096,9 +1103,11 @@ async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, trac
       if (reached > (orgHigh as string)) closing.push(async () => void await advanceOrgHighWater(db, reached));
       const last = plan.state.search_catchup_at;
       if (!last || now.getTime() - new Date(last).getTime() >= CATCHUP_EVERY_MS) {
+        // Recorded before it runs: a catch-up the process limit (deploy/periodic.sh) cuts short is not started again by every
+        // following run, which would keep each of them from reaching the chores after the poll.
+        await saveSyncState(db, { search_catchup_at: started });
         const c = await syncBySearch(db, client, tracked, iso(new Date(new Date(high).getTime() - CATCHUP_SPAN_MS)), iso(new Date(high)), closing);
         items += c.count;
-        state.search_catchup_at = started;
       }
       // One org-wide search covers every tracked repo, so each counts as synced now.
       // The search read every home-org repo, so errors of earlier runs other than not-found are stale; a failure of this run (at >= started) stays.
@@ -1119,7 +1128,14 @@ async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, trac
       if (!at || now.getTime() - new Date(at).getTime() >= META_REFRESH_MS) {
         // First: a repo the listing finds gone was synced until now.
         await close();
-        await refreshRepoList(db, client, tracked, plan.failing);
+        // The search already read every repo's items: a listing GitHub does not answer is tried again by the next run, and this
+        // run goes on to the chores after the poll.
+        try {
+          await refreshRepoList(db, client, tracked, plan.failing);
+        } catch (e) {
+          if (isFenced(e)) throw e;
+          console.warn(`repo list: not refreshed: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+        }
       }
     } else {
       syncFailures = 0;

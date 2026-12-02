@@ -19,6 +19,7 @@ import type { FailingTest } from "../../item/contract.ts";
 import { optionalChecks } from "../../optional-checks.ts";
 import { readFailure, type CiFailure } from "../../task/ci-logs.ts";
 import { flakeConfig, knownFlakesIn, learnFlakes, passedSince } from "../flakes.ts";
+import { queueAuthors } from "./authors.ts";
 import { buildCar } from "./build.ts";
 import { failingOf as storedFailing, UNREPORTED_NOTE } from "./ci.ts";
 import { culpritAsk, culpritsOf, modelCulpritCalls, traceCulprits, type CulpritCalls } from "./culprit.ts";
@@ -250,7 +251,7 @@ export async function failureFacts(ctx: PassCtx, train: Train, car: Car, reading
   const ask = await culpritAsk(ctx.db, ctx.git, car, aboveCars, logs);
   if (!ask) return facts;
   const id = await calls.ask(ctx.db, ask);
-  await updateCars(ctx.db, [{ id: car.id, at: ctx.now.toISOString(), set: { culpritCall: id, summary: "its CI failed and the log traces to no PR; a model read of the failure is asked" }, onlyIf: ACTIVE_BATCH }]);
+  await updateCars(ctx.db, ctx.repo, [{ id: car.id, at: ctx.now.toISOString(), set: { culpritCall: id, summary: "its CI failed and the log traces to no PR; a model read of the failure is asked" }, onlyIf: ACTIVE_BATCH }]);
   ctx.log(`  ${car.branch}: the failure traces to no PR; asked a model read of it (call ${id})`);
   return { ...facts, culprits: "asking" };
 }
@@ -279,11 +280,12 @@ export async function startLayers(ctx: PassCtx, input: StartInput): Promise<Car[
   const at = ctx.now.toISOString();
   const actor = await pipelineActor(ctx.db, ctx.repo, ctx.deps.exec, ctx.deps.bot);
   const resolution = resolutionLookup(ctx.db, ctx.repo, ctx.git);
+  const authors = await queueAuthors(ctx.db, ctx.queue);
   const news: NewCar[] = [];
   let cur = input.base;
   for (const layer of layers) {
     if (!layer.length) continue;
-    const built = await buildCar(ctx.git, { repo: ctx.repo, base: cur, prs: layer, who: { name: actor.name, email: actor.email }, resolution });
+    const built = await buildCar(ctx.git, { repo: ctx.repo, base: cur, prs: layer, who: { name: actor.name, email: actor.email }, authors, resolution });
     for (const e of resolutionEvents(ctx.repo, built)) await ctx.emit(e);
     for (const l of built.later) await ctx.emit({ kind: "left-car", item: { repo: ctx.repo, number: l.number }, car: input.splitOf, reason: l.why });
     if (!built.merged.length) continue;
@@ -299,9 +301,9 @@ export async function startLayers(ctx: PassCtx, input: StartInput): Promise<Car[
   const of = input.belowCount + cars.length;
   for (const [i, car] of cars.entries()) {
     const r = await ctx.ci.start(car);
-    if (r.ok) await updateCars(ctx.db, [{ id: car.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at }, onlyIf: ACTIVE_BATCH }]);
+    if (r.ok) await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at }, onlyIf: ACTIVE_BATCH }]);
     else {
-      await updateCars(ctx.db, [{ id: car.id, at, set: { summary: `${input.why}; its CI did not start: ${r.error.replace(/\s+/g, " ").slice(0, 200)}` }, onlyIf: ACTIVE_BATCH }]);
+      await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { summary: `${input.why}; its CI did not start: ${r.error.replace(/\s+/g, " ").slice(0, 200)}` }, onlyIf: ACTIVE_BATCH }]);
       ctx.log(`  ${car.branch}: its CI did not start: ${r.error.slice(0, 200)}`);
     }
     for (const m of car.members) {
@@ -314,13 +316,13 @@ export async function startLayers(ctx: PassCtx, input: StartInput): Promise<Car[
 /** Ends cars: closes their integration PRs (which cancels their runs) and records their end state. */
 async function endCars(ctx: PassCtx, cars: readonly { car: Car; state: "failed" | "split" | "superseded"; summary: string }[]): Promise<void> {
   for (const c of cars) await ctx.ci.close(c.car, c.summary);
-  await updateCars(ctx.db, cars.map((c): CarUpdate => ({ id: c.car.id, at: ctx.now.toISOString(), set: { state: c.state, summary: c.summary }, onlyIf: ACTIVE_BATCH })));
+  await updateCars(ctx.db, ctx.repo, cars.map((c): CarUpdate => ({ id: c.car.id, at: ctx.now.toISOString(), set: { state: c.state, summary: c.summary }, onlyIf: ACTIVE_BATCH })));
 }
 
 /** The wrongly ejected PRs go back to the queue, and their ejections are settled `wrong`. */
 async function requeue(ctx: PassCtx, wrong: readonly Ejection[]): Promise<void> {
   if (!wrong.length) return;
-  await settleEjections(ctx.db, wrong.map((e) => e.id), "wrong");
+  await settleEjections(ctx.db, ctx.repo, wrong.map((e) => e.id), "wrong");
   for (const e of wrong) {
     await ctx.emit({ kind: "left-car", item: { repo: ctx.repo, number: e.number }, car: e.car ?? 0, reason: "its ejection did not remove the failure: the car rebuilt without it failed the same way, so it goes back to the queue" });
   }
@@ -332,7 +334,7 @@ export async function applyVerdict(ctx: PassCtx, train: Train, car: Car, reading
   const at = ctx.now.toISOString();
   const note = async (summary: string): Promise<void> => {
     if (car.summary === summary || ctx.dryRun) return;
-    await updateCars(ctx.db, [{ id: car.id, at, set: { summary }, onlyIf: ACTIVE_BATCH }]);
+    await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { summary }, onlyIf: ACTIVE_BATCH }]);
     ctx.log(`  ${car.branch}: ${summary}`);
   };
   const dry = async (would: string, members: readonly CarMember[] = car.members): Promise<Train> => {
@@ -362,7 +364,7 @@ export async function applyVerdict(ctx: PassCtx, train: Train, car: Car, reading
       await note(`its CI failed (${why}); the rerun of its failed jobs was refused and is asked again`);
       return train;
     }
-    await updateCars(ctx.db, [{ id: car.id, at, set: { ciReruns: car.ciReruns + 1, ciRerunAt: at, firstFailedAt: null, failedJob: null, summary: `its CI failed (${why}); its failed jobs are rerun once` }, onlyIf: ACTIVE_BATCH }]);
+    await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { ciReruns: car.ciReruns + 1, ciRerunAt: at, firstFailedAt: null, failedJob: null, summary: `its CI failed (${why}); its failed jobs are rerun once` }, onlyIf: ACTIVE_BATCH }]);
     ctx.log(`  ${car.branch}: ${why}; reran its failed jobs once`);
     return await loadTrain(ctx.db, ctx.repo);
   }
@@ -386,7 +388,7 @@ export async function applyVerdict(ctx: PassCtx, train: Train, car: Car, reading
     const drop = new Set(names);
     const quiet: PassCtx = { ...ctx, emit: (e) => (e.kind === "left-car" && drop.has(e.item.number) ? Promise.resolve() : ctx.emit(e)) };
     await rebuildFrom(quiet, train, stackOf(train).findIndex((c) => c.id === car.id), car.base, `Closing: ${summary}.`, { ...o.rebuild, drop });
-    await updateCars(ctx.db, [{ id: car.id, at, set: { state: "failed", summary } }]);
+    await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { state: "failed", summary } }]);
     return await loadTrain(ctx.db, ctx.repo);
   }
 
@@ -448,7 +450,7 @@ async function settleGreen(ctx: PassCtx, train: Train, readings: ReadonlyMap<num
     if (readings.get(car.id)?.state !== "green") continue;
     if (car.parentId !== null && topOfLineage(train, car)) {
       const lineage = await lineageOf(ctx, car);
-      if (lineage.length) { await settleEjections(ctx.db, lineage.map((e) => e.id), "held"); ctx.log(`  ${car.branch}: green without ${list(lineage.map((e) => e.number))}: their ejections held`); }
+      if (lineage.length) { await settleEjections(ctx.db, ctx.repo, lineage.map((e) => e.id), "held"); ctx.log(`  ${car.branch}: green without ${list(lineage.map((e) => e.number))}: their ejections held`); }
     }
     if (car.ciReruns > 0) {
       // What failed before the rerun is the read stored then; a read of the green tip now names nothing that failed.
@@ -475,7 +477,7 @@ export async function handleFailures(ctx: PassCtx, train: Train, readings: Reado
     // Nothing new: the landing decides once everything ended, which a required check that never reports keeps from happening.
     if (reading.unreported?.length && !ctx.dryRun) {
       const summary = `${UNREPORTED_NOTE}: ${reading.unreported.join(", ")}`;
-      if (car.summary !== summary) await updateCars(ctx.db, [{ id: car.id, at: ctx.now.toISOString(), set: { summary }, onlyIf: ACTIVE_BATCH }]);
+      if (car.summary !== summary) await updateCars(ctx.db, ctx.repo, [{ id: car.id, at: ctx.now.toISOString(), set: { summary }, onlyIf: ACTIVE_BATCH }]);
     }
     return train;
   }
@@ -492,7 +494,7 @@ export async function handleFailures(ctx: PassCtx, train: Train, readings: Reado
   // A rebuilt car at the top of its rebuild that fails, but not the way its parent did: the ejections behind it held.
   if (verdict.kind !== "wait" && !facts.wrong.length && !facts.belowRunning && car.parentId !== null && topOfLineage(train, car) && !ctx.dryRun) {
     const lineage = await lineageOf(ctx, car);
-    if (lineage.length) await settleEjections(ctx.db, lineage.map((e) => e.id), "held");
+    if (lineage.length) await settleEjections(ctx.db, ctx.repo, lineage.map((e) => e.id), "held");
   }
   return await applyVerdict(ctx, train, car, reading, facts, verdict, o);
 }

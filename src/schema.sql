@@ -137,6 +137,10 @@ CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 -- since 1970) lies ahead and renews it every few seconds; a standby takes an expired lease and moves `epoch`, which fences
 -- the writes of every earlier holder (src/db/fence.ts). Unused on SQLite.
 CREATE TABLE IF NOT EXISTS leader_leases (role TEXT PRIMARY KEY, holder TEXT NOT NULL, epoch INTEGER NOT NULL, expires_ms INTEGER NOT NULL);
+-- Never holds a row: on Postgres every write transaction of `pg_write_mode` serializable takes it ROW EXCLUSIVE before its
+-- snapshot, and lock-mode and truly global writes take it SHARE or EXCLUSIVE, so the two kinds never run at once and a
+-- serializable write that waited for a global one reads what it committed (src/db/write-mode.ts). Unused on SQLite.
+CREATE TABLE IF NOT EXISTS write_gate (id INTEGER PRIMARY KEY);
 -- whitelist rule defaults; editable with `autocraft-server whitelist rule`
 INSERT OR IGNORE INTO settings VALUES ('whitelist_min_merged', '5');
 INSERT OR IGNORE INTO settings VALUES ('whitelist_min_merge_rate', '0.6');
@@ -249,7 +253,7 @@ CREATE TABLE IF NOT EXISTS mcp_tokens (
   created_at TEXT NOT NULL, last_used_at TEXT, expires_at TEXT NOT NULL,
   can_run INTEGER NOT NULL DEFAULT 0, -- 1 exactly when kind = 'runner'; read by servers from before `kind`, written until it is dropped
   idle_claim_at INTEGER,              -- ms since epoch: the token's last claim that found nothing to take (src/remote/room.ts)
-  idle_tiers TEXT, idle_repos TEXT,   -- JSON: the tiers and repos (null: any) that empty claim asked for
+  idle_tiers TEXT, idle_repos TEXT,   -- JSON: the tiers that empty claim asked for; idle_repos is null (My repos decide a runner's repos)
   kind TEXT NOT NULL DEFAULT 'connector', -- connector | runner
   machine TEXT,                       -- runner: JSON { hostname, platform, arch } the runner sent at login
   can_agent INTEGER NOT NULL DEFAULT 0,
@@ -311,7 +315,7 @@ CREATE TABLE IF NOT EXISTS remote_helpers (
   harness TEXT NOT NULL,
   models TEXT NOT NULL, reserve TEXT NOT NULL, usage TEXT,
   reported_at INTEGER NOT NULL,       -- ms since epoch
-  slots INTEGER, busy INTEGER,        -- calls the helper runs at once (its user's Max calls at once and the fast lane), and how many run now
+  slots INTEGER, busy INTEGER,        -- calls the helper runs at once (its Max calls at once and the fast lane), and how many run now
   last_error TEXT,                    -- JSON { text, at }: the helper's last failure that no success has cleared
   helper_version TEXT                 -- the helper's version from its latest status or claim
 );
@@ -337,7 +341,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS runner_logins_code ON runner_logins(user_code)
 CREATE UNIQUE INDEX IF NOT EXISTS runner_logins_secret ON runner_logins(secret_hash);
 CREATE INDEX IF NOT EXISTS runner_logins_expires ON runner_logins(expires_at);
 -- Each user's own settings, one row per key (src/remote/reserve.ts: reserve_five_hour, reserve_weekly; src/remote/my-repos.ts: repos;
--- src/remote/max-calls.ts: max_calls; manual_only: '1' when the user's runners take only the calls the user picked and
+-- manual_only: '1' when the user's runners take only the calls the user picked and
 -- follow-ups of their own sessions).
 CREATE TABLE IF NOT EXISTS user_settings (
   login TEXT NOT NULL COLLATE NOCASE,
@@ -586,7 +590,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   params TEXT NOT NULL,               -- JSON object, validated
   requested_by TEXT NOT NULL,         -- login, 'pipeline' (autopilot), 'cli' (a command-line run) or 'cli-queue' (queued by a command)
   requested_at TEXT NOT NULL,
-  state TEXT NOT NULL,                -- queued | running | done | failed | cancelled
+  state TEXT NOT NULL,                -- queued | running | waiting (parked, holds no process) | done | failed | cancelled
   started_at TEXT, ended_at TEXT,
   progress TEXT,                      -- one line, set while running
   summary TEXT,                       -- one line when done
@@ -1006,7 +1010,7 @@ CREATE TABLE IF NOT EXISTS remote_calls (
   pick_until INTEGER,                 -- the pick counts until then
   no_taker_since INTEGER,             -- while queued: since when no Task Runner may take it (src/remote/takers.ts); withdrawn after a while
   bundle_hash TEXT,                   -- the reuse key (src/remote/reuse-key.ts): a resumed job adopts its earlier run's call with the same key
-  consumed_at INTEGER,                -- when the caller read the done reply; a done call not yet read can still be adopted
+  consumed_at INTEGER,                -- when the caller read the end (a done reply or a failure); a done call not yet read can still be adopted
   base_stdin TEXT,                    -- the bundle's stdin as queued, once a lease rewrote it (a workspace session's resume note)
   refusals INTEGER NOT NULL DEFAULT 0, -- retries after a model's safety filter declined the call (submitCall): at most one, and none uses an attempt
   refused_token INTEGER               -- the runner token whose model declined the call, when it was queued again for another Task Runner: not offered it again
@@ -3720,6 +3724,20 @@ CREATE INDEX IF NOT EXISTS task_runs_task ON task_runs(task_id, id);
 CREATE INDEX IF NOT EXISTS task_runs_live ON task_runs(claimed_at) WHERE ended_at IS NULL;
 CREATE INDEX IF NOT EXISTS task_runs_call ON task_runs(call_id) WHERE call_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS task_runs_runner ON task_runs(runner_login, id) WHERE runner_login IS NOT NULL;
+
+-- A task run's journal (src/task/journal.ts): one row per stage the run began, so its next job (after a park or a restart)
+-- goes on from the stage instead of replaying the step. stage: `gate:<call id>`, the gate pass of the report that call
+-- returned. data: JSON of what the stage began with; result: JSON of how it ended, null while it is open. Deleted with the
+-- run's end.
+CREATE TABLE IF NOT EXISTS task_run_stages (
+  run_id INTEGER NOT NULL,
+  stage TEXT NOT NULL,
+  data TEXT NOT NULL,
+  result TEXT,
+  started_at TEXT NOT NULL,
+  ended_at TEXT,
+  PRIMARY KEY (run_id, stage)
+);
 
 -- An item session (design 3.1): one model session in a workspace pod, resumed across an item's pushing tasks. form: push |
 -- read-only (reviews and replies, in a workspace of their own). state: live | ended.

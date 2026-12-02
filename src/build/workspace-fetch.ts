@@ -17,6 +17,7 @@
 // (adoptSeedFetches), which finds its fetch pod again when that still runs.
 import type { Db } from "../db/index.ts";
 import { envVar } from "../env.ts";
+import { holderId, mayTakeOver } from "./holder.ts";
 import type { ExecResult, KPod, KubeApi } from "./kube-api.ts";
 import { addWorkspaceCalls, loadEnvs, loadRunningSeeds, loadToolCalls, markCalls } from "../data/build/index.ts";
 import { envSettings } from "./envs.ts";
@@ -341,22 +342,23 @@ export async function startSeedFetch(db: Db, api: KubeApi, w: Pick<WorkspaceRow,
   const iso = new Date(now()).toISOString();
   const row = (await addWorkspaceCalls(db, [{
     workspace_id: w.id, n: null, tool: "seed", args: JSON.stringify({ fetch: dir }), state: "running", result: null, created_at: iso, started_at: iso,
-    deadline_at: new Date(now() + DEPENDENCIES_CALL_MS + CALL_GRACE_MS).toISOString(), finished_at: null, run_id: null,
+    deadline_at: new Date(now() + DEPENDENCIES_CALL_MS + CALL_GRACE_MS).toISOString(), finished_at: null, run_id: null, held_by: holderId(),
   }]))[0]!;
   runSeedFetch(db, api, w, row, dir, o);
   return row;
 }
 
 /**
- * The job's takeover of the workspace's seed fetch when it starts serving the workspace's tool calls: a running fetch row that no
- * fetch of this process runs was left by a process that ended (a runner restart). The newest such row is fetched again on the same
+ * The takeover of the workspace's seed fetch when a process starts serving the workspace's tool calls: a running fetch row whose
+ * process has exited (a runner restart; src/build/holder.ts) was left behind, while one another live process runs (the job that
+ * seeded the workspace, under a workspace tool host) is left to it. The newest such row is fetched again on the same
  * row, which waits for its fetch pod when that still runs; older ones, and all of them when this process runs a later fetch, were
  * superseded and are failed.
  */
 export async function adoptSeedFetches(db: Db, api: KubeApi, workspaceId: number, o: { now?: () => number } = {}): Promise<void> {
   const now = o.now ?? Date.now;
   const mine = seedFetches.get(workspaceId);
-  const left = (await loadRunningSeeds(db, [workspaceId])).filter((r) => seedFetchDir(r.args) !== null && r.id !== mine?.row);
+  const left = (await loadRunningSeeds(db, [workspaceId])).filter((r) => seedFetchDir(r.args) !== null && r.id !== mine?.row && mayTakeOver(r.held_by));
   if (!left.length) return;
   const newest = left.at(-1)!;
   const take = mine && (!mine.settled || mine.row > newest.id) ? undefined : newest;
@@ -368,7 +370,7 @@ export async function adoptSeedFetches(db: Db, api: KubeApi, workspaceId: number
   if (!take) return;
   const w = await getWorkspace(db, workspaceId);
   if (!w) return;
-  await markCalls(db, [{ id: take.id, where: ["running"], set: { deadline_at: new Date(now() + DEPENDENCIES_CALL_MS + CALL_GRACE_MS).toISOString() } }]);
+  if (!(await markCalls(db, [{ id: take.id, where: ["running"], set: { deadline_at: new Date(now() + DEPENDENCIES_CALL_MS + CALL_GRACE_MS).toISOString(), held_by: holderId() } }])).has(take.id)) return;
   runSeedFetch(db, api, w, take.id, seedFetchDir(take.args)!, o);
 }
 

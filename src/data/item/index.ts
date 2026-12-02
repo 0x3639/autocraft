@@ -184,6 +184,8 @@ export async function ensureItemRows(db: Db, items: readonly { item: ItemKey; ki
   const q = queryDb(db);
   let inserted = 0;
   await db.write(async () => {
+    // A write may run again (src/db/write-mode.ts): nothing of a try that rolled back is kept.
+    inserted = 0;
     for (const part of kx.chunks(items, 500)) {
       const r = await q.run(q.k.insertInto("main.item_state")
         .values(part.map((p) => ({ repo: p.item.repo, number: p.item.number, kind: p.kind, state: "idle", updated_at: at })))
@@ -630,6 +632,8 @@ export async function insertEffects(db: Db, effects: Effect[], at: string): Prom
   const q = queryDb(db);
   const ids: number[] = [];
   await db.write(async () => {
+    // A write may run again (src/db/write-mode.ts): nothing of a try that rolled back is kept.
+    ids.length = 0;
     for (const part of kx.batches(effects)) {
       const rows = await q.all(q.k.insertInto("effects").values(part.map((e) => ({
         repo: e.item.repo, number: e.item.number, kind: e.kind, effect_key: e.key, payload: json(e), by_login: e.as, state: "pending", next_at: at, created_at: at,

@@ -1,7 +1,6 @@
 // Takers in the user-local model queue: whether some Task Runner may take calls on a repo now, and what happens when none
 // can. A taker is a fresh, ready Task Runner (helpers.ts) that is not cooled off (cooloff.ts) of a user who may take the
-// call (runnerTakes: role rules, write permission by the room's rule roomCanWrite, My repos narrowed by the runner's own
-// list), busy or not. A Manual only user's runner (manual-only.ts) is no taker for automatic work, which it never claims: only
+// call (runnerTakes: role rules, write permission by the room's rule roomCanWrite, My repos), busy or not. A Manual only user's runner (manual-only.ts) is no taker for automatic work, which it never claims: only
 // for the calls it claims (work its user started or approved, calls bound to its user, follow-ups and picks). For work
 // its user started or approved (started.ts) a runner is a taker whatever its My repos, tasks and items, ready or not, while it
 // holds the work (it reported lately, or its usage limit or cool-off has a known end). takerTest is the one taker rule: pools and the runner's job starts skip work without a taker, the

@@ -2,6 +2,7 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { triesKey, type By, type ItemKey, type RouteRow, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
 import { STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type RunEnd, type SessionLimit, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
 import { isStopLayer, STOP_LAYERS, STOPPED_LAYERS, stopsOfRuns, wentOnOfLayer, type TaskStops } from "./stops.ts";
@@ -151,7 +152,24 @@ export async function moveTask(db: Db, id: number, from: TaskState[], patch: { s
   if (patch.infraFailures !== undefined) set.infra_failures = patch.infraFailures;
   if (patch.notBefore !== undefined) set.not_before = patch.notBefore;
   if (patch.sessionId !== undefined) set.session_id = patch.sessionId;
-  return db.write(async () => (await q.run(q.k.updateTable("main.tasks").set(set as never).where("id", "=", id).where("state", "in", from))).changes === 1);
+  return db.write(async () => {
+    if ((await q.run(q.k.updateTable("main.tasks").set(set as never).where("id", "=", id).where("state", "in", from))).changes !== 1) return false;
+    // A task that stops running wakes the job parked on one of its waits (src/runner/park.ts), which then sees the stop.
+    if (from.includes("running") && patch.state !== "running") await wakeJobs(db, [wakeKey.task(id)]);
+    return true;
+  });
+}
+
+/**
+ * Of tasks `ids`, those still running; inside a write on Postgres their rows are locked for share, so a move out of running waits
+ * for the caller's transaction (a park, src/data/jobs/park.ts).
+ */
+export async function runningTasksOf(db: Db, ids: number[]): Promise<number[]> {
+  if (!ids.length) return [];
+  const q = queryDb(db);
+  const sel = q.k.selectFrom("main.tasks").select(["id", "state"]).where(kx.inList(db, "id", ids, "bigint")).orderBy("id");
+  const rows = await q.all(db.dialect === "postgres" && db.inTransaction("write") ? sel.forShare() : sel);
+  return rows.filter((r) => r.state === "running").map((r) => Number(r.id));
 }
 
 /**
@@ -301,7 +319,7 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
 
 type RunDbRow = {
   id: number | string; task_id: number | string; try: number | string; runner_login: string | null; runner_helper: string | null; call_id: string | null;
-  workspace_id: string | null; claimed_at: string; ended_at: string | null; end_kind: string | null; outcome: string | null; layer: string | null;
+  workspace_id: string | null; requested_workspace_id: string | null; claimed_at: string; ended_at: string | null; end_kind: string | null; outcome: string | null; layer: string | null;
   fault: string | null; error: string | null; end_data: string | null; gate: string | null; turns: number | string; cost: number | string; cost_unreported: number | string; transcript: string | null;
 };
 /** Every column but pass_record, which only a resumed try reads (loadPassRecord). */
@@ -344,6 +362,7 @@ function endOf(r: RunDbRow): RunEnd | null {
 const runOf = (r: RunDbRow): TaskRun => ({
   id: Number(r.id), taskId: Number(r.task_id), try: Number(r.try),
   runner: r.runner_login === null ? null : { login: r.runner_login, helper: r.runner_helper }, callId: r.call_id, workspaceId: r.workspace_id,
+  ...(r.requested_workspace_id !== null && { requestedWorkspaceId: r.requested_workspace_id }),
   claimedAt: r.claimed_at, endedAt: r.ended_at, end: endOf(r), gate: parse<GateRecord[]>(r.gate, []), turns: Number(r.turns), cost: Number(r.cost),
   ...(Number(r.cost_unreported) > 0 && { costUnreported: Number(r.cost_unreported) }), transcript: r.transcript,
 });
@@ -381,13 +400,18 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
     endData = json({ why: end.why, ...(end.result ? { result: end.result } : {}), ...(end.cannot ? { cannot: end.cannot } : {}) } satisfies OutcomeData);
   }
   else endData = json({ result: end.result, ...(end.pushedHead ? { pushedHead: end.pushedHead } : {}) } satisfies OutcomeData);
-  return db.write(async () => (await q.run(q.k.updateTable("task_runs").set({
+  return db.write(async () => {
+    const ended = (await q.run(q.k.updateTable("task_runs").set({
     ended_at: o.at, end_kind: end.end === "fault" || end.end === "stopped" || end.end === "unread" ? "infra" : end.end, outcome: end.end === "outcome" ? end.outcome : null,
     layer: end.end === "infra" ? end.layer : end.end === "stopped" ? STOP_LAYERS.stopped : end.end === "unread" ? UNREAD_LAYER : own ? "harness" : null, fault: own ? "own" : null, error, end_data: endData,
     ...(o.turns !== undefined && { turns: o.turns }), ...(o.cost !== undefined && { cost: o.cost }), transcript: o.transcript ?? null,
     // A run the task goes on from (a stop, an infra end) keeps its passes record for the next try; any other end drops it.
     ...(end.end !== "stopped" && end.end !== "infra" && { pass_record: null }),
-  }).where("id", "=", id).where("ended_at", "is", null))).changes === 1);
+    }).where("id", "=", id).where("ended_at", "is", null))).changes === 1;
+    // The run's journal serves only its own next job; a later try starts its stages afresh.
+    if (ended) await q.run(q.k.deleteFrom("main.task_run_stages").where("run_id", "=", id));
+    return ended;
+  });
 }
 
 /** Whether a run ended on AutoCraft's own fault (FaultEnd) after `after`, or ever when `after` is null. */
@@ -419,6 +443,8 @@ export async function addGateRecord(db: Db, runId: number, record: GateRecord): 
     const r = await q.get(q.k.selectFrom("task_runs").select("gate").where("id", "=", runId));
     if (!r) return;
     const gate = parse<GateRecord[]>(r.gate, []);
+    // One record per gate pass: a journaled stage's replay writes its record again when a stop came before it.
+    if (record.commit !== undefined && gate.some((g) => g.turn === record.turn && g.commit === record.commit)) return;
     gate.push(record);
     await q.run(q.k.updateTable("task_runs").set({ gate: json(gate) }).where("id", "=", runId));
   });
@@ -464,6 +490,14 @@ export async function markStop(db: Db, runId: number, wentOn: boolean): Promise<
   const q = queryDb(db);
   await db.write(async () => await q.run(q.k.updateTable("task_runs").set({ layer: wentOn ? STOP_LAYERS.wentOn : STOP_LAYERS.dropped })
     .where("id", "=", runId).where("end_kind", "=", "infra").where(kx.inList(db, "layer", STOPPED_LAYERS))));
+}
+
+/** The tasks of the runs claimed by a Task Runner, not ended and with no workspace recorded yet, by id. 1 statement; joins a wave. */
+export async function unplacedRunTasks(db: Db): Promise<Map<number, Task>> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("tasks").select(TASK_COLS).where("id", "in", q.k.selectFrom("task_runs").select("task_id")
+    .where("ended_at", "is", null).where("runner_login", "is not", null).where("workspace_id", "is", null)));
+  return new Map(rows.map((r) => { const t = taskOf(r as TaskDbRow); return [t.id, t] as const; }));
 }
 
 /** Runs claimed and not ended, for the sweep and the runner lease checks. */
@@ -512,3 +546,4 @@ export async function endedRunsOfRunningTasks(db: Db, o?: { taskId?: number }): 
 }
 export * from "./sessions.ts";
 export * from "./stops.ts";
+export * from "./stages.ts";

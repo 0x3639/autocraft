@@ -584,6 +584,23 @@ export const HEAVY_LABEL = { "craft.build/heavy": "true" } as const;
  * An unplaced task pod (no capacity view, so the scheduler picks its node, and its volume binds there for every later stage)
  * prefers nodes without other runs' heavy step pods, in any namespace. A preference: a node that has them still takes it.
  */
+export const CONTROL_PLANE_LABEL = "node-role.kubernetes.io/control-plane";
+/**
+ * Control-plane nodes run etcd, which heavy pods stall: pods the scheduler places prefer workers, and a control-plane
+ * node takes one only when no worker has room. Merge this into a pod's affinity with `preferWorkers`.
+ */
+export const PREFER_WORKERS = {
+  weight: 100,
+  preference: { matchExpressions: [{ key: CONTROL_PLANE_LABEL, operator: "DoesNotExist" }] },
+};
+
+/** `affinity` (any existing node, pod and anti-affinity terms kept) plus the preference for worker nodes. */
+export function preferWorkers(affinity: { nodeAffinity?: Record<string, unknown>; [k: string]: unknown } = {}) {
+  const node = affinity.nodeAffinity ?? {};
+  const prefs = (node.preferredDuringSchedulingIgnoredDuringExecution as unknown[] | undefined) ?? [];
+  return { ...affinity, nodeAffinity: { ...node, preferredDuringSchedulingIgnoredDuringExecution: [...prefs, PREFER_WORKERS] } };
+}
+
 const AWAY_FROM_HEAVY = {
   podAntiAffinity: {
     preferredDuringSchedulingIgnoredDuringExecution: [{
@@ -604,8 +621,9 @@ function pod(c: PodCtx, network: "api" | TaskStep["network"], volumes: object[],
       restartPolicy: "Never", automountServiceAccountToken: false, enableServiceLinks: false, activeDeadlineSeconds: Math.max(60, Math.round(c.deadlineSec)),
       terminationGracePeriodSeconds: 5,
       nodeSelector: { "kubernetes.io/arch": ARCH_LABEL[c.s.arch] },
-      ...(c.node ? { affinity: { nodeAffinity: { requiredDuringSchedulingIgnoredDuringExecution: { nodeSelectorTerms: [{ matchExpressions: [{ key: "kubernetes.io/hostname", operator: "In", values: [c.node] }] }] } } } }
-        : c.stage === STAGE_TASK ? { affinity: AWAY_FROM_HEAVY } : {}),
+      affinity: preferWorkers(c.node
+        ? { nodeAffinity: { requiredDuringSchedulingIgnoredDuringExecution: { nodeSelectorTerms: [{ matchExpressions: [{ key: "kubernetes.io/hostname", operator: "In", values: [c.node] }] }] } } }
+        : c.stage === STAGE_TASK ? AWAY_FROM_HEAVY : {}),
       ...(c.s.priorityClassName ? { priorityClassName: c.s.priorityClassName } : {}),
       ...(c.s.runtimeClassName ? { runtimeClassName: c.s.runtimeClassName } : {}),
       securityContext: { runAsNonRoot: true, runAsUser: POD_UID, runAsGroup: POD_UID, fsGroup: POD_UID, seccompProfile: { type: "RuntimeDefault" } },
