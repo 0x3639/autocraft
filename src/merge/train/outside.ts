@@ -1,7 +1,7 @@
 // A default branch head the train did not put there invalidates every car built on the old one: cancel the runs, close the
 // integration PRs and rebuild the whole train on the new head as one layered batch, started at once. `rebuildFrom` is that rebuild
 // from any car of the stack upward (land.ts uses it when a member left the queue).
-import { ACTIVE_BATCH } from "../../data/merge/types.ts";
+import { ACTIVE_BATCH, type RebuildReason } from "../../data/merge/types.ts";
 import { openBurst, saveMainMark, updateCars } from "../../data/merge/index.ts";
 import { branchOf } from "../../github/fork.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
@@ -63,7 +63,7 @@ export async function handleOutside(ctx: PassCtx, train: Train, mainHead: string
       ctx.log(`merge ${ctx.repo}: the default branch could not be fetched: ${String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 160)}; the next pass rebuilds`);
       return train;
     }
-    train = await rebuildFrom(ctx, { ...train, main: mark }, 0, mainHead, reason, o);
+    train = await rebuildFrom(ctx, { ...train, main: mark }, 0, mainHead, { text: reason, cause: "outside" }, o);
   }
   await saveMainMark(ctx.db, ctx.repo, mark);
   return { ...train, main: mark };
@@ -81,12 +81,14 @@ export type RebuildOptions = {
 };
 
 /**
- * Ends the stack's cars from index `from` up (their integration PRs closed with `reason`, which cancels their runs, and the rows
+ * Ends the stack's cars from index `from` up (their integration PRs closed with `why.text`, which cancels their runs, and the rows
  * superseded) and rebuilds their PRs that are still queued at the same head on `base`, one layer per old car, as one layered batch
  * whose CI starts at once. A PR in `o.drop`, or no longer queued at its car head, leaves (`left-car`); a PR that conflicts onto its
- * new base with no resolution there asks for one (`needs-resolution`). Returns the train after.
+ * new base with no resolution there asks for one (`needs-resolution`). `why.cause` is stored on the superseded cars (the Overview
+ * page counts rebuilds by it). Returns the train after.
  */
-export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base: string, reason: string, o: RebuildOptions = {}): Promise<Train> {
+export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base: string, why: { text: string; cause: RebuildReason }, o: RebuildOptions = {}): Promise<Train> {
+  const reason = why.text;
   const stack = stackOf(train);
   const old = stack.slice(from);
   const kept = stack.slice(0, from);
@@ -102,7 +104,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
       ctx.log(`  ${c.branch}: could not close its PR: ${String((e as Error).message ?? e).slice(0, 160)}; the sweep closes it`);
     }
   }
-  await updateCars(ctx.db, ctx.repo, old.map((c) => ({ id: c.id, at, set: { state: "superseded", summary: reason.slice(0, 400) }, onlyIf: ACTIVE_BATCH })));
+  await updateCars(ctx.db, ctx.repo, old.map((c) => ({ id: c.id, at, set: { state: "superseded", summary: reason.slice(0, 400), rebuildReason: why.cause }, onlyIf: ACTIVE_BATCH })));
 
   const queued = new Map(ctx.queue.map((w) => [w.item.number, w]));
   const layers: { parent: Car; members: CarMember[] }[] = [];

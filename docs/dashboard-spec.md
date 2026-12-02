@@ -35,15 +35,15 @@ Open items count by their label (Not started, Working, Waiting, Waiting for auth
 
 ## Pages
 
-The rail lists Home, Items, Work queue, Agents and Stats for everyone; Runner for operators and maintainers; a Reference group (Prompts, Environments, Repos, Downloads, Audit log); an Admin group for operators (Users and access, Health, Instance settings, Inference, Storage, GitHub App, Discord, Limits); and Help. A page the reader may not open is left out.
+The rail lists Home, Overview, Items, Work queue, Agents and Stats for everyone; Runner for operators and maintainers; a Reference group (Prompts, Environments, Repos, Downloads, Audit log); an Admin group for operators (Users and access, Health, Instance settings, Inference, Storage, GitHub App, Discord, Limits); and Help. A page the reader may not open is left out.
 
-The project picker at the top of the rail (in the phone's navigation drawer) lists every repo the reader may see, and "All projects". The pick is kept in the browser and narrows the scoped pages only: Home, Items, Work queue and Stats. A scoped page keeps its project in its URL (`?repo=`), so a copied link shows the same list; opening a link with `?repo=X` shows X and leaves the pick as it is. The server applies the project only on routes marked `scoped` (`x-autocraft-scope`), and only to hide more. Pages reached by their own link, settings and every write show every repo the reader may see.
+The project picker at the top of the rail (in the phone's navigation drawer) lists every repo the reader may see, and "All projects". The pick is kept in the browser and narrows the scoped pages only: Home, Overview, Items, Work queue and Stats. A scoped page keeps its project in its URL (`?repo=`), so a copied link shows the same list; opening a link with `?repo=X` shows X and leaves the pick as it is. The server applies the project only on routes marked `scoped` (`x-autocraft-scope`), and only to hide more. Pages reached by their own link, settings and every write show every repo the reader may see.
 
 ### Home (`/`)
 
 One response, `GET /api/v2/home`, in this order:
 
-- A Task Runner line that links to the Runner page: "0 Task Runners connected · Set up a Task Runner", or how many Task Runners are connected (each runner credential with a fresh status, so one person's several runners each count) and how many calls they run (runner counts for operators and maintainers only).
+- A Task Runner line that links to the Overview page: "0 Task Runners connected · Set up a Task Runner" (that part links to the Runner page), or how many Task Runners are connected (each runner credential with a fresh status, so one person's several runners each count) and how many calls they run (runner counts for operators and maintainers only).
 - **Needs your answer**: the open questions in the reader's inbox, up to 20, each with its item and state line. The rail's Home entry counts them together with unread notes.
 - **Notes to you**: unread notes written to the reader, with who wrote them and when (shown only when there are some). A note leaves the inbox when the reader opens its item.
 - **Waiting longer than expected**: items whose wait is past its bound, up to 20.
@@ -53,9 +53,37 @@ One response, `GET /api/v2/home`, in this order:
 
 Problems of the instance (breakers, limits, sync, workers) are on Health, not on Home.
 
+### Overview (`/overview`)
+
+Whether AutoCraft is healthy or stuck, from one response, `GET /api/v2/overview`, in six cards (one column on a phone, two or three on a
+wide screen). It reads again when its live topics move and every 15 seconds, for the numbers that change only with time. Each number
+links to the list behind it; a part only operators and maintainers may see says so to other readers.
+
+- **Capacity**: the connected Task Runners (links to Runner), their call slots in total, in use now and on average over the last hour
+  and 24 hours (the overlap of the runner model calls with each window), the same per model family the runner reports (Claude,
+  Codex); the model calls waiting for a slot and the oldest wait (links to Agents). Runners and slots: operators and maintainers.
+- **Flow of work**: items working, waiting, needing an answer and on hold, each with its oldest item and how many have not changed
+  for 2 hours; the waiting ones per wait kind; and the stuck count (working, waiting and asking items unchanged for 2 hours). The
+  counts link to Items with `autocraft:`, `wait:` and `unmoved:2h` searches.
+- **Throughput** (last 24 hours): PRs merged by AutoCraft (a person started or approved it) and by hand, per hour as columns and per
+  repo (links to Items' merged PRs of the repo); approval to merge p50 and p90; reviews, fix-ups and implementations that ended done
+  (links to Agents).
+- **Merge trains**, per repo with a queue (links to its Work queue): PRs queued, cars in CI and about how many minutes the last has
+  left, cars rebuilt in 24 hours by reason (default branch moved outside the queue, a PR left, a PR was ejected, no check reported,
+  the car below ended), and the car CI jobs and runs still queued more than 10 minutes, each named.
+- **AutoCraft queues**: tasks queued and running (links to Agents), pipeline jobs running against the job ceiling, pending GitHub
+  writes and the oldest, the GitHub write budget used per identity and owner in the last hour against its limit (operators and
+  maintainers), the jobs that failed in the last hour per step (links to Pipeline's failed jobs), tripped breakers (links to
+  Pipeline).
+- **Service** (operators and maintainers): runner copies (the leader and its standbys), database connections against the limit and
+  the writer-lock wait p50 from the runner's latest scale reading, build and workspace pods in use against their slots (links to
+  Environments and Workspaces), and when the leading runner copy started (a deploy or a failover).
+
+`g o` opens it. The CLI and MCP `overview` return the same response.
+
 ### Items (`/items`)
 
-One list over every tracked item of the visible repos, each row with its label and state line from `view()` (`GET /api/v2/items?q=&label=&repo=&kind=&mine=&cursor=&limit=`, 50 rows a page with a cursor; the browser never holds more than the pages it showed). The query grammar is `src/core/item-query.ts`; the query is the URL (`/items?q=is:open+label:bug`).
+One list over every tracked item of the visible repos, each row with its label and state line from `view()` (`GET /api/v2/items?q=&label=&repo=&kind=&mine=&cursor=&limit=`, 50 rows a page with a cursor; the browser never holds more than the pages it showed). The query grammar is `src/core/item-query.ts`; the query is the URL (`/items?q=is:open+label:bug`). `wait:ci,runner` lists the waiting items by what they wait on, and `unmoved:2h` the working, waiting, asking and held items whose row has not changed for that long (the Overview links to both).
 
 - **Quick views** (operators and maintainers): Needs you (`is:open is:asked`, the default), Mine (`is:open is:mine`) and All (`is:open`), each with its count. Viewers start at `is:open`.
 - **Search box.** Text with item references in it (`repo#n`, `owner/repo#n`, GitHub issue or pull request links) lists exactly those items, so a pasted list is a filter like any other (its other words are dropped, qualifiers kept); other text lists the items whose title holds it. Pasting never sends a command.

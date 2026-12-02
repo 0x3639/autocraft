@@ -112,7 +112,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
     // A member that is no longer queued or open at its car head leaves, and the cars from its own are rebuilt without it.
     const from = g.number === undefined ? -1 : cars.findIndex((c) => c.members.some((m) => m.number === g.number));
     if (from < 0) return train;
-    return await rebuildFrom(ctx, train, from, cars[from]!.base, `${repo}#${g.number} left the train: ${g.refused}`, { drop: new Set([g.number!]) });
+    return await rebuildFrom(ctx, train, from, cars[from]!.base, { text: `${repo}#${g.number} left the train: ${g.refused}`, cause: "left" }, { drop: new Set([g.number!]) });
   }
 
   // A fix-up or CI fix pushing to a member would move its head under the landing: the members' leases are held until it ended.
@@ -152,7 +152,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
       }
       if (reviews.unread.length) return train;
       const from = Math.min(...out.map(([n]) => cars.findIndex((c) => c.members.some((m) => m.number === n))));
-      return await rebuildFrom(ctx, train, from, cars[from]!.base, out.map(([n, why]) => `${repo}#${n} left the train: ${why}`).join("; "), { drop: new Set(reviews.out.keys()) });
+      return await rebuildFrom(ctx, train, from, cars[from]!.base, { text: out.map(([n, why]) => `${repo}#${n} left the train: ${why}`).join("; "), cause: "left" }, { drop: new Set(reviews.out.keys()) });
     }
     for (const m of members) await ctx.emit({ kind: "merge-started", item: { repo, number: m.number }, head: m.head, call: { by: "batch", batch: topCar.id } });
     const w: Writer = { db: ctx.db, login: ACTOR, ...ctx.deps.writer };
