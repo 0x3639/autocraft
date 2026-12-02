@@ -358,7 +358,8 @@ async function execute(db: Db, task: Task, run: TaskRun, deps: Partial<CoreDeps>
 /**
  * A run whose executor is gone ends as infra on the runner layer; false when it had ended meanwhile. Its last model call is
  * withdrawn when still open, so it holds no Task Runner slot and no workspace the next try needs, and its unread reply is
- * cleared; the gate build tasks it left are cancelled: its next try runs the gate again on build tasks of its own.
+ * cleared. The gate build tasks it left stay while the task runs: its next try gates the same change on them
+ * (src/task/build-check.ts queue). Of a task that no longer runs they are cancelled.
  */
 async function lose(db: Db, task: Task, run: TaskRun, at: string, why: string): Promise<boolean> {
   const callId = run.callId === null ? NaN : Number(run.callId);
@@ -366,7 +367,7 @@ async function lose(db: Db, task: Task, run: TaskRun, at: string, why: string): 
     await withdrawCall(db, callId, `its task's run ended: ${why}`).catch(() => false);
     await takeReplies(db, [callId], Date.parse(at)).catch(() => undefined);
   }
-  await cancelGateBuildTasks(db, task).catch((e: unknown) => console.error(`core: gate build tasks of task ${task.id} not cancelled: ${e instanceof Error ? e.message : String(e)}`));
+  if (task.state !== "running") await cancelGateBuildTasks(db, task).catch((e: unknown) => console.error(`core: gate build tasks of task ${task.id} not cancelled: ${e instanceof Error ? e.message : String(e)}`));
   return await finish(db, task, run.id, { end: "infra", layer: "runner", error: why }, at);
 }
 

@@ -306,6 +306,7 @@ export interface BuildTasks {
   warm_image: string | null;
   warm_version: string | null;
   warm_rev: number | null;
+  input_key: string | null;
 }
 
 export interface ChangeSeq {
@@ -3883,7 +3884,7 @@ export const COLUMNS = {
   build_sizes: ["repo", "memory_request_bytes", "memory_limit_bytes", "updated_at", "reason", "warm_target", "memory_source"],
   build_state: ["key", "value", "updated_at"],
   build_task_logs: ["task_id", "seq", "step", "chunk"],
-  build_tasks: ["id", "job_id", "step", "repo", "number", "head_sha", "base_sha", "requires", "priority", "plan", "state", "env_id", "attempts", "queued_at", "claimed_at", "started_at", "ended_at", "heartbeat_at", "cancel_requested_at", "results", "summary", "log_bytes", "artifact_bytes", "patch", "warm_key", "warm_role", "sandbox_env", "warm_image", "warm_version", "warm_rev"],
+  build_tasks: ["id", "job_id", "step", "repo", "number", "head_sha", "base_sha", "requires", "priority", "plan", "state", "env_id", "attempts", "queued_at", "claimed_at", "started_at", "ended_at", "heartbeat_at", "cancel_requested_at", "results", "summary", "log_bytes", "artifact_bytes", "patch", "warm_key", "warm_role", "sandbox_env", "warm_image", "warm_version", "warm_rev", "input_key"],
   change_seq: ["topic", "seq", "at"],
   chat_conversations: ["id", "repo", "number", "is_main", "title", "created_at", "created_by"],
   chat_messages: ["id", "conversation_id", "author", "via", "kind", "body", "payload", "workflow_event_id", "turn_id", "workflow_id", "github_comment_id", "at"],

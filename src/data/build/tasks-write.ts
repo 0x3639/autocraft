@@ -12,6 +12,8 @@ import { ARTIFACT_KEEP_MS, KEEP_MS, LOST_AFTER_MS, MAX_ATTEMPTS, MAX_LOG_BYTES, 
 import type { CancelOutcome, NewTask, PodRun, SandboxEnv, TaskRecord, TaskResult, TaskState } from "./types.ts";
 
 const OPEN = ["claimed", "running"];
+/** Tasks of one input createTaskOnce reads: an open one and a few that ended. */
+const REUSE_CANDIDATES = 5;
 
 /**
  * One multi-row insert returning the ids in order, after the queue cap check: the whole set is refused (`QueueFullError`) when
@@ -31,11 +33,29 @@ export async function createTasks(db: Db, rows: NewTask[]): Promise<number[]> {
         job_id: t.jobId ?? null, step: t.step, repo: t.repo, number: t.number ?? null, head_sha: t.headSha, base_sha: t.baseSha ?? null,
         requires: JSON.stringify(t.requires ?? {}), priority: t.priority ?? 0, plan: JSON.stringify(t.plan), state: "queued", queued_at: at,
         patch: t.patch ?? null, warm_key: t.warm?.key ?? null, warm_role: t.warm?.role ?? null, warm_image: t.warmImage ?? null,
-        warm_version: t.warmVersion ?? null, warm_rev: t.warmRev ?? null,
+        warm_version: t.warmVersion ?? null, warm_rev: t.warmRev ?? null, input_key: t.inputKey ?? null,
       }))).returning("id"));
       ids.push(...out.map((r) => r.id));
     }
     return ids;
+  });
+}
+
+/**
+ * The task of `row.inputKey`: an open one, else the newest that ended at or after `endedSince` and that `reuse` accepts, else a
+ * new task (createTasks, so a full queue refuses it). The lookup and the insert share one write under the writer lock, so two
+ * callers with one key get one task; the unique index build_tasks_input_open holds one open task per key as well. 2 statements
+ * when a task is found, up to 4 when one is queued.
+ */
+export async function createTaskOnce(db: Db, row: NewTask & { inputKey: string }, endedSince: string, reuse: (t: TaskRecord) => boolean): Promise<{ id: number; reused: boolean }> {
+  const q = queryDb(db);
+  return await db.write(async () => {
+    const ids = (await q.all(q.k.selectFrom("build_tasks").select("id").where("input_key", "=", row.inputKey)
+      .where((eb) => eb.or([eb("state", "in", ["queued", ...OPEN]), eb("ended_at", ">=", endedSince)])).orderBy("id", "desc").limit(REUSE_CANDIDATES))).map((r) => r.id);
+    const found = await loadTasks(db, ids);
+    const hit = ids.map((id) => found.get(id)).find((t) => t && (!(TERMINAL as readonly string[]).includes(t.state) || reuse(t)));
+    if (hit) return { id: hit.id, reused: true };
+    return { id: (await createTasks(db, [row]))[0]!, reused: false };
   });
 }
 

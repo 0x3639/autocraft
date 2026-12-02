@@ -7,7 +7,7 @@ import type { Db } from "../db/index.ts";
 import type { CannotBlock, GateInput, GateProblem, InfraLayer } from "./contract.ts";
 import type { TreeReader } from "./protected.ts";
 import { BuildError } from "../build/envs.ts";
-import { createTask, warmKeyOf } from "../build/tasks.ts";
+import { createTask, createTaskOnce, warmKeyOf } from "../build/tasks.ts";
 import { BUILD_CHECK_STEP, cancelTasks, loadLogTails, loadOpenTasks, loadTasks, TERMINAL, type TaskRecord } from "../data/build/index.ts";
 import { onTaskEnded } from "../data/build/index.ts";
 import { loadLatestMainHeads } from "../data/mirror/index.ts";
@@ -70,18 +70,32 @@ async function patchOf(tree: TreeReader, input: GateInput): Promise<string> {
 }
 
 /**
+ * Whether a gate build task that ended gives a run that asks for the same input the answer a new task would: it finished its
+ * steps, or a step other than the dependency fetch failed on its own. A cancelled or lost task, one that ran out of memory or
+ * time, stopped outside its steps or failed its fetch (often the network) is not reused: the run queues a new one.
+ */
+export function reusableResult(t: TaskRecord): boolean {
+  if (t.state === "done") return true;
+  if (t.state !== "failed" || t.results.some((r) => r.oomKilled || r.timedOut)) return false;
+  const bad = t.results.find((r) => r.exitCode !== 0);
+  return bad !== undefined && bad.step !== FETCH_STEP;
+}
+
+/**
  * Queues a gate build task on the change's tree (with `base`, on the pod's base alone), in the repo's CI environment as the default branch's latest head defines it
- * (the pod reads the CI gate at `baseSha`, never at the PR's own commits). A full build queue is the lint layer's failure, which passes.
+ * (the pod reads the CI gate at `baseSha`, never at the PR's own commits). A task of the same input that is open, or ended with
+ * a reusable result (reusableResult), is used instead: a run that starts again after a restart waits for the task it queued
+ * before rather than queueing behind the whole build queue again. A full build queue is the lint layer's failure, which passes.
  */
 async function queue(db: Db, input: GateInput, step: string, plan: BuildPlan, tree: TreeReader, toolchain: string, o: { base?: boolean } = {}): Promise<number> {
   const main = (await loadLatestMainHeads(db, [input.repo])).get(input.repo)?.head_sha ?? await remoteHead(tree, input.repo);
   // `base`: the pod's base as it is, without the change (what the change is compared with).
   const patch = o.base ? "" : await patchOf(tree, input);
   try {
-    return await createTask(db, {
+    return (await createTaskOnce(db, {
       step, repo: input.repo, number: input.task.item.number, headSha: podBaseOf(input), baseSha: main, requires: { os: "linux", toolchains: [toolchain] },
       warm: { key: warmKeyOf(input.repo), role: "use" }, plan, ...(patch && { patch }),
-    });
+    }, reusableResult)).id;
   } catch (e) {
     if (e instanceof BuildError && e.status === 429) throw new InfraError("lint", e.message, { cause: e });
     throw e;

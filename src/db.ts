@@ -647,6 +647,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["task_runs", "requested_workspace_id", "TEXT"],
   // The process running a workspace call (src/build/holder.ts, `<machine>:<pid>`): a takeover takes only rows whose holder exited.
   ["workspace_calls", "held_by", "TEXT"],
+  // A gate build task's input (src/build/tasks.ts inputKeyOf): a run that asks again for the same input gets this task back.
+  ["build_tasks", "input_key", "TEXT"],
 ];
 
 const STATE_INDEXES = [
@@ -673,6 +675,9 @@ const STATE_INDEXES = [
   // before the fault column.
   "CREATE INDEX IF NOT EXISTS main.task_runs_fault ON task_runs(ended_at) WHERE fault IS NOT NULL",
   "CREATE INDEX IF NOT EXISTS main.task_runs_layer_harness ON task_runs(id) WHERE layer = 'harness'",
+  // A gate build task's earlier tasks of the same input (createTaskOnce), and at most one open task per input.
+  "CREATE INDEX IF NOT EXISTS main.build_tasks_input ON build_tasks(input_key, id) WHERE input_key IS NOT NULL",
+  "CREATE UNIQUE INDEX IF NOT EXISTS main.build_tasks_input_open ON build_tasks(input_key) WHERE input_key IS NOT NULL AND state IN ('queued', 'claimed', 'running')",
 ];
 
 // Columns added to existing tables after their first release. CREATE TABLE IF NOT EXISTS leaves an older table as it was, so these are added here.

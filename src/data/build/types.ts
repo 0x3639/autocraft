@@ -81,6 +81,8 @@ export type NewTask = {
   /** Unified git diff applied to the checkout before the plan runs. */
   patch?: string;
   warm?: Warm; warmImage?: string; warmVersion?: string; warmRev?: number;
+  /** Hash of the task's whole input (src/build/tasks.ts inputKeyOf), for tasks a caller reuses (createTaskOnce). */
+  inputKey?: string;
 };
 export type CancelOutcome = { id: number; repo: string; was: TaskState; result: "cancelled" | "already" | "missing" };
 export type PodRun = Selectable<DB["build_pod_runs"]>;
