@@ -11,14 +11,16 @@ import type { DB, DbRole, Row } from "./index.ts";
 import { bindParams, parseParams, rewriteForPostgres, rewriteScriptForPostgres, type ParsedParams } from "./params.ts";
 import { plainSchema, SCOPED_SCHEMA } from "./scoped.ts";
 import { fenceSql } from "./fence.ts";
+import { CHANNEL, listensViaParent, parentListener } from "./ipc-listener.ts";
 import { DOMAINS_SETTING, DOMAINS_TTL_MS, classOf, domainLockSql, domainLocks, domainSettingGeneration, parseDomainClasses, type DomainClass } from "./domains.ts";
 import { AnswerTimeout, ConnectionLost, isConflict, isConnectionLost, lostAfterWaiting, neverSent } from "./errors.ts";
 import { COLUMNS } from "./types.ts";
 
 /**
  * Connections per process role: the database allows 100 direct connections, shared by every process of the instance, and each
- * process that listens holds one more outside its pool. Up to 32 job processes run at once (DEFAULT_MAX_JOBS): 32 x (1 pool + 1 listener) = 64,
- * the dashboard 8 + 4 + 2 listeners, runner 4 + 1, planner 2, periodic 2 + 1 come to about 88, leaving room for CLI sessions; a job pool of 2 would reach about 120.
+ * process that listens holds one more outside its pool, except a job process the runner started, which listens through the
+ * runner (src/db/ipc-listener.ts). Up to 32 job processes run at once (DEFAULT_MAX_JOBS): 32 x 1 pool = 32, the dashboard
+ * 8 + 4 + 2 listeners, runner 4 + 1, planner 2, periodic 2 + 1 come to about 56, leaving room for CLI sessions.
  */
 export const POOL_MAX: Record<DbRole, number> = { dashboard: 8, "dashboard-remote": 4, runner: 4, job: 1, planner: 2, periodic: 2, cli: 1 };
 
@@ -495,7 +497,8 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
   const engine: Engine = {
     dialect: "postgres",
     kysely,
-    listener: () => pgListener(pg, url),
+    // A job process the runner started listens through the runner (src/db/ipc-listener.ts).
+    listener: () => (listensViaParent() ? parentListener(() => pgListener(pg, url)) : pgListener(pg, url)),
     loneRowWrite: () => !!opts.rowWrites && !fenceSql(),
     exclusiveLock: async (name: string, waitMs: number) => {
       // A connection of its own, outside the pool (a job's pool has one connection), closed with the lock: closing the
@@ -605,8 +608,6 @@ export function hoistShared(nodes: readonly K.OperationNode[]): { shared: K.With
   return { shared: hoisted.size ? ({ kind: "WithNode", expressions: [...hoisted.values()] } as K.WithNode) : undefined, reads };
 }
 
-/** Channel names a handle may listen on: plain lower-case identifiers, so LISTEN needs no quoting. */
-const CHANNEL = /^[a-z][a-z0-9_]{0,62}$/;
 const RECONNECT_MS = [1_000, 2_000, 5_000, 10_000, 30_000];
 const LISTEN_CONNECT_MS = 5_000;
 
@@ -619,8 +620,15 @@ const LISTEN_CONNECT_MS = 5_000;
  */
 export function pgListener(pg: typeof Pg.default, url: string): Listener {
   const fns = new Map<string, Set<(payload: string | null) => void>>();
+  /** ListenOptions.onListening of the subscriptions, per channel. */
+  const watchers = new Map<string, Set<(on: boolean) => void>>();
   /** Channels whose LISTEN went through on `client`. */
   const active = new Set<string>();
+  const changed = (channel: string, on: boolean): void => {
+    for (const w of watchers.get(channel) ?? []) {
+      try { w(on); } catch (e) { console.warn(`db: listening watcher of ${channel} failed: ${(e as Error).message}`); }
+    }
+  };
   let client: Pg.Client | null = null;
   let connecting: Promise<Pg.Client | null> | null = null;
   let closed = false, failures = 0, warned = false;
@@ -643,7 +651,9 @@ export function pgListener(pg: typeof Pg.default, url: string): Listener {
   const lost = (c: Pg.Client, why: string): void => {
     if (client !== c) return;
     client = null;
+    const was = [...active];
     active.clear();
+    for (const ch of was) changed(ch, false);
     c.removeAllListeners("notification");
     void c.end().catch(() => undefined);
     if (!warned) console.warn(`db: listening connection lost (${why}); reconnecting`);
@@ -661,7 +671,10 @@ export function pgListener(pg: typeof Pg.default, url: string): Listener {
       if (active.has(ch)) continue;
       try {
         await c.query(`LISTEN ${ch}`);
-        if (client === c && fns.has(ch)) active.add(ch);
+        if (client === c && fns.has(ch) && !active.has(ch)) {
+          active.add(ch);
+          changed(ch, true);
+        }
       } catch (e) {
         lost(c, (e as Error).message);
         return;
@@ -708,6 +721,12 @@ export function pgListener(pg: typeof Pg.default, url: string): Listener {
       let set = fns.get(channel);
       if (!set) fns.set(channel, set = new Set());
       set.add(fn);
+      const watch = o?.onListening;
+      if (watch) {
+        let ws = watchers.get(channel);
+        if (!ws) watchers.set(channel, ws = new Set());
+        ws.add(watch);
+      }
       const waiting = !o?.background;
       if (waiting) waits++;
       hold();
@@ -717,10 +736,12 @@ export function pgListener(pg: typeof Pg.default, url: string): Listener {
         listening: () => client !== null && active.has(channel),
         off: () => {
           if (!set.delete(fn)) return;
+          if (watch) watchers.get(channel)?.delete(watch);
           if (waiting) waits--;
           hold();
           if (set.size || fns.get(channel) !== set) return;
           fns.delete(channel);
+          watchers.delete(channel);
           active.delete(channel);
           if (client) void client.query(`UNLISTEN ${channel}`).catch(() => undefined);
         },
@@ -730,6 +751,7 @@ export function pgListener(pg: typeof Pg.default, url: string): Listener {
       closed = true;
       clearTimeout(retry);
       fns.clear();
+      watchers.clear();
       active.clear();
       const c = client ?? await connecting;
       client = null;

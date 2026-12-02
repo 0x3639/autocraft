@@ -42,6 +42,7 @@ import { loadSyncState, hasSyncRequests } from "../data/mirror/index.ts";
 import { exclusive } from "../async-seq.ts";
 import { refreshReadIdentity } from "../github/read.ts";
 import type { Db } from "../db/index.ts";
+import { forwardListens, forwardsListens, LISTEN_VIA_ENV } from "../db/ipc-listener.ts";
 
 export const logsDir = (): string => envVar("RUNNER_LOGS") ?? join(homedir(), ".cache/autocraft-logs/jobs");
 
@@ -720,16 +721,18 @@ export class Runner {
     const claimed = await claimJob(this.db, { id, step: stepName, repo: q.repo, number: numberOfParams(q.params), task: taskOfParams(q.params), lane: laneOf(q.params), cap: cap === Infinity ? null : cap, mutexSteps, logPath });
     if (!claimed) return null;
     const fd = openSync(logPath, "a");
+    const viaRunner = forwardsListens(this.db);
     let child: ChildProcess;
     try {
       child = spawn(process.execPath, [CLI, "runner", "exec", String(id)], {
         detached: true,
-        stdio: ["ignore", fd, fd],
-        env: { ...dbEnv(this.o.dbTarget), [JOB_DEADLINE_ENV]: String(deadlineMin) },
+        stdio: viaRunner ? ["ignore", fd, fd, "ipc"] : ["ignore", fd, fd],
+        env: { ...dbEnv(this.o.dbTarget), [JOB_DEADLINE_ENV]: String(deadlineMin), ...(viaRunner ? { [LISTEN_VIA_ENV]: "parent" } : {}) },
       });
     } finally {
       closeSync(fd);
     }
+    if (viaRunner) forwardListens(this.db, child);
     // Registered before any await, so abandon() reaches every child that runs.
     let spawnError: string | null = null;
     child.on("error", (e) => (spawnError = e.message));

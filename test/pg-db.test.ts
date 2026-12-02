@@ -2,13 +2,15 @@
 // against a server (AUTOCRAFT_TEST_PG_URL; `pnpm test:pg` starts one) and is skipped with the reason otherwise.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { connect as netConnect, createServer, type AddressInfo, type Socket } from "node:net";
 import { join } from "node:path";
 import { SCRATCH } from "./scratch.ts";
 import { countQueries } from "../src/db/counter.ts";
 import { isLockTimeout } from "../src/db/errors.ts";
+import { forwardListens, LISTEN_VIA_ENV } from "../src/db/ipc-listener.ts";
+import { connectDb as openDb } from "../src/db/open.ts";
 import { rewriteScriptForPostgres } from "../src/db/params.ts";
 import { sampleLocks } from "../src/db/lock-sample.ts";
 import { takeWriteLockTimes } from "../src/db/lock-stats.ts";
@@ -289,6 +291,45 @@ console.log("listening");
     const out = await new Promise<string>((resolve, reject) => execFile(process.execPath, ["--no-warnings", script, t.target], { timeout: 15_000 }, (e, stdout) => (e ? reject(e) : resolve(stdout))));
     assert.match(out, /listening/);
   } finally {
+    await t.close();
+  }
+});
+
+test("a job process listening through its parent holds no listening connection, gets notifications, and gets the resync after the parent's connection is lost", { skip: needsPg, timeout: 30_000 }, async () => {
+  const t = await testDatabase("", "postgres", { empty: true });
+  const looker = await t.open();
+  const parent = await openDb(t.target, { role: "runner", migrate: false });
+  const src = JSON.stringify(new URL("../src/db/open.ts", import.meta.url).href);
+  const script = join(SCRATCH, `listen-via-parent-${process.pid}.ts`);
+  writeFileSync(script, `import { connectDb } from ${src};
+const db = await connectDb(process.argv[2], { migrate: false });
+const sub = db.listen("job_wake", (p) => console.log(p === null ? "resync" : "note " + p));
+while (!sub.listening()) await new Promise((r) => setTimeout(r, 20));
+console.log("listening");
+`);
+  const child = spawn(process.execPath, ["--no-warnings", script, t.target], { stdio: ["ignore", "pipe", "inherit", "ipc"], env: { ...process.env, [LISTEN_VIA_ENV]: "parent" } });
+  forwardListens(parent, child);
+  let out = "";
+  child.stdout!.on("data", (b: Buffer) => (out += b.toString()));
+  const seen = async (line: string): Promise<void> => {
+    for (const end = Date.now() + 10_000; !out.split("\n").includes(line); await new Promise((r) => setTimeout(r, 20))) {
+      if (Date.now() > end) assert.fail(`the job process did not print "${line}"; it printed: ${out}`);
+    }
+  };
+  const listenConns = `SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND application_name = 'autocraft-listen'`;
+  try {
+    await seen("listening");
+    assert.equal((await looker.prepare(listenConns).all()).length, 1, "one listening connection: the parent's");
+    await looker.prepare("SELECT pg_notify('job_wake', 'hello') AS n").get();
+    await seen("note hello");
+    await looker.prepare(`SELECT pg_terminate_backend(pid) AS n FROM (${listenConns}) l`).get();
+    await seen("resync");
+    await looker.prepare("SELECT pg_notify('job_wake', 'again') AS n").get();
+    await seen("note again");
+    assert.equal((await looker.prepare(listenConns).all()).length, 1, "still one listening connection after the reconnect");
+  } finally {
+    child.kill("SIGKILL");
+    await parent.close();
     await t.close();
   }
 });
