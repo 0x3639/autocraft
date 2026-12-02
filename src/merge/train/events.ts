@@ -39,12 +39,12 @@ export type MergeEvent =
   /** The PR does not merge onto `base` and has no resolution there: the core starts a conflict task onto that base. */
   | { kind: "needs-resolution"; item: ItemKey; head: string; base: string }
   /**
-   * Car `car` fails `failing` only from combining its PRs: each passes the failing jobs alone, and so does the default-branch commit
-   * the cars are built on. The PR is the car's last, at `head`: the core starts a CI fix of the car's `tip`, kept for the PR onto
-   * `base` (the commit before its merge in the car), which the car builder merges in its place. Nothing is pushed to its branch.
+   * Car `car`, of the PRs `prs` in order, fails `failing` and its log traces to no PR. The PR is the car's last, at `head`: the core
+   * starts the triage of the car's `tip` (a ci-fix of the car), whose clear fix is kept for the PR onto `base` (the commit before its
+   * merge in the car), which the car builder merges in its place. Nothing is pushed to its branch.
    */
-  | { kind: "needs-car-fix"; item: ItemKey; head: string; car: number; tip: string; base: string; failing: FailingTest[] }
-  /** Car `car` stopped waiting for its CI fix (`reason`): the core cancels the fix task if it still runs, and the ask ends. */
+  | { kind: "needs-car-fix"; item: ItemKey; head: string; car: number; tip: string; base: string; prs: number[]; failing: FailingTest[] }
+  /** Car `car` stopped waiting for its triage (`reason`): the core cancels the task if it still runs, and the ask ends. */
   | { kind: "car-fix-ended"; item: ItemKey; head: string; car: number; reason: string }
   /** The PR's place changed (queue wait, or car n of m and minutes left); the core's wait and status read it. */
   | { kind: "car-place"; item: ItemKey; head: string; place: CarPlace }

@@ -1,6 +1,6 @@
 // Failure handling of the merge train (src/merge/train/failure.ts): a culprit leaves the train for good, a known flake is rerun only
 // once, a K-split keeps the culprit in its first failing part, an ejection that did not remove the failure sends the PR back, and a
-// car that fails only from combining its PRs gets a CI fix and is rebuilt with it.
+// car whose log names no PR goes to the model triage, whose verdict the train acts on while the cars above it are paused.
 // The car CI is faked; the cars, ejections and events are real rows.
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -12,6 +12,8 @@ import type { BatchGit } from "../src/merge/batch-git.ts";
 import type { MergeEvent } from "../src/merge/train/events.ts";
 import { applyVerdict, decideFailure, handleFailures, splitParts, type RedFacts, type StartInput } from "../src/merge/train/failure.ts";
 import type { Car, CarCi, CarCiReading, CarMember, Params, PassCtx, Waiting } from "../src/merge/train/types.ts";
+import { PAUSED_NOTE } from "../src/merge/train/ci.ts";
+import type { CarTriage } from "../src/task/contract.ts";
 import { loadOwners } from "../src/owners.ts";
 import { testDatabase } from "./test-db.ts";
 
@@ -24,7 +26,7 @@ const member = (n: number): CarMember => ({ number: n, head: `head${n}`, resolve
 const waiting = (n: number): Waiting => ({ item: { repo: REPO, number: n }, head: `head${n}`, approver: null, queuedAt: AT, rank: {} as Waiting["rank"], redMain: null, resolution: null });
 const failed = (at = AT): CarCiReading => ({ state: "failed", runs: [{ runId: 7, workflow: "ci", createdAt: AT, startedAt: AT, completedAt: at, conclusion: "failure", cancelled: false }], first: { runId: 7, job: "test", at }, at, ended: true });
 
-type World = { ctx: PassCtx; events: MergeEvent[]; started: StartInput[]; reran: number[][]; failing: Map<string, FailingTest[]> };
+type World = { ctx: PassCtx; events: MergeEvent[]; started: StartInput[]; reran: number[][]; failing: Map<string, FailingTest[]>; cancelled: number[] };
 
 /** A pass context over `db` with a faked car CI; `start` opens the rebuilt cars as real rows, one car per layer. */
 function worldOf(db: Db, queue: Waiting[]): World {
@@ -32,10 +34,11 @@ function worldOf(db: Db, queue: Waiting[]): World {
   const started: StartInput[] = [];
   const reran: number[][] = [];
   const failing = new Map<string, FailingTest[]>();
+  const cancelled: number[] = [];
   const ci = {
     failing: async (car: Car) => failing.get(car.tip) ?? [],
     rerunFailed: async (_car: Car, ids: readonly number[]) => { reran.push([...ids]); return true; },
-    cancel: async () => {},
+    cancel: async (car: Car) => { cancelled.push(car.id); },
     close: async () => {},
     start: async () => ({ ok: true, pr: { number: 900, url: "https://example.test/pr/900" }, fork: `org/${REPO}`, at: LATER }),
   } as unknown as CarCi;
@@ -46,7 +49,7 @@ function worldOf(db: Db, queue: Waiting[]): World {
     emit: async (e) => { events.push(e); },
     log: () => {},
   };
-  return { ctx, events, started, reran, failing };
+  return { ctx, events, started, reran, failing, cancelled };
 }
 
 /** A split's parts, recorded and opened as real rows, one car per part. */
@@ -192,66 +195,85 @@ test("a failure every car shares, whose job passed on the commit the cars are bu
   }
 });
 
-test("a car whose PRs each pass the failing job alone gets a CI fix and is rebuilt with it; one whose fix runs past its wait, or a PR that fails it alone, gets none", async () => {
+/**
+ * A red car of #1 and #2 under a running car of #3, whose log names no PR; the core is faked as the reducer applies the triage ask
+ * (it starts the ci-fix of the car on the last PR). `end` ends the triage task.
+ */
+async function triageWorld(dbs: Db[], tag: string) {
+  const db = await migrated();
+  dbs.push(db);
+  loadOwners(() => ({ rows: [{ name: REPO, owner: "acme" }], home: null }));
+  const m = (n: number): CarMember => ({ ...member(n), head: `head${n}${tag}` });
+  const q = (n: number): Waiting => ({ ...waiting(n), head: `head${n}${tag}` });
+  const [red, above] = await openBurst(db, [
+    { repo: REPO, base: "main1", tip: `tip${tag}`, below: null, root: "main1", members: [m(1), m(2)], state: "open" },
+    { repo: REPO, base: `tip${tag}`, tip: `top${tag}`, below: null, root: "main1", members: [m(3)], state: "open" },
+  ], AT, "test");
+  const w = worldOf(db, [q(1), q(2), q(3)]);
+  w.failing.set(red!.tip, [{ id: "check:docs", check: "docs" }]);
+  w.ctx.git = { ...w.ctx.git, git: async (args: string[]) => (args[0] === "rev-parse" ? { code: 0, stdout: "before2\n", stderr: "" } : { code: 1, stdout: "", stderr: "" }) } as unknown as BatchGit;
+  const tasks: number[] = [];
+  w.ctx.emit = async (e) => {
+    w.events.push(e);
+    if (e.kind !== "needs-car-fix") return;
+    const t = await insertTask(db, { item: e.item, kind: "ci-fix", scope: null, pushes: true, instruction: null, trigger: { carFix: { car: e.car, tip: e.tip, base: e.base, prs: e.prs } }, requestedBy: null, headAtStart: e.head }, LATER);
+    tasks.push(t.id);
+  };
+  const asked: number[] = [];
+  const culprit = { ask: async () => { asked.push(1); return 1; }, read: async () => ({ state: "waiting" as const }) };
+  // A log the trace names no PR in, which the culprit call could read.
+  const readLog = async (_c: PassCtx, c: Car) => ({ head: c.tip, checks: [{ name: "docs", conclusion: "failure", runId: 7, steps: [{ job: "docs", step: "build", tail: "docs/scorecard.md is stale" }] }] });
+  const o = { culprit, readLog, start: startInto(w), rebuild: REBUILD, newFailuresOf: async (_c: PassCtx, _t: unknown, c: Car) => w.failing.get(c.tip) ?? [] };
+  const running: CarCiReading = { state: "pending", runs: [], first: null, at: LATER, ended: false };
+  await handleFailures(w.ctx, await loadTrain(db, REPO), new Map([[red!.id, failed()], [above!.id, running]]), o);
+  const end = (outcome: "pushed" | "nothing-to-do", carTriage: CarTriage) =>
+    moveTask(db, tasks[0]!, ["queued"], { state: "done", at: LATER, outcome, result: { summary: carTriage.why, carTriage } });
+  return { db, red: red!, above: above!, w, tasks, o, asked, end };
+}
+
+test("a red car whose log names no PR goes to the triage at once and pauses the cars above; a clear fix rebuilds it with no ejection, culprits are ejected with no culprit call", async () => {
   const dbs: Db[] = [];
   try {
-    // Each run has its own heads: completed check reads of a commit are kept for the process.
-    const run = async (tag: string, failsAlone: number | null) => {
-      const db = await migrated();
-      dbs.push(db);
-      loadOwners(() => ({ rows: [{ name: REPO, owner: "acme" }], home: null }));
-      const m = (n: number): CarMember => ({ ...member(n), head: `head${n}${tag}` });
-      const q = (n: number): Waiting => ({ ...waiting(n), head: `head${n}${tag}` });
-      const [car] = await openBurst(db, [{ repo: REPO, base: "main1", tip: `tip${tag}`, below: null, root: "main1", members: [m(1), m(2)], state: "open" }], AT, "test");
-      const w = worldOf(db, [q(1), q(2)]);
-      w.failing.set(car!.tip, [{ id: "check:docs", check: "docs" }]);
-      const docs = (ok: boolean) => JSON.stringify({ name: "docs", status: "completed", conclusion: ok ? "success" : "failure", suite: 1 });
-      w.ctx.deps.exec = async (_cmd: string, args: readonly string[]) => {
-        const sha = args.map((a) => /commits\/([^/]+)\/check-runs/.exec(a)?.[1]).find(Boolean);
-        return sha ? { code: 0, stdout: docs(sha !== `head${failsAlone}${tag}`), stderr: "" } : { code: 1, stdout: "", stderr: "" };
-      };
-      // Every head contains the commit the cars are built on.
-      w.ctx.git = { ...w.ctx.git, git: async (args: string[]) => (args[0] === "rev-parse" ? { code: 0, stdout: "before2\n", stderr: "" } : { code: args[0] === "merge-base" ? 0 : 1, stdout: "", stderr: "" }) } as unknown as BatchGit;
-      // The core as the reducer applies the ask: it starts the car's CI fix on the PR.
-      const tasks: number[] = [];
-      w.ctx.emit = async (e) => {
-        w.events.push(e);
-        if (e.kind !== "needs-car-fix") return;
-        const t = await insertTask(db, { item: e.item, kind: "ci-fix", scope: null, pushes: true, instruction: null, trigger: { carFix: { car: e.car, tip: e.tip, base: e.base } }, requestedBy: null, headAtStart: e.head }, LATER);
-        tasks.push(t.id);
-      };
-      const o = { culprit: null, start: startInto(w), rebuild: REBUILD, newFailuresOf: async (_c: PassCtx, _t: unknown, c: Car) => w.failing.get(c.tip) ?? [] };
-      await handleFailures(w.ctx, await loadTrain(db, REPO), new Map([[car!.id, failed()]]), o);
-      return { db, car: car!, w, tasks, o };
-    };
+    const fixed = await triageWorld(dbs, "a");
+    const ask = fixed.w.events.find((e) => e.kind === "needs-car-fix");
+    assert.ok(ask && ask.item.number === 2 && ask.base === "before2" && ask.prs.join() === "1,2", "the car's last PR gets the triage, with the car's PRs");
+    assert.deepEqual(fixed.w.cancelled, [fixed.above.id], "the car above has its CI cancelled at once");
+    assert.match((await loadCars(fixed.db, [fixed.above.id])).get(fixed.above.id)?.summary ?? "", new RegExp(PAUSED_NOTE));
+    await fixed.end("pushed", { verdict: "fix", culprits: [], why: "the scorecard was stale", ran: "make docs: passed" });
+    const after = await handleFailures(fixed.w.ctx, await loadTrain(fixed.db, REPO), new Map([[fixed.red.id, failed()], [fixed.above.id, failed()]]), fixed.o);
+    assert.ok(after.cars.some((c) => c.parentId === fixed.red.id) && after.cars.some((c) => c.parentId === fixed.above.id), "the car and the car above are rebuilt with the fix");
+    assert.ok(!fixed.w.events.some((e) => e.kind === "ejected") && !fixed.w.started.length && !fixed.asked.length, "nobody is ejected, nothing split, no culprit call");
 
-    const combined = await run("a", null);
-    const ask = combined.w.events.find((e) => e.kind === "needs-car-fix");
-    assert.ok(ask && ask.item.number === 2 && ask.base === "before2", "the car's last PR is asked for the fix, kept onto the commit before its merge");
-    assert.ok(!combined.w.events.some((e) => e.kind === "ejected") && !combined.w.started.length, "nobody is ejected and the car is not split");
-    const db = combined.db;
-    const waiting1 = (await loadCars(db, [combined.car.id])).get(combined.car.id)!;
-    assert.equal(waiting1.fixTask, combined.tasks[0]);
-    assert.match(waiting1.summary ?? "", new RegExp(`task #${combined.tasks[0]}.*UTC`), "the car's wait names the fix task and when it ends");
-    // The fix is made: the car is rebuilt from it, and the fixed car's own failure gets no second fix.
-    await moveTask(db, combined.tasks[0]!, ["queued"], { state: "done", at: LATER, outcome: "pushed", result: { summary: "fixed" } });
-    const after = await handleFailures(combined.w.ctx, await loadTrain(db, REPO), new Map([[combined.car.id, failed()]]), combined.o);
-    const rebuilt = after.cars.find((c) => c.parentId === combined.car.id);
-    assert.ok(rebuilt && !after.cars.some((c) => c.id === combined.car.id), "the car is rebuilt with its fix");
-    combined.w.failing.set(rebuilt.tip, [{ id: "check:docs", check: "docs" }]);
-    await handleFailures(combined.w.ctx, after, new Map([[rebuilt.id, failed()]]), combined.o);
-    assert.equal(combined.w.events.filter((e) => e.kind === "needs-car-fix").length, 1);
+    const blamed = await triageWorld(dbs, "b");
+    await blamed.end("nothing-to-do", { verdict: "culprits", culprits: [1], why: "#1 breaks the docs build", ran: null });
+    await handleFailures(blamed.w.ctx, await loadTrain(blamed.db, REPO), new Map([[blamed.red.id, failed()], [blamed.above.id, failed()]]), blamed.o);
+    const out = blamed.w.events.find((e) => e.kind === "ejected");
+    assert.ok(out && out.item.number === 1 && out.source === "triage", "the triage's culprit is ejected");
+    assert.equal(blamed.asked.length, 0, "the culprit call is not asked once the triage answered");
 
-    // A fix still running when the wait ends is cancelled, and the car goes on as a red car with no fix.
-    const late = await run("b", null);
+    // A triage still running when the wait ends is cancelled, and the car goes on as a red car with no triage: the culprit call.
+    const late = await triageWorld(dbs, "c");
     late.w.ctx.now = new Date(Date.parse(LATER) + 3 * PARAMS.ciMs);
-    await handleFailures(late.w.ctx, await loadTrain(late.db, REPO), new Map([[late.car.id, failed()]]), late.o);
-    assert.ok(late.w.events.some((e) => e.kind === "car-fix-ended" && e.car === late.car.id), "the running fix is cancelled");
-    assert.ok(late.w.started.some((x) => x.splitOf === late.car.id), "the car is split as one with no fix");
+    await handleFailures(late.w.ctx, await loadTrain(late.db, REPO), new Map([[late.red.id, failed()], [late.above.id, failed()]]), late.o);
+    assert.ok(late.w.events.some((e) => e.kind === "car-fix-ended" && e.car === late.red.id), "the running triage is cancelled");
+    assert.equal(late.asked.length, 1, "the culprit call decides instead");
+  } finally {
+    for (const db of dbs) await db.close();
+  }
+});
 
-    const alone = await run("c", 2);
-    assert.ok(!alone.w.events.some((e) => e.kind === "needs-car-fix"), "a PR that fails the job alone gets no car fix");
-    assert.ok(alone.w.started.some((x) => x.splitOf === alone.car.id), "the car is handled as before");
+test("cars paused for a red car whose triage judged a flake run again once the rerun starts", async () => {
+  const dbs: Db[] = [];
+  try {
+    const t = await triageWorld(dbs, "d");
+    await t.end("nothing-to-do", { verdict: "flake", culprits: [], why: "the runner ran out of disk", ran: null });
+    await handleFailures(t.w.ctx, await loadTrain(t.db, REPO), new Map([[t.red.id, failed()], [t.above.id, failed()]]), t.o);
+    assert.equal(t.w.reran.length, 1, "the red car's failed jobs are rerun once");
+    assert.ok(!(await loadTrain(t.db, REPO)).cars.some((c) => c.parentId === t.above.id), "the paused car waits while the red car still reads red");
+    const rerunning: CarCiReading = { state: "pending", runs: [], first: null, at: LATER, ended: false };
+    const after = await handleFailures(t.w.ctx, await loadTrain(t.db, REPO), new Map([[t.red.id, rerunning], [t.above.id, failed()]]), t.o);
+    const back = after.cars.find((c) => c.parentId === t.above.id);
+    assert.ok(back && back.base === t.red.tip && after.cars.some((c) => c.id === t.red.id), "the paused car is rebuilt on the red car, which stays");
   } finally {
     for (const db of dbs) await db.close();
   }

@@ -120,8 +120,8 @@ export type Car = {
   /** The default branch head after the car landed. */
   mergeSha: string | null;
   /**
-   * When its CI fix was asked (`needs-car-fix`: the failure comes only from combining its PRs), and the ci-fix task the item core
-   * started for it, once the train found it. At most one per car; null: none asked.
+   * When its failure was given to the triage session (`needs-car-fix`: a ci-fix of the car on its last PR, which judges the failure
+   * and fixes it where the fix is clear), and that task, once the train found it. At most one per car; null: none asked.
    */
   fixAt: string | null;
   fixTask: number | null;
@@ -302,7 +302,7 @@ export interface CarCi {
 
 // ---- failures -------------------------------------------------------------------
 
-export type EjectSource = "trace" | "model" | "split";
+export type EjectSource = "trace" | "model" | "triage" | "split";
 
 /** A PR named as the cause of a car's failure. */
 export type Culprit = { number: number; head: string; car: number; source: EjectSource; /** One public-safe line. */ reason: string };
@@ -319,25 +319,27 @@ export type FailureFacts = {
   failing: FailingTest[] | "unread";
   /** The failures are all the repo's known flakes (src/merge/flakes.ts). */
   knownFlake: boolean;
-  /** Culprits the trace named; else the culprit call's state: `asking` while it runs, `flake` when it answered flake, `none` when it named none. */
+  /**
+   * Culprits the trace or the triage session named; else the triage session's or the culprit call's answer: `asking` while the call
+   * runs, `flake` when either judged a flake, `none` when neither named a PR (the session's `unclear` included).
+   */
   culprits: Culprit[] | "asking" | "flake" | "none";
   /** A car below this one is still running. */
   belowRunning: boolean;
   /** Ejections from this car's lineage the failure shows were wrong (the failure stayed without them). */
   wrong: Ejection[];
   /**
-   * Every new failure is in a job that passed on the default-branch commit the cars are built on and on each member's own head: the
-   * failure comes from combining the PRs, and a CI fix of the car may make it pass (failure.ts combinedFailure). Absent: not so, or
-   * the car or the car it was rebuilt from had its CI fix already.
+   * The log traced no culprit, and the car's last PR had no triage at its head yet: the failure goes to the triage session
+   * (failure.ts case 5). Absent: not so.
    */
-  combined?: true;
+  triage?: true;
 };
 
 /**
  * What to do with a red car. `wait`: until `why` ends; `rerun`: rerun its failed jobs once on the same commit; `eject`: drop the
  * culprits, cancel the car, rebuild everything behind as one layered batch; `split`: K stacked parts, members in order; `outside`:
- * the failure points outside the car (redmain.ts takes it); `car-fix`: the failure comes from combining the PRs, so the car's last
- * PR gets a CI fix of the car (`needs-car-fix`), and the car is rebuilt with it. `requeue`: PRs whose earlier ejection was wrong, back to the queue.
+ * the failure points outside the car (redmain.ts takes it); `car-fix`: the car's last PR gets the triage session (`needs-car-fix`), which
+ * fixes the car where the fix is clear, and the car is rebuilt with the fix. `requeue`: PRs whose earlier ejection was wrong, back to the queue.
  */
 export type FailureVerdict =
   | { kind: "wait"; why: "below-running" | "culprit-call" | "log-unread" | "rerun-running" | "tip-run" | "main-rerun" }

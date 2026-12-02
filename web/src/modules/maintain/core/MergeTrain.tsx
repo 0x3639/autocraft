@@ -32,7 +32,7 @@ function phaseText(c: QueueCarShape, now: number): string {
     case "green": return t("Green, landing");
     case "failed": return c.failedJob ? t("Failed in {job}", { job: c.failedJob }) : t("Failed");
     case "culprit": return c.failedJob ? t("Failed in {job}, finding the culprit", { job: c.failedJob }) : t("Failed, finding the culprit");
-    case "fixing": return c.failedJob ? t("Failed in {job}, CI fix running", { job: c.failedJob }) : t("Failed, CI fix running");
+    case "fixing": return c.failedJob ? t("Failed in {job}, model triage running", { job: c.failedJob }) : t("Failed, model triage running");
     case "running": {
       const left = c.ciEndsAt ? Math.ceil((Date.parse(c.ciEndsAt) - now) / 60_000 / MINUTES_STEP) * MINUTES_STEP : null;
       return left !== null && left > 0 ? t("CI running, about {n} min left", { n: left }) : t("CI running");

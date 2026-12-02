@@ -213,7 +213,7 @@ function queueMock(): QueueResponse {
     { ...base(42, 2, "running", [918, 920], -12, -9), checks: [chk("AutoCraft CI", "running", -9, null, "required", "/ci/48/log"), chk("CodeQL", "passed", -9, -2), chk("Analyze", "passed", -9, -3), chk("Docs", "skipped", -9, -8), chk("Lockfile", "pending", null, null, "optional")],
       wait: { kind: "checks", pending: ["AutoCraft CI"] }, waitText: "waiting for AutoCraft CI; checks: 2 of 5 passed, 2 running", feed: [ev(-12, "opened"), ev(-9, "ci-started"), ev(-6, "left", { number: 919, text: "it was closed" })] },
     { ...base(43, 3, "fixing", [923, 925], -50, -46), failedJob: "docs (scorecard)", checks: [chk("AutoCraft CI", "failed", -46, -30, "required", "/ci/46/log"), chk("CodeQL", "passed", -46, -38)],
-      wait: { kind: "fixing", job: "docs (scorecard)", task: 51234 }, waitText: "docs (scorecard) fails only with its PRs merged together; its CI fix runs in task #51234", feed: [ev(-50, "opened"), ev(-46, "ci-started"), ev(-30, "failed", { text: "docs (scorecard)" })] },
+      wait: { kind: "fixing", job: "docs (scorecard)", task: 51234 }, waitText: "docs (scorecard) failed with no PR named in the log; a model triages it in task #51234", feed: [ev(-50, "opened"), ev(-46, "ci-started"), ev(-30, "failed", { text: "docs (scorecard)" })] },
     { ...base(44, 4, "building", [927], -3, null), checks: [], wait: { kind: "building", note: null }, waitText: "building the car", feed: [ev(-3, "opened")] },
   ];
   return { repos: [

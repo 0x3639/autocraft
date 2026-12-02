@@ -5,8 +5,8 @@
 // puts it moves to the end of the last car, after every clean PR: there it merges with AutoCraft's conflict resolution onto the tip
 // of the clean layers (`resolved`), or, with none, it is left out and needs one made onto that tip (`unresolved`).
 //
-// A PR with a car CI fix where it lands (src/merge/train/resolve.ts carFixLookup) merges with that fix: a red car whose failure came
-// only from combining its PRs, rebuilt, carries the commit that made it pass in the merge of its last PR.
+// A PR with a car CI fix where it lands (src/merge/train/resolve.ts carFixLookup) merges with that fix: a red car whose triage made a
+// clear fix (failure.ts case 5), rebuilt, carries the commit that made it pass in the merge of its last PR.
 import { ownerOf } from "../../owners.ts";
 import type { BatchGit } from "../batch-git.ts";
 import type { BuiltCar, CarFixLookup, ResolutionLookup } from "./types.ts";

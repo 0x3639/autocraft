@@ -192,7 +192,7 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["merge_batches", "run_ids", "TEXT"],
   ["merge_batches", "burst_id", "INTEGER"],
   ["merge_batches", "split_of", "INTEGER"],
-  // A red car's CI fix (its failure comes only from combining its PRs): when it was asked, and the task that makes it.
+  // A red car's triage (a ci-fix of the car that judges the failure and fixes it where clear): when it was asked, and its task.
   ["merge_batches", "fix_at", "TEXT"],
   ["merge_batches", "fix_task", "INTEGER"],
   // The car CI fixes a car was built with (JSON [car_fixes.id]).

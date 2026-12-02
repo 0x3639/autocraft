@@ -17,7 +17,7 @@ import type { Car, CarCheck, CarRun, CloseWait, InFlight, Train, Waiting } from 
 /**
  * What a car is doing, as people read it: `building` (built, or waiting for conflict resolutions, before its CI starts), `running`
  * (its CI runs), `green` (every run on its tip passed; the next pass lands it), `failed` (a job failed), `culprit` (a job failed and
- * the train asks which PR caused it), `fixing` (a job failed only with its PRs merged together, and the car waits for its CI fix).
+ * the train asks which PR caused it), `fixing` (a job failed with no PR named in the log, and the car waits for its model triage).
  */
 export type CarPhase = "building" | "running" | "green" | "failed" | "culprit" | "fixing";
 
@@ -45,7 +45,7 @@ const PASSED = new Set(["success", "skipped", "neutral"]);
 export function carPhase(car: Car, runs: readonly CarRun[]): CarPhase {
   if (car.state !== "open") return "building";
   if (car.culpritCall !== null) return "culprit";
-  // From the ask on, while the car waits for its CI fix (failure.ts carFixed); a wait that ran out rewrites the summary.
+  // From the ask on, while the car waits for its triage (failure.ts carFixed); a wait that ran out rewrites the summary.
   if (car.fixAt !== null && car.summary?.startsWith(CAR_FIX_NOTE)) return "fixing";
   if (car.firstFailedAt !== null || car.buildState === "failed") return "failed";
   if (car.buildState === "passed" || car.buildState === "skipped") return "green";

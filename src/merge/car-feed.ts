@@ -12,8 +12,8 @@ import type { Car, CarCheck, Ejection } from "./train/types.ts";
  * What a running car waits on, as data the page words: `building` (built, CI not started; `note` says why when it could not start),
  * `no-report` (no check reported yet; the report bound ends at `until`), `checks` (the checks in `pending` have not ended, required
  * ones first), `unreported` (the repo's required checks `names` never report on cars), `landing` (every check ended; the next pass
- * decides), `culprit` (a job failed and the train finds which PR caused it), `fixing` (a job failed only with the PRs merged together,
- * and AutoCraft's CI fix of the car runs in task `task`), `failed` (a job failed), `green` (it lands next).
+ * decides), `culprit` (a job failed and the train finds which PR caused it), `fixing` (a job failed with no PR named in the log, and
+ * the model triage of the car, which fixes it where the fix is clear, runs in task `task`), `failed` (a job failed), `green` (it lands next).
  */
 export type CarWait =
   | { kind: "building"; note: string | null }
@@ -55,7 +55,7 @@ export function waitText(w: CarWait): string {
     case "unreported": return `a required check never reports on cars: ${w.names.join(", ")}`;
     case "landing": return "every check ended; the next pass lands it";
     case "culprit": return `${w.job ?? "a job"} failed; finding which PR caused it`;
-    case "fixing": return `${w.job ?? "a job"} fails only with its PRs merged together; ${w.task !== null ? `its CI fix runs in task #${w.task}` : "its CI fix is asked"}`;
+    case "fixing": return `${w.job ?? "a job"} failed with no PR named in the log; ${w.task !== null ? `a model triages it in task #${w.task}` : "a model triage is asked"}`;
     case "failed": return `${w.job ?? "a job"} failed`;
     case "green": return "green; it lands next";
   }

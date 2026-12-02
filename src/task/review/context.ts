@@ -116,7 +116,7 @@ async function carFixesLanded(task: Task, deps: ReviewContextDeps): Promise<Pick
     if (d.ok) parts.push(d.text);
     else unread.push(`${short(f.commit)} (${d.error})`);
   }
-  const what = `The merge car that landed this pull request carried AutoCraft's CI fix of the car (${fixes.map((f) => `${short(f.commit)} on car tip ${short(f.tip)}`).join(", ")}): a change made because the car's pull requests failed CI only once merged together. It landed with this pull request's merge commit; the pull request's diff leaves out the files only the fix changed, so review the fix as part of what landed.`;
+  const what = `The merge car that landed this pull request carried AutoCraft's CI fix of the car (${fixes.map((f) => `${short(f.commit)} on car tip ${short(f.tip)}`).join(", ")}): a change a model made on the car's tip because the car's CI failed with no single pull request to blame. It landed with this pull request's merge commit; the pull request's diff leaves out the files only the fix changed, so review the fix as part of what landed.`;
   const where = parts.length ? ` Its diff against the car tip is at ${CAR_FIX_PATH}.` : "";
   const missing = unread.length ? ` The diff of ${unread.join(", ")} could not be read: say so in the review.` : "";
   return { text: `${what}${where}${missing}`, files: parts.length ? [{ path: CAR_FIX_PATH, text: parts.join("") }] : [] };

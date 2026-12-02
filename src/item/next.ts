@@ -339,19 +339,20 @@ export function nextPr(f: PrFacts): Next {
   const forkUnrun = resolved && f.github.fork && !ci.build && ci.total === 0 && (ci.state === "pending" || ci.state === "unreported");
   const own = forkUnrun ? null : ownCi(f, ownSide);
   if (own) return own;
-  // 18c. The PR's car fails only from combining its PRs, and the train asked its CI fix on this PR (MergeFacts.carFix): a ci-fix of
-  // the car's tip, kept on AutoCraft's side for this head onto the commit before its merge in the car, which the rebuilt car merges
-  // in its place. Nothing is pushed to the branch, so the approval and the accepted head stay. Once a ci-fix of the car was started,
-  // the PR waits in the merge queue again and the train goes on with the fix or without it.
+  // 18c. The PR's car failed with no culprit in its log, and the train asked its triage on this PR (MergeFacts.carFix): a ci-fix of
+  // the car's tip that judges the failure, and whose clear fix is kept on AutoCraft's side for this head onto the commit before its
+  // merge in the car, which the rebuilt car merges in its place. Nothing is pushed to the branch, so the approval and the accepted
+  // head stay. Once a ci-fix of the car was started, the PR waits in the merge queue again and the train acts on its verdict.
   const carFix = f.merge.carFix;
   if (carFix && f.merge.batch?.id === carFix.car) {
     const held = reviewHold(f);
     if (held) return held;
     const checks = [...new Set(carFix.failing.flatMap((t) => (t.check ? [t.check] : [])))];
     const trigger: TaskTrigger = {
-      failingChecks: checks, failingTests: carFix.failing.map((t) => t.id), ciAt: carFix.tip, carFix: { car: carFix.car, tip: carFix.tip, base: carFix.base },
+      failingChecks: checks, failingTests: carFix.failing.map((t) => t.id), ciAt: carFix.tip,
+      carFix: { car: carFix.car, tip: carFix.tip, base: carFix.base, ...(carFix.prs ? { prs: carFix.prs } : {}) },
     };
-    return start(f, "ci-fix", null, trigger, `Merge car ${carFix.car} fails only with its pull requests merged together: its CI fix is kept for the car`);
+    return start(f, "ci-fix", null, trigger, `Merge car ${carFix.car} failed with no pull request named in its log: a model triages the failure on the car`);
   }
   // 18a. The PR's own CI passes, but the train ejected it at this head as a culprit of a car's failure: the car's failures are its
   // to fix, with its merge approval kept. It ends with a new head; a ci-fix that finds the failure is not the PR's, or a person's

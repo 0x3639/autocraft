@@ -514,14 +514,14 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
           };
           break;
         }
-        // The car fails only from combining its PRs: while the PR is in that car, next() starts the car's CI fix (MergeFacts.carFix).
+        // The car failed with no culprit in its log: while the PR is in that car, next() starts the car's triage (MergeFacts.carFix).
         case "needs-car-fix":
           row.mergeRefused = {
-            head: m.head, at: event.at, reason: `merge car ${m.car} fails only with its pull requests merged together; AutoCraft makes a CI fix of the car`, canClear: true,
-            batch: m.car, carFix: { car: m.car, tip: m.tip, base: m.base, failing: m.failing },
+            head: m.head, at: event.at, reason: `merge car ${m.car} failed with no pull request named in its log; a model triages the failure on the car`, canClear: true,
+            batch: m.car, carFix: { car: m.car, tip: m.tip, base: m.base, prs: m.prs, failing: m.failing },
           };
           break;
-        // The car stopped waiting for its CI fix (its wait ran out): the fix stops, and the PR waits in the car as before.
+        // The car stopped waiting for its triage (its wait ran out): the session stops, and the PR waits in the car as before.
         case "car-fix-ended":
           if (row.mergeRefused?.carFix?.car === m.car) row.mergeRefused = null;
           for (const t of liveList(f)) if (t.kind === "ci-fix" && t.trigger.carFix?.car === m.car) it.moves.push(cancelMove(t.id, event.at));
