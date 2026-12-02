@@ -9,6 +9,7 @@ import { patchRows } from "./row-patch.ts";
 import { loadSizings } from "./sizes.ts";
 import type { CallActivity, WarmNote, WorkspacePass, WorkspaceMove, WorkspaceRequest, WorkspaceRow, WorkspaceSource, WorkspaceStateName } from "./types.ts";
 import { LIVE_STATES } from "./types.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 
 /** A refusal with the HTTP status the dashboard and CLI answer it with. */
 export class WorkspaceError extends Error {
@@ -210,10 +211,10 @@ export async function bindWorkspaceCall(db: Db, workspaceId: number, callId: num
   });
 }
 
-/** Takes the workspace's next `ws run` call number (`update ... returning`). Throws a 404 for a workspace that does not exist. */
+/** Takes the workspace's next `ws run` call number (`update ... returning`, a row write). Throws a 404 for a workspace that does not exist. */
 export async function takeCallNumber(db: Db, id: number): Promise<number> {
   const q = queryDb(db);
-  const r = await db.write(async () => await q.get(q.k.updateTable("main.workspaces").set((eb) => ({ next_call: eb("next_call", "+", 1) })).where("id", "=", id).returning("next_call")));
+  const r = await retryRows(db, () => atomically(db, 1, async () => await q.get(q.k.updateTable("main.workspaces").set((eb) => ({ next_call: eb("next_call", "+", 1) })).where("id", "=", id).returning("next_call"))));
   if (!r) throw new WorkspaceError(404, `no workspace ${id}`);
   return Number(r.next_call) - 1;
 }
