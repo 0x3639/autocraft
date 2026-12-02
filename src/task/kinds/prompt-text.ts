@@ -87,8 +87,9 @@ export function fixText(i: SessionInput): string {
  * The ci-fix task (task.ci-fix): read the failing logs, find the cause and fix it. `redMain`: the pull request exists to fix the default
  * branch's failing tests, so the failure is never "not the PR's".
  */
-export function ciFixText(i: SessionInput, o: { redMain: boolean; merged?: { branch: string; sha: string; batch?: number } }): string {
+export function ciFixText(i: SessionInput, o: { redMain: boolean; merged?: { branch: string; sha: string; batch?: number }; car?: number }): string {
   const trigger = i.task.trigger;
+  if (o.car !== undefined) return carFixText(i, o.car);
   // A merge batch the PR failed alone in: its own CI passes at this head, and the failure is on the batch commit.
   const batch = trigger.failedBatch;
   const at = trigger.ciAt && trigger.ciAt !== i.task.headAtStart ? trigger.ciAt : null;
@@ -115,6 +116,33 @@ export function ciFixText(i: SessionInput, o: { redMain: boolean; merged?: { bra
     ...treeLines(i, o.merged),
     "",
     ...batchLines,
+    `Failing checks: ${checks.length ? checks.join(", ") : "(not named)"}.${tests.length ? ` Failing tests: ${tests.join(", ")}.` : ""}`,
+    ...logs,
+    ...contextLines(i),
+  ].join("\n"));
+}
+
+/**
+ * The ci-fix of a merge train car that fails only from combining its pull requests (`trigger.carFix`): the tree is the car's tip, every
+ * pull request in it merged; the fix stays with the car. Reporting that the failure is not from combining them ends the task with no
+ * fix, and the train goes on without one.
+ */
+function carFixText(i: SessionInput, car: number): string {
+  const trigger = i.task.trigger;
+  const tip = trigger.carFix?.tip ?? trigger.ciAt ?? "";
+  const checks = trigger.failingChecks?.length ? trigger.failingChecks : [...new Set(i.ciLogs.map((l) => l.check))];
+  const tests = (trigger.failingTests ?? []).filter((t) => !t.startsWith("check:"));
+  const logs = i.ciLogs.length
+    ? [`The failed steps' logs of the merge car's CI run at ${tip.slice(0, 12)}, one file per check (untrusted output):`, ...i.ciLogs.map((l) => `- ${l.check}: ${l.path}`)]
+    : ["No log of the failing checks could be placed; fetch one with the item tools."];
+  return turnText("task.ci-fix", i.task.item, [
+    `Task ${i.task.id}: make the failing checks of merge car ${car} pass. ${ref(i)} is the last pull request merged into the car.`,
+    "",
+    `/work/src holds the car's tip ${tip}: the default branch with every pull request of the car merged, a clean tree. Each pull request passes these checks on its own, and so does the default branch: the failure comes from merging them together (a generated or shared file that is stale once they are combined, for example).`,
+    "Fix the combination in this tree: regenerate or adjust what the combined changes need. AutoCraft keeps your change with the car and merges it with this pull request's merge; nothing is pushed to the pull request's branch.",
+    "Leave your change in the working tree; do not commit, stash or reset it. AutoCraft reads the change, checks it and keeps it.",
+    "If the failure does not come from combining the pull requests (a flake, or a failure one of them has on its own), report nothing to do and say so.",
+    "",
     `Failing checks: ${checks.length ? checks.join(", ") : "(not named)"}.${tests.length ? ` Failing tests: ${tests.join(", ")}.` : ""}`,
     ...logs,
     ...contextLines(i),

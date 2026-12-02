@@ -229,7 +229,7 @@ export type QueueEntryShape = ItemFacts & {
  * CI is expected to end; null before its CI started.
  */
 export type QueueCarShape = {
-  id: number; index: number; of: number; state: string; phase: "building" | "running" | "green" | "failed" | "culprit";
+  id: number; index: number; of: number; state: string; phase: "building" | "running" | "green" | "failed" | "culprit" | "fixing";
   pr: number | null; prUrl: string | null; members: number[]; minutesLeft: number | null; ciEndsAt: string | null; failedJob: string | null;
   /** When the car was made, and when its CI started (null before). */
   openedAt: string; ciStartedAt: string | null;

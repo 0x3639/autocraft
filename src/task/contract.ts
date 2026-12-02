@@ -52,6 +52,12 @@ export type TaskTrigger = {
   ciAt?: string;
   /** `ci-fix`: the merge batch the PR failed alone in, with its summary (the failure's tail when no check names it). */
   failedBatch?: { id: number; summary: string | null };
+  /**
+   * `ci-fix` of a merge train car that fails only from combining its PRs (`needs-car-fix`), on the car's last PR: the session works on
+   * the car's `tip` (also `ciAt`), and the fix is kept on AutoCraft's side for the PR at its head onto `base`, the commit before its
+   * merge in the car (car_fixes), which the car builder merges in its place. Nothing is pushed to the PR's branch.
+   */
+  carFix?: { car: number; tip: string; base: string };
   /** `review` delta: the commits since the accepted head. */
   from?: string;
   /** The review task whose findings a fix makes, or the question an answer came from. */

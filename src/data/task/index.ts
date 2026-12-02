@@ -194,10 +194,11 @@ export function endsWithoutProgress(task: { kind: TaskKind; scope: Task["scope"]
 /**
  * A CI fix that found nothing of the PR's to fix (a nothing-to-do with no progress): the failure is the default branch's, which
  * may have fixed it since, or a flake. It is no failed try (Tries.notOurs). A red-main PR's CI fix, whose failure is its task,
- * and one for a merge car the PR failed alone in (its end sets the ejection aside) count as any task's.
+ * one for a merge car the PR failed alone in (its end sets the ejection aside), and a car's CI fix (the train goes on without
+ * it) count as any task's.
  */
 export function notOursEnd(task: { kind: TaskKind; scope: Task["scope"]; pushes: boolean; trigger: TaskTrigger }, outcome: Task["outcome"], result: TaskResult | null): boolean {
-  return task.kind === "ci-fix" && !task.trigger.redMain && !task.trigger.failedBatch && outcome === "nothing-to-do" && endsWithoutProgress(task, outcome, result);
+  return task.kind === "ci-fix" && !task.trigger.redMain && !task.trigger.failedBatch && !task.trigger.carFix && outcome === "nothing-to-do" && endsWithoutProgress(task, outcome, result);
 }
 
 /**

@@ -38,6 +38,12 @@ export type MergeEvent =
   | { kind: "ejected"; item: ItemKey; head: string; car: number; source: EjectSource; reason: string; failing: FailingTest[] }
   /** The PR does not merge onto `base` and has no resolution there: the core starts a conflict task onto that base. */
   | { kind: "needs-resolution"; item: ItemKey; head: string; base: string }
+  /**
+   * Car `car` fails `failing` only from combining its PRs: each passes the failing jobs alone, and so does the default-branch commit
+   * the cars are built on. The PR is the car's last, at `head`: the core starts a CI fix of the car's `tip`, kept for the PR onto
+   * `base` (the commit before its merge in the car), which the car builder merges in its place. Nothing is pushed to its branch.
+   */
+  | { kind: "needs-car-fix"; item: ItemKey; head: string; car: number; tip: string; base: string; failing: FailingTest[] }
   /** The PR's place changed (queue wait, or car n of m and minutes left); the core's wait and status read it. */
   | { kind: "car-place"; item: ItemKey; head: string; place: CarPlace }
   /** The repo's queue runs dry (merge_dry_run): what the pass would have done with the item at `head`; nothing reached GitHub. */

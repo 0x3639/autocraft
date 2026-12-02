@@ -1,6 +1,7 @@
 // Where a PR's merge of the default branch lands (design 2.7 checks 13 and 19, 4.2): `landing_refusals`, the heads at which the
 // PR's branch refused that merge from AutoCraft, and `resolutions`, the conflict resolutions AutoCraft made on its own side for a
 // merge batch. The item facts read both in sets (PrFacts.landing); the merge queue entry carries the resolution to src/merge.
+// `car_fixes` holds the CI fixes of merge train cars: the car builder reads them, the PR's landing does not.
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
@@ -66,12 +67,36 @@ export async function resolutionAt(db: Db, item: Key, head: string): Promise<Res
   return (await loadLanding(db, [{ ...item, head }])).get(refOf(item.repo, item.number))?.resolution ?? null;
 }
 
-/** The branches AutoCraft pushed an item's conflict resolutions to, each with its repository (owner/name), once each. 1 statement. */
+/** The branches AutoCraft pushed an item's conflict resolutions and car fixes to, each with its repository (owner/name), once each. 2 statements. */
 export async function resolutionBranches(db: Db, item: Key): Promise<{ remote: string; branch: string }[]> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("resolutions").select(["remote", "branch"]).distinct()
-    .where("repo", "=", item.repo).where("number", "=", item.number).where("remote", "is not", null).where("branch", "is not", null), { label: "landing.branches" });
-  return rows.map((r) => ({ remote: r.remote!, branch: r.branch! }));
+  const [resolved, fixed] = await Promise.all((["resolutions", "car_fixes"] as const).map((table) => q.all(q.k.selectFrom(table).select(["remote", "branch"]).distinct()
+    .where("repo", "=", item.repo).where("number", "=", item.number).where("remote", "is not", null).where("branch", "is not", null), { label: "landing.branches" })));
+  const out = new Map<string, { remote: string; branch: string }>();
+  for (const r of [...resolved!, ...fixed!]) out.set(`${r.remote} ${r.branch}`, { remote: r.remote!, branch: r.branch! });
+  return [...out.values()];
+}
+
+/**
+ * A merge train car's CI fix: `commit`, on the car's tip, makes the car pass a job its PRs pass alone. It is kept for the PR the car
+ * ended with, at its head, onto `base`, the commit before that PR's merge in the car; it is on AutoCraft's branch `branch` of
+ * `remote` (owner/name).
+ */
+export type CarFix = { number: number; head: string; base: string; commit: string; remote: string | null; branch: string | null; car: number; at: string };
+
+/** Records a car's CI fix; a try of the same task again replaces it. 1 statement. */
+export async function addCarFix(db: Db, repo: string, f: CarFix & { taskId: number | null }): Promise<void> {
+  const q = queryDb(db);
+  await db.write(() => q.run(q.k.insertInto("main.car_fixes").values({
+    repo, number: f.number, head: f.head, base: f.base, commit_sha: f.commit, remote: f.remote, branch: f.branch, car: f.car, task_id: f.taskId, at: f.at,
+  }).onConflict((oc) => oc.column("task_id").doUpdateSet(kx.excluded(["head", "base", "commit_sha", "remote", "branch", "car", "at"])))));
+}
+
+/** The repo's car fixes, newest first. 1 statement. */
+export async function carFixesOf(db: Db, repo: string): Promise<CarFix[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("car_fixes").selectAll().where("repo", "=", repo).orderBy("id", "desc"), { label: "landing.car-fixes" });
+  return rows.map((r) => ({ number: Number(r.number), head: r.head, base: r.base, commit: r.commit_sha, remote: r.remote, branch: r.branch, car: Number(r.car), at: r.at }));
 }
 
 /**

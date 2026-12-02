@@ -86,26 +86,31 @@ export function passedJobs(checks: readonly CommitCheck[]): Set<string> {
   return out;
 }
 
-/**
- * Whether a car failure's job passed on the default-branch commit `root` the cars are built on: a predicate over failing entries, false
- * for an entry that names no check or when the commit's checks cannot be read. The car's run that landed `root` ran there too, so
- * the answer is often already there while the default branch's own run still waits for a runner.
- */
-export async function passedOnRoot(ctx: PassCtx, root: string): Promise<(f: FailingTest) => boolean> {
+/** The jobs (passedJobs) that passed on commit `sha`, from its check runs; null when they cannot be read. */
+export async function passedOn(ctx: PassCtx, sha: string): Promise<Set<string> | null> {
   const checks: CommitCheck[] = [];
   try {
-    const r = await ctx.deps.exec("gh", ["api", "--paginate", `repos/${slugOf(ctx.repo)}/commits/${root}/check-runs?per_page=100&filter=latest`, "--jq", ".check_runs[] | {name, status, conclusion}"]);
-    if (r.code !== 0) return () => false;
+    const r = await ctx.deps.exec("gh", ["api", "--paginate", `repos/${slugOf(ctx.repo)}/commits/${sha}/check-runs?per_page=100&filter=latest`, "--jq", ".check_runs[] | {name, status, conclusion}"]);
+    if (r.code !== 0) return null;
     for (const line of r.stdout.split("\n")) {
       if (!line.trim()) continue;
       const c = JSON.parse(line) as { name?: string; status?: string; conclusion?: string | null };
       if (c.name) checks.push({ name: c.name, status: c.status ?? "", conclusion: c.conclusion ?? null });
     }
   } catch {
-    return () => false;
+    return null;
   }
-  const passed = passedJobs(checks);
-  return (f) => f.check !== undefined && passed.has(checkFamily(f.check));
+  return passedJobs(checks);
+}
+
+/**
+ * Whether a car failure's job passed on the default-branch commit `root` the cars are built on: a predicate over failing entries, false
+ * for an entry that names no check or when the commit's checks cannot be read. The car's run that landed `root` ran there too, so
+ * the answer is often already there while the default branch's own run still waits for a runner.
+ */
+export async function passedOnRoot(ctx: PassCtx, root: string): Promise<(f: FailingTest) => boolean> {
+  const passed = await passedOn(ctx, root);
+  return (f) => !!passed && f.check !== undefined && passed.has(checkFamily(f.check));
 }
 
 /** A workflow run on the default branch head, as GitHub lists it. `startedAt`: when its latest attempt started. */

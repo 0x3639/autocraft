@@ -119,6 +119,12 @@ export type Car = {
   buildState: "pending" | "passed" | "failed" | "skipped" | null;
   /** The default branch head after the car landed. */
   mergeSha: string | null;
+  /**
+   * When its CI fix was asked (`needs-car-fix`: the failure comes only from combining its PRs), and the ci-fix task the item core
+   * started for it, once the train found it. At most one per car; null: none asked.
+   */
+  fixAt: string | null;
+  fixTask: number | null;
   /** One public-safe line: why it waits, ended or failed. */
   summary: string | null;
   createdAt: string;
@@ -312,15 +318,23 @@ export type FailureFacts = {
   belowRunning: boolean;
   /** Ejections from this car's lineage the failure shows were wrong (the failure stayed without them). */
   wrong: Ejection[];
+  /**
+   * Every new failure is in a job that passed on the default-branch commit the cars are built on and on each member's own head: the
+   * failure comes from combining the PRs, and a CI fix of the car may make it pass (failure.ts combinedFailure). Absent: not so, or
+   * the car or the car it was rebuilt from had its CI fix already.
+   */
+  combined?: true;
 };
 
 /**
  * What to do with a red car. `wait`: until `why` ends; `rerun`: rerun its failed jobs once on the same commit; `eject`: drop the
  * culprits, cancel the car, rebuild everything behind as one layered batch; `split`: K stacked parts, members in order; `outside`:
- * the failure points outside the car (redmain.ts takes it). `requeue`: PRs whose earlier ejection was wrong, back to the queue.
+ * the failure points outside the car (redmain.ts takes it); `car-fix`: the failure comes from combining the PRs, so the car's last
+ * PR gets a CI fix of the car (`needs-car-fix`), and the car is rebuilt with it. `requeue`: PRs whose earlier ejection was wrong, back to the queue.
  */
 export type FailureVerdict =
   | { kind: "wait"; why: "below-running" | "culprit-call" | "log-unread" | "rerun-running" | "tip-run" | "main-rerun" }
+  | { kind: "car-fix" }
   | { kind: "rerun"; why: "known-flake" | "model-flake" | "single"; runIds: number[]; requeue?: number[] }
   | { kind: "eject"; culprits: Culprit[] }
   | { kind: "split"; parts: CarMember[][]; requeue?: number[] }

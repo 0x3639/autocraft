@@ -339,6 +339,20 @@ export function nextPr(f: PrFacts): Next {
   const forkUnrun = resolved && f.github.fork && !ci.build && ci.total === 0 && (ci.state === "pending" || ci.state === "unreported");
   const own = forkUnrun ? null : ownCi(f, ownSide);
   if (own) return own;
+  // 18c. The PR's car fails only from combining its PRs, and the train asked its CI fix on this PR (MergeFacts.carFix): a ci-fix of
+  // the car's tip, kept on AutoCraft's side for this head onto the commit before its merge in the car, which the rebuilt car merges
+  // in its place. Nothing is pushed to the branch, so the approval and the accepted head stay. Once a ci-fix of the car was started,
+  // the PR waits in the merge queue again and the train goes on with the fix or without it.
+  const carFix = f.merge.carFix;
+  if (carFix && f.merge.batch?.id === carFix.car) {
+    const held = reviewHold(f);
+    if (held) return held;
+    const checks = [...new Set(carFix.failing.flatMap((t) => (t.check ? [t.check] : [])))];
+    const trigger: TaskTrigger = {
+      failingChecks: checks, failingTests: carFix.failing.map((t) => t.id), ciAt: carFix.tip, carFix: { car: carFix.car, tip: carFix.tip, base: carFix.base },
+    };
+    return start(f, "ci-fix", null, trigger, `Merge car ${carFix.car} fails only with its pull requests merged together: its CI fix is kept for the car`);
+  }
   // 18a. The PR's own CI passes, but the train ejected it at this head as a culprit of a car's failure: the car's failures are its
   // to fix, with its merge approval kept. It ends with a new head; a ci-fix that finds the failure is not the PR's, or a person's
   // yes on its failed-twice question, sets the ejection aside (reduce.ts); and after a ci-fix, the default branch moved past the
@@ -991,7 +1005,7 @@ function neededByAsk(f: PrFacts, needed: readonly ItemKey[]): Ask {
 function triggerHolds(f: Facts, kind: TaskKind): boolean {
   if (f.kind === "issue") return kind === "implement" ? f.implementationPr === null : true;
   switch (kind) {
-    case "ci-fix": return f.ci.state === "red" || f.merge.ejected !== null;
+    case "ci-fix": return f.ci.state === "red" || f.merge.ejected !== null || !!f.merge.carFix;
     case "conflict": return f.merge.mergeable === "conflicting" || !!f.merge.refused?.conflict;
     case "update": return f.merge.mergeable === "conflicting";
     case "fix": return f.row.parts.some((p) => p.state === "planned");

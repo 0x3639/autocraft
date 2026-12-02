@@ -193,6 +193,7 @@ function what(event: ItemEvent): string {
         case "left-car": return `Left its merge car: ${m.reason}`;
         case "ejected": return `Ejected from its merge car: ${m.reason}`;
         case "needs-resolution": return `Does not merge onto ${short(m.base)} in the merge train: its conflict is resolved there`;
+        case "needs-car-fix": return `Its merge car fails only with the pull requests merged together: AutoCraft makes a CI fix of the car, kept with this pull request`;
         case "car-place": return m.place.in === "car" ? `Car ${m.place.index} in the merge train` : `In the merge queue: the next car waits for ${closeWords(m.place.wait.kind)}`;
       }
     }

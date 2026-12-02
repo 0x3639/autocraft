@@ -448,9 +448,12 @@ export type MergeStarted = { head: string; at: string; call: MergeCall };
  * base (`needs-resolution`), as next() reads it (design 3.6). `retryAt`: the landing is tried again then, whatever else happens.
  * `main`: a refusal for CI, judged against the default branch as src/merge/ci-state.ts mainMark read it then. `conflict`: the head,
  * or its conflict resolution `commit` (`Landing.resolution`; null for none), does not merge onto `conflict.main`, so the core makes
- * a resolution onto it. `batch`: the car whose landing was refused.
+ * a resolution onto it. `batch`: the car whose landing was refused. `carFix`: the train found car `batch` failing only from combining
+ * its PRs (`needs-car-fix`), and the core makes a CI fix of the car's `tip`, kept for the head onto `base`.
  */
-export type MergeRefused = { head: string; at: string; reason: string; canClear: boolean; retryAt?: string; main?: string; conflict?: ResolutionConflict; batch?: number };
+export type MergeRefused = { head: string; at: string; reason: string; canClear: boolean; retryAt?: string; main?: string; conflict?: ResolutionConflict; batch?: number; carFix?: CarFixAsk };
+/** A merge train car's ask for its CI fix (MergeEvent `needs-car-fix`): the car, its tip, the commit the fix is kept onto, and what failed. */
+export type CarFixAsk = { car: number; tip: string; base: string; failing: FailingTest[] };
 /**
  * A conflict resolution the train judged: its commit (null: the head as it was, or no resolution) and the commit it does not merge
  * onto (a car's base: the default branch head or the tip of the car below).
@@ -785,6 +788,11 @@ export type MergeFacts = {
    * `wrong`), or once a CI fix of it ended and the default branch moved past the car's base: the PR goes into a car again.
    */
   ejected: { car: number; commit: string | null; reason: string | null; failing: FailingTest[] } | null;
+  /**
+   * The car the PR is in asked for its CI fix on this PR at its head (MergeRefused `carFix`): its failure comes only from combining
+   * its PRs. Null once a ci-fix of that car was started (it runs, or ended), or the PR left the car.
+   */
+  carFix?: CarFixAsk | null;
   /** From the repo's settings: its merge queue runs dry (merge_dry_run), so a queued merge holds on it. Absent: false. */
   dryRun?: boolean;
   /**

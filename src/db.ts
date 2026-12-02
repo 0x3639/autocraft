@@ -192,6 +192,9 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["merge_batches", "run_ids", "TEXT"],
   ["merge_batches", "burst_id", "INTEGER"],
   ["merge_batches", "split_of", "INTEGER"],
+  // A red car's CI fix (its failure comes only from combining its PRs): when it was asked, and the task that makes it.
+  ["merge_batches", "fix_at", "TEXT"],
+  ["merge_batches", "fix_task", "INTEGER"],
   ["merge_repo_state", "main_sha", "TEXT"],
   ["merge_repo_state", "main_by", "TEXT"],
   ["merge_repo_state", "main_at", "TEXT"],

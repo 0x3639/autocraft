@@ -21,6 +21,10 @@ export function waitLine(w: CarWait): string {
     case "unreported": return t("A required check never reports on cars: {names}", { names: w.names.join(", ") });
     case "landing": return t("Every check ended; the next pass lands it");
     case "culprit": return w.job ? t("{job} failed; finding which PR caused it", { job: w.job }) : t("A job failed; finding which PR caused it");
+    case "fixing": {
+      const job = w.job ?? t("A job");
+      return w.task !== null ? t("{job} fails only with its pull requests merged together; its CI fix runs in task #{task}", { job, task: w.task }) : t("{job} fails only with its pull requests merged together; its CI fix is asked", { job });
+    }
     case "failed": return w.job ? t("{job} failed", { job: w.job }) : t("A job failed");
     case "green": return t("Green; it lands next");
   }

@@ -1515,6 +1515,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       approverCanWrite: as === null || !perm || WRITE.has(perm.permission),
       humanRule: defaultBranch && it.base_ref && it.base_ref !== defaultBranch ? "base-not-default" : r && !r.canClear ? "human-review" : null,
       ejected: ejectedOf.get(key) ?? null,
+      carFix: r?.carFix && !tasks.some((t) => t.kind === "ci-fix" && t.trigger.carFix?.car === r.carFix!.car) ? r.carFix : null,
       ...(cfg.repo(k.repo).mergeDryRun ? { dryRun: true } : {}),
       changesRequested: changesRequestedOf(k, row),
       reviewsUnread: reviewsUnreadOf(k),

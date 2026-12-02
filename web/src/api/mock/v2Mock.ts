@@ -212,8 +212,8 @@ function queueMock(): QueueResponse {
       wait: { kind: "green" }, waitText: "green; it lands next", feed: [ev(-28, "opened"), ev(-25, "ci-started")] },
     { ...base(42, 2, "running", [918, 920], -12, -9), checks: [chk("AutoCraft CI", "running", -9, null, "required", "/ci/48/log"), chk("CodeQL", "passed", -9, -2), chk("Analyze", "passed", -9, -3), chk("Docs", "skipped", -9, -8), chk("Lockfile", "pending", null, null, "optional")],
       wait: { kind: "checks", pending: ["AutoCraft CI"] }, waitText: "waiting for AutoCraft CI; checks: 2 of 5 passed, 2 running", feed: [ev(-12, "opened"), ev(-9, "ci-started"), ev(-6, "left", { number: 919, text: "it was closed" })] },
-    { ...base(43, 3, "culprit", [923, 925], -50, -46), failedJob: "test (ubuntu)", checks: [chk("AutoCraft CI", "failed", -46, -30, "required", "/ci/46/log"), chk("CodeQL", "passed", -46, -38)],
-      wait: { kind: "culprit", job: "test (ubuntu)" }, waitText: "test (ubuntu) failed; finding which PR caused it", feed: [ev(-50, "opened"), ev(-46, "ci-started"), ev(-30, "failed", { text: "test (ubuntu)" }), ev(-29, "rerun"), ev(-20, "ejected", { number: 897, text: "its car failed the same test without it passing" })] },
+    { ...base(43, 3, "fixing", [923, 925], -50, -46), failedJob: "docs (scorecard)", checks: [chk("AutoCraft CI", "failed", -46, -30, "required", "/ci/46/log"), chk("CodeQL", "passed", -46, -38)],
+      wait: { kind: "fixing", job: "docs (scorecard)", task: 51234 }, waitText: "docs (scorecard) fails only with its PRs merged together; its CI fix runs in task #51234", feed: [ev(-50, "opened"), ev(-46, "ci-started"), ev(-30, "failed", { text: "docs (scorecard)" })] },
     { ...base(44, 4, "building", [927], -3, null), checks: [], wait: { kind: "building", note: null }, waitText: "building the car", feed: [ev(-3, "opened")] },
   ];
   return { repos: [

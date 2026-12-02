@@ -256,8 +256,9 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
   const f = ctx.facts;
   const fns = ctx.fns ?? REDUCE_DEPS;
   const author = f?.github.author ?? null;
-  // A conflict onto a car's base is about the train, not the PR's checks or mergeability: it stays until the head moves or a merge starts.
-  const clearable = () => { if (row.mergeRefused?.canClear && !row.mergeRefused.conflict) row.mergeRefused = null; };
+  // A conflict onto a car's base, or a car's CI fix, is about the train, not the PR's checks or mergeability: it stays until the head
+  // moves or a merge starts.
+  const clearable = () => { if (row.mergeRefused?.canClear && !row.mergeRefused.conflict && !row.mergeRefused.carFix) row.mergeRefused = null; };
   switch (event.kind) {
     case "opened": case "run-claimed": case "sweep": case "migrated": case "effect-failed": case "message":
       break;
@@ -504,6 +505,13 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
           };
           break;
         }
+        // The car fails only from combining its PRs: while the PR is in that car, next() starts the car's CI fix (MergeFacts.carFix).
+        case "needs-car-fix":
+          row.mergeRefused = {
+            head: m.head, at: event.at, reason: `merge car ${m.car} fails only with its pull requests merged together; AutoCraft makes a CI fix of the car`, canClear: true,
+            batch: m.car, carFix: { car: m.car, tip: m.tip, base: m.base, failing: m.failing },
+          };
+          break;
         // Out of the car, with the approval kept: the facts read the ejection (MergeFacts.ejected) and next() starts its ci-fix.
         case "ejected":
           if (row.mergeStarted?.call.by === "batch" && row.mergeStarted.call.batch === m.car) row.mergeStarted = null;
@@ -515,6 +523,8 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
           if (f?.kind === "pr" && !f.merge.ejected) {
             for (const t of liveList(f)) if (t.kind === "ci-fix" && t.trigger.failedBatch) it.moves.push(cancelMove(t.id, event.at));
           }
+          // A CI fix of the car it left fixes a car that is gone.
+          for (const t of liveList(f)) if (t.kind === "ci-fix" && t.trigger.carFix?.car === m.car) it.moves.push(cancelMove(t.id, event.at));
           break;
         // Read by this step's facts (withMergeEvent); the item's wait keeps the place.
         case "joined-car": case "car-place":
@@ -634,7 +644,8 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
       // A push from a head nobody accepted (a person's do after an author's push) leaves the accepted head, so check 8 still
       // reviews the author's commits. A delta review queued for them stays: it reviews up to its own start head, and this
       // push on top of that head is reached by our own pushes.
-      if (head && row.kind === "pr" && task.kind !== "implement" && startAccepted) row.acceptedHead = head;
+      // A car's CI fix is kept on AutoCraft's side: the PR's branch stays where it was.
+      if (head && row.kind === "pr" && task.kind !== "implement" && !task.trigger.carFix && startAccepted) row.acceptedHead = head;
       const fixed = fixedBy(task, result);
       if (fixed.size) row.parts = row.parts.map((p) => (fixed.has(p.n) && p.state !== "dropped" ? { ...p, state: "fixed", fixedAt: head ?? undefined } : p));
       if (result.openedPr !== undefined && row.kind === "issue") row.prNumber = result.openedPr;

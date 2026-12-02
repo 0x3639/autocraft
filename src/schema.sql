@@ -1701,7 +1701,9 @@ CREATE TABLE IF NOT EXISTS merge_batches (
   failed_job TEXT,                    -- the name of that job
   run_ids TEXT,                       -- JSON [run id]: the workflow runs on the car's tip
   burst_id INTEGER,                   -- the layered batch the car was built in: the id of its bottom car; null: built before the train
-  split_of INTEGER                    -- the red car this one is a split part of
+  split_of INTEGER,                   -- the red car this one is a split part of
+  fix_at TEXT,                        -- when the car's CI fix was asked (its failure comes only from combining its PRs); null: none
+  fix_task INTEGER                    -- the ci-fix task that makes it, once the item core started one
 );
 CREATE INDEX IF NOT EXISTS merge_batches_repo ON merge_batches(repo, state);
 CREATE TABLE IF NOT EXISTS merge_batch_prs (
@@ -3865,6 +3867,23 @@ CREATE TABLE IF NOT EXISTS resolutions (
 );
 CREATE INDEX IF NOT EXISTS resolutions_item ON resolutions(repo, number, head);
 CREATE UNIQUE INDEX IF NOT EXISTS resolutions_task ON resolutions(task_id);
+-- A merge train car's CI fix: the commit on the car's tip that makes the car pass a job its PRs pass alone, kept for the PR the car
+-- ended with, at its head, onto the commit before that PR's merge in the car (`base`). The car builder merges it in that PR's place.
+CREATE TABLE IF NOT EXISTS car_fixes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  head TEXT NOT NULL,
+  base TEXT NOT NULL,
+  commit_sha TEXT NOT NULL,
+  remote TEXT,
+  branch TEXT,
+  car INTEGER NOT NULL,
+  task_id INTEGER,
+  at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS car_fixes_repo ON car_fixes(repo, number);
+CREATE UNIQUE INDEX IF NOT EXISTS car_fixes_task ON car_fixes(task_id);
 
 -- The outbox (design 3.6): writes that are not pushes, sent through src/github/write.ts by the effects worker.
 -- state: pending | done | failed. by_login: the person it runs as; NULL for the app.
