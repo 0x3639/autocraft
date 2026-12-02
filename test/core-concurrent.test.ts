@@ -3,19 +3,21 @@
 // domain and for undeclared writes; a deadlock is retried, a nested write under other domains throws, and code that reaches
 // state outside its domains runs again under the writer lock. Random histories on 4 connections run the item core's write
 // paths under `item` domains and check the item invariants after each round (CONCURRENT_SEED picks another history). The
-// job queue's writes under `jobs` keep one running job per clash and one queued copy of a job. Runs only against a server
+// job queue's writes under `jobs` keep one running job per clash and one queued copy of a job; the `calls`, `merge`,
+// `workspace`, `gh-pace` and `stream` classes keep their own compare-and-sets and orders; with every class enabled, writes
+// of one class nested in another's join it or run again under the writer lock. Runs only against a server
 // (AUTOCRAFT_TEST_PG_URL).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Db } from "./helpers/raw-db.ts";
 import { isLockTimeout } from "../src/db/errors.ts";
-import { envDomain, forgetDomainSetting, itemDomain, JOBS_DOMAIN, mergeDomain, paceDomain, WORKSPACE_SLOTS } from "../src/db/domains.ts";
+import { envDomain, forgetDomainSetting, itemDomain, JOBS_DOMAIN, mergeDomain, paceDomain, streamDomain, WORKSPACE_SLOTS } from "../src/db/domains.ts";
 import { openBurst, recordCarLanded, releaseEjection } from "../src/data/merge/train.ts";
 import { claimCliJob, claimJob, enqueueJobs, loadJobs, type NewJob } from "../src/data/jobs/index.ts";
 import { takeWriteLockTimes } from "../src/db/lock-stats.ts";
 import { tripStage, resumeTrips } from "../src/data/control/trips.ts";
 import { reduceItem, recheckItem, type ReduceDeps } from "../src/item/reduce.ts";
-import { reviewFacts, ownEdges } from "../src/item/facts.ts";
+import { reviewFacts, ownEdges, workspaceSlotFree } from "../src/item/facts.ts";
 import { loadItemRow, openQuestion } from "../src/data/item/index.ts";
 import { endRun, insertRun, insertTask, moveTask, tasksOf, triesAt, runsOf } from "../src/data/task/index.ts";
 import { claim as claimTask } from "../src/runner/core-steps.ts";
@@ -31,7 +33,8 @@ import { rng } from "./sim/generate.ts";
 import { needsPg, testDatabase } from "./test-db.ts";
 import { savePick } from "../src/data/runners/picks.ts";
 import { submitLease } from "../src/data/runners/calls-submit.ts";
-import { withdrawCalls, withdrawWorkCalls } from "../src/data/runners/calls-queue.ts";
+import { withdrawCalls, withdrawItemCalls, withdrawWorkCalls } from "../src/data/runners/calls-queue.ts";
+import { endJob } from "../src/runner/lifecycle.ts";
 import { sha256hex } from "../src/data/runners/calls-shared.ts";
 import type { LiveLease } from "../src/data/runners/types.ts";
 import { seedCall, seedRunners } from "./data/runners-helpers.ts";
@@ -281,97 +284,120 @@ async function violations(db: Db): Promise<string[]> {
   return out;
 }
 
+/** What a random history adds to its moves: the claim it uses, a further move, and work run alongside each round. */
+type HistoryOptions = {
+  domains: string;
+  claim?: (db: Db, task: Task, at: string) => Promise<boolean>;
+  /** A further move on `item`, chosen with the probability `extraShare`. */
+  extra?: (db: Db, item: ItemKey, at: string, id: number) => Promise<void>;
+  extraShare?: number;
+  /** Runs on its own connection beside each round's moves; a throw fails the round. */
+  alongside?: (db: Db, round: number) => Promise<void>;
+};
+
+/**
+ * Random histories on 4 connections under `o.domains`: commands, claims, run ends, rechecks, undeclared writes and writes
+ * that reach breaker trips, checking the item invariants after each round; then two claims of one task make one run.
+ */
+async function randomHistory(t: Awaited<ReturnType<typeof testDatabase>>, o: HistoryOptions): Promise<void> {
+  const claimIt = o.claim ?? claim;
+  const check = await t.open({ app: true });
+  const workers: Db[] = [];
+  for (let i = 0; i < WORKERS; i++) workers.push(await t.open({ app: true }));
+  const side = o.alongside ? await t.open({ app: true }) : null;
+  await check.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1') ON CONFLICT (key) DO UPDATE SET value = excluded.value").run();
+  await setDomains(check, o.domains);
+  takeWriteLockTimes();
+  const g = rng(Number(process.env.CONCURRENT_SEED ?? 7));
+  const random = () => g.float();
+  const pick = <T>(xs: readonly T[]): T => g.pick(xs);
+  let clock = Date.parse(T0);
+  const now = () => new Date((clock += 1000)).toISOString();
+  let moveId = 0;
+  const errors: string[] = [];
+  const by = (at: string) => ({ login: "mira", at, via: "github" as const });
+
+  const move = async (db: Db): Promise<void> => {
+    const item = key(1 + Math.floor(random() * ITEMS));
+    const at = now();
+    const r = random();
+    const id = ++moveId;
+    try {
+      if (o.extra && random() < (o.extraShare ?? 0.15)) {
+        await o.extra(db, item, at, id);
+      } else if (r < 0.3) {
+        const c = pick(COMMANDS);
+        await reduceItem(db, { item, at, key: `comment:${id}`, kind: "command", by: by(at), commands: c.commands, text: c.text }, deps);
+      } else if (r < 0.5) {
+        // As the task step's routing reads it, before the claim: a queued task of an item whose hold is the runner wait.
+        const row = await loadItemRow(db, item);
+        const queued = (await tasksOf(db, item)).filter((x) => x.state === "queued");
+        if (row?.state === "waiting" && row.wait?.kind === "runner" && queued.length) await claimIt(db, pick(queued), at);
+      } else if (r < 0.75) {
+        const running = (await tasksOf(db, item)).filter((x) => x.state === "running");
+        if (!running.length) return;
+        const task = pick(running);
+        const run = (await runsOf(db, task.id)).find((x) => x.endedAt === null);
+        if (!run) return;
+        const end: RunEnd = random() < 0.4 ? { end: "infra", layer: "runner", error: "the job that ran it ended" }
+          : task.pushes ? { end: "outcome", outcome: "failed", why: "the gate refused" }
+          : { end: "outcome", outcome: "replied", result: { summary: "fine" } };
+        await finish(db, task, run.id, end, at);
+      } else if (r < 0.85) {
+        await recheckItem(db, item, at, random() < 0.5 ? "sweep" : "recheck", { deps });
+      } else if (r < 0.92) {
+        // Undeclared, as most writes are: it waits for the declared ones and they wait for it.
+        await db.write(() => recheckItem(db, item, at, "recheck", { deps }));
+      } else {
+        // State outside the item's domain: the write runs again under the writer lock exclusive.
+        await db.write(async () => {
+          await recheckItem(db, item, at, "recheck", { deps });
+          if (random() < 0.5) await tripStage(db, [{ key: `merge:${REPO}`, reason: `test ${id}`, evidence: [], at }], { append: true });
+          else await resumeTrips(db, [`merge:${REPO}`], "test");
+        }, { locks: [itemDomain(item)] });
+      }
+    } catch (e) {
+      errors.push(`move ${id} on ${item.number}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  for (let n = 1; n <= ITEMS; n++) await reduceItem(check, { item: key(n), at: now(), key: `comment:start-${n}`, kind: "command", by: by(T0), commands: [{ word: "review" }], text: "review" }, deps);
+  // The most sessions holding the writer lock shared at once, sampled while the moves run.
+  let peakShared = 0;
+  for (let round = 1; round <= ROUNDS; round++) {
+    let running = true;
+    const sampler = (async () => {
+      while (running) peakShared = Math.max(peakShared, (await writerModes(check)).filter((m) => m === "ShareLock").length);
+    })();
+    await Promise.all([...workers.map(async (db) => { for (let i = 0; i < MOVES; i++) await move(db); }), ...(side ? [o.alongside!(side, round)] : [])]);
+    running = false;
+    await sampler;
+    assert.deepEqual(errors, [], `round ${round}: moves failed`);
+    assert.deepEqual(await violations(check), [], `round ${round}: invariants`);
+  }
+  assert.ok(peakShared >= 2, `transactions of different items ran at once (at most ${peakShared} held the writer lock shared together)`);
+
+  // Two task steps claim the same queued task at once: one run, the item working.
+  const item = key(ITEMS + 1);
+  await reduceItem(check, { item, at: now(), key: "comment:twice", kind: "command", by: by(T0), commands: [{ word: "review" }], text: "review" }, deps);
+  const task = (await tasksOf(check, item)).find((x) => x.state === "queued");
+  assert.ok(task, "the review is queued");
+  const at = now();
+  const won = await Promise.all([claimIt(workers[0]!, task, at), claimIt(workers[1]!, task, at)]);
+  assert.deepEqual(won.filter(Boolean).length, 1, "one claim wins");
+  assert.equal((await runsOf(check, task.id)).length, 1);
+  assert.equal((await loadItemRow(check, item))?.state, "working");
+  assert.deepEqual(await violations(check), []);
+
+  const times = takeWriteLockTimes();
+  assert.ok((times.shared?.writes ?? 0) > 0, "declared writes held the writer lock shared");
+  assert.ok((times.domainRestarts ?? 0) > 0, "writes that reached breaker trips ran again under the writer lock");
+}
+
 test("random histories on 4 connections keep the item invariants under item domains; two claims of one task make one run", { skip: needsPg, timeout: 120_000 }, async () => {
   const t = await testDatabase();
   try {
-    const check = await t.open({ app: true });
-    const workers: Db[] = [];
-    for (let i = 0; i < WORKERS; i++) workers.push(await t.open({ app: true }));
-    await check.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1') ON CONFLICT (key) DO UPDATE SET value = excluded.value").run();
-    await setDomains(check, "item");
-    takeWriteLockTimes();
-    const g = rng(Number(process.env.CONCURRENT_SEED ?? 7));
-    const random = () => g.float();
-    const pick = <T>(xs: readonly T[]): T => g.pick(xs);
-    let clock = Date.parse(T0);
-    const now = () => new Date((clock += 1000)).toISOString();
-    let moveId = 0;
-    const errors: string[] = [];
-    const by = (at: string) => ({ login: "mira", at, via: "github" as const });
-
-    const move = async (db: Db): Promise<void> => {
-      const item = key(1 + Math.floor(random() * ITEMS));
-      const at = now();
-      const r = random();
-      const id = ++moveId;
-      try {
-        if (r < 0.3) {
-          const c = pick(COMMANDS);
-          await reduceItem(db, { item, at, key: `comment:${id}`, kind: "command", by: by(at), commands: c.commands, text: c.text }, deps);
-        } else if (r < 0.5) {
-          // As the task step's routing reads it, before the claim: a queued task of an item whose hold is the runner wait.
-          const row = await loadItemRow(db, item);
-          const queued = (await tasksOf(db, item)).filter((x) => x.state === "queued");
-          if (row?.state === "waiting" && row.wait?.kind === "runner" && queued.length) await claim(db, pick(queued), at);
-        } else if (r < 0.75) {
-          const running = (await tasksOf(db, item)).filter((x) => x.state === "running");
-          if (!running.length) return;
-          const task = pick(running);
-          const run = (await runsOf(db, task.id)).find((x) => x.endedAt === null);
-          if (!run) return;
-          const end: RunEnd = random() < 0.4 ? { end: "infra", layer: "runner", error: "the job that ran it ended" }
-            : task.pushes ? { end: "outcome", outcome: "failed", why: "the gate refused" }
-            : { end: "outcome", outcome: "replied", result: { summary: "fine" } };
-          await finish(db, task, run.id, end, at);
-        } else if (r < 0.85) {
-          await recheckItem(db, item, at, random() < 0.5 ? "sweep" : "recheck", { deps });
-        } else if (r < 0.92) {
-          // Undeclared, as most writes are: it waits for the declared ones and they wait for it.
-          await db.write(() => recheckItem(db, item, at, "recheck", { deps }));
-        } else {
-          // State outside the item's domain: the write runs again under the writer lock exclusive.
-          await db.write(async () => {
-            await recheckItem(db, item, at, "recheck", { deps });
-            if (random() < 0.5) await tripStage(db, [{ key: `merge:${REPO}`, reason: `test ${id}`, evidence: [], at }], { append: true });
-            else await resumeTrips(db, [`merge:${REPO}`], "test");
-          }, { locks: [itemDomain(item)] });
-        }
-      } catch (e) {
-        errors.push(`move ${id} on ${item.number}: ${e instanceof Error ? e.message : String(e)}`);
-      }
-    };
-
-    for (let n = 1; n <= ITEMS; n++) await reduceItem(check, { item: key(n), at: now(), key: `comment:start-${n}`, kind: "command", by: by(T0), commands: [{ word: "review" }], text: "review" }, deps);
-    // The most sessions holding the writer lock shared at once, sampled while the moves run.
-    let peakShared = 0;
-    for (let round = 1; round <= ROUNDS; round++) {
-      let running = true;
-      const sampler = (async () => {
-        while (running) peakShared = Math.max(peakShared, (await writerModes(check)).filter((m) => m === "ShareLock").length);
-      })();
-      await Promise.all(workers.map(async (db) => { for (let i = 0; i < MOVES; i++) await move(db); }));
-      running = false;
-      await sampler;
-      assert.deepEqual(errors, [], `round ${round}: moves failed`);
-      assert.deepEqual(await violations(check), [], `round ${round}: invariants`);
-    }
-    assert.ok(peakShared >= 2, `transactions of different items ran at once (at most ${peakShared} held the writer lock shared together)`);
-
-    // Two task steps claim the same queued task at once: one run, the item working.
-    const item = key(ITEMS + 1);
-    await reduceItem(check, { item, at: now(), key: "comment:twice", kind: "command", by: by(T0), commands: [{ word: "review" }], text: "review" }, deps);
-    const task = (await tasksOf(check, item)).find((x) => x.state === "queued");
-    assert.ok(task, "the review is queued");
-    const at = now();
-    const won = await Promise.all([claim(workers[0]!, task, at), claim(workers[1]!, task, at)]);
-    assert.deepEqual(won.filter(Boolean).length, 1, "one claim wins");
-    assert.equal((await runsOf(check, task.id)).length, 1);
-    assert.equal((await loadItemRow(check, item))?.state, "working");
-    assert.deepEqual(await violations(check), []);
-
-    const times = takeWriteLockTimes();
-    assert.ok((times.shared?.writes ?? 0) > 0, "declared writes held the writer lock shared");
-    assert.ok((times.domainRestarts ?? 0) > 0, "writes that reached breaker trips ran again under the writer lock");
+    await randomHistory(t, { domains: "item" });
   } finally {
     await t.close();
   }
@@ -760,6 +786,57 @@ test("stream inserts commit in id order: a reader paging one workspace's calls, 
     await done;
     await quick(W);
     await setDomains(reader, null);
+  } finally {
+    await t.close();
+  }
+});
+
+// ---- every class at once ------------------------------------------------------------------------------------------------
+
+test("with every class enabled, writes of one class nested in another's join or run again under the writer lock: the item history, slot claims, job ends that withdraw calls", { skip: needsPg, timeout: 180_000 }, async () => {
+  const t = await testDatabase();
+  try {
+    const setup = await t.open({ app: true });
+    await createEnv(setup, { id: "pods", label: "Pods", kind: "kubernetes", slots: 2, settings: { workspaceSlots: 50 } }, "op");
+    const job = (n: number): NewJob => ({ step: "review", params: { repo: REPO, n }, repo: REPO, by: "test" });
+    let jobs = 0;
+    await randomHistory(t, {
+      domains: "item,jobs,merge,calls,workspace,gh-pace,stream",
+      // As core-steps claim: the slot check and the claim under the item's domain and the workspace slots.
+      claim: async (db, task, at) => await db.write(async () => {
+        if (!(await workspaceSlotFree(db, task.item, Date.parse(at), task.pushes))) return false;
+        if (!(await moveTask(db, task.id, ["queued"], { state: "running", at }))) return false;
+        const r = await insertRun(db, { taskId: task.id, try: task.tries + 1, runner: { login: "mira", helper: null }, callId: null, workspaceId: null, claimedAt: at });
+        await reduceItem(db, { item: task.item, at, kind: "run-claimed", taskId: task.id, runId: r.id, runner: "mira" }, deps);
+        return true;
+      }, { locks: [itemDomain(task.item), WORKSPACE_SLOTS] }),
+      // An item step that reaches another class: a merge train ejection, a GitHub write's booking, a call withdrawal, a stream insert lock.
+      extra: async (db, item, at, id) => await db.write(async () => {
+        await recheckItem(db, item, at, "recheck", { deps });
+        const k = id % 4;
+        if (k === 0) await releaseEjection(db, "mira", { ...item, head: "h1" }, id, "a test");
+        else if (k === 1) await beginWrite(db, { at, login: "autocraft", action: "comment", target: `${REPO}#${item.number}`, details: { identity: "app" }, pace: { identity: "app", owner: "org", bulk: false } });
+        else if (k === 2) await withdrawItemCalls(db, `${REPO}#${item.number}`, "withdrawn: test");
+        else await db.lockStreams([streamDomain("workspace_calls", item.number)]);
+      }, { locks: [itemDomain(item)] }),
+      extraShare: 0.2,
+      // A job of the queue claimed and ended while it has an open call: the end withdraws the call.
+      alongside: async (db, round) => {
+        for (let i = 0; i < 3; i++) {
+          const id = (await enqueueJobs(db, [job(++jobs)])).queued.get(0)!;
+          assert.ok(await claimJob(db, { id, step: "review", repo: REPO, number: null, lane: null, cap: null, mutexSteps: [], logPath: `/tmp/job-${id}.log` }), `round ${round}: job ${id} claimed`);
+          const call = await seedCall(db, { state: "queued" });
+          await db.prepare("UPDATE remote_calls SET job_id = ? WHERE id = ?").run(id, call);
+          assert.equal((await endJob(db, id, 0, null, null))?.state, "done", `round ${round}: job ${id} ended`);
+          const state = String(((await db.prepare("SELECT state FROM remote_calls WHERE id = ?").get(call)) as { state: string }).state);
+          assert.equal(state, "failed", `round ${round}: the job's end withdrew its call`);
+        }
+      },
+    });
+
+    // The task step's own claim, under the item's domain and the workspace slots, with the real reducer.
+    const task = await insertTask(setup, { item: key(40), kind: "fix", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: "h1" }, T0);
+    assert.ok(await claimTask(setup, task, "mira", T0), "the claim took a slot");
   } finally {
     await t.close();
   }

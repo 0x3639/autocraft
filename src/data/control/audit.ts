@@ -160,12 +160,23 @@ export async function beginWrite(db: Db, o: { at: string; login: string; action:
   const started = { ...o.details, state: "started" };
   if (!o.pace) return { id: await insert(started), paceOwner: null };
   const pace = o.pace;
-  return await db.write(async () => {
+  return await paceWrite(db, pace, async () => {
     const now = Date.parse(o.at);
     const wait = paceWait(await paceRows(db, [pace], now), pace.bulk, now);
     if (wait > 0) return { wait };
     return { id: await insert({ ...started, paceOwner: pace.owner }), paceOwner: pace.owner };
-  }, { locks: [paceDomain(pace)] });
+  });
+}
+
+/**
+ * A write that reads and books one key's budget, under the key's domain. Inside an open write transaction (a caller that
+ * books from within its own write) it joins that transaction instead of throwing for an uncovered nested domain; the budget
+ * lies outside a declared transaction's domains, so one holding the writer lock shared runs again under it exclusive.
+ */
+async function paceWrite<T>(db: Db, pace: { identity: string; owner: string }, fn: () => Promise<T>): Promise<T> {
+  if (!db.inTransaction("write")) return await db.write(fn, { locks: [paceDomain(pace)] });
+  db.requireWriter("a GitHub write's budget");
+  return await db.write(fn);
 }
 
 /**
@@ -175,14 +186,14 @@ export async function beginWrite(db: Db, o: { at: string; login: string; action:
  */
 export async function beginPacedWrite(db: Db, o: { at: string; pace: WritePace }): Promise<{ ok: true } | { wait: number }> {
   const q = queryDb(db);
-  return await db.write(async () => {
+  return await paceWrite(db, o.pace, async () => {
     const now = Date.parse(o.at);
     const wait = paceWait(await paceRows(db, [o.pace], now), o.pace.bulk, now);
     if (wait > 0) return { wait };
     await q.run(q.k.deleteFrom("write_pace").where("at", "<", new Date(now - PACE_WINDOW_MS).toISOString()));
     await q.run(q.k.insertInto("write_pace").values({ at: o.at, identity: o.pace.identity, owner: o.pace.owner }));
     return { ok: true as const };
-  }, { locks: [paceDomain(o.pace)] });
+  });
 }
 
 /** Writes the final `done` or `failed` details; the caller keeps `paceOwner` in them. */
