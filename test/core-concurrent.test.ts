@@ -22,6 +22,12 @@ import type { RunEnd, Task } from "../src/task/contract.ts";
 import { rowViolations } from "./sim/property.ts";
 import { rng } from "./sim/generate.ts";
 import { needsPg, testDatabase } from "./test-db.ts";
+import { savePick } from "../src/data/runners/picks.ts";
+import { submitLease } from "../src/data/runners/calls-submit.ts";
+import { withdrawCalls, withdrawWorkCalls } from "../src/data/runners/calls-queue.ts";
+import { sha256hex } from "../src/data/runners/calls-shared.ts";
+import type { LiveLease } from "../src/data/runners/types.ts";
+import { seedCall, seedRunners } from "./data/runners-helpers.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** Stores the setting and drops this process's cached reading of it, which would otherwise last up to DOMAINS_TTL_MS. */
@@ -359,6 +365,87 @@ test("random histories on 4 connections keep the item invariants under item doma
     const times = takeWriteLockTimes();
     assert.ok((times.shared?.writes ?? 0) > 0, "declared writes held the writer lock shared");
     assert.ok((times.domainRestarts ?? 0) > 0, "writes that reached breaker trips ran again under the writer lock");
+  } finally {
+    await t.close();
+  }
+});
+
+// The `calls` class (src/data/runners/calls-shared.ts): picks of one login, a lease's end and withdrawals under call domains.
+const CALL_NOW = Date.parse("2026-06-01T12:00:00.000Z");
+
+/** Holds a write under `locks` (or the writer lock) on `db` until `release`; its one statement touches no table. */
+function holdBare(db: Db, locks?: string[]): { release: () => void; done: Promise<unknown> } {
+  let release!: () => void;
+  const held = new Promise<void>((r) => { release = r; setTimeout(r, 30_000).unref(); });
+  const done = db.write(async () => {
+    await db.prepare("SELECT 1 AS one").get();
+    await held;
+  }, locks ? { locks } : {});
+  return { release, done };
+}
+
+const within = async <T>(p: Promise<T>, ms: number): Promise<T | "waiting"> => await Promise.race([p, sleep(ms).then(() => "waiting" as const)]);
+
+test("calls domains: concurrent picks of one login never pass its most picks; a pick runs beside another item's held write and waits for an undeclared one", { skip: needsPg, timeout: 60_000 }, async () => {
+  const t = await testDatabase();
+  try {
+    const check = await t.open({ app: true });
+    const workers: Db[] = [];
+    for (let i = 0; i < WORKERS; i++) workers.push(await t.open({ app: true }));
+    await setDomains(check, "item,calls");
+    const ids: number[] = [];
+    for (let i = 0; i < 12; i++) ids.push(await seedCall(check));
+    const MAX = 3;
+    for (let round = 0; round < 6; round++) {
+      await check.prepare("UPDATE remote_calls SET picked_by = NULL, picked_at = NULL, pick_until = NULL").run();
+      const results = await Promise.all(ids.map((id, i) => savePick(workers[i % WORKERS]!, { callId: id, login: "mira", cap: null, max: MAX, now: CALL_NOW })));
+      const live = Number(((await check.prepare("SELECT count(*) AS n FROM remote_calls WHERE picked_by = 'mira'").get()) as { n: number }).n);
+      assert.equal(live, MAX, `round ${round}: the login holds its most picks and no more`);
+      assert.equal(results.filter((r) => r === "picked").length, MAX, `round ${round}: one "picked" per pick held`);
+    }
+
+    await check.prepare("UPDATE remote_calls SET picked_by = NULL, picked_at = NULL, pick_until = NULL").run();
+    let h = holdBare(check, [itemDomain(key(9))]);
+    await sleep(100);
+    assert.equal(await within(savePick(workers[0]!, { callId: ids[0]!, login: "mira", cap: null, max: MAX, now: CALL_NOW }), 3_000), "picked", "a pick runs while another item's write holds the writer lock shared");
+    h.release();
+    await h.done;
+    h = holdBare(check);
+    await sleep(100);
+    const waiting = savePick(workers[1]!, { callId: ids[1]!, login: "mira", cap: null, max: MAX, now: CALL_NOW });
+    assert.equal(await within(waiting, 500), "waiting", "a pick waits for an undeclared write");
+    h.release();
+    await h.done;
+    assert.equal(await waiting, "picked");
+  } finally {
+    await t.close();
+  }
+});
+
+test("calls domains: a submit and a withdrawal of one leased call end it once, and the end matches what each was told", { skip: needsPg, timeout: 60_000 }, async () => {
+  const t = await testDatabase();
+  try {
+    const check = await t.open({ app: true });
+    const workers: Db[] = [];
+    for (let i = 0; i < WORKERS; i++) workers.push(await t.open({ app: true }));
+    await setDomains(check, "item,calls");
+    const [tokenId] = await seedRunners(check, 1);
+    for (let round = 0; round < 20; round++) {
+      const secret = `aclease_round${round}`;
+      const id = await seedCall(check, { state: "leased", tokenId: tokenId!, userLogin: "u0" });
+      await check.prepare("UPDATE remote_calls SET lease_secret_hash = ? WHERE id = ?").run(sha256hex(secret), id);
+      const lease: LiveLease = {
+        id, jobId: null, runId: null, login: "u0", promptId: "classify.item", items: [], repo: null, root: null, secretHash: sha256hex(secret), tokenId: tokenId!, tier: "small",
+        model: "m", askedModel: "haiku", step: "classify", attempt: 1, maxAttempts: 3, leasedAt: CALL_NOW - 5000, parentId: null, forLogin: null, refusals: 0, setupRetries: 0, leaseTimeoutMs: null, startedAt: null,
+      };
+      const [a, b] = [workers[round % WORKERS]!, workers[(round + 1) % WORKERS]!];
+      const submit = submitLease(a, lease, { reply: "ok", model: "m", usage: null, turns: 1, sessionId: null, tools: [], durationMs: 10 }, CALL_NOW);
+      const withdraw = round % 2 ? withdrawCalls(b, [{ id, reason: "withdrawn: test" }]) : withdrawWorkCalls(b, { ids: [id], reason: "withdrawn: test" });
+      const [s, w] = await Promise.all([submit, withdraw]);
+      const state = String(((await check.prepare("SELECT state FROM remote_calls WHERE id = ?").get(id)) as { state: string }).state);
+      assert.ok(s.accepted !== w.includes(id), `round ${round}: exactly one of the two ended the call`);
+      assert.equal(state, s.accepted ? "done" : "failed", `round ${round}: the stored end is the one its writer was told`);
+    }
   } finally {
     await t.close();
   }

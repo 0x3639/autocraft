@@ -89,6 +89,27 @@ export const judges = (promptId: string): boolean => JUDGING.has(promptId) || pr
 /** The named lock of one login's lease transactions (lowercase). */
 export const remoteLeaseLock = (login: string): string => `remote-lease:${login.toLowerCase()}`;
 
+// Writer-lock domains of the `calls` class (src/db/domains.ts). A call's row changes only by compare-and-set on its state and
+// lease, so its domain orders the writes that end or take it with the rows that go with them (its run, its lease's tombstone).
+/** One call: its row, its agent run and its lease's tombstone. */
+export const callDomain = (id: number): string => `calls:call:${id}`;
+/** One login's picks: the live-pick count and the pick are read and set under it. */
+export const picksDomain = (login: string): string => `calls:picks:${login.toLowerCase()}`;
+/** One Task Runner credential's failure count (remote_runner_cooloffs), which a lease's end resets or raises. */
+export const runnerDomain = (tokenId: number): string => `calls:runner:${tokenId}`;
+/** The new calls of one job (none: calls of no job); no other transaction can hold a call before it is inserted. */
+export const jobCallsDomain = (jobId: number | null): string => `calls:job:${jobId ?? "none"}`;
+/** The most calls one declared write names; a write over more takes the writer lock exclusive, as before the domains. */
+export const DECLARED_CALLS_MAX = 64;
+
+/**
+ * A write under the `calls` domains `locks`. Inside an open write transaction it joins as an undeclared write does: the outer
+ * transaction's own lock decides what it waits for, and the calls' rows change by compare-and-set either way.
+ */
+export async function callsWrite<T>(db: Db, locks: readonly string[], fn: () => Promise<T>): Promise<T> {
+  return db.inTransaction("write") || !locks.length ? await db.write(fn) : await db.write(fn, { locks });
+}
+
 export const sha256hex = (s: string): string => createHash("sha256").update(s).digest("hex");
 
 const ident = (_eb: Eb, p: string, name: string) => ref<any>(p ? `${p}.${name}` : name);
