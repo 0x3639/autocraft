@@ -2,6 +2,18 @@
 // A running call's live events (live_transcript_chunks) stay in the database until its stored transcript replaces them.
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
+
+/**
+ * How long one try of a transcript write waits for a row lock: with retryRows' three tries a write holds a connection for
+ * about 15 s at most.
+ */
+const TRANSCRIPT_LOCK_MS = 5_000;
+/** The run's row, locked so a run's transcript writes run one at a time (Postgres; SQLite writes one at a time anyway). */
+const lockRun = async (db: Db, runId: number): Promise<void> => {
+  const q = queryDb(db);
+  if (db.dialect === "postgres") await q.get(q.k.selectFrom("main.agent_runs").select("id").where("id", "=", runId).forNoKeyUpdate());
+};
 
 export type TranscriptRow = {
   id: number; runId: number; callId: number | null; attempt: number; outcome: "done" | "failed" | "refused"; store: "local" | "s3"; bucket: string | null;
@@ -20,16 +32,21 @@ const toRow = (r: Raw): TranscriptRow => ({
   lines: Number(r.lines), toolCount: Number(r.tool_count), lastTool: r.last_tool, createdAt: r.created_at,
 });
 
-/** Records one stored transcript, which replaces the run's live events: 2 statements. */
+/**
+ * Records one stored transcript, which replaces the run's live events: 2 statements (3 on Postgres), taking only row
+ * locks (a new row, and the run's own chunks), tried again after a lock wait that ran out. The run's row is locked first,
+ * as appendLiveChunk does, so no batch of live events lands after the delete.
+ */
 export async function insertTranscript(db: Db, t: NewTranscript): Promise<void> {
   const q = queryDb(db);
-  await db.write(async () => {
+  await retryRows(db, () => atomically(db, 2, async () => {
+    await lockRun(db, t.runId);
     await q.run(q.k.insertInto("main.agent_run_transcripts").values({
       run_id: t.runId, call_id: t.callId, attempt: t.attempt, outcome: t.outcome, store: t.store, bucket: t.bucket, object_key: t.objectKey, bytes: t.bytes,
       raw_bytes: t.rawBytes, sha256: t.sha256, lines: t.lines, tool_count: t.toolCount, last_tool: t.lastTool, created_at: t.createdAt,
     }));
     await q.run(q.k.deleteFrom("main.live_transcript_chunks").where("run_id", "=", t.runId));
-  });
+  }, { lockTimeoutMs: TRANSCRIPT_LOCK_MS }));
 }
 
 /** One batch of a running call's live events, as sent: its id (the read cursor), its lines (JSONL), how many events it holds and how many were left out before it. */
@@ -37,19 +54,25 @@ export type LiveChunk = { id: number; lines: string; events: number; omitted: nu
 
 /**
  * Appends one batch of live events to a run, while the run holds less than `capBytes` bytes (UTF-8) of them; past that only
- * the count is kept (the batch's events count as left out): 2 statements.
+ * the count is kept (the batch's events count as left out); nothing once the run has a stored transcript. 3 statements (4
+ * on Postgres), taking only row locks and tried again after a lock wait that ran out. The run's row is locked first, so a
+ * run's batches commit in id order and a reader's cursor (loadLiveChunks) skips none, its size check sees every earlier
+ * batch, and none is kept after the stored transcript.
  */
 export async function appendLiveChunk(db: Db, c: { runId: number; callId: number; lines: string[]; omitted: number; atMs: number }, capBytes: number): Promise<void> {
   const q = queryDb(db);
   const text = c.lines.join("\n");
   const bytes = Buffer.byteLength(text, "utf8");
-  await db.write(async () => {
+  await retryRows(db, () => atomically(db, 3, async () => {
+    await lockRun(db, c.runId);
+    // A batch that comes after the stored transcript (a late send) is not kept: the transcript has replaced the live events.
+    if (await q.get(q.k.selectFrom("main.agent_run_transcripts").select("id").where("run_id", "=", c.runId).limit(1))) return;
     const used = Number((await q.get(q.k.selectFrom("main.live_transcript_chunks").select((eb) => eb.fn.sum<number>("bytes").as("n")).where("run_id", "=", c.runId)))?.n ?? 0);
     const fits = used + bytes <= capBytes;
     await q.run(q.k.insertInto("main.live_transcript_chunks").values({
       run_id: c.runId, call_id: c.callId, lines: fits ? text : "", events: fits ? c.lines.length : 0, omitted: c.omitted + (fits ? 0 : c.lines.length), bytes: fits ? bytes : 0, at_ms: c.atMs,
     }));
-  });
+  }, { lockTimeoutMs: TRANSCRIPT_LOCK_MS }));
 }
 
 /** A run's live events after the batch `after` (0: from the start), in the order they came, at most `limit` batches: 1 statement. */
@@ -87,14 +110,17 @@ export async function loadTranscript(db: Db, runId: number, id: number): Promise
 /** A transcript a Task Runner may still send for an attempt it submitted (transcript_waits). */
 export type TranscriptWait = { runId: number; callId: number; attempt: number; outcome: "done" | "failed" | "refused"; root: string | null };
 
-/** Records that the attempt behind `secretHash` may send its transcript until `untilMs`, and drops the waits that ran out: 2 statements. */
+/**
+ * Records that the attempt behind `secretHash` may send its transcript until `untilMs`, and drops the waits that ran out: 2
+ * statements, taking only row locks (an upsert by key, and expired rows nobody reads), tried again after a lock wait that ran out.
+ */
 export async function addTranscriptWait(db: Db, secretHash: string, w: TranscriptWait, untilMs: number, now: number): Promise<void> {
   const q = queryDb(db);
-  await db.write(async () => {
+  await retryRows(db, () => atomically(db, 2, async () => {
     await q.run(q.k.deleteFrom("main.transcript_waits").where("until_ms", "<", now));
     await q.run(q.k.insertInto("main.transcript_waits").values({ secret_hash: secretHash, run_id: w.runId, call_id: w.callId, attempt: w.attempt, outcome: w.outcome, root: w.root, until_ms: untilMs })
       .onConflict((oc) => oc.column("secret_hash").doUpdateSet({ run_id: w.runId, call_id: w.callId, attempt: w.attempt, outcome: w.outcome, root: w.root, until_ms: untilMs })));
-  });
+  }, { lockTimeoutMs: TRANSCRIPT_LOCK_MS }));
 }
 
 const waitOf = (r: { run_id: number; call_id: number; attempt: number; outcome: string; root: string | null }): TranscriptWait => ({
@@ -110,6 +136,6 @@ export async function loadTranscriptWait(db: Db, secretHash: string, now: number
 /** Takes the wait of `secretHash` (one upload per attempt), or null when there is none: 1 statement. */
 export async function takeTranscriptWait(db: Db, secretHash: string): Promise<TranscriptWait | null> {
   const q = queryDb(db);
-  const r = await db.write(async () => await q.get(q.k.deleteFrom("main.transcript_waits").where("secret_hash", "=", secretHash).returning(["run_id", "call_id", "attempt", "outcome", "root"])));
+  const r = await retryRows(db, () => atomically(db, 1, async () => await q.get(q.k.deleteFrom("main.transcript_waits").where("secret_hash", "=", secretHash).returning(["run_id", "call_id", "attempt", "outcome", "root"])), { lockTimeoutMs: TRANSCRIPT_LOCK_MS }));
   return r ? waitOf(r) : null;
 }

@@ -63,6 +63,12 @@ export const SETTINGS = {
    * stored. Not on the settings page: the cut-over runbook sets it by CLI.
    */
   coreV2: reg("core_v2", "bool", false, { live: true, owner: "core", shown: false }, (r) => r === "1"),
+  /**
+   * Whether writes that take only their row locks (WriteOptions.rows) skip the writer lock: "off" makes them take it again,
+   * read at each such transaction's BEGIN (src/db/postgres.ts), so a change applies to the next write of every process. It
+   * does not reach lone statements on the dashboard's rowWrites handle (the Task Runner routes), which take no writer lock either way.
+   */
+  rowWrites: reg("row_writes", "bool", true, { live: true, owner: "control", shown: false }, (r) => r !== "off"),
   /** The `now` of the core's last time-due re-check (src/runner/core-steps.ts itemStep): the next one re-checks the waits due after it. */
   coreDueAt: reg<string | null>("core_due_at", "text", null, { live: true, owner: "core", shown: false }, (r) => r ?? null),
   /** AutoCraft's own faults in item core tasks (src/runner/core-health.ts). */

@@ -25,6 +25,8 @@ export const POOL_MAX: Record<DbRole, number> = { dashboard: 8, "dashboard-remot
 const WRITER_LOCK = 0x61637772; // "acwr"
 /** First key of the named locks (WriteOptions.lock), taken as two 32-bit keys: a space apart from the single-key writer and migration locks. */
 const NAMED_LOCKS = 0x61636e6c; // "acnl"
+/** Takes the writer lock while the setting `row_writes` is "off": the switch back of the writes that skip it. */
+const ROWS_GATE = `DO $rows$BEGIN IF EXISTS (SELECT 1 FROM settings WHERE key = 'row_writes' AND value = 'off') THEN PERFORM pg_advisory_xact_lock(${WRITER_LOCK}); END IF; END$rows$`;
 /** First key of the session locks of Db.exclusive, taken on a connection of their own. */
 const EXCLUSIVE_LOCKS = 0x61636578; // "acex"
 
@@ -327,12 +329,17 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
     lockWrites(conn);
     await setSession((text) => conn.executeQuery(raw(text)), sessionSettings, "pool connections", (l) => console.warn(l));
   };
-  // A fenced process (src/db/fence.ts) checks its epoch after the writer lock: the check sees every write committed before
-  // it. So it takes the writer lock under a named lock too, first, as every holder of both takes them.
+  // Locks are taken in one order: writer, named, fence. A write takes the writer lock unless it names a lock or writes rows
+  // only (WriteOptions.rows); those take it only while `row_writes` is "off" (a named one only in a fenced process, where
+  // it took it before the fence lock existed). A fenced process (src/db/fence.ts) then checks its epoch under its fence lock.
   const beginWrite = (tx: Tx | undefined) => {
     const fence = fenceSql();
-    const locks = [...(!tx?.lock || fence ? [`SELECT pg_advisory_xact_lock(${WRITER_LOCK})`] : []), ...(tx?.lock ? [`SELECT pg_advisory_xact_lock(${NAMED_LOCKS}, hashtext(${quoteLiteral(tx.lock)}))`] : [])];
-    return `BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = ${lockTimeout(tx)}; ${locks.join("; ")}${fence}`;
+    const writer = `SELECT pg_advisory_xact_lock(${WRITER_LOCK})`;
+    const locks = [
+      ...(!tx?.lock && !tx?.rows ? [writer] : tx?.rows || fence ? [ROWS_GATE] : []),
+      ...(tx?.lock ? [`SELECT pg_advisory_xact_lock(${NAMED_LOCKS}, hashtext(${quoteLiteral(tx.lock)}))`] : []),
+    ];
+    return `BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = ${lockTimeout(tx)}${locks.map((l) => `; ${l}`).join("")}${fence}`;
   };
   /** Connections between their BEGIN and its COMMIT or ROLLBACK. */
   const inTransaction = new WeakSet<K.DatabaseConnection>();
@@ -457,6 +464,7 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
     dialect: "postgres",
     kysely,
     listener: () => pgListener(pg, url),
+    loneRowWrite: () => !!opts.rowWrites && !fenceSql(),
     exclusiveLock: async (name: string, waitMs: number) => {
       // A connection of its own, outside the pool (a job's pool has one connection), closed with the lock: closing the
       // session releases it, and so does the server when this process dies (SERVER_KEEPALIVE).
