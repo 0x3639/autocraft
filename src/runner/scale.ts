@@ -1,8 +1,10 @@
 // The `scale` mark: what limits how many writes and task runs the instance can carry, stored by the runner every
 // SCALE_EVERY_MS and read by the `scale` health check, `pipeline status` and the MCP stats tool. One small JSON value that
 // replaces the last: the writer lock from the server's side (src/db/lock-sample.ts), the runner process's own write-lock
-// times (src/db/lock-stats.ts), the connections per role, the task runs and jobs, and the job processes' memory.
+// times (src/db/lock-stats.ts), the connections per role, the task runs and jobs, the job processes' memory and the runner's
+// event-loop delay.
 import { readFile } from "node:fs/promises";
+import { monitorEventLoopDelay } from "node:perf_hooks";
 import type { Db } from "../db/index.ts";
 import { loadScaleCounts } from "../data/jobs/index.ts";
 import { sampleLocks, type LockSample } from "../db/lock-sample.ts";
@@ -33,7 +35,23 @@ export type ScaleMark = {
   parkedJobs?: number;
   /** Resident memory in MB of the runner and of each of its jobs it could read (/proc, Linux only): a pooled job's share of its worker's. */
   rss: { runnerMb: number; jobsMb: number; jobs: { id: number; mb: number }[] };
+  /** The runner process's event-loop delay since the reading before, in ms (absent in older marks). */
+  lag?: { p99: number; max: number };
 };
+
+let loopDelay: ReturnType<typeof monitorEventLoopDelay> | null = null;
+
+/** The runner's event-loop delay since the call before (the first call starts the measurement and reads nothing). */
+function takeLag(): { p99: number; max: number } | undefined {
+  if (!loopDelay) {
+    loopDelay = monitorEventLoopDelay({ resolution: 20 });
+    loopDelay.enable();
+    return undefined;
+  }
+  const out = { p99: Math.round(loopDelay.percentile(99) / 1e6), max: Math.round(loopDelay.max / 1e6) };
+  loopDelay.reset();
+  return out;
+}
 
 /** Resident memory of `pid` in MB, from /proc; null when it cannot be read. */
 async function rssMb(pid: number): Promise<number | null> {
@@ -63,6 +81,7 @@ export async function readScale(db: Db, jobs: ReadonlyMap<number, number | undef
     jobMemory(jobs),
   ]);
   const read = perJob.filter((j): j is { id: number; mb: number } => j.mb !== null).sort((a, b) => b.mb - a.mb);
+  const lag = takeLag();
   const high = (lock.s?.waiters ?? 0) > SCALE_WAITERS_WARN;
   return {
     at, lock: lock.s, ...(lock.error && { lockError: lock.error }),
@@ -70,6 +89,7 @@ export async function readScale(db: Db, jobs: ReadonlyMap<number, number | undef
     times: takeWriteLockTimes(),
     ...counts,
     rss: { runnerMb: Math.round(process.memoryUsage().rss / 2 ** 20), jobsMb: read.reduce((s, j) => s + j.mb, 0), jobs: read },
+    ...(lag && { lag }),
   };
 }
 
@@ -111,6 +131,6 @@ export function scaleText(m: ScaleMark): string {
   if (s) parts.push(connectionsText(s));
   parts.push(`${m.taskRuns} task runs, ${m.queuedTasks} task jobs queued, ${m.runningJobs} jobs running${m.parkedJobs ? `, ${m.parkedJobs} parked` : ""}`);
   const top = m.rss.jobs[0];
-  parts.push(`job memory ${mb(m.rss.jobsMb)} over ${m.rss.jobs.length} jobs${top ? `, largest ${mb(top.mb)} (job ${top.id})` : ""}; runner ${mb(m.rss.runnerMb)}`);
+  parts.push(`job memory ${mb(m.rss.jobsMb)} over ${m.rss.jobs.length} jobs${top ? `, largest ${mb(top.mb)} (job ${top.id})` : ""}; runner ${mb(m.rss.runnerMb)}${m.lag ? `, event-loop delay p99 ${ms(m.lag.p99)} (max ${ms(m.lag.max)})` : ""}`);
   return parts.join("; ");
 }

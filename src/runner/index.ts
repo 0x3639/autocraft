@@ -4,7 +4,6 @@ import { resumeStage, TripError } from "../data/control/index.ts";
 import { DEFAULT_WORKER_LISTEN, startWorkerServer } from "../build/worker-api.ts";
 import { startPodLauncher } from "../build/launcher.ts";
 import { startAgentWorkspaces } from "../build/agent-workspaces.ts";
-import { startWorkspaceHost, toolHostMode } from "../build/workspace-host.ts";
 import { acquireLock } from "../mirror.ts";
 import { audit } from "../dash/audit.ts";
 import { scopeToTracked } from "../repos.ts";
@@ -161,8 +160,6 @@ async function serve(): Promise<void> {
   startPodLauncher(db, ac.signal, (l) => console.log(l), fenceGuard);
   // Runs the tool calls of workspaces agents opened through the MCP Connector (src/build/agent-workspaces.ts).
   startAgentWorkspaces(db, ac.signal, (l) => console.log(l), fenceGuard);
-  // Serves leased model calls' workspace tool calls under the setting workspace_tool_host `pool` while no worker of the pool runs (src/build/workspace-host.ts).
-  startWorkspaceHost(db, ac.signal, { accepting: async () => runner.poolWorkers === 0 && (await toolHostMode(db)) === "pool", log: (l) => console.log(`runner: ${l}`) });
   // Optional: counts Discord mentions of tracked items when a bot token file is configured. A failure is logged and never stops the runner.
   try {
     await startDiscord(db, ac.signal, (l) => console.log(l));

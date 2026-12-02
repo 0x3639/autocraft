@@ -293,6 +293,8 @@ export class Runner {
       if (wave) {
         await this.checkRunning(wave.jobs.running);
         this.pool?.check();
+        // Workspace tool calls are served by the pool's workers, never by the runner: one runs while they host.
+        if ((await toolHostMode(this.db)) === "pool") this.workerPool().host();
         beside.push(this.copyRunningLogs());
       } else await this.cancels();
       this.passed("cancels");
@@ -852,11 +854,6 @@ export class Runner {
     }
     if (viaRunner) forwardListens(this.db, child);
     return child;
-  }
-
-  /** Worker processes of the pool now: while there are any, they host workspace tool calls and the runner does not (src/build/workspace-host.ts). */
-  get poolWorkers(): number {
-    return this.pool?.reading().workers ?? 0;
   }
 
   /** The worker pool (src/runner/pool.ts), started at its first pooled job. */

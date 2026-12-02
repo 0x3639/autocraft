@@ -7,14 +7,18 @@
 //
 //   pnpm loadtest:scale [--smoke] [--dir D] [--tasks N] [--repos N] [--runners N] [--slots N] [--runner-jobs N]
 //                       [--time-scale S] [--max-minutes M] [--no-faults] [--domains LIST] [--write-mode lock|serializable] [--pool STEPS] [--tool-host job|pool] [--park] [--db-latency-ms N]
+//                       [--tools-per-min N] [--tool-ms MIN-MAX] [--profile]
 //
 // --domains seeds the setting `writer_lock_domains` (a comma list of classes, src/db/domains.ts) before the processes start.
 // --write-mode seeds `pg_write_mode` (src/db/write-mode.ts): `serializable` runs writes SERIALIZABLE, run again on a conflict.
 // --pool seeds `runner_pool_steps` (none, core, task, all or step names, src/runner/pool-steps.ts): those steps' jobs run in the worker pool.
 // --tool-host seeds `workspace_tool_host` (src/build/workspace-host.ts): `pool` serves workspace tool calls from the serve lease holders.
 // --park seeds `runner_park` on (src/runner/park.ts; needs --tool-host pool): task runs that only wait park their jobs.
+// --tools-per-min: workspace tool calls (shell, read, grep, edit) each model session makes per minute of real time (default 6;
+// production's sessions made about 5); --tool-ms: how long a shell command runs in the pod, real ms (default 500-5000).
+// --profile: the runners run with --cpu-prof (profiles in <dir>/profiles, written when a runner stops: the rolling restarts and the end).
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { createWriteStream, mkdirSync, readFileSync, writeFileSync, chmodSync, existsSync, symlinkSync } from "node:fs";
+import { createWriteStream, mkdirSync, readdirSync, readFileSync, writeFileSync, chmodSync, existsSync, symlinkSync } from "node:fs";
 import { createServer } from "node:http";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -30,7 +34,7 @@ const { values: a } = parseArgs({
     tasks: { type: "string" }, repos: { type: "string" }, runners: { type: "string" }, slots: { type: "string" },
     "runner-jobs": { type: "string" }, "time-scale": { type: "string" }, "max-minutes": { type: "string" }, "no-faults": { type: "boolean", default: false },
     domains: { type: "string" }, "write-mode": { type: "string" }, pool: { type: "string" }, "tool-host": { type: "string" }, park: { type: "boolean", default: false },
-    "db-latency-ms": { type: "string" },
+    "db-latency-ms": { type: "string" }, "tools-per-min": { type: "string" }, "tool-ms": { type: "string" }, profile: { type: "boolean", default: false },
   },
 });
 const smoke = a.smoke;
@@ -50,8 +54,11 @@ const cfg = {
   park: a.park,
   /** Round-trip time added to every database request of the processes the test starts (production's p50 is 23 ms). */
   dbLatencyMs: Number(a["db-latency-ms"] ?? 23),
+  toolsPerMin: Number(a["tools-per-min"] ?? 6),
+  toolMs: (a["tool-ms"] ?? "500-5000").split("-").map(Number) as [number, number],
 };
 if (!Number.isFinite(cfg.dbLatencyMs) || cfg.dbLatencyMs < 0) throw new Error("--db-latency-ms is a number of milliseconds, 0 or more");
+if (!(cfg.toolsPerMin >= 0) || cfg.toolMs.length !== 2 || !cfg.toolMs.every((v) => v >= 0)) throw new Error("--tools-per-min is a number, --tool-ms MIN-MAX in ms");
 if (cfg.toolHost !== null && cfg.toolHost !== "job" && cfg.toolHost !== "pool") throw new Error("--tool-host is job or pool");
 if (cfg.park && cfg.toolHost !== "pool") throw new Error("--park needs --tool-host pool: jobs park only while the pool serves workspace tool calls");
 const S = cfg.scale;
@@ -168,12 +175,18 @@ async function main(): Promise<number> {
   daemon.stderr!.pipe(createWriteStream(join(logs, "git-daemon.log")));
 
   // ---- fake cluster and ledger -------------------------------------------------------------------------------------------
-  const cluster = await startCluster({ startMs: POD_START_MS });
-  const ledger = { started: 0, answered: 0 };
+  const cluster = await startCluster({ startMs: POD_START_MS, toolMs: () => cfg.toolMs[0] + Math.random() * (cfg.toolMs[1] - cfg.toolMs[0]) });
+  const ledger = { started: 0, answered: 0, tools: 0, toolErrors: 0, toolErrorKinds: new Map<string, number>() };
   const ledgerServer = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(c as Buffer);
-    try { const m = JSON.parse(Buffer.concat(chunks).toString()) as { ev: string }; if (m.ev === "start") ledger.started++; else if (m.ev === "answered") ledger.answered++; } catch { /* ignore */ }
+    try {
+      const m = JSON.parse(Buffer.concat(chunks).toString()) as { ev: string };
+      if (m.ev === "start") ledger.started++;
+      else if (m.ev === "answered") ledger.answered++;
+      else if (m.ev.startsWith("tools ")) { const [, n, e] = m.ev.split(" "); ledger.tools += Number(n); ledger.toolErrors += Number(e); }
+      else if (m.ev.startsWith("toolerr ")) { const k = m.ev.slice(8, 90).replace(/\d+/g, "N"); ledger.toolErrorKinds.set(k, (ledger.toolErrorKinds.get(k) ?? 0) + 1); }
+    } catch { /* ignore */ }
     res.writeHead(200).end("ok");
   });
   const ledgerPort = await freePort();
@@ -258,7 +271,7 @@ async function main(): Promise<number> {
   await Promise.all([startDash(0), startDash(1)]);
   note(`dashboards on :${dashPorts.join(", :")}`);
   common.AUTOCRAFT_BASE_URL = `http://127.0.0.1:${dashPorts[0]}`;
-  const runnerProc = (i: number) => spawnProc(`runner-${i}`, ["src/cli.ts", "runner", "serve"], { AUTOCRAFT_LOCK_DIR: mk(join(dir, `lock-${i}`)), AUTOCRAFT_WORKER_LISTEN: "127.0.0.1:0", AUTOCRAFT_STOP_TIMEOUT: "20" });
+  const runnerProc = (i: number) => spawnProc(`runner-${i}`, [...(a.profile ? ["--cpu-prof", `--cpu-prof-dir=${mk(join(dir, "profiles"))}`, `--cpu-prof-name=runner-${i}.cpuprofile`] : []), "src/cli.ts", "runner", "serve"], { AUTOCRAFT_LOCK_DIR: mk(join(dir, `lock-${i}`)), AUTOCRAFT_WORKER_LISTEN: "127.0.0.1:0", AUTOCRAFT_STOP_TIMEOUT: "20" });
   let runnerGen = 0;
   runnerProc(++runnerGen);
   await sleep(3000);
@@ -268,7 +281,7 @@ async function main(): Promise<number> {
   // Task Runners: real worker/autocraft.mjs, each its own login and process group, at nice 10 (on people's machines in production).
   const scaleHarness = readFileSync(join(HERE, "fake-harness.mjs"), "utf8").replace("const SCALE = null;", `const SCALE = ${JSON.stringify({
     reply: JSON.stringify({ outcome: "replied", summary: "The change does what its title says; no problem found.", findings: [], recommendation: { text: "Merge it.", commands: ["merge"] } }),
-    delayMs: CALL_MS, ledger: `http://127.0.0.1:${ledgerPort}`,
+    delayMs: CALL_MS, ledger: `http://127.0.0.1:${ledgerPort}`, toolsPerMin: cfg.toolsPerMin,
   })};`);
   const trs: { i: number; login: string; env: Record<string, string>; proc: ChildProcess | null }[] = [];
   const startRunner = (r: (typeof trs)[number]) => { r.proc = spawnProc(`taskrunner-${r.i + 1}`, ["worker/autocraft.mjs", "work"], r.env, { nice: 10 }); };
@@ -440,6 +453,12 @@ async function main(): Promise<number> {
   }
   for (const t of timers) clearTimeout(t);
   clearInterval(sampleTimer); clearInterval(permTimer);
+  if (a.profile) {
+    // A runner writes its profile when it stops: SIGTERM, and wait for it (its stop timeout is 20 s).
+    const rs = [...procs].filter(([n, { p }]) => n.startsWith("runner-") && p.exitCode === null).map(([, { p }]) => p);
+    for (const p of rs) { try { process.kill(p.pid!, "SIGTERM"); } catch { /* gone */ } }
+    await Promise.race([Promise.all(rs.map((p) => new Promise((r) => (p.exitCode !== null ? r(null) : p.once("exit", r))))), sleep(40_000)]);
+  }
   await sample().catch(() => {});
 
   // ---- results ---------------------------------------------------------------------------------------------------------------
@@ -448,12 +467,25 @@ async function main(): Promise<number> {
   const calls = await raw<{ state: string; n: unknown }>("SELECT state, count(*) AS n FROM remote_calls GROUP BY state");
   const stoppedCalls = Number((await raw<{ n: unknown }>("SELECT count(*) AS n FROM remote_calls WHERE state = 'failed' AND error ILIKE '%runner stopped%'"))[0]?.n ?? 0);
   const failedCalls = await raw<{ error: string | null; n: unknown }>("SELECT left(coalesce(error, ''), 90) AS error, count(*) AS n FROM remote_calls WHERE state = 'failed' GROUP BY 1 ORDER BY 2 DESC LIMIT 5");
+  const toolCalls = await raw<{ state: string; n: unknown }>(`SELECT state, count(*) AS n FROM workspace_calls WHERE tool IN ('shell', 'read', 'grep', 'edit') GROUP BY state ORDER BY 2 DESC`).catch(() => []);
+  const toolFailed = await raw<{ error: string | null; n: unknown }>(`SELECT left(coalesce(result, ''), 110) AS error, count(*) AS n FROM workspace_calls WHERE tool IN ('shell', 'read', 'grep', 'edit') AND state <> 'done' GROUP BY 1 ORDER BY 2 DESC LIMIT 3`).catch(() => []);
   const runErrors = await raw<{ error: string | null; n: unknown }>("SELECT left(coalesce(error, ''), 110) AS error, count(*) AS n FROM task_runs WHERE end_kind = 'infra' GROUP BY 1 ORDER BY 2 DESC LIMIT 5");
   await db.close?.();
   ledgerServer.close();
   await cluster.close();
 
-  const logText = Object.fromEntries([...procs.keys()].map((n) => [n, (() => { try { return readFileSync(join(logs, `${n}.log`), "utf8"); } catch { return ""; } })()]));
+  // Every process's log, those of runners a fault restarted included.
+  const logText = Object.fromEntries(readdirSync(logs).filter((f) => f.endsWith(".log")).map((f) => [f.slice(0, -4), (() => { try { return readFileSync(join(logs, f), "utf8"); } catch { return ""; } })()]));
+  const runnerStalls = Object.entries(logText).filter(([n]) => n.startsWith("runner-")).flatMap(([n, t]) => [...t.matchAll(/the event loop was blocked for ([\d.]+) s \(during ([^)]*)\)/g)].map((m) => ({ n, s: Number(m[1]), during: m[2]! })));
+  const leaseLost = Object.entries(logText).flatMap(([n, t]) => (t.match(/.*lost the (runner|leader) lease.*/g) ?? []).map((l) => `${n}: ${l.slice(0, 200)}`));
+  const workerStalls = (() => {
+    try { return readdirSync(join(dir, "jobs")).filter((f) => /^worker-\d+\.log$/.test(f)).flatMap((f) => [...readFileSync(join(dir, "jobs", f), "utf8").matchAll(/event loop stalled (\d+) ms/g)].map((m) => Number(m[1]))); } catch { return []; }
+  })();
+  // Which worker took each workspace, and how often the runner started another worker because every one lagged.
+  const hosted = (() => {
+    try { return readdirSync(join(dir, "jobs")).filter((f) => /^worker-\d+\.log$/.test(f)).map((f) => `${f.slice(0, -4)} ${(readFileSync(join(dir, "jobs", f), "utf8").match(/workspace host: serves workspace/g) ?? []).length}`); } catch { return []; }
+  })();
+  const lagSpawns = Object.values(logText).reduce((t, x) => t + (x.match(/every worker lags/g) ?? []).length, 0);
   const workerRestarts = Object.entries(logText).flatMap(([n, t]) => (t.match(/.*worker \d+ \(pid \d+\) restarts.*/g) ?? []).map((l) => `${n}: ${l.slice(0, 200)}`));
   const timeouts = Object.entries(logText).flatMap(([n, t]) => (t.match(/.*(lock timeout|canceling statement due to (lock|statement) timeout|timeout exceeded when trying to connect|Connection terminated due to connection timeout|too many clients).*/gi) ?? []).map((l) => `${n}: ${l.slice(0, 200)}`));
   // Serializable tries that ran again and writes that gave up, in every process: each logs its own (src/db/lock-stats.ts
@@ -478,6 +510,9 @@ async function main(): Promise<number> {
   const rejoins = markList.reduce((n, m) => n + (m.times.rejoins ?? 0), 0), itemRejoins = markList.reduce((n, m) => n + (m.times.itemRejoins ?? 0), 0);
   const txWrites = markList.reduce((n, m) => n + kinds.reduce((w, k) => w + (m.times[k]?.writes ?? 0), 0), 0);
   const rssPerTask = markList.filter((m) => m.rss.jobs.length).map((m) => m.rss.jobsMb / m.rss.jobs.length);
+  const runnerLagP99 = markList.flatMap((m) => (m.lag ? [m.lag.p99] : [])), runnerLagMax = markList.flatMap((m) => (m.lag ? [m.lag.max] : []));
+  const toolsDone = Number((toolCalls.find((r) => r.state === "done") as { n: unknown } | undefined)?.n ?? 0);
+  const toolsAll = toolCalls.reduce((t, r) => t + Number(r.n), 0);
   const base = samples.find((s) => s.t >= loadAt) ?? samples[0];
   const fixed = base ? base.connections : 0;
   const peakConn = Math.max(0, ...samples.map((s) => s.connections));
@@ -503,6 +538,7 @@ async function main(): Promise<number> {
 
   const n = (rows: { n: unknown }[]) => rows.map((r) => `${Object.entries(r).filter(([k, v]) => k !== "n" && v !== null).map(([, v]) => v).join("/") || "-"} ${Number(r.n)}`).join(", ");
   const fmt = (v: number | null) => (v === null ? "-" : v >= 1000 ? `${(v / 1000).toFixed(1)} s` : `${Math.round(v)} ms`);
+  const pctOf = (part: number, all: number): string => (all > 0 ? `${((100 * part) / all).toFixed(2)}%` : "-");
   const checks: [string, boolean, string][] = [
     ["no lock or connect timeout", timeouts.length === 0 && jobLogTimeouts === 0, `${timeouts.length} lines in process logs, ${jobLogTimeouts} job logs${timeouts[0] ? `; first: ${timeouts[0]}` : ""}`],
     ["writer wait p99 < 2 s", (pct(waitsMs, 99) ?? 0) < 2000 && (pct(markWaitP99, 99) ?? 0) < 2000, `sampled p99 ${fmt(pct(waitsMs, 99))}; runner's p99 of p99 ${fmt(pct(markWaitP99, 99))}`],
@@ -511,8 +547,15 @@ async function main(): Promise<number> {
     [`no waiting run holds a running job > ${sc(120_000) / 1000} s`, longestHeld <= sc(120_000), `longest ${fmt(longestHeld)}`],
     [`tasks running >= 0.9 x min(slots, open) (under for <= ${sc(5 * 60_000) / 1000} s after the ramp)`, longestUnder <= sc(5 * 60_000), `longest under ${fmt(longestUnder)}`],
     ["no leased call failed 'runner stopped'", stoppedCalls === 0, `${stoppedCalls}`],
-    ...(cfg.pool && cfg.pool !== "none" ? [
-      ["pool worker event-loop delay p99 <= 500 ms", workerLagMs <= 500, `worst ${fmt(workerLagMs)}`] as [string, boolean, string],
+    ["runner event-loop delay p99 <= 500 ms", Math.max(0, ...runnerLagP99) <= 500 && runnerStalls.length === 0, `worst p99 ${fmt(Math.max(0, ...runnerLagP99))} over ${runnerLagP99.length} marks, max ${fmt(Math.max(0, ...runnerLagMax))}; ${runnerStalls.length} stalls over 1 s logged${runnerStalls.length ? ` (longest ${Math.max(...runnerStalls.map((x) => x.s))} s during ${runnerStalls.sort((x, y) => y.s - x.s)[0]!.during})` : ""}`],
+    ["no runner lost its lease", leaseLost.length === 0, `${leaseLost.length}${leaseLost[0] ? `; first: ${leaseLost[0]}` : ""}`],
+    // Both sides at most 1% failed: rows not done (the host's view), and calls the harness saw fail, which also counts calls
+    // that never became a row (the dashboard refused them, or the relay timed out).
+    ...(cfg.toolsPerMin > 0 ? [["workspace tool calls answered (>= 99% of rows done, <= 1% of the harness's calls failed)",
+      toolsAll > 0 && toolsDone >= 0.99 * toolsAll && ledger.tools > 0 && ledger.toolErrors <= 0.01 * ledger.tools,
+      `${toolsDone} of ${toolsAll} rows done (${pctOf(toolsAll - toolsDone, toolsAll)} not); harness made ${ledger.tools}, ${ledger.toolErrors} failed (${pctOf(ledger.toolErrors, ledger.tools)})`] as [string, boolean, string]] : []),
+    ...((cfg.pool && cfg.pool !== "none") || cfg.toolHost === "pool" ? [
+      ["pool worker event-loop delay p99 <= 500 ms", workerLagMs <= 500, `worst ${fmt(workerLagMs)}; ${workerStalls.length} stalls over 1 s logged${workerStalls.length ? ` (longest ${fmt(Math.max(...workerStalls))})` : ""}`] as [string, boolean, string],
       ["no pool worker restarted", workerRestarts.length === 0, `${workerRestarts.length}${workerRestarts[0] ? `; first: ${workerRestarts[0]}` : ""}`] as [string, boolean, string],
     ] : []),
     ["RSS per running task <= 30 MB", Math.max(0, ...rssPerTask) <= 30, `max ${Math.round(Math.max(0, ...rssPerTask))} MB over ${rssPerTask.length} marks`],
@@ -528,6 +571,9 @@ async function main(): Promise<number> {
   console.log(`  tasks ${n(final as never)}; run ends ${n(runEnds as never)}; parked jobs peak ${Math.max(0, ...samples.map((s) => s.parked))}`);
   if (runErrors.length) console.log(`  infra run ends: ${runErrors.map((r) => `${Number(r.n)}x ${r.error}`).join(" | ")}`);
   console.log(`  calls ${n(calls as never)}; harness started ${ledger.started}, answered ${ledger.answered}; failed: ${failedCalls.map((r) => `${Number(r.n)}x ${r.error || "(no error)"}`).join(" | ") || "none"}`);
+  console.log(`  workspace tool calls ${n(toolCalls as never)}${toolFailed.length ? `; not done: ${toolFailed.map((r) => `${Number(r.n)}x ${r.error || "-"}`).join(" | ")}` : ""}; runner event-loop delay p99 ${fmt(pct(runnerLagP99, 50))} median, ${fmt(Math.max(0, ...runnerLagP99))} worst`);
+  if (ledger.toolErrorKinds.size) console.log(`  tool calls the harness saw fail: ${[...ledger.toolErrorKinds].sort((x, y) => y[1] - x[1]).map(([k, v]) => `${v}x ${k}`).join(" | ")}`);
+  if (cfg.toolHost === "pool") console.log(`  workspaces taken per worker: ${hosted.join(", ") || "none"}; workers started because every worker lagged: ${lagSpawns}`);
   console.log(`  RSS per running task: p50 ${Math.round(pct(rssPerTask, 50) ?? 0)} MB, max ${Math.round(Math.max(0, ...rssPerTask))} MB; pods created ${cluster.counts().podCreates}, execs ${cluster.counts().execs}`);
   console.log(`  faults: ${faults.join("; ") || "none"}`);
   console.log("  tasks running over time:");

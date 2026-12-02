@@ -1,6 +1,6 @@
 // Mirror of every issue and PR of the tracked owners (storytold and any other owner of a tracked repo) into SQLite, via `gh api graphql`.
 import { isCounted } from "./github/counted.ts";
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import { closeSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
@@ -193,8 +193,10 @@ export class Client {
   /** The `owner/name` GitHub's REST endpoint redirects a moved repo to, or null when it does not answer with another name. */
   async repoMovedTo(owner: string, name: string): Promise<string | null> {
     const { env } = await this.childEnv(owner);
-    const p = spawnSync("gh", ["api", `repos/${owner}/${name}`, "--jq", ".full_name"], { encoding: "utf8", timeout: 30_000, ...(env ? { env } : {}) });
-    const full = p.status === 0 ? p.stdout.trim() : "";
+    // Asynchronous: the mirror runs in the runner and in pooled jobs, whose event loop must not wait for GitHub.
+    const full = await new Promise<string>((resolve) => {
+      execFile("gh", ["api", `repos/${owner}/${name}`, "--jq", ".full_name"], { encoding: "utf8", timeout: 30_000, ...(env ? { env } : {}) }, (e, out) => resolve(e ? "" : out.trim()));
+    });
     return full && full.toLowerCase() !== `${owner}/${name}`.toLowerCase() ? full : null;
   }
 
