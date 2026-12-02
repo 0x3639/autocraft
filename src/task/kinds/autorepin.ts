@@ -13,7 +13,8 @@ import { t } from "../../i18n/index.ts";
 import { ownerOf, slugOf } from "../../owners.ts";
 import { gh } from "../review/diff.ts";
 import { firstHolding } from "../../deps/history.ts";
-import { repinSteps, trackedDep, type PrRef, type RepinTarget } from "./repin-manifest.ts";
+import { repinSteps, type PrRef, type RepinTarget } from "./repin-manifest.ts";
+import { trackedDep } from "../../owners.ts";
 
 export { repinTarget, type RepinTarget } from "./repin-manifest.ts";
 
