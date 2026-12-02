@@ -2,11 +2,12 @@
 // checkout is untrusted: a bare repository only (no working tree, so no
 // filters, textconv drivers or hooks run), reached over HTTPS with the gh
 // credential helper, with every command given the same locked-down config.
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { envVar } from "../env.ts";
 import { APP_CREDENTIAL_ARGS } from "./install-token.ts";
+import { clearLeftoverLock, FETCH_LOCK, fetchedSince, noteFetched, sweepInterruptedFetch, withFileLock } from "./fetch-lock.ts";
 
 export { exec, type Exec, type ExecOpts, type ExecResult } from "./exec.ts";
 import type { Exec, ExecResult } from "./exec.ts";
@@ -62,14 +63,51 @@ export class Git {
     const go = () => app
       ? this.run("git", [...HARDENING, ...APP_CREDENTIAL_ARGS, ...args], { cwd: this.dir, input: opts.input, env: { ...app.env, ...GIT_ENV, ...gitDirEnv(this.dir), ...opts.env }, replaceEnv: true })
       : this.run("git", [...HARDENING, ...args], { cwd: this.dir, input: opts.input, env: { ...GIT_ENV, ...gitDirEnv(this.dir), ...opts.env } });
-    if (args[0] !== "fetch") return go();
-    // Sessions fetch into the same bare cache at once; a ref lock held by another fetch clears within moments.
+    const run = () => this.lockRetried(go);
+    return args[0] === "fetch" ? this.fetchOnce(args, run) : run();
+  }
+
+  /**
+   * Runs a git command again when it found a lock file in its way. A lock held by a running git clears within moments; one
+   * left by a killed git (LEFTOVER_MS old) is removed first, since the clone outlives the process that left it.
+   */
+  private async lockRetried(go: () => Promise<ExecResult>): Promise<ExecResult> {
     let r = await go();
     for (let i = 1; i <= 4 && r.code !== 0 && /cannot lock ref|Unable to create '.*\.lock'/.test(r.stderr); i++) {
-      await new Promise((ok) => setTimeout(ok, 250 * i));
+      const path = /Unable to create '([^']+\.lock)'/.exec(r.stderr)?.[1];
+      if (!path || !clearLeftoverLock(this.dir, path)) await new Promise((ok) => setTimeout(ok, 250 * i));
       r = await go();
     }
     return r;
+  }
+
+  /**
+   * A fetch under the clone's fetch lock (fetch-lock.ts), so fetches into one clone run one at a time, each negotiating from
+   * what the one before it brought. Once the lock is held, a fetch that is no longer needed is skipped: the same fetch
+   * started after this one was asked for, or the commit it names is already here. What an interrupted fetch left is
+   * cleared first.
+   */
+  private async fetchOnce(args: string[], go: () => Promise<ExecResult>): Promise<ExecResult> {
+    const asked = Date.now(), key = args.join(" "), record = join(this.dir, "autocraft-fetches.json");
+    return withFileLock(join(this.dir, FETCH_LOCK), async () => {
+      if (fetchedSince(record, key, asked) || await this.haveWanted(args.at(-1) ?? "")) return { code: 0, stdout: "", stderr: "" };
+      sweepInterruptedFetch(this.dir);
+      const started = Date.now();
+      const r = await go();
+      if (r.code === 0) noteFetched(record, key, started);
+      return r;
+    });
+  }
+
+  /**
+   * Whether the refspec names a commit by id that the clone already has; its destination ref, if any, is then set
+   * here instead (only for a forced refspec, which a fetch would set whatever it pointed at).
+   */
+  private async haveWanted(refspec: string): Promise<boolean> {
+    const m = /^(\+?)([0-9a-f]{40}|[0-9a-f]{64})(?::(refs\/\S+))?$/.exec(refspec);
+    if (!m || (m[3] && !m[1])) return false;
+    if ((await this.git(["cat-file", "-e", `${m[2]}^{commit}`])).code !== 0) return false;
+    return !m[3] || (await this.git(["update-ref", m[3], m[2]!])).code === 0;
   }
 
   /** Like git(), failing on a non-zero exit. */
@@ -79,11 +117,28 @@ export class Git {
     return r.stdout;
   }
 
+  /**
+   * Makes the directory a bare repository. A first `git init` cut short (the clone directory outlives the process) leaves a
+   * directory git may already take for a repository but without its config; running init again completes it. A missing
+   * repository is made under the fetch lock, so two processes never initialise one clone at once.
+   */
   async init(): Promise<void> {
     mkdirSync(this.dir, { recursive: true });
-    // GIT_DIR names the directory, so rev-parse succeeds only when it holds a repository.
-    const r = await this.git(["rev-parse", "--git-dir"]);
-    if (r.code !== 0) await this.must(["init", "--bare", "--quiet", "."]);
+    if (await this.made()) return;
+    await withFileLock(join(this.dir, FETCH_LOCK), async () => {
+      if (!(await this.made())) await this.must(["init", "--bare", "--quiet", "."]);
+    });
+  }
+
+  /** Whether the directory holds a whole repository: GIT_DIR names it, so rev-parse succeeds only for one, and a whole init wrote `bare = true` beside HEAD. */
+  private async made(): Promise<boolean> {
+    if ((await this.git(["rev-parse", "--git-dir"])).code !== 0) return false;
+    if (!existsSync(join(this.dir, "HEAD"))) return true;
+    try {
+      return /^\s*bare\s*=\s*true\s*$/m.test(readFileSync(join(this.dir, "config"), "utf8"));
+    } catch {
+      return false;
+    }
   }
 
   /** Fetches the PR's head (`refs/pull/N/head` of the base repo) and returns the commit it points at. */
@@ -104,12 +159,15 @@ export class Git {
   /**
    * Whether commit `sha` is in the cache, fetched by its id from `org/repo` when it is not. GitHub serves a commit by id after a force-push
    * took it off every branch, until it is garbage collected; false when it does not have the commit.
+   * The commit gets a ref (one of 16, by its first digit): a fetch offers only commits that refs reach as ones it has,
+   * so without it the next fetch would download this commit's history again.
    */
   async fetchCommit(org: string, repo: string, sha: string): Promise<boolean> {
     await this.init();
     const have = async () => (await this.git(["cat-file", "-e", `${sha}^{commit}`])).code === 0;
     if (await have()) return true;
-    await this.git(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${org}/${repo}.git`, sha]);
+    const spec = /^([0-9a-f]{40}|[0-9a-f]{64})$/.test(sha) ? `+${sha}:refs/fixup/commit/${sha[0]}` : sha;
+    await this.git(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${org}/${repo}.git`, spec]);
     return have();
   }
 
