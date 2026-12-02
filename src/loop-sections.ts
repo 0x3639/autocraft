@@ -42,9 +42,6 @@ export function takeHeld(): { whole: Held | null; seen: Held | null } {
   return out;
 }
 
-/** The path of the section running now, or "". */
-export const sectionPath = (): string => scope.getStore() ?? "";
-
 const look = (path: string, now: number): void => {
   const ms = now - lastTurn;
   if (ms >= NOTE_MS && (!seen || ms > seen.ms)) seen = { path: path || "(no section)", ms };
@@ -69,9 +66,21 @@ const ended = (path: string, t0: number, turn0: number): void => {
  * settles. Costs a few clock reads: wrap parts of a pass, not the bodies of hot loops.
  */
 export function section<T>(label: string, fn: () => T): T {
+  return run(label, fn, false);
+}
+
+/**
+ * A section at the top: for work a part of a pass starts and leaves running (an off-tick task), and for callbacks of handles
+ * that were opened inside some section (a child process's exit, a listening connection's notifications).
+ */
+export function rootSection<T>(label: string, fn: () => T): T {
+  return run(label, fn, true);
+}
+
+function run<T>(label: string, fn: () => T, root: boolean): T {
   if (!on) return fn();
   const parent = scope.getStore();
-  const path = parent ? `${parent}/${label}` : label;
+  const path = parent && !root ? `${parent}/${label}` : label;
   const t0 = performance.now(), turn0 = turns;
   // What ran before this section began belongs to the one it runs in.
   look(parent ?? "", t0);

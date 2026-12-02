@@ -27,7 +27,7 @@ import { checkPendingUpdate } from "../build/worker-update.ts";
 import { now, pruneJobs, scrub } from "./jobs.ts";
 import { endJob, noteStopped, noteStopping, recoverJobs } from "./lifecycle.ts";
 import { OffThread } from "./offthread.ts";
-import { section } from "../loop-sections.ts";
+import { rootSection, section } from "../loop-sections.ts";
 import { laneOf, loadSteps, modelsOf, usesClaude, type Params, type StepDef } from "./steps.ts";
 import { jobBlock, STEP_PARALLEL_KEY, wantOf } from "./concurrency.ts";
 import { queueRoomPass } from "../agents/call.ts";
@@ -434,7 +434,7 @@ export class Runner {
    * (writePage), so a webhook's item never waits for the poll. The poll covers any that fail.
    */
   private webhookTick(requests: boolean): void {
-    this.webhooking = section("webhooks", async () => {
+    this.webhooking = rootSection("webhooks", async () => {
       const { Client, SYNC_RESERVE } = await import("../mirror.ts");
       const c = this.webhookClient = await this.seedRate(this.webhookClient ?? new Client(SYNC_RESERVE));
       if (requests) {
@@ -473,7 +473,7 @@ export class Runner {
   private ciTick(): void {
     if (this.ciRunning || this.stopping || Date.now() - this.ciAt < CI_EVERY_MS) return;
     this.ciAt = Date.now();
-    this.ciRunning = section("ci", async () => {
+    this.ciRunning = rootSection("ci", async () => {
       const { ciPass } = await import("../autoci/index.ts");
       await ciPass(this.db, { log: this.o.log });
       this.passed("autocraft ci");
@@ -488,7 +488,7 @@ export class Runner {
   private reconcileTick(): void {
     if (this.reconciling || Date.now() - this.reconcileAt < RECONCILE_CHECK_MS) return;
     this.reconcileAt = Date.now();
-    this.reconciling = section("reconcile", async () => {
+    this.reconciling = rootSection("reconcile", async () => {
       const { lockHeld, lockPath, fullLockPath, lowPriority, reconcileNext, Client, SYNC_RESERVE } = await import("../mirror.ts");
       const c = this.reconcileClient = await this.seedRate(this.reconcileClient ?? new Client(SYNC_RESERVE));
       const busy = (): boolean => lockHeld(lockPath()) || lockHeld(fullLockPath());
@@ -547,7 +547,7 @@ export class Runner {
     if (this.updating || Date.now() - this.updateAt < 60_000) return;
     this.updateAt = Date.now();
     this.updating = true;
-    section("worker-update", () => checkPendingUpdate(this.db, undefined, this.o.log))
+    rootSection("worker-update", () => checkPendingUpdate(this.db, undefined, this.o.log))
       .catch((e) => this.o.log(`worker update: ${(e as Error).message}`))
       .finally(() => (this.updating = false));
   }
@@ -820,7 +820,7 @@ export class Runner {
     let ended = (_e: PoolEnd): void => {};
     const exited = new Promise<void>((resolve) => {
       ended = (e) => {
-        void section("job-end", () => this.finish(id, e))
+        void rootSection("job-end", () => this.finish(id, e))
           .catch((err) => {
             this.unrecorded.set(id, e);
             this.o.log(`job ${id}: end not recorded: ${(err as Error).message}`);

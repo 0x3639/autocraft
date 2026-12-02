@@ -21,7 +21,7 @@ import { archiveOf, callTaskTool, taskLease } from "../remote/tools.ts";
 import { ITEM_SERVER } from "../itemtools/index.ts";
 import { REFERENCE_SERVER } from "../remote/bundle.ts";
 import { handleInternal } from "./internal-api.ts";
-import { section } from "../loop-sections.ts";
+import { rootSection } from "../loop-sections.ts";
 
 /** Largest tool-call body the runner takes for a dashboard (the dashboard's own limit for these tools). */
 const REMOTE_TOOL_BODY_LIMIT = 2 * 1024 * 1024;
@@ -239,7 +239,7 @@ const routeOf = (url: string | undefined): string => (url ?? "").split("?", 1)[0
 export async function startWorkerServer(o: WorkerServerOptions): Promise<{ url: string; server: Server; close: () => Promise<void> }> {
   const { host, port } = parseListen(o.listen ?? envVar("WORKER_LISTEN") ?? DEFAULT_WORKER_LISTEN);
   const serve = handler(o);
-  const server = createServer({ requestTimeout: 120_000, headersTimeout: 15_000, maxHeaderSize: 8 * 1024 }, (req, res) => void section(`worker-api ${routeOf(req.url)}`, () => serve(req, res)));
+  const server = createServer({ requestTimeout: 120_000, headersTimeout: 15_000, maxHeaderSize: 8 * 1024 }, (req, res) => void rootSection(`worker-api ${routeOf(req.url)}`, () => serve(req, res)));
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(port, host, resolve);
