@@ -30,6 +30,7 @@ import { actRefusal } from "../github/identity.ts";
 import { mentionNames } from "../github/slugs.ts";
 import { ownedBy } from "../owners.ts";
 import { loadFacts } from "../item/facts.ts";
+import { MISSING_READ_WAIT_MS, readMissing } from "../github/read-after.ts";
 import { taskRoute } from "../item/next.ts";
 import { reduceItem } from "../item/reduce.ts";
 import { loadRouteView, ownRunner, talkFor } from "../runner/core-route.ts";
@@ -51,6 +52,11 @@ export type RequestStore = {
   enabled(db: Db): Promise<boolean>;
   tracked(db: Db): Promise<ReadonlySet<string>>;
   facts(db: Db, item: ItemKey, now: string): Promise<Facts | null>;
+  /**
+   * The facts of an item the mirror lacks (just opened, not read yet): read from GitHub first, waiting up to `waitMs` for the read.
+   * `pending`: the read did not finish in time; else null facts mean GitHub gave no copy AutoCraft takes up.
+   */
+  missing(db: Db, item: ItemKey, now: string, waitMs: number): Promise<{ facts: Facts | null; pending: boolean }>;
   question(db: Db, id: number): Promise<Question | null>;
   questions(db: Db, item: ItemKey): Promise<Question[]>;
   quiet(db: Db, items: ItemKey[]): Promise<ReadonlySet<string>>;
@@ -106,6 +112,11 @@ export type RequestOptions = {
   refuseWithoutRunner?: boolean;
   /** The longest the request waits for a model reading (READ_WAIT_MS by default). */
   readWaitMs?: number;
+  /**
+   * The longest the request waits for the read of an item AutoCraft has no record of yet (MISSING_READ_WAIT_MS by default); 0 reads
+   * nothing. A GitHub comment passes 0: its queue holds the command until the item is read (src/github/commands.ts).
+   */
+  missingReadWaitMs?: number;
 };
 
 const refusalLines: Record<string, (login: string, repo: string) => string> = {
@@ -119,6 +130,10 @@ const STORE: RequestStore = {
   enabled: async (db) => SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name)),
   tracked: async (db) => new Set((await loadTrackedRepos(db)).keys()),
   facts: loadFacts,
+  missing: async (db, item, now, waitMs) => {
+    const m = await readMissing(db, item, () => loadFacts(db, item, now), waitMs);
+    return { facts: m.found, pending: m.pending };
+  },
   question: loadQuestion,
   questions: questionsOf,
   quiet: async (db, items) => loadQuiet(db, items.map((i) => itemId(i))),
@@ -171,6 +186,22 @@ const noReaderLine = (): string =>
 
 
 const refOf = (k: ItemKey): string => `${k.repo}#${k.number}`;
+const noRecordLine = (k: ItemKey): string => t("AutoCraft has no record of {ref}.", { ref: refOf(k) });
+const readingLine = (k: ItemKey): string => t("AutoCraft is reading {ref} from GitHub and has no copy of it yet. Send it again shortly.", { ref: refOf(k) });
+
+/**
+ * The facts of an item, or why there are none. One the mirror lacks is read from GitHub first (RequestStore.missing), so a command
+ * on an item opened a moment ago is not refused only because the mirror has not caught up.
+ */
+async function factsOrRead(db: Db, s: RequestStore, o: RequestOptions, key: ItemKey, now: string): Promise<{ facts: Facts } | { code: RefusedCode; line: string }> {
+  const facts = await s.facts(db, key, now);
+  if (facts) return { facts };
+  const waitMs = o.missingReadWaitMs ?? MISSING_READ_WAIT_MS;
+  if (waitMs <= 0) return { code: "not-found", line: noRecordLine(key) };
+  const m = await s.missing(db, key, now, waitMs);
+  if (m.facts) return { facts: m.facts };
+  return { code: "not-found", line: m.pending ? readingLine(key) : noRecordLine(key) };
+}
 const sameItem = (a: ItemKey, b: ItemKey): boolean => a.repo === b.repo && a.number === b.number;
 
 /** The tracked repo a written name (`name` or `owner/name`) is, or null. */
@@ -419,18 +450,25 @@ export async function request(db: Db, req: Request, o: RequestOptions = {}): Pro
   const written = first?.kind === "parsed" && first.items.length ? first.items : req.items.length ? req.items : req.on ? [req.on]
     : first?.kind === "ambiguous" ? refsIn(req.text).slice(0, READ_OWN_MAX) : [];
   if (!written.length) return refused("not-found", t("Name the item: write the command on it, or list it after a colon (merge: repo#12)."));
-  const results: ItemResult[] = [];
-  const targets: Target[] = [];
+  // Each written item once, in order: refused, or the sender may act on it (`out` null) and its facts are loaded. Only those are
+  // read from GitHub when the mirror lacks them, and the reads of several such items wait together.
+  const seen: { key: ItemKey; out: ItemResult | null }[] = [];
   for (const w of written) {
     const repo = trackedRepo(tracked, w.repo);
     const key = { repo: repo ?? w.repo.split("/").pop()!, number: w.number };
-    if (targets.some((x) => sameItem(x.key, key)) || results.some((x) => sameItem(x.item, key))) continue;
-    if (!repo) { results.push({ item: key, ok: false, code: "not-tracked", line: t("AutoCraft does not track {repo}.", { repo: w.repo }) }); continue; }
+    if (seen.some((x) => sameItem(x.key, key))) continue;
+    if (!repo) { seen.push({ key, out: { item: key, ok: false, code: "not-tracked", line: t("AutoCraft does not track {repo}.", { repo: w.repo }) } }); continue; }
     const no = await s.refusal(db, login, repo, now, o.canWrite);
-    if (no) { results.push({ item: key, ok: false, ...no }); continue; }
-    const facts = await s.facts(db, key, now);
-    if (!facts) { results.push({ item: key, ok: false, code: "not-found", line: t("AutoCraft has no record of {ref}.", { ref: refOf(key) }) }); continue; }
-    targets.push({ key, facts });
+    seen.push({ key, out: no ? { item: key, ok: false, ...no } : null });
+  }
+  const loaded = await Promise.all(seen.map((x) => (x.out ? null : factsOrRead(db, s, o, x.key, now))));
+  const results: ItemResult[] = [];
+  const targets: Target[] = [];
+  for (const [i, { key, out }] of seen.entries()) {
+    const f = loaded[i];
+    if (out) results.push(out);
+    else if (f && "facts" in f) targets.push({ key, facts: f.facts });
+    else if (f) results.push({ item: key, ok: false, ...f });
   }
   if (!targets.length) return refused((results[0] as Extract<ItemResult, { ok: false }>).code, results.map((x) => x.line).join(" "));
 
@@ -548,7 +586,8 @@ async function noteOn(db: Db, req: Request, s: RequestStore, o: RequestOptions, 
   const item = { repo, number: items[0]!.number };
   const no = await s.refusal(db, by.login, repo, by.at, o.canWrite);
   if (no) return refused(no.code, no.line);
-  if (!await s.facts(db, item, by.at)) return refused("not-found", t("AutoCraft has no record of {ref}.", { ref: refOf(item) }));
+  const f = await factsOrRead(db, s, o, item, by.at);
+  if (!("facts" in f)) return refused(f.code, f.line);
   // A note reaches only people who may read the item: never a login outside AutoCraft or the repo, nor a viewer on a quiet item.
   const audience = await s.audience(db, repo, named, (await s.quiet(db, [item])).size > 0);
   const people = (logins: readonly string[]): string => logins.map((x) => `@${x}`).join(", ");
@@ -623,7 +662,7 @@ async function applyReading(db: Db, req: Request, by: By, s: RequestStore, o: Re
     const base = { item: key, at: now, key: said, ...(seen ? { head: seen } : {}), by, text: req.text, commands: reading.commands, read: readOf(reading) };
     await s.reduce(db, question && answersQuestion(reading.commands) ? { ...base, kind: "answer", questionId: question.id } : { ...base, kind: "command" });
     const v = await s.view(db, key);
-    results.push(v ? { item: key, ok: true, commands: reading.commands, line: applied.line + note, view: v } : { item: key, ok: false, code: "not-found", line: t("AutoCraft has no record of {ref}.", { ref: refOf(key) }) });
+    results.push(v ? { item: key, ok: true, commands: reading.commands, line: applied.line + note, view: v } : { item: key, ok: false, code: "not-found", line: noRecordLine(key) });
   }
   if (!results.some((x) => x.ok)) return refused((results[0] as Extract<ItemResult, { ok: false }>).code, results.map((x) => x.line).join(" "));
   return { kind: "applied", said, reading, items: results };

@@ -55,6 +55,9 @@ export const HEARTBEAT_MARK = "heartbeat";
 export const TICK_FAILURE_MARK = "tick_failure";
 /** How often queued webhook items are read again from GitHub. */
 export const WEBHOOK_DRAIN_MS = 5_000;
+/** How long one webhook drain reads items from GitHub at most, and how many rows it takes at most. */
+const WEBHOOK_BUDGET_MS = 20_000;
+const WEBHOOK_ROWS = 100;
 /** How often the runner checks for a repo due for its daily reconcile. */
 export const RECONCILE_CHECK_MS = 5 * 60_000;
 /** How often AutoCraft CI's pass runs (src/autoci); the module's CI_EVERY_MS, kept here so the tick does not load it. */
@@ -353,16 +356,18 @@ export class Runner {
 
   /**
    * Reads the items GitHub App webhooks named again from GitHub, then carries out the commands in comments (each drain reads its
-   * own rows and stops at once when none wait), off the tick, while no sync run holds its lock. The poll covers any that fail.
+   * own rows and stops at once when none wait), off the tick, for at most WEBHOOK_BUDGET_MS of reads. While a sync run holds its
+   * lock only the reads someone waits for are made (an item just opened, a comment, a read a person asked for): the writer never
+   * lets an older read replace a newer one, and CI rows wait for the sync to end. The poll covers any that fail.
    */
   private webhookTick(requests: boolean): void {
     this.webhooking = (async () => {
       const { lockHeld, lockPath, fullLockPath, Client, SYNC_RESERVE } = await import("../mirror.ts");
-      if (lockHeld(lockPath()) || lockHeld(fullLockPath())) return;
+      const syncing = lockHeld(lockPath()) || lockHeld(fullLockPath());
       const c = this.webhookClient = await this.seedRate(this.webhookClient ?? new Client(SYNC_RESERVE));
       if (requests) {
         const { drainSyncRequests } = await import("../github/webhooks.ts");
-        const n = await drainSyncRequests(this.db, c, { limit: 10, log: this.o.log });
+        const n = await drainSyncRequests(this.db, c, { limit: WEBHOOK_ROWS, budgetMs: WEBHOOK_BUDGET_MS, ...(syncing ? { only: "person" as const } : {}), log: this.o.log });
         if (n) this.o.log(`webhooks: read ${n} items again`);
       }
       // Commands in comments after the re-reads, so the item is read at its current head.

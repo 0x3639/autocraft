@@ -23,9 +23,9 @@ import { AUTOCRAFT_STATES, PRESETS, STEPS, withTerm, type StepValue } from "../.
 import * as v2Items from "../api/v2/items.ts";
 import type { ItemsRow } from "../api/v2/shapes.ts";
 import { loadItemRows } from "../../data/item/index.ts";
-import { hasSyncRequests, loadComments, loadItemReads, loadItems, loadPrMirror, requestReadsAfter } from "../../data/mirror/index.ts";
+import { loadComments, loadItemReads, loadItems, loadPrMirror } from "../../data/mirror/index.ts";
+import { MISSING_READ_WAIT_MS, readAfter, readMissing } from "../../github/read-after.ts";
 import { reader, veiled } from "../api/v2/common.ts";
-import { setTimeout as sleep } from "node:timers/promises";
 import { callStatus, claimableCalls } from "../../remote/calls.ts";
 import { BuildError } from "../../build/envs.ts";
 import * as aw from "../../build/agent-workspaces.ts";
@@ -1061,8 +1061,18 @@ async function getWorkflowItem(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const r = itemArg(args(raw, { item: "item" }, ["item"]).item);
   const ref = refText(r);
   await needWorkflowItem(env, r);
-  const got = await getItemV2(env.db, await env.user(false), r);
-  if (!got) throw new HttpError(404, t("{ref} is not an item AutoCraft has read.", { ref }));
+  const user = await env.user(false);
+  // An item the mirror has not caught up with yet (just opened) is read from GitHub first.
+  let got = await getItemV2(env.db, user, r);
+  if (!got) {
+    const m = await readMissing(env.db, r, () => getItemV2(env.db, user, r), MISSING_READ_WAIT_MS);
+    got = m.found;
+    if (!got) {
+      throw new HttpError(404, m.pending
+        ? t("{ref} is not an item AutoCraft has read yet: a read from GitHub is asked for and did not finish in time. Call again shortly.", { ref })
+        : t("{ref} is not an item AutoCraft has read.", { ref }));
+    }
+  }
   return show(got.header, "item", { ...got.data, link: link(env, itemPath(r.repo, r.number)) });
 }
 
@@ -1399,36 +1409,6 @@ const jsonList = (s: string | null | undefined): unknown[] => {
     return [];
   }
 };
-
-/**
- * Queues a read of the item from GitHub that starts after `after` unless one is queued (the runner's webhook drain reads it), and waits
- * up to `waitMs` for it. A request that was there before may be a read under way at the call, which started too early: once it is
- * gone, another is queued. A call queues at most one: the drain also drops a read that gave no copy, so once that one is gone the
- * wait ends. The item's last read, whether it is that new, and `queued`: a read is still asked for.
- */
-async function readAfter(db: Db, r: { repo: string; number: number }, after: Date, waitMs: number): Promise<{ readAt: string | null; fresh: boolean; queued: boolean }> {
-  const ref = refText(r);
-  const ask = () => db.fresh(() => requestReadsAfter(db, [{ ref, after: after.toISOString() }], new Date().toISOString()));
-  const lastRead = async (): Promise<string | null> => (await db.fresh(() => loadItemReads(db, [r]))).get(ref) ?? null;
-  // Freshness is by requestReadsAfter's rule: a read that started after `after`.
-  const isFresh = (at: string | null): boolean => at !== null && Date.parse(at) > after.getTime();
-  const until = Date.now() + waitMs;
-  const first = await ask();
-  let queued = first.stale.length > 0, own = first.asked.length > 0;
-  while (queued && Date.now() < until) {
-    await sleep(Math.min(500, until - Date.now()));
-    if (own) {
-      queued = (await db.fresh(() => hasSyncRequests(db, r))) && !isFresh(await lastRead());
-    } else {
-      const next = await ask();
-      queued = next.stale.length > 0;
-      own = next.asked.length > 0;
-    }
-  }
-  const readAt = await lastRead();
-  const fresh = isFresh(readAt);
-  return { readAt, fresh, queued: !fresh && queued };
-}
 
 /**
  * read_item: the item as GitHub shows it, from the mirror. With refresh (a read that started in this second or later) or max_age_minutes

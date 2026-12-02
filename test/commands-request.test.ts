@@ -421,3 +421,49 @@ test("an answer in words to the question a task asked runs that task again with 
   assert.ok(!run.instruction?.includes("Allow the deletion"), "the option's words are the model's: never the instruction the gate reads");
   assert.equal(run.trigger.chose, "Allow the deletion and move the new test into an existing file");
 });
+
+test("a command naming an item the mirror lacks reads it and runs", async () => {
+  const w = world(rowOf(), null);
+  let read = false;
+  const asked: { repo: string; number: number }[] = [];
+  const known = w.store.facts!;
+  w.store.facts = async (db, item, now) => (read ? await known(db, item, now) : null);
+  w.store.missing = async (db, item, now) => {
+    asked.push(item);
+    read = true;
+    return { facts: await known(db, item, now), pending: false };
+  };
+  const r = await send("merge", w);
+  assert.equal(r.kind, "applied");
+  assert.deepEqual(asked, [ITEM], "the item is read once");
+  assert.equal(w.events[0]?.kind, "command");
+  assert.equal(w.now().row.approved?.login, "mira");
+});
+
+test("a command on an item GitHub gives no copy of, or whose read has not finished, is refused and changes nothing", async () => {
+  const lines: string[] = [];
+  for (const pending of [false, true]) {
+    const w = world(rowOf(), null);
+    w.store.facts = async () => null;
+    w.store.missing = async () => ({ facts: null, pending });
+    const r = await send("merge", w);
+    assert.equal(r.kind === "refused" && r.code, "not-found");
+    assert.equal(w.events.length, 0);
+    lines.push(r.kind === "refused" ? r.line : "");
+  }
+  // The two refusals say different things: only the unfinished read is worth sending again shortly.
+  assert.notEqual(lines[0], lines[1]);
+});
+
+test("a sender who may not act on the repo, and a surface that reads nothing (a GitHub comment), never ask for a read", async () => {
+  let reads = 0;
+  const w = world(rowOf(), null);
+  w.store.facts = async () => null;
+  w.store.missing = async () => { reads++; return { facts: null, pending: false }; };
+  const off = await send("merge", w, {}, { missingReadWaitMs: 0 });
+  assert.equal(off.kind === "refused" && off.code, "not-found");
+  w.store.refusal = async () => ({ code: "no-write-access", line: "mira has no write access to photocraft." });
+  const no = await send("merge", w);
+  assert.equal(no.kind === "refused" && no.code, "no-write-access");
+  assert.equal(reads, 0);
+});

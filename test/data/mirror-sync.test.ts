@@ -118,6 +118,15 @@ both("sync requests: queue keeps the first unless replaced, removal skips a requ
   assert.equal((await loadSyncRequests(db, 10)).length, 2, "a ref with a request is not queued again");
 });
 
+both("sync requests: a CI delivery never moves back a request someone waits for, which is loaded before CI rows", async (db) => {
+  await queueSyncRequests(db, [{ repo: "a", number: 1, event: "check_suite", requestedAt: T0 }, { repo: "a", number: 2, event: "issue_comment", requestedAt: T1 }]);
+  await queueSyncRequests(db, [{ repo: "a", number: 2, event: "status", requestedAt: T2 }, { repo: "a", number: 1, event: "issues", requestedAt: T1 }], { replace: true });
+  assert.deepEqual((await loadSyncRequests(db, 10)).map((r) => [r.number, r.event, r.requested_at]), [[1, "issues", T1], [2, "issue_comment", T2]]);
+  await queueSyncRequests(db, [{ repo: "a", number: 3, event: "check_suite", requestedAt: T0 }]);
+  assert.deepEqual((await loadSyncRequests(db, 10)).map((r) => r.number), [1, 2, 3]);
+  assert.deepEqual((await loadSyncRequests(db, 10, { only: "person" })).map((r) => r.number), [1, 2]);
+});
+
 both("repo failures keep `since` while the kind is unchanged; tracked repos only are listed; clearing honours kind and time", async (db) => {
   const q = queryDb(db);
   await q.run(q.k.insertInto("main.tracked_repos").values([{ name: "a" }, { name: "b" }]));
