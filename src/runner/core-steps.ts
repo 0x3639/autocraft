@@ -23,7 +23,7 @@ import { sweep } from "../item/sweep.ts";
 import { infraLayerOf } from "../effects/infra.ts";
 import { StoppedError } from "../agents/call.ts";
 import { withdrawCall } from "../remote/calls.ts";
-import { HarnessFault } from "../task/session.ts";
+import { earlierCallOf, HarnessFault } from "../task/session.ts";
 import { codeVersion, loadCoreHealth, released, releaseFaults, storeLayerHealth } from "./core-health.ts";
 import { emitAutoEligible } from "../item/auto-rule.ts";
 import { probedLayers, probeLayers } from "../effects/infra.ts";
@@ -150,6 +150,11 @@ export async function itemWork(db: Db, now: string): Promise<boolean> {
 /** Runs this process executes now: the task step neither claims nor reaps them. */
 const executing = new Set<number>();
 
+/** For the simulator's restart: the runs the stopped process executed are no longer this process's. */
+export function forgetExecutingForTests(): void {
+  executing.clear();
+}
+
 /** How long this process reuses a task's answer to "does it wait for a runner": the schedule's passes and task jobs read it again within seconds. */
 const RUNNABLE_KEEP_MS = 10_000;
 const runnableKept = new Map<number, { at: number; yes: boolean }>();
@@ -230,10 +235,11 @@ async function claimable(db: Db, now: string, only?: number): Promise<{ task: Ta
  *
  * With `o.taskId` (a task job) only that task: claimed when it may be; its harness run run; or its open run ended as lost
  * when a job before this one left it (a runner-claimed run, or a harness run when this job resumed: `o.job.resumes > 0`).
- * A task's jobs never overlap (src/runner/core-schedule.ts), so the Task Runner run a resumed job finds is the one this job
- * began before the runner restarted: it goes on from its last model call (src/task/session.ts cutOff) instead of being lost.
- * The job's resume limits (src/runner/resuming.ts) bound how often; past them the job fails, its calls are withdrawn with
- * it, and the next job of the task loses the run.
+ * A task's jobs never overlap (src/runner/core-schedule.ts), so the Task Runner run a job finds open was begun by a job whose
+ * process is gone: this job itself before the runner restarted, or an earlier job of the task that ended. It goes on from its
+ * last model call (src/task/session.ts cutOff) instead of being lost: always in a resumed job, and in any other job when that
+ * call is still open (a Task Runner works on it, or its reply waits unread). A job's end and a runner restart leave such a
+ * call (openRunCall), so a restart never fails the work a Task Runner does meanwhile.
  */
 export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
   if (!(await coreOn(db))) return OFF;
@@ -257,7 +263,8 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
     if (!task) continue;
     const resumed = o.taskId !== undefined && (o.job?.resumes ?? 0) > 0;
     const harness = run.runner === null && HARNESS_KINDS.includes(task.kind) && (o.job?.resumes ?? 0) === 0;
-    const goesOn = resumed && run.runner !== null && !HARNESS_KINDS.includes(task.kind);
+    const goesOn = run.runner !== null && !HARNESS_KINDS.includes(task.kind)
+      && (resumed || (run.callId !== null && await (deps?.session?.earlierCall ?? earlierCallOf)(db, run.callId) === "open"));
     if ((harness || goesOn) && task.state === "running") work.push({ task, run });
     else if (await lose(db, task, run, clock(), "the job that ran it ended")) lost++;
   }

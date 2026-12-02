@@ -23,7 +23,7 @@ import { pruneBench } from "../nightly/index.ts";
 import { drainCommands, pruneCommands } from "../github/commands.ts";
 import { checkPendingUpdate } from "../build/worker-update.ts";
 import { now, pruneJobs, scrub } from "./jobs.ts";
-import { endJob, recoverJobs } from "./lifecycle.ts";
+import { endJob, noteStopped, noteStopping, recoverJobs } from "./lifecycle.ts";
 import { OffThread } from "./offthread.ts";
 import { laneOf, loadSteps, modelsOf, usesClaude, type Params, type StepDef } from "./steps.ts";
 import { jobBlock, STEP_PARALLEL_KEY, wantOf } from "./concurrency.ts";
@@ -197,7 +197,7 @@ export class Runner {
   /**
    * Jobs left `running` belong to a runner that is gone: what is left of their processes is stopped and each job resumes
    * (resumeJob), or ends cancelled (a cancel was asked) or failed (it may not resume). The remote calls and agent runs of
-   * resuming jobs stay; other calls of jobs, model-queue waits and work leases of the gone runner end.
+   * resuming jobs and of open task runs stay; other calls of jobs, model-queue waits and work leases of the gone runner end.
    */
   async recover(): Promise<number> {
     return await recoverJobs(this.db, {
@@ -767,15 +767,21 @@ export class Runner {
     while (this.running.size) await Promise.all([...this.running.values()].map((r) => r.exited));
   }
 
-  /** Stops every running job (SIGTERM, then SIGKILL after the grace time) and waits for them; each unfinished job is queued to resume (endJob). */
+  /**
+   * Stops every running job (SIGTERM, then SIGKILL after the grace time) and waits for them; each unfinished job is queued to resume
+   * (endJob). The stop is marked meanwhile (noteStopping), so a runner that takes over before it ends resumes the jobs it left as
+   * after a stop.
+   */
   async stop(): Promise<void> {
     this.stopping = true;
+    const noted = noteStopping(this.db).then(() => true, (e: unknown) => (this.o.log(`runner: the stop is not marked: ${(e as Error).message}`), false));
     const cancels = exclusive(() => this.cancels());
     const timer = setInterval(() => void cancels.skip().catch((e) => this.o.log(`cancels: ${(e as Error).message}`)), 500);
     await cancels.run();
     await this.idle();
     clearInterval(timer);
     await this.recordEnds();
+    if (await noted && !this.unrecorded.size) await noteStopped(this.db).catch((e: unknown) => this.o.log(`runner: the stop's mark is not removed: ${(e as Error).message}`));
     await this.planThread.close();
   }
 

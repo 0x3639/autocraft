@@ -874,9 +874,9 @@ type First = { adopt: string } | { ask: string };
 
 /**
  * A run that bound a session (one it noted its workspace in, or one started since its claim) was begun by an executor that is
- * gone: its job resumed after a restart (owner rule: deploys restart without a drain, and jobs resume, reusing the calls already
- * leased or submitted). The try goes on in that session, which a later try's fresh session or a read-only form would otherwise
- * leave live. Its last call (noted on the run when queued) still open: the try takes that call's reply, in the workspace as its
+ * gone: its job resumed after a restart, or the task's next job found the run's call still open (owner rule: deploys restart
+ * without a drain, and jobs resume, reusing the calls already leased or submitted). The try goes on in that session, which a later
+ * try's fresh session or a read-only form would otherwise leave live. Its last call (noted on the run when queued) still open: the try takes that call's reply, in the workspace as its
  * tree is. Read, its reply lost before the try used it: the same harness session is asked for the report again. With no call, a
  * call that ended, or the workspace lost (an open call is then withdrawn), the try starts again in that session (`go` null).
  * A run with a passes record (`record`, the plan a kind's passes kept) goes on in the workspace as its tree is whatever its last
@@ -901,8 +901,10 @@ async function cutOff(db: Db, task: Task, run: TaskRun, deps: SessionDeps, w: Wo
   return { session, record, go: { ws, first: call === "open" ? { adopt: run.callId! } : call === "read" ? { ask: run.callId! } : null } };
 }
 
-async function earlierCallOf(db: Db, callId: string): Promise<EarlierCall> {
-  const c = (await loadCalls(db, [Number(callId)])).get(Number(callId));
+/** What became of a run's call: `open` (queued, leased, or answered and unread), `read`, or `ended` (failed or gone). */
+export async function earlierCallOf(db: Db, callId: string): Promise<EarlierCall> {
+  const id = Number(callId);
+  const c = Number.isSafeInteger(id) ? (await loadCalls(db, [id])).get(id) : undefined;
   if (!c || c.state === "failed") return "ended";
   return c.state === "done" && c.consumedAt !== null ? "read" : "open";
 }
