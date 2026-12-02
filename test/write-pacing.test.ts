@@ -4,7 +4,10 @@ import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { SCRATCH } from "./scratch.ts";
-import { addLabels, assignTo, closeItem, PACE_PER_MINUTE, WritePacedError, type Writer } from "../src/github/write.ts";
+import { generateKeyPairSync } from "node:crypto";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { addLabels, assignTo, closeItem, PACE_PER_MINUTE, redeliverWebhook, WritePacedError, type Writer } from "../src/github/write.ts";
 import type { Grant } from "../src/github/guard.ts";
 import type { Querier } from "../src/mirror.ts";
 import { connectDb } from "./helpers/raw-db.ts";
@@ -70,4 +73,21 @@ test("bulk label writes stop at half the hourly budget while other writes contin
   const bulk = () => addLabels(s.w, { query: async () => ({ m0: { id: "x" } }) } as unknown as Querier, "app1", [{ number: 1, id: "x", labelIds: ["l"], names: ["a"], g }], (f) => f(), {});
   await assert.rejects(bulk(), WritePacedError);
   await s.post();
+});
+
+test("writes that create no content are neither paced nor counted against the budget", async () => {
+  const server = createServer((_req, res) => { res.statusCode = 202; res.end("{}"); });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const app = { clientId: "c", privateKey: privateKey.export({ type: "pkcs8", format: "pem" }).toString(), owner: { login: "o" } } as never;
+    const apiBase = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const s = await setup("app");
+    for (let i = 0; i < PACE_PER_MINUTE * 2; i++) await redeliverWebhook(s.w, { app, id: String(i), guid: `g${i}`, event: "issues", apiBase });
+    assert.equal(s.sleeps.length, 0);
+    await s.post(); // the key's budget is untouched by the redeliveries
+    assert.equal(s.sleeps.length, 0);
+    for (let i = 0; i < PACE_PER_MINUTE - 1; i++) await s.post();
+    await assert.rejects(s.post(), WritePacedError); // content-creating writes fill it
+  } finally { server.close(); }
 });
