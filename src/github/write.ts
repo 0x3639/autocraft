@@ -22,6 +22,7 @@ import { knownOwner, ownerOf, slugOf } from "../owners.ts";
 import { AppError, appJwt, call, GITHUB_API } from "./app.ts";
 import type { AppOwner, AppSecrets } from "../dash/server/config.ts";
 import { currentJobId } from "../agents/call.ts";
+import { currentScope, JobEndedError, refuseEnded, scoped } from "../runner/job-scope.ts";
 import { resumedRun } from "../runner/resuming.ts";
 import { createHash } from "node:crypto";
 import { filterSeq, forEachSeq } from "../async-seq.ts";
@@ -192,15 +193,14 @@ async function tryBegin(w: Writer, action: string, target: string, details: Deta
 /** The running job's id, joined to the audit row so a write can be traced to its job. Absent outside a job. */
 const jobOf = (): { jobId?: number } => { const j = currentJobId(); return j === null ? {} : { jobId: j }; };
 
-/** Audit rows of writes this process has begun and not yet finished, with what resolves when they finish. */
-const inFlight = new Map<number, { done: Promise<void>; end: () => void; owner: string | null }>();
-let stoppedWhy: string | null = null;
 /**
- * Writes that finished whose caller has not asked for another write since: it may still be recording what the write did
- * (a review's row, a push's outcome). A stopping process waits a little for them (stopWrites).
+ * The running job's write gate (src/runner/job-scope.ts; outside a job, the process's): the audit rows of writes it has begun and
+ * not yet finished, with what resolves when they finish; why writes are refused, once its stop began; `owed`, writes that
+ * finished whose caller has not asked for another write since: it may still be recording what the write did (a review's row,
+ * a push's outcome), and a stopping job waits a little for them (stopWrites).
  */
-let owed = 0;
-let wake: (() => void) | null = null;
+type Gate = { inFlight: Map<number, { done: Promise<void>; end: () => void; owner: string | null }>; stoppedWhy: string | null; owed: number; wake: (() => void) | null };
+const gate = scoped<Gate>(() => ({ inFlight: new Map(), stoppedWhy: null, owed: 0, wake: null }));
 
 /** How long a stopping process waits, once its writes in flight finished, for their callers to record what they did. */
 const BOOKKEEPING_MS = 1000;
@@ -213,7 +213,8 @@ const BOOKKEEPING_MS = 1000;
  * many writes are still in flight.
  */
 export async function stopWrites(why: string, ms: number, ended?: Promise<unknown>): Promise<number> {
-  stoppedWhy = why;
+  const g = gate(), { inFlight } = g;
+  g.stoppedWhy = why;
   const end = Date.now() + ms;
   const until = async (p: Promise<unknown>, by: number): Promise<void> => {
     let timer: NodeJS.Timeout | undefined;
@@ -223,32 +224,45 @@ export async function stopWrites(why: string, ms: number, ended?: Promise<unknow
   while (inFlight.size && Date.now() < end) await until(Promise.all([...inFlight.values()].map((f) => f.done)), end);
   if (inFlight.size) return inFlight.size;
   let over = false;
-  void ended?.then(() => { over = true; wake?.(); });
+  void ended?.then(() => { over = true; g.wake?.(); });
   const quietBy = Math.min(end, Date.now() + BOOKKEEPING_MS);
-  while (owed > 0 && !over && Date.now() < quietBy) await until(new Promise<void>((r) => { wake = r; }), quietBy);
-  wake = null;
+  while (g.owed > 0 && !over && Date.now() < quietBy) await until(new Promise<void>((r) => { g.wake = r; }), quietBy);
+  g.wake = null;
   return inFlight.size;
 }
 
 /** For tests: writes start again after stopWrites. */
 export function resumeWritesForTests(): void {
-  stoppedWhy = null;
-  owed = 0;
+  const g = gate();
+  g.stoppedWhy = null;
+  g.owed = 0;
 }
 
-/** Never settles: the write is not made, and its caller waits here until the stopping process exits. `cleanup` runs first. */
+/**
+ * The write is not made, and its caller waits here until its job ends (a job process exits then), so no caller records it as
+ * failed; then it throws JobEndedError and the job's leftover work unwinds. `cleanup` runs first.
+ */
 async function park(cleanup?: () => Promise<void>): Promise<never> {
   if (cleanup) await cleanup();
-  return await new Promise<never>(() => {});
+  const s = currentScope();
+  if (!s) return await new Promise<never>(() => {});
+  s.parked++;
+  try {
+    await new Promise<void>((r) => s.onEnd(r));
+  } finally {
+    s.parked--;
+  }
+  throw new JobEndedError(s.jobId);
 }
 
 function track(id: number, owner: string | null): void {
   let end = (): void => {};
   const done = new Promise<void>((r) => { end = r; });
-  inFlight.set(id, { done, end, owner });
+  gate().inFlight.set(id, { done, end, owner });
 }
 
 function untrack(id: number): void {
+  const { inFlight } = gate();
   inFlight.get(id)?.end();
   inFlight.delete(id);
 }
@@ -259,20 +273,22 @@ function untrack(id: number): void {
  * what the caller began (the rows of a batch it added before this one).
  */
 async function begin(w: Writer, action: string, target: string, details: Details, owner?: string | null, beforePark?: () => Promise<void>): Promise<number> {
+  refuseEnded();
+  const g = gate();
   // The caller is past the bookkeeping of its earlier write.
-  owed = Math.max(0, owed - 1);
-  wake?.();
+  g.owed = Math.max(0, g.owed - 1);
+  g.wake?.();
   const clock = w.now ?? Date.now;
   const sleep = w.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const t0 = clock();
   for (;;) {
-    if (stoppedWhy !== null) return await park(beforePark);
+    if (g.stoppedWhy !== null) return await park(beforePark);
     const now = clock();
     const r = await tryBegin(w, action, target, details, now, owner);
     if ("id" in r) {
       // Checked and tracked in one turn of the event loop: stopWrites either waits for this write, or it is not made.
       const id = r.id;
-      if (stoppedWhy !== null) return await park(async () => { await abandonWrites(w.db, [id]); await beforePark?.(); });
+      if (g.stoppedWhy !== null) return await park(async () => { await abandonWrites(w.db, [id]); await beforePark?.(); });
       track(id, r.paceOwner);
       return id;
     }
@@ -285,11 +301,12 @@ async function begin(w: Writer, action: string, target: string, details: Details
 async function finish(w: Writer, id: number, details: Details, error?: string, owes = true): Promise<void> {
   const d = error === undefined ? { ...details, state: "done" } : { ...details, state: "failed", error };
   // The pacing key's owner, set by begin(), stays on the row.
-  const owner = inFlight.get(id)?.owner ?? null;
+  const g = gate();
+  const owner = g.inFlight.get(id)?.owner ?? null;
   try {
     await finishWrite(w.db, id, owner === null ? d : { ...d, paceOwner: owner });
   } finally {
-    if (owes) owed++;
+    if (owes) g.owed++;
     untrack(id);
   }
 }
@@ -427,8 +444,9 @@ async function unaudited(w: Writer, identity: string, action: string, target: st
   const owner = paceOwner(identity, target);
   const pace = identity.startsWith("user:") ? null : { identity, owner, bulk: BULK_ACTIONS.has(action) };
   const t0 = clock();
+  refuseEnded();
   for (;;) {
-    if (stoppedWhy !== null) return await park();
+    if (gate().stoppedWhy !== null) return await park();
     if (!pace) break;
     const now = clock();
     const r = await beginPacedWrite(w.db, { at: new Date(now).toISOString(), pace });

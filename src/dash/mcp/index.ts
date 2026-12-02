@@ -472,7 +472,7 @@ export const WORK_READ_TOOLS = [
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
-        state: { type: "string", enum: ["queued", "running", "done", "failed", "cancelled"] },
+        state: { type: "string", enum: ["queued", "running", "waiting", "done", "failed", "cancelled"] },
         step: { type: "string", description: "Only jobs of this step." },
         limit: { type: "integer", minimum: 1, maximum: LIST_MAX, description: "At most this many (default 10)." },
         cursor: { type: "string", description: "The next value of the previous page." },

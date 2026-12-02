@@ -13,13 +13,13 @@ const PIPELINE_USER = "pipeline";
 /** The error a job carries once the runner asked it to stop at its deadline or for lack of progress. */
 const DEADLINE_ERROR = /^stopped: (ran past|no progress for) /;
 
-/** One `UPDATE ... WHERE state = 'queued' ... RETURNING`. `pipelineOnly` leaves out jobs of people. */
+/** One `UPDATE ... WHERE state IN ('queued', 'waiting') ... RETURNING`: a parked job holds no process, so it ends at once too. `pipelineOnly` leaves out jobs of people. */
 export async function markCancelQueued(db: Db, where: { ids?: number[]; pipelineOnly?: boolean }, by: string): Promise<{ id: number; resumes: number; step: string }[]> {
   if (where.ids && !where.ids.length) return [];
   const q = queryDb(db);
   const t = nowIso();
-  return await q.all(q.k.updateTable("jobs").set({ state: "cancelled", ended_at: t, cancel_requested_at: t, cancel_requested_by: by })
-    .where("state", "=", "queued")
+  return await q.all(q.k.updateTable("jobs").set({ state: "cancelled", ended_at: t, cancel_requested_at: t, cancel_requested_by: by, wake_key: null, wake_at: null })
+    .where("state", "in", ["queued", "waiting"])
     .$if(!!where.ids, (b) => b.where(kx.inList(db, "id", where.ids!, "bigint")))
     .$if(!!where.pipelineOnly, (b) => b.where("requested_by", "=", PIPELINE_USER))
     .returning(["id", "resumes", "step"]));
@@ -32,8 +32,8 @@ export async function markCancelQueued(db: Db, where: { ids?: number[]; pipeline
 export const markEndedUnstarted = (db: Db, rows: { id: number; reason: string }[], by: string): Promise<{ id: number; step: string }[]> => endQueued(db, rows, by, true);
 
 /**
- * Ends queued jobs whatever their `resumes`, like markEndedUnstarted; a job that started meanwhile is untouched. The caller drops the
- * remote calls an earlier run of a resumed one left (runner/lifecycle.ts dropJobCalls).
+ * Ends queued and parked jobs whatever their `resumes`, like markEndedUnstarted; a job that started meanwhile is untouched. The caller
+ * drops the remote calls an earlier run of a resumed one left (runner/lifecycle.ts dropJobCalls).
  */
 export const markEndedQueued = (db: Db, rows: { id: number; reason: string }[], by: string): Promise<{ id: number; step: string }[]> => endQueued(db, rows, by, false);
 
@@ -43,8 +43,8 @@ async function endQueued(db: Db, rows: { id: number; reason: string }[], by: str
   const t = nowIso();
   const out: { id: number; step: string }[] = [];
   for (const part of kx.batches(rows)) {
-    out.push(...await q.all(q.k.updateTable("jobs").set({ state: "cancelled", ended_at: t, cancel_requested_at: t, cancel_requested_by: by, summary: kx.caseOf("id", part.map((r) => [r.id, r.reason] as const)) })
-      .where(kx.inList(q, "id", part.map((r) => r.id), "bigint")).where("state", "=", "queued").$if(unstarted, (b) => b.where("resumes", "=", 0))
+    out.push(...await q.all(q.k.updateTable("jobs").set({ state: "cancelled", ended_at: t, cancel_requested_at: t, cancel_requested_by: by, wake_key: null, wake_at: null, summary: kx.caseOf("id", part.map((r) => [r.id, r.reason] as const)) })
+      .where(kx.inList(q, "id", part.map((r) => r.id), "bigint")).where("state", "in", unstarted ? ["queued"] : ["queued", "waiting"]).$if(unstarted, (b) => b.where("resumes", "=", 0))
       .returning(["id", "step"])));
   }
   return out;
@@ -97,7 +97,8 @@ export async function markResumed(db: Db, rows: { id: number; kind: "graceful" |
   const one = async (ids: number[], crash: boolean) => await q.all(q.k.updateTable("jobs")
     .set((eb) => ({ state: "queued", resumes: eb("resumes", "+", 1), crash_resumes: crash ? eb("crash_resumes", "+", 1) : eb.ref("crash_resumes"), started_at: null, ended_at: null, pid: null, progress: null, error: null }))
     .where(kx.inList(db, "id", ids, "bigint")).where("state", "=", "running").where("cancel_requested_at", "is", null)
-    .where((eb) => crash ? eb("resumes", "<", MAX_TOTAL_RESUMES) : eb.or([eb("resumes", "<", MAX_TOTAL_RESUMES), waitingForTaker(eb)]))
+    // A park counts in `resumes` too (src/runner/park.ts) but not toward the restart limit: `waits` has its own cap.
+    .where((eb) => crash ? eb(eb("resumes", "-", eb.ref("waits")), "<", MAX_TOTAL_RESUMES) : eb.or([eb(eb("resumes", "-", eb.ref("waits")), "<", MAX_TOTAL_RESUMES), waitingForTaker(eb)]))
     .$if(crash, (b) => b.where("crash_resumes", "<", MAX_RESUMES)).where("requested_by", "<>", "cli")
     .where((eb) => eb.or([eb("error", "is", null), eb.and([eb.not(kx.like(db, "error", eb.val("stopped: ran past %"))), eb.not(kx.like(db, "error", eb.val("stopped: no progress for %")))])]))
     .returning(["id", "resumes", "crash_resumes", "log_path"]));

@@ -34,6 +34,7 @@ import { scaled, scaledS } from "./time-scale.ts";
 import { CALLER_STALE_MS, SEEN_EVERY_MS } from "./room.ts";
 import { loadQueuedWorkspaces } from "../data/build/index.ts";
 import { WorkspaceServer, type ToolSession } from "../build/workspace-relay.ts";
+import { toolHostMode } from "../build/workspace-host.ts";
 import { resumePrompt } from "../build/workspace-call.ts";
 import { WORKSPACE_SERVER } from "../build/workspace-tools.ts";
 import { NO_TAKER_SKIP, skipItem } from "../runner/leases.ts";
@@ -46,6 +47,7 @@ import { fastLaneFits, judges, roleFits, runnerTakes, sameLogin } from "./rules.
 import { itemFilterIn, LOGIN_CUT_MIN_MS, LOGIN_ROOM_SLACK_MS, settingsOf, type RemoteView } from "./view.ts";
 import { runnerChanged } from "./core-events.ts";
 import type { Db } from "../db/index.ts";
+import { outsideJob } from "../runner/job-scope.ts";
 
 export { judges, roleFits, runnerTakes };
 export type { Cand };
@@ -969,7 +971,8 @@ class CallPoller {
 
   #schedule(): void {
     if (this.#timer || this.#running || !this.#waiting.size) return;
-    this.#timer = setTimeout(() => void this.#tick(), Math.max(0, this.#last + allocation.pollMs - Date.now()));
+    // The process's poller serves every job's calls: its ticks run as no job's (src/runner/job-scope.ts).
+    this.#timer = outsideJob(() => setTimeout(() => void this.#tick(), Math.max(0, this.#last + allocation.pollMs - Date.now())));
   }
 
   async #tick(): Promise<void> {
@@ -1056,10 +1059,11 @@ const pollerOf = (db: Db): CallPoller => {
  * because of its item (runners.ITEM_WITHDRAWN_PREFIX: merged or closed, its work ended, or taken over by a person's workflow) throws an
  * ItemWithdrawnError: the item is skipped without a failure, and nothing plans it again on that account. While the
  * call is leased, each poll runs the tool calls of the workspace bound to the call (src/build/workspace-relay.ts), which also run as soon as their wake
- * arrives. The helper's progress lines go to `onProgress`, each once. `workspace` gives the session they run on (default: the process's session on the workspace, jobSession).
+ * arrives; with the setting workspace_tool_host `pool` the workspace's tool host serves them instead (src/build/workspace-host.ts), and the wait
+ * only reads the call. The helper's progress lines go to `onProgress`, each once. `workspace` gives the session they run on (default: the process's session on the workspace, jobSession).
  */
 export async function awaitCall(db: Db, id: number, opts: AwaitOptions = {}): Promise<Outcome> {
-  const ws = await WorkspaceServer.open(db, id, opts.workspace);
+  const ws = (await toolHostMode(db)) === "pool" ? null : await WorkspaceServer.open(db, id, opts.workspace);
   const poller = pollerOf(db);
   poller.hold(id, { workspaceId: ws?.workspaceId ?? null });
   try {
@@ -1074,6 +1078,11 @@ type AwaitOptions = {
   onProgress?: (line: string) => void; maxWaitMs?: number; log?: (line: string) => void; workspace?: (db: Db, workspaceId: number) => ToolSession;
   /** Asked on each poll while the call is queued: a reason withdraws it and throws a GivenBackError (its bound runner can no longer take it). */
   giveBack?: (nowMs: number) => Promise<string | null>;
+  /**
+   * Asked on each poll while the call is queued, after the checks above, with the time the next of them that a wait alone can make
+   * due falls due (the follow-up's stick, `maxWaitMs`; Infinity for none): it may throw to park the caller's job (src/runner/park.ts).
+   */
+  park?: (due: number) => Promise<void>;
 };
 
 const parseJson = (v: string | null): unknown => {
@@ -1152,9 +1161,15 @@ async function pollCall(db: Db, id: number, opts: AwaitOptions, ws: WorkspaceSer
           continue;
         }
         // Only time in the queue counts; a helper running the call is not waiting.
-        if (opts.maxWaitMs !== undefined && queued.queuedMs + (queued.queuedSince === null ? 0 : nowMs - queued.queuedSince) >= opts.maxWaitMs) {
+        const inQueue = queued.queuedMs + (queued.queuedSince === null ? 0 : nowMs - queued.queuedSince);
+        if (opts.maxWaitMs !== undefined && inQueue >= opts.maxWaitMs) {
           if (await withdrawCall(db, id, "no helper took the call in time", ["queued"])) throw new WaitLimitError(CALL_WAIT_LIMIT);
           continue;
+        }
+        if (opts.park) {
+          const since = queued.queuedSince ?? queued.since;
+          await opts.park(Math.min(opts.maxWaitMs === undefined ? Infinity : nowMs + opts.maxWaitMs - inQueue,
+            queued.parentId === null ? Infinity : since + (poll.parentLive ? STICKY_CAP_MS : STICKY_MS)));
         }
         if (nowMs - lastLog >= allocation.logEveryMs) {
           lastLog = nowMs;

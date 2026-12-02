@@ -26,11 +26,12 @@ export type ScaleMark = {
   waitersHighSince: string | null;
   /** The runner process's write transactions since the reading before. */
   times: LockWindow;
-  /** Task runs not ended, `task` jobs queued, jobs running (all runners). */
+  /** Task runs not ended, `task` jobs queued, jobs running (all runners), jobs parked (src/runner/park.ts; absent in older marks). */
   taskRuns: number;
   queuedTasks: number;
   runningJobs: number;
-  /** Resident memory in MB of the runner and of each of its job processes it could read (/proc, Linux only). */
+  parkedJobs?: number;
+  /** Resident memory in MB of the runner and of each of its jobs it could read (/proc, Linux only): a pooled job's share of its worker's. */
   rss: { runnerMb: number; jobsMb: number; jobs: { id: number; mb: number }[] };
 };
 
@@ -42,6 +43,14 @@ async function rssMb(pid: number): Promise<number | null> {
   } catch { return null; }
 }
 
+/** Each job's share of the resident memory of its process: a worker process of the pool counts once, split over its jobs. */
+async function jobMemory(jobs: ReadonlyMap<number, number | undefined>): Promise<{ id: number; mb: number | null }[]> {
+  const byPid = new Map<number, number[]>();
+  for (const [id, pid] of jobs) if (pid) byPid.set(pid, [...byPid.get(pid) ?? [], id]);
+  const read = await Promise.all([...byPid].map(async ([pid, ids]) => ({ ids, mb: await rssMb(pid) })));
+  return read.flatMap(({ ids, mb }) => ids.map((id) => ({ id, mb: mb === null ? null : Math.round(mb / ids.length) })));
+}
+
 /**
  * One reading. `jobs`: the runner's job processes by job id; `highSince`: the reading before's waitersHighSince. A failed
  * server sample leaves `lock` null and says why; the counts are read apart from it.
@@ -51,7 +60,7 @@ export async function readScale(db: Db, jobs: ReadonlyMap<number, number | undef
   const [lock, counts, perJob] = await Promise.all([
     sampleLocks(db).then((s) => ({ s, error: undefined }), (e: unknown) => ({ s: null, error: (e as Error)?.message ?? String(e) })),
     loadScaleCounts(db),
-    Promise.all([...jobs].map(async ([id, pid]) => ({ id, mb: pid ? await rssMb(pid) : null }))),
+    jobMemory(jobs),
   ]);
   const read = perJob.filter((j): j is { id: number; mb: number } => j.mb !== null).sort((a, b) => b.mb - a.mb);
   const high = (lock.s?.waiters ?? 0) > SCALE_WAITERS_WARN;
@@ -97,7 +106,7 @@ export function scaleText(m: ScaleMark): string {
   const domains = t.domainRetries || t.domainRestarts ? `; domains ${t.domainRetries ?? 0} retried, ${t.domainRestarts ?? 0} run again under the writer lock` : "";
   parts.push(`${t.role} since ${t.since.slice(11, 19)}: ${timesText("writer", t.writer)}${t.shared ? `; ${timesText("shared", t.shared)}` : ""}${t.named ? `; ${timesText("named", t.named)}` : ""}${t.rows ? `; ${timesText("rows", t.rows)}` : ""}${domains}`);
   if (s) parts.push(connectionsText(s));
-  parts.push(`${m.taskRuns} task runs, ${m.queuedTasks} task jobs queued, ${m.runningJobs} jobs running`);
+  parts.push(`${m.taskRuns} task runs, ${m.queuedTasks} task jobs queued, ${m.runningJobs} jobs running${m.parkedJobs ? `, ${m.parkedJobs} parked` : ""}`);
   const top = m.rss.jobs[0];
   parts.push(`job memory ${mb(m.rss.jobsMb)} over ${m.rss.jobs.length} jobs${top ? `, largest ${mb(top.mb)} (job ${top.id})` : ""}; runner ${mb(m.rss.runnerMb)}`);
   return parts.join("; ");

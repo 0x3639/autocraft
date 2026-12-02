@@ -4,6 +4,7 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { loadCalls } from "../runners/index.ts";
+import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { patchRows } from "./row-patch.ts";
 import { loadSizings } from "./sizes.ts";
 import type { CallActivity, WarmNote, WorkspacePass, WorkspaceMove, WorkspaceRequest, WorkspaceRow, WorkspaceSource, WorkspaceStateName } from "./types.ts";
@@ -126,10 +127,27 @@ export async function requestWorkspaces(db: Db, rows: WorkspaceRequest[], now: s
  * is absent, so a step that ran in the background never revives a row that ended meanwhile. One statement per distinct patch shape.
  */
 export async function moveWorkspaces(db: Db, moves: WorkspaceMove[], now: string): Promise<Set<number>> {
+  // A move out of the start wakes the jobs parked on the workspace's ready wait (src/task/workspace.ts), in the same transaction.
+  const leaving = new Set(moves.filter((m) => !STARTING.includes(m.to)).map((m) => m.id));
   return await patchRows(db, "workspaces", moves.map((m) => ({
     id: m.id, from: m.from,
     set: { ...m.set, state: m.to, state_at: now, updated_at: now, ...(m.to === "ended" || m.to === "failed" ? { ended_at: now } : {}) },
-  })), NUMERIC);
+  })), NUMERIC, leaving.size ? async (moved) => await wakeJobs(db, [...moved].filter((id) => leaving.has(id)).map((id) => wakeKey.workspace(id))) : undefined);
+}
+
+/** The states a workspace starts in: a ready wait goes on while it is in one. */
+const STARTING: readonly WorkspaceStateName[] = ["requested", "starting", "seeding"];
+
+/**
+ * Of workspaces `ids`, those still starting (requested, starting or seeding); inside a write on Postgres their rows are locked for
+ * share, so a move out of the start waits for the caller's transaction (a park, src/data/jobs/park.ts).
+ */
+export async function startingWorkspacesOf(db: Db, ids: number[]): Promise<number[]> {
+  if (!ids.length) return [];
+  const q = queryDb(db);
+  const sel = q.k.selectFrom("main.workspaces").select(["id", "state"]).where(kx.inList(db, "id", ids, "bigint")).orderBy("id");
+  const rows = await q.all(db.dialect === "postgres" && db.inTransaction("write") ? sel.forShare() : sel);
+  return rows.filter((r) => (STARTING as readonly string[]).includes(r.state)).map((r) => Number(r.id));
 }
 
 /**

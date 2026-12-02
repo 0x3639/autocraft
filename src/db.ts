@@ -352,6 +352,9 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["workspaces", "fail_kind", "TEXT"],
   // The toolchain image a workspace was made with (src/build/toolchain-choice.ts); rows from before held rust-stable.
   ["workspaces", "toolchain", "TEXT NOT NULL DEFAULT 'rust-stable'"],
+  // The serve lease of a workspace's tool calls (src/build/workspace-host.ts): the holder process and when its lease runs out.
+  ["workspaces", "served_by", "TEXT"],
+  ["workspaces", "served_until", "TEXT"],
   ["remote_calls", "base_stdin", "TEXT"],
   // A call only this user's own Task Runners take: a maintainer's conversation turn runs on their own inference.
   ["remote_calls", "for_login", "TEXT COLLATE NOCASE"],
@@ -470,6 +473,9 @@ const BASE_INDEXES = [
   "CREATE INDEX IF NOT EXISTS main.remote_calls_workspace ON remote_calls(workspace_id) WHERE workspace_id IS NOT NULL",
   // The runner's agent server polls the queued calls of agent workspaces every second (src/build/agent-workspaces.ts).
   "CREATE INDEX IF NOT EXISTS main.workspace_calls_agent_queued ON workspace_calls(id) WHERE state = 'queued' AND agent_login IS NOT NULL",
+  // The workspace tool hosts look for queued tool calls, and for running ones under another holder's lease (src/build/workspace-host.ts).
+  "CREATE INDEX IF NOT EXISTS main.workspace_calls_queued ON workspace_calls(workspace_id) WHERE state = 'queued'",
+  "CREATE INDEX IF NOT EXISTS main.workspace_calls_running ON workspace_calls(workspace_id) WHERE state = 'running'",
   // Covers the claims' read of the queued remote calls (src/remote/calls.ts queuedCalls) and the room count, so neither walks the overflow pages of each row's bundle.
   // remote_calls_queued, the same index without the pick columns, stays while the previous release may still read it
   // (INDEXED BY) during a rollout: the deploy migrates the database before the old processes restart. The next release drops it.
@@ -628,6 +634,16 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["task_runs", "job_ends", "INTEGER NOT NULL DEFAULT 0"],
   // When an outbox run's claim of a pending effect ends (src/effects/outbox.ts): while it holds, the item's later effects wait.
   ["effects", "leased_until", "TEXT"],
+  // A parked job (state `waiting`, src/runner/park.ts): the keys whose events wake it (`|call:5|task:9|`), the time the runner
+  // tick wakes it anyway, and how many times it parked (each park is also a resume: `resumes` counts it).
+  ["jobs", "wake_key", "TEXT"],
+  ["jobs", "wake_at", "TEXT"],
+  ["jobs", "waits", "INTEGER NOT NULL DEFAULT 0"],
+  // The workspace a task run requested (src/task/session.ts), noted at the request so the run's next job (after a park or a
+  // restart) goes on in it while it starts; workspace_id stays the workspace the run works in once it is ready.
+  ["task_runs", "requested_workspace_id", "TEXT"],
+  // The process running a workspace call (src/build/holder.ts, `<machine>:<pid>`): a takeover takes only rows whose holder exited.
+  ["workspace_calls", "held_by", "TEXT"],
 ];
 
 const STATE_INDEXES = [

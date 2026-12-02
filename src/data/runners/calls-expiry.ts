@@ -3,6 +3,7 @@ import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { inList, least, ref, schemaEb, type Eb } from "../../db/kx.ts";
 import { earlierRunCall } from "../jobs/fragments.ts";
+import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { noteDrops } from "./cooloffs.ts";
 import { deleteOrphanHelpers } from "./cross.ts";
 import { ALIVE_STALE_MS, CALLER_GONE_MS, DROP_WINDOW_MS, FAILURE_WINDOW_MS, KEEP_MS, LEASE_PREFIX, dropQueueCache, lostLeaseExpr, lostReasonExpr, queuedMsAfter, sha256hex } from "./calls-shared.ts";
@@ -70,6 +71,7 @@ export async function expireLeases(db: Db, o: { now: number; ids?: number[]; fac
     out.withdrawn = ended.map((r) => Number(r.id));
     await finishCalls(db, ended.filter((r) => r.run_id !== null).map((r) => ({ id: r.run_id!, state: "failed" as const, error: reason, summary: "withdrawn" })));
     if (out.requeued.length || out.failed.length || out.withdrawn.length) dropQueueCache(db);
+    await wakeJobs(db, [...out.requeued, ...out.failed, ...out.withdrawn].map((id) => wakeKey.call(id)));
     return out;
   });
 }

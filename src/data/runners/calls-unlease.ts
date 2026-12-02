@@ -1,4 +1,5 @@
 // Ending a lease without a reply: back to the queue, or failed (not exported by index.ts). Each joins the caller's transaction or opens its own.
+import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { finishRuns } from "../inference/index.ts";
@@ -27,6 +28,7 @@ export async function unlease(db: Db, r: { id: number; runId: number | null; has
     if (Number(up.changes) !== 1) return false;
     await bury(db, [{ id: r.id, hash: r.hash }], now);
     if (r.runId !== null) await finishRuns(db, [{ id: r.runId, state: "failed", error: why, summary: "returned to the queue" }]);
+    await wakeJobs(db, [wakeKey.call(r.id)]);
     dropQueueCache(db);
     return true;
   });
