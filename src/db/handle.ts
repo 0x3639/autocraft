@@ -7,7 +7,7 @@ import { bytesRead } from "./bytes-read.ts";
 import { domainLockSql, domainLocks, domainsCover, RestartUnderWriter } from "./domains.ts";
 import { isConflict } from "./errors.ts";
 import { noteDomainRestart, noteDomainRetry, noteSerialFailure, noteSerialRetry, noteWriteLock, type LockKind } from "./lock-stats.ts";
-import { SERIAL_TRIES, serialBackoffMs, SerializationGaveUp } from "./write-mode.ts";
+import { countedDomain, SERIAL_TRIES, serialBackoffMs, SerializationGaveUp } from "./write-mode.ts";
 import type { BatchResult, DB, DbEvent, DbStats, Dialect, ListenOptions, NamedParams, ObserveOpts, Param, QueryOpts, Row, RunResult, Statement, Subscription, WriteOptions } from "./index.ts";
 import type { QueryDb } from "./query-db.ts";
 import { refuseEnded } from "../runner/job-scope.ts";
@@ -730,10 +730,14 @@ export class Handle implements QueryDb {
     throw new RestartUnderWriter(`db: a transaction under the domains ${tx.locks!.join(", ")} reached ${why}: it runs again ${tx.noWriter ? "as a serializable write" : "under the writer lock"}`);
   }
 
-  /** Takes the domain locks of `keys` that `tx` (a serializable transaction) does not hold yet, in their one order. */
+  /**
+   * Takes the locks of the counted domains among `keys` that `tx` (a serializable transaction) does not hold yet, in their
+   * one order: their writes run READ COMMITTED under them (countedDomain, src/db/write-mode.ts). The other domains' writes
+   * are serializable too, and Postgres keeps them apart.
+   */
   async #joinDomains(tx: Tx, keys: readonly string[]): Promise<void> {
     const held = (tx.joined ??= new Set());
-    const missing = domainLocks(keys).filter((l) => l.cls !== "stream" && !held.has(l.key));
+    const missing = domainLocks(keys).filter((l) => countedDomain(l.key) && !held.has(l.key));
     if (!missing.length) return;
     for (const l of missing) held.add(l.key);
     await this.#engine.script(domainLockSql(missing).join("; "), tx);
@@ -787,7 +791,7 @@ export class Handle implements QueryDb {
             noteSerialFailure();
             throw new SerializationGaveUp(attempt, tx.conflict ?? e, callSite(siteError()));
           }
-          noteSerialRetry();
+          noteSerialRetry(callSite(siteError()));
           await new Promise((r) => setTimeout(r, serialBackoffMs(attempt)));
           continue;
         }
@@ -812,7 +816,7 @@ export class Handle implements QueryDb {
       // A global write needs every other write to stand still, which only the writer lock held exclusive gives.
       if (mode === "write" && opts.global && (cur.serializable || cur.shared)) throw new Error(`db.write under ${lockName(opts)} inside a transaction under ${lockName(cur)}`);
       if (mode === "write" && opts.locks?.length && cur.shared && !domainsCover(cur.locks!, opts.locks)) throw new Error(`db.write under ${lockName(opts)} inside a transaction under ${lockName(cur)}`);
-      // A serializable transaction takes the domains of a declared write it joins: the declared writes of those domains run
+      // A serializable transaction takes the counted domains of a declared write it joins: the writes of those domains run
       // READ COMMITTED under their locks, and Postgres checks only serializable transactions against each other.
       if (mode === "write" && opts.locks?.length && cur.serializable) return this.#joinDomains(cur, opts.locks).then(fn);
       return fn();
@@ -928,7 +932,7 @@ export class Handle implements QueryDb {
             noteSerialFailure();
             throw new SerializationGaveUp(attempt, e, callSite(siteError()));
           }
-          noteSerialRetry();
+          noteSerialRetry(callSite(siteError()));
           await new Promise((r) => setTimeout(r, serialBackoffMs(attempt)));
           continue;
         }

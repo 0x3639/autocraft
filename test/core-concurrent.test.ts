@@ -135,8 +135,12 @@ test("a declared write runs again after a deadlock; a nested write under other d
     let both!: () => void;
     const met = new Promise<void>((r) => { both = r; });
     const tries = { a: 0, b: 0 };
-    // One of the two runs again, once, READ COMMITTED under its domain in both modes.
-    const ranAgain = (n: number) => assert.ok(n === 3 && takeWriteLockTimes().domainRetries === 1, `one of the two ran again, once (${n} tries)`);
+    // One of the two runs again, once under the writer lock shared; a serializable retry can also meet the other's commit.
+    const ranAgain = (n: number) => {
+      const times = takeWriteLockTimes();
+      if (SERIALIZABLE) assert.ok(n >= 3 && (times.serialRetries ?? 0) >= 1, `one of the two ran again (${n} tries)`);
+      else assert.ok(n === 3 && times.domainRetries === 1, `one of the two ran again, once (${n} tries)`);
+    };
     const crosswise = (db: Db, name: "a" | "b", first: number, second: number, locks: string[]) => db.write(async () => {
       tries[name]++;
       await db.prepare("UPDATE r SET v = v + 1 WHERE id = ?").run(first);
@@ -168,21 +172,22 @@ test("a declared write runs again after a deadlock; a nested write under other d
     ranAgain(tries2.a + tries2.b);
     assert.deepEqual((await a.prepare("SELECT v FROM r ORDER BY id").all()).map((r) => Number(r.v)), [4, 4], "both committed once, the caught deadlock's run again");
 
-    await assert.rejects(a.write(() => a.write(async () => undefined, { locks: [B] }), { locks: [A] }), /inside a transaction under the domains/);
+    // Serializable writes hold no domains, so a nested write under other domains joins.
+    if (!SERIALIZABLE) await assert.rejects(a.write(() => a.write(async () => undefined, { locks: [B] }), { locks: [A] }), /inside a transaction under the domains/);
     await a.write(async () => {
       await a.write(() => a.prepare("INSERT INTO t (v) VALUES ('same')").run(), { locks: [A] });
       await a.write(() => a.prepare("INSERT INTO t (v) VALUES ('undeclared')").run());
     }, { locks: [A] });
 
-    // In serializable mode the second run is a serializable write, which holds no writer lock.
+    if (SERIALIZABLE) return;
     const modes: string[][] = [];
     await a.write(async () => {
-      if (!SERIALIZABLE) modes.push(await writerModes(b));
+      modes.push(await writerModes(b));
       await a.prepare("INSERT INTO t (v) VALUES ('restarted')").run();
       // Caught on the way, it still restarts the transaction.
       try { a.requireWriter("a test's shared state"); } catch { /* caught */ }
     }, { locks: [A] });
-    if (!SERIALIZABLE) assert.deepEqual(modes, [["ShareLock"], ["ExclusiveLock"]], "the second run holds the writer lock exclusive");
+    assert.deepEqual(modes, [["ShareLock"], ["ExclusiveLock"]], "the second run holds the writer lock exclusive");
     assert.equal(Number((await a.prepare("SELECT count(*) AS n FROM t WHERE v = 'restarted'").get())!.n), 1, "the first run rolled back");
     assert.equal(takeWriteLockTimes().domainRestarts, 1);
   } finally {

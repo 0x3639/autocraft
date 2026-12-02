@@ -74,8 +74,10 @@ export function noteDomainRestart(): void {
   window.restarts++;
 }
 
-export function noteSerialRetry(): void {
+/** Counts a serializable try that failed on a conflict and runs again, and logs it, so every process's retries reach its log. */
+export function noteSerialRetry(site?: string): void {
   window.serialRetries++;
+  console.warn(`db: serializable write ran again${site ? ` at ${site}` : ""}`);
 }
 
 export function noteSerialFailure(): void {

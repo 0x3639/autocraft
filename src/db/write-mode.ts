@@ -6,13 +6,12 @@
 // - `serializable`: an undeclared write runs SERIALIZABLE with no writer lock; Postgres fails one of two writes whose reads
 //   and writes would not fit one after the other (40001), or that deadlock (40P01), and the handle runs that write's whole
 //   function again (src/db/handle.ts), up to SERIAL_TRIES times in all. A write function therefore makes no effect outside
-//   the database before its commit: it queues it with Db.afterCommit. A declared write (WriteOptions.locks) runs READ
-//   COMMITTED under its domains' locks alone, whatever classes `writer_lock_domains` enables: the checks that count shared
-//   state (workspace slots, the job queue, a login's picks, a repo's merge train, a GitHub write budget) queue on their
-//   domain instead of failing on each other. Postgres checks only serializable transactions against each other, so every
-//   write that changes what such a check reads is declared with its domain, or only makes the check more conservative; a
-//   serializable transaction that joins a declared write takes that write's domain locks. A declared write that reaches
-//   state outside its domains (Db.requireWriter) runs again as a serializable write.
+//   the database before its commit: it queues it with Db.afterCommit. A declared write (WriteOptions.locks) runs SERIALIZABLE
+//   as well, and takes only its stream locks, unless it names a counted domain (countedDomain): then it runs READ COMMITTED
+//   under its domains' locks alone, whatever classes `writer_lock_domains` enables, so the checks that count shared state
+//   queue on their domain instead of failing on each other. A serializable transaction that joins a write under a counted
+//   domain takes that domain's lock (see countedDomain for why that is safe). A counted write that reaches state outside its
+//   domains (Db.requireWriter) runs again as a serializable write.
 //
 // Writes that take only their row locks (WriteOptions.rows) or a named lock (WriteOptions.lock) run as before in both modes.
 // Truly global writes (WriteOptions.global: the leader takeover) run READ COMMITTED under the writer lock exclusive in both.
@@ -25,6 +24,7 @@
 // serializable write that waited for a global write, the leader takeover included, sees its commit and its new epoch
 // (src/db/fence.ts). A database made from a schema of its own, as some tests make, has no gate table: its writes take none.
 import { envVar } from "../env.ts";
+import { JOBS_DOMAIN, WORKSPACE_SLOTS } from "./domains.ts";
 
 /** The setting that picks the mode; absent means `lock`. */
 export const WRITE_MODE_SETTING = "pg_write_mode";
@@ -45,6 +45,30 @@ export const WRITE_GATE = "write_gate";
 
 /** The gate statement of each kind of write, for the BEGIN round trip. */
 export const gateSql = (mode: "ROW EXCLUSIVE" | "SHARE" | "EXCLUSIVE"): string => `LOCK TABLE ${WRITE_GATE} IN ${mode} MODE`;
+
+/**
+ * Whether `key` is a counted domain: one whose writes check a count of shared rows and add to it, and run READ COMMITTED
+ * under the domain's lock in serializable mode, where SERIALIZABLE would fail most of the writes that queue on a busy count.
+ * They are the job queue (JOBS_DOMAIN: claims count running jobs across steps, repos and lanes; enqueues check for a queued
+ * copy), the workspace slots (WORKSPACE_SLOTS), a GitHub write budget (`gh-pace:`) and a login's picks (`calls:picks:`).
+ *
+ * Postgres checks only serializable transactions against each other, so these writes rely on two things, which an audit of
+ * their writers found:
+ * - Every write that adds to a counted state is declared with its domain: job claims, enqueues, parks and resumes
+ *   (src/data/jobs, src/runner/lifecycle.ts), slot claims (src/runner/core-steps.ts claim, src/build/workspaces.ts,
+ *   src/build/agent-workspaces.ts), budget bookings (src/data/control/audit.ts) and picks (src/data/runners/picks.ts). The
+ *   other writers of those rows only lower the count or end the rows (job ends and prunes, cancels when the pipeline is
+ *   switched off, wakes of parked jobs, which already count as live; workspace and call ends), so a check that misses
+ *   them is more conservative, never less.
+ * - A serializable write that joins a counted write takes the domain's lock when it joins, after its snapshot. What it
+ *   writes to rows a counted write changed meanwhile fails it with 40001, and it runs again. What it only reads stays as
+ *   of its snapshot: the joined writes that count (job claims, slot claims, budget bookings, picks) run outermost, not
+ *   inside another write. The ones that join are job ends, which only lower the count, and enqueues from an item's write (a
+ *   command's reading job), whose copy check names the message, which only that item's writes enqueue, and those conflict
+ *   with each other on the item's rows.
+ */
+export const countedDomain = (key: string): boolean =>
+  key === JOBS_DOMAIN || key === WORKSPACE_SLOTS || key.startsWith("gh-pace:") || key.startsWith("calls:picks:");
 
 /** Tries of a serializable write in all, the first included, before it gives up (SerializationGaveUp). */
 export const SERIAL_TRIES = 8;
