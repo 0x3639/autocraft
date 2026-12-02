@@ -3,6 +3,7 @@
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import { loadPermissionDenials } from "../access/index.ts";
 import { loadTrackedRepos } from "../control/index.ts";
 import { loadStartedWork } from "../control/started.ts";
@@ -183,18 +184,23 @@ export async function loadSweepState(db: Db, now: number): Promise<SweepState> {
 }
 
 /**
- * Applies a sweep plan in one transaction: `remote_no_taker` rows inserted (an existing mark keeps its time) and deleted, `no_taker_since`
- * set on and cleared from queued calls, then the withdrawals. Returns the number withdrawn.
+ * Applies a sweep plan: `remote_no_taker` rows inserted (an existing mark keeps its time) and deleted, `no_taker_since` set on and
+ * cleared from queued calls, then the withdrawals. The marks are a row write: values the plan computed, set by compare-and-set on
+ * a call's queued state, which no other write needs to stand still. The withdrawals take their calls' domains (withdrawCalls).
+ * Returns the number withdrawn.
  */
 export async function saveTakerSweep(db: Db, plan: TakerSweepPlan, now: number): Promise<number> {
   const q = queryDb(db);
-  const withdrawn = await db.write(async () => {
-    if (plan.deleteRepos.length) await q.run(q.k.deleteFrom("main.remote_no_taker").where(kx.inList(db, "repo", plan.deleteRepos)));
-    if (plan.insertRepos.length) await q.run(q.k.insertInto("main.remote_no_taker").values(plan.insertRepos.map((repo) => ({ repo, since: now }))).onConflict((oc) => oc.doNothing()));
-    if (plan.mark.length) await q.run(q.k.updateTable("main.remote_calls").set({ no_taker_since: now }).where(kx.inList(db, "id", plan.mark, "bigint")).where("state", "=", "queued"));
-    if (plan.clear.length) await q.run(q.k.updateTable("main.remote_calls").set({ no_taker_since: null }).where(kx.inList(db, "id", plan.clear, "bigint")).where("state", "=", "queued"));
-    return plan.withdraw.length ? (await withdrawCalls(db, plan.withdraw, { states: ["queued"], now })).length : 0;
-  });
+  const statements = [plan.deleteRepos, plan.insertRepos, plan.mark, plan.clear].filter((l) => l.length).length;
+  if (statements) {
+    await retryRows(db, () => atomically(db, statements, async () => {
+      if (plan.deleteRepos.length) await q.run(q.k.deleteFrom("main.remote_no_taker").where(kx.inList(db, "repo", plan.deleteRepos)));
+      if (plan.insertRepos.length) await q.run(q.k.insertInto("main.remote_no_taker").values(plan.insertRepos.map((repo) => ({ repo, since: now }))).onConflict((oc) => oc.doNothing()));
+      if (plan.mark.length) await q.run(q.k.updateTable("main.remote_calls").set({ no_taker_since: now }).where(kx.inList(db, "id", plan.mark, "bigint")).where("state", "=", "queued"));
+      if (plan.clear.length) await q.run(q.k.updateTable("main.remote_calls").set({ no_taker_since: null }).where(kx.inList(db, "id", plan.clear, "bigint")).where("state", "=", "queued"));
+    }));
+  }
+  const withdrawn = plan.withdraw.length ? (await withdrawCalls(db, plan.withdraw, { states: ["queued"], now })).length : 0;
   dropSnapshotCache(db);
   return withdrawn;
 }

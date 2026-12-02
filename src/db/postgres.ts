@@ -484,16 +484,22 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
     lockWrites(conn);
     await setSession((text) => conn.executeQuery(raw(text)), sessionSettings, "pool connections", (l) => console.warn(l));
   };
-  // Locks are taken in one order: writer, named, fence, domains. A write takes the writer lock exclusive unless it names a
-  // lock or writes rows only (WriteOptions.rows); those take it only while `row_writes` is "off" (a named one only in a
-  // fenced process, where it took it before the fence lock existed). A write with domains (WriteOptions.locks) whose classes
-  // are all enabled (`tx.shared`) takes it shared, and its domains' locks after the fence, in their one order
-  // (src/db/domains.ts). A fenced process (src/db/fence.ts) checks its epoch under its fence lock.
+  // Locks are taken in one order: domains, writer, named, fence, streams. A write takes the writer lock exclusive unless it
+  // names a lock or writes rows only (WriteOptions.rows); those take it only while `row_writes` is "off" (a named one only in
+  // a fenced process, where it took it before the fence lock existed). A write with domains (WriteOptions.locks) whose
+  // classes are all enabled (`tx.shared`) takes it shared: first its domains' locks, in their one order (src/db/domains.ts),
+  // so its wait for a domain holds no writer lock and keeps no exclusive writer waiting, nor the shared requests queued
+  // behind one; then the writer lock, the fence and its declared stream locks. Nothing that holds the writer lock waits for a
+  // domain lock (a nested write under other domains throws or runs again under the writer lock exclusive), so no cycle forms;
+  // every writer takes stream locks after the writer lock (Db.lockStreams). It is all one round trip, whose statements the
+  // server runs in this order. A fenced process (src/db/fence.ts) checks its epoch under its fence lock.
   const beginWrite = (tx: Tx | undefined) => {
     const fence = fenceSql();
     if (tx?.shared && tx.locks) {
-      const domains = domainLockSql(domainLocks(tx.locks)).map((l) => `; ${l}`).join("");
-      return `BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = ${lockTimeout(tx)}; SELECT pg_advisory_xact_lock_shared(${WRITER_LOCK})${fence}${domains}`;
+      const locks = domainLocks(tx.locks);
+      const sql = (ls: typeof locks) => domainLockSql(ls).map((l) => `; ${l}`).join("");
+      const domains = sql(locks.filter((l) => l.cls !== "stream")), streams = sql(locks.filter((l) => l.cls === "stream"));
+      return `BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = ${lockTimeout(tx)}${domains}; SELECT pg_advisory_xact_lock_shared(${WRITER_LOCK})${fence}${streams}`;
     }
     const writer = `SELECT pg_advisory_xact_lock(${WRITER_LOCK})`;
     const locks = [

@@ -485,6 +485,14 @@ export async function markStop(db: Db, runId: number, wentOn: boolean): Promise<
     .where("id", "=", runId).where("end_kind", "=", "infra").where(kx.inList(db, "layer", STOPPED_LAYERS))));
 }
 
+/** The tasks of the runs claimed by a Task Runner, not ended and with no workspace recorded yet, by id. 1 statement; joins a wave. */
+export async function unplacedRunTasks(db: Db): Promise<Map<number, Task>> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("tasks").select(TASK_COLS).where("id", "in", q.k.selectFrom("task_runs").select("task_id")
+    .where("ended_at", "is", null).where("runner_login", "is not", null).where("workspace_id", "is", null)));
+  return new Map(rows.map((r) => { const t = taskOf(r as TaskDbRow); return [t.id, t] as const; }));
+}
+
 /** Runs claimed and not ended, for the sweep and the runner lease checks. */
 export async function liveRuns(db: Db, o?: { runner?: string }): Promise<TaskRun[]> {
   const q = queryDb(db);
