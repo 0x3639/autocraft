@@ -2,13 +2,15 @@
 // lock exclusive as before; with a class enabled, declared writes of different domains run at once and wait for the same
 // domain and for undeclared writes; a deadlock is retried, a nested write under other domains throws, and code that reaches
 // state outside its domains runs again under the writer lock. Random histories on 4 connections run the item core's write
-// paths under `item` domains and check the item invariants after each round (CONCURRENT_SEED picks another history). Runs
-// only against a server (AUTOCRAFT_TEST_PG_URL).
+// paths under `item` domains and check the item invariants after each round (CONCURRENT_SEED picks another history). The
+// job queue's writes under `jobs` keep one running job per clash and one queued copy of a job. Runs only against a server
+// (AUTOCRAFT_TEST_PG_URL).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Db } from "./helpers/raw-db.ts";
 import { isLockTimeout } from "../src/db/errors.ts";
-import { forgetDomainSetting, itemDomain } from "../src/db/domains.ts";
+import { forgetDomainSetting, itemDomain, JOBS_DOMAIN } from "../src/db/domains.ts";
+import { claimCliJob, claimJob, enqueueJobs, loadJobs, type NewJob } from "../src/data/jobs/index.ts";
 import { takeWriteLockTimes } from "../src/db/lock-stats.ts";
 import { tripStage, resumeTrips } from "../src/data/control/trips.ts";
 import { reduceItem, recheckItem, type ReduceDeps } from "../src/item/reduce.ts";
@@ -359,6 +361,63 @@ test("random histories on 4 connections keep the item invariants under item doma
     const times = takeWriteLockTimes();
     assert.ok((times.shared?.writes ?? 0) > 0, "declared writes held the writer lock shared");
     assert.ok((times.domainRestarts ?? 0) > 0, "writes that reached breaker trips ran again under the writer lock");
+  } finally {
+    await t.close();
+  }
+});
+
+// ---- the job queue ------------------------------------------------------------------------------------------------------
+
+test("under `jobs` the job queue's writes wait for each other, so clashing claims and repeated enqueues interleave safely, and run beside another domain's writes", { skip: needsPg }, async () => {
+  const t = await testDatabase();
+  try {
+    const [a, b] = [await t.open({ app: true }), await t.open({ app: true })];
+    await setDomains(a, "item,jobs");
+    const job = (step: string, params: Record<string, unknown>, repo: string | null): NewJob => ({ step, params, repo, by: "test" });
+    // Keeps the job queue's transaction open after `fn`, while the other connection's write starts.
+    const held = <T>(db: Db, fn: () => Promise<T>) => db.write(async () => { const v = await fn(); await sleep(300); return v; }, { locks: [JOBS_DOMAIN] });
+    const claim = (db: Db, id: number, step: string, repo: string | null) => claimJob(db, { id, step, repo, number: null, lane: null, cap: null, mutexSteps: [], logPath: `/tmp/job-${id}.log` });
+    const running = async (ids: number[]) => [...(await loadJobs(a, ids)).values()].filter((r) => r.state === "running").length;
+
+    // Two claims of the same step in one repo: the second reads the first's job as running, not as still queued.
+    const two = await enqueueJobs(a, [job("review", { repo: REPO, n: 1 }, REPO), job("review", { repo: REPO, n: 2 }, REPO)]);
+    const [j1, j2] = [two.queued.get(0)!, two.queued.get(1)!];
+    const first = held(a, () => claim(a, j1, "review", REPO));
+    await sleep(100);
+    assert.deepEqual(await Promise.all([first, claim(b, j2, "review", REPO)]), [true, false], "one of two clashing claims wins");
+    assert.equal(await running([j1, j2]), 1);
+
+    // A command-line run of a step and the runner's claim of a queued job of the same step and repo.
+    const [j3] = [...(await enqueueJobs(a, [job("sync", { repo: REPO }, REPO)])).queued.values()];
+    const cli = held(a, () => claimCliJob(a, { step: "sync", params: { repo: REPO }, repo: REPO, logDir: "/tmp" }));
+    await sleep(100);
+    const [cliJob, claimed] = await Promise.all([cli, claim(b, j3!, "sync", REPO)]);
+    assert.equal(claimed, false, "the claim sees the command-line run");
+    assert.equal(await running([cliJob.id, j3!]), 1);
+
+    // The same job queued from two connections at once: one copy.
+    const e1 = held(a, () => enqueueJobs(a, [job("effects", {}, null)]));
+    await sleep(100);
+    const [r1, r2] = await Promise.all([e1, enqueueJobs(b, [job("effects", {}, null)])]);
+    assert.equal(r1.queued.size + r2.queued.size, 1, "one of the two enqueues is refused as a duplicate");
+
+    // Beside a transaction of an item's domain, the job queue's writes go through; with only `item` enabled they take the
+    // writer lock exclusive and wait.
+    const quick = () => b.write(() => enqueueJobs(b, [job("sweep", { at: Math.random() }, null)]), { locks: [JOBS_DOMAIN], lockTimeoutMs: 300 });
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; setTimeout(r, 30_000).unref(); });
+    let item = a.write(async () => { await a.prepare("SELECT 1").get(); await gate; }, { locks: [itemDomain(key(1))] });
+    await sleep(100);
+    await quick();
+    release();
+    await item;
+    await setDomains(a, "item");
+    const gate2 = new Promise<void>((r) => { release = r; setTimeout(r, 30_000).unref(); });
+    item = a.write(async () => { await a.prepare("SELECT 1").get(); await gate2; }, { locks: [itemDomain(key(1))] });
+    await sleep(100);
+    await assert.rejects(quick(), isLockTimeout, "jobs not enabled: the job queue's write waits for the item's");
+    release();
+    await item;
   } finally {
     await t.close();
   }
