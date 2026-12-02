@@ -39,8 +39,7 @@ export const CALLER_STALE_MS = 2 * SEEN_EVERY_MS + scaled(15_000);
  *
  * Write permission is the cached one (repo_permissions, roomCanWrite): only a non-write permission confirmed within
  * PERM_READ_TTL leaves a user out. A user with no fresh row for a repo counts for it, so a repo nobody's claim has looked at
- * lately still gets calls; the claim then checks the permission itself. The helper's repos are those of its last idle claim
- * (`idle_repos`) narrowed by the user's current My repos.
+ * lately still gets calls; the claim then checks the permission itself. The helper's repos are its user's current My repos.
  */
 export async function remoteRoom(db: Db, cls: number, nowMs: number = Date.now(), repos?: readonly string[], step?: string): Promise<number> {
   return roomOf(await roomState(db, nowMs), cls, repos, step);
@@ -95,7 +94,7 @@ function takersOf(st: RoomState): NonNullable<RoomState["takers"]> {
     canWrite: canWriteOf(s),
     list: st.ready.map((h) => {
       const set = settingsOf(s, h.login);
-      return { h, active: isActive(h, st.v.now), r: { login: h.login, role: h.role ?? "", repos: claimReposOf(set.repos, h.idleRepos ?? undefined), skip: skipsIn(set.skipTasks), items: itemFilterIn(s, h.login) } };
+      return { h, active: isActive(h, st.v.now), r: { login: h.login, role: h.role ?? "", repos: claimReposOf(set.repos), skip: skipsIn(set.skipTasks), items: itemFilterIn(s, h.login) } };
     }),
   };
 }
