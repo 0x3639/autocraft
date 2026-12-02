@@ -202,7 +202,7 @@ async function cutOver(ctx: PassCtx, train: Train): Promise<Train> {
   for (const c of old) {
     try { await ctx.ci.close(c, CUTOVER_NOTE); } catch (e) { ctx.log(`  ${c.branch}: not closed: ${errorOf(e)}; the sweep closes it`); }
   }
-  await updateCars(ctx.db, ctx.repo, old.map((c) => ({ id: c.id, at, set: { state: "superseded", summary: CUTOVER_NOTE }, onlyIf: ACTIVE_BATCH })));
+  await updateCars(ctx.db, ctx.repo, old.map((c) => ({ id: c.id, at, set: { state: "superseded", summary: CUTOVER_NOTE, rebuildReason: "cutover" }, onlyIf: ACTIVE_BATCH })));
   for (const c of old) for (const m of c.members) await ctx.emit({ kind: "left-car", item: key(ctx.repo, m.number), car: c.id, reason: CUTOVER_NOTE });
   ctx.log(`merge ${ctx.repo}: ${old.length} car${old.length === 1 ? "" : "s"} from before the train superseded`);
   return { ...train, cars: train.cars.filter((c) => c.burstId !== null) };

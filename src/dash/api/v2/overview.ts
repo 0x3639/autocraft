@@ -17,7 +17,7 @@ import type { Reader } from "./reader.ts";
 import type { OverviewCount, OverviewOldest, OverviewRebuildReason, OverviewResponse, OverviewSlots, OverviewWaitKind } from "./shapes.ts";
 
 const HOUR_MS = 3_600_000;
-/** An open item whose row has not changed for this long has not moved. */
+/** An open item not updated for this long has not moved. */
 const STUCK_HOURS = 2;
 
 const items = (q: string, repo?: string): string => `/items?${repo ? `repo=${encodeURIComponent(repo)}&` : ""}q=${encodeURIComponent(q)}`;

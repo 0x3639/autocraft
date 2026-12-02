@@ -83,7 +83,7 @@ links to the list behind it; a part only operators and maintainers may see says 
 
 ### Items (`/items`)
 
-One list over every tracked item of the visible repos, each row with its label and state line from `view()` (`GET /api/v2/items?q=&label=&repo=&kind=&mine=&cursor=&limit=`, 50 rows a page with a cursor; the browser never holds more than the pages it showed). The query grammar is `src/core/item-query.ts`; the query is the URL (`/items?q=is:open+label:bug`). `wait:ci,runner` lists the waiting items by what they wait on, and `unmoved:2h` the working, waiting, asking and held items whose row has not changed for that long (the Overview links to both).
+One list over every tracked item of the visible repos, each row with its label and state line from `view()` (`GET /api/v2/items?q=&label=&repo=&kind=&mine=&cursor=&limit=`, 50 rows a page with a cursor; the browser never holds more than the pages it showed). The query grammar is `src/core/item-query.ts`; the query is the URL (`/items?q=is:open+label:bug`). `wait:ci,runner` lists the waiting items by what they wait on, and `unmoved:2h` the working, waiting, asking and held items whose item has not been updated for that long (the Overview links to both).
 
 - **Quick views** (operators and maintainers): Needs you (`is:open is:asked`, the default), Mine (`is:open is:mine`) and All (`is:open`), each with its count. Viewers start at `is:open`.
 - **Search box.** Text with item references in it (`repo#n`, `owner/repo#n`, GitHub issue or pull request links) lists exactly those items, so a pasted list is a filter like any other (its other words are dropped, qualifiers kept); other text lists the items whose title holds it. Pasting never sends a command.

@@ -13,7 +13,7 @@
 // Every ejection is a merge_ejections row whose outcome is settled by the rebuilt cars: `held` when the failure left with the PR,
 // `wrong` when it stayed. decideFailure is pure; handleFailures reads the facts, decides and carries the verdict out.
 import { loadCars, loadEjections, loadPrHeadFailures, loadTrain, openBurst, recordEjections, settleEjections, updateCars, type CarUpdate } from "../../data/merge/index.ts";
-import { ACTIVE_BATCH } from "../../data/merge/types.ts";
+import { ACTIVE_BATCH, type RebuildReason } from "../../data/merge/types.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import type { FailingTest } from "../../item/contract.ts";
 import { optionalChecks } from "../../optional-checks.ts";
@@ -314,9 +314,9 @@ export async function startLayers(ctx: PassCtx, input: StartInput): Promise<Car[
 }
 
 /** Ends cars: closes their integration PRs (which cancels their runs) and records their end state. */
-async function endCars(ctx: PassCtx, cars: readonly { car: Car; state: "failed" | "split" | "superseded"; summary: string }[]): Promise<void> {
+async function endCars(ctx: PassCtx, cars: readonly { car: Car; state: "failed" | "split" | "superseded"; summary: string; rebuildReason?: RebuildReason }[]): Promise<void> {
   for (const c of cars) await ctx.ci.close(c.car, c.summary);
-  await updateCars(ctx.db, ctx.repo, cars.map((c): CarUpdate => ({ id: c.car.id, at: ctx.now.toISOString(), set: { state: c.state, summary: c.summary }, onlyIf: ACTIVE_BATCH })));
+  await updateCars(ctx.db, ctx.repo, cars.map((c): CarUpdate => ({ id: c.car.id, at: ctx.now.toISOString(), set: { state: c.state, summary: c.summary, ...(c.rebuildReason ? { rebuildReason: c.rebuildReason } : {}) }, onlyIf: ACTIVE_BATCH })));
 }
 
 /** The wrongly ejected PRs go back to the queue, and their ejections are settled `wrong`. */
@@ -399,7 +399,7 @@ export async function applyVerdict(ctx: PassCtx, train: Train, car: Car, reading
   const summary = `its CI failed and no PR was named; split into ${parts.length} stacked parts`;
   await endCars(ctx, [
     { car, state: "split", summary },
-    ...above.map((c) => ({ car: c, state: "superseded" as const, summary: `the car below it (${car.branch}) failed and was split` })),
+    ...above.map((c) => ({ car: c, state: "superseded" as const, summary: `the car below it (${car.branch}) failed and was split`, rebuildReason: "below" as const })),
   ]);
   const byNumber = new Map(ctx.queue.map((w) => [w.item.number, w]));
   const still = (m: CarMember): boolean => byNumber.get(m.number)?.head === m.head;

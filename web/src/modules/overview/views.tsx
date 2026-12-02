@@ -132,7 +132,7 @@ function Flow({ f }: { f: OverviewResponse["flow"] }) {
           </Facts>
         </>
       )}
-      <Note>{t("Stuck counts the working, waiting and asking items whose state has not changed for {n} hours.", { n: f.stuckHours })}</Note>
+      <Note>{t("Stuck counts the working, waiting and asking items whose item has not been updated for {n} hours.", { n: f.stuckHours })}</Note>
     </Block>
   );
 }

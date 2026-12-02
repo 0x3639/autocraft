@@ -19,6 +19,9 @@ export const ACTIVE_BATCH: BatchState[] = ["checking", "open"];
  */
 export const REBUILD_REASONS = ["outside", "left", "ejected", "silent", "below"] as const;
 export type RebuildReason = (typeof REBUILD_REASONS)[number];
+/** Why a car was superseded without a rebuild: it did not land (`unlanded`) or the train's cut-over ended it (`cutover`). The Overview leaves these out of its rebuild count. */
+export const CLOSE_REASONS = ["unlanded", "cutover"] as const;
+export type CloseReason = (typeof CLOSE_REASONS)[number];
 /** Summary of a batch whose PR a person closed. */
 export const CLOSED_BY_PERSON = "the batch PR was closed by a person";
 /** Summary of a batch that failed because a maintainer requested changes on its PR. */

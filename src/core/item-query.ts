@@ -3,8 +3,10 @@
 // comma list of values matches any of them, a leading `-` negates it, and `"quoted text"` keeps spaces in a value or a phrase.
 // Words that are no qualifier are the full-text search; `#123` matches the number. `items:craft-libs/3217,designcraft/12` lists
 // items by `[owner/]repo/number`: exactly those items, and none for a repo that is not tracked. `wait:ci,runner` matches waiting items by
-// what they wait on; `unmoved:2h` matches items in an open state (working, waiting, asking, on hold) whose state has not changed for that long. Qualifiers this file does not know
+// what they wait on; `unmoved:2h` matches items in an open state (working, waiting, asking, on hold) whose item has not been updated for that long (any write to its state row counts). Qualifiers this file does not know
 // are returned in `unknown`, so the page can say they were not applied.
+
+import { WAIT_KINDS } from "../item/contract.ts";
 
 export type QueryKey =
   | "type" | "state" | "label" | "priority" | "area" | "author" | "repo" | "kind" | "size" | "discord" | "has" | "ci" | "review" | "autocraft" | "step" | "flag" | "items"
@@ -56,8 +58,8 @@ export type StepValue = keyof typeof STEPS;
 /** The `step:` value of a stored step name; null for a name it does not know. */
 export const stepValueOf = (name: string | null): StepValue | null =>
   (Object.keys(STEPS) as StepValue[]).find((k) => STEPS[k] === name) ?? null;
-/** `wait:` values: what a waiting item waits on (item_state.wait_kind). */
-export const WAIT_KINDS = ["ci", "runner", "pod", "github", "author", "item", "access", "paused", "backoff", "infra"] as const;
+/** `wait:` values: what a waiting item waits on (item_state.wait_kind), the item contract's list. */
+export { WAIT_KINDS };
 /** The longest `unmoved:` value in hours: a week. */
 export const UNMOVED_MAX_HOURS = 168;
 export const PRIORITIES = ["P0", "P1", "P2", "P3", "P4"] as const;

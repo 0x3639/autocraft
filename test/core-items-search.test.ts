@@ -59,7 +59,7 @@ test("qualifiers in the search filter the v2 Items list and the named searches c
   }
 });
 
-test("wait: lists the items waiting on that kind; unmoved: the open items whose row has not changed for that long", async () => {
+test("wait: lists the items waiting on that kind; unmoved: the open items whose item has not been updated for that long", async () => {
   const w = (current = await (await world()).repo());
   const now = Date.now();
   const ago = (h: number) => new Date(now - h * 3_600_000).toISOString();
@@ -78,6 +78,7 @@ test("wait: lists the items waiting on that kind; unmoved: the open items whose 
   };
   assert.deepEqual(await numbers("wait:ci"), [1, 2]);
   assert.deepEqual(await numbers("wait:ci,author"), [1, 2, 3]);
+  assert.deepEqual(await numbers("-wait:ci"), [3, 4, 5, 6, 7], "items that wait on nothing are kept");
   assert.deepEqual(await numbers("unmoved:2h"), [1, 3, 4, 7], "fresh rows and merged items are left out");
   assert.deepEqual(await numbers("wait:ci unmoved:2h"), [1]);
   assert.deepEqual(await numbers("unmoved:2h -autocraft:running"), [1, 3, 7]);

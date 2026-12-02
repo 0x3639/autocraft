@@ -1699,7 +1699,8 @@ CREATE TABLE IF NOT EXISTS merge_batches (
   burst_id INTEGER,                   -- the layered batch the car was built in: the id of its bottom car; null: built before the train
   split_of INTEGER,                   -- the red car this one is a split part of
   rebuild_reason TEXT                 -- superseded by a rebuild: outside (the default branch moved outside the queue), left (a PR left),
-                                      -- ejected (after an ejection), silent (no check reported), below (the car below ended); null otherwise
+                                      -- ejected (after an ejection), silent (no check reported), below (the car below ended, or failed and was split);
+                                      -- unlanded (it did not land) and cutover (the train's cut-over ended it) are not rebuilds; null otherwise
 );
 CREATE INDEX IF NOT EXISTS merge_batches_repo ON merge_batches(repo, state);
 CREATE TABLE IF NOT EXISTS merge_batch_prs (

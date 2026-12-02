@@ -20,7 +20,7 @@ const MAINTAINER_ASSOCIATIONS = ["OWNER", "MEMBER", "COLLABORATOR"];
 const CI: Record<string, string[]> = { green: ["SUCCESS"], red: ["FAILURE", "ERROR"], pending: ["PENDING", "EXPECTED"] };
 const GH_STATE: Record<string, string> = { open: "OPEN", closed: "CLOSED", merged: "MERGED" };
 const LIVE_TASK = ["queued", "running"];
-/** The states `unmoved:` looks at: the open ones, whose `updated_at` is the row's last state change. */
+/** The states `unmoved:` looks at: the open ones, whose `updated_at` is the row's last write of any kind, not only a state change. */
 const UNMOVED_STATES = ["working", "waiting", "asking", "parked"];
 const one = (eb: kx.AnyEb) => eb.lit(1).as("one");
 
@@ -189,7 +189,7 @@ function termExpr(db: Db, eb: kx.AnyEb, r: QueryReader, t: QueryTerm): Expressio
     ]);
     case "autocraft": return any(vs.map((v) => autocraftExpr(eb, v)));
     case "step": return any(vs.map((v) => stepExpr(eb, v as StepValue)));
-    case "wait": return e("x.wait_kind", "in", vs);
+    case "wait": return e(e.fn.coalesce("x.wait_kind", e.val("")), "in", vs);
     // The values are alternatives: the shortest time matches the most items.
     case "unmoved": {
       const hours = Math.min(...vs.map((v) => Number.parseInt(v, 10)));

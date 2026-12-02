@@ -11,7 +11,7 @@ import { addAudit } from "../control/index.ts";
 import { applyLocal } from "../mirror/index.ts";
 import { addStageEvents } from "../stages/index.ts";
 import { refOf, short } from "./read.ts";
-import { ACTIVE_BATCH, type BatchState, type RebuildReason } from "./types.ts";
+import { ACTIVE_BATCH, type BatchState, type CloseReason, type RebuildReason } from "./types.ts";
 
 const CAR_COLUMNS = [
   "b.id", "b.repo", "b.branch", "b.state", "b.base_sha", "b.commit_sha", "b.below_id", "b.root_sha", "b.burst_id", "b.split_of", "b.parent_id",
@@ -141,7 +141,7 @@ export async function openBurst(db: Db, cars: readonly NewCar[], at: string, run
 export type CarPatch = Partial<Pick<Car,
   "state" | "tip" | "summary" | "pr" | "fork" | "prAt" | "runIds" | "firstFailedAt" | "failedJob" | "ciReruns" | "ciRerunAt" | "culpritCall" | "branchGone" | "taskId" | "buildState" | "mergeSha">> & {
   /** Set with `state: "superseded"` by a train rebuild: why it rebuilt the car. */
-  rebuildReason?: RebuildReason;
+  rebuildReason?: RebuildReason | CloseReason;
 };
 /** `onlyIf`: the update applies only to a car in one of these states (a control may have ended it meanwhile). */
 export type CarUpdate = { id: number; at: string; set: CarPatch; onlyIf?: readonly BatchState[] };

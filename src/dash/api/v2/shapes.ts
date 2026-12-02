@@ -2,7 +2,7 @@
 // "why isn't this moving" is `line` on every page. Pages that showed jobs, lanes and plans read `tasks` and `task_runs`.
 // Types only; the web app (T2.11) reads this file. It imports contract types and nothing from the old core.
 import type { Command, RequestResult } from "../../../commands/contract.ts";
-import type { EventKind, Goal, ItemKey, ItemKind, Part, QuestionKind, QuestionOption, State, Talk, Via, View, ViewLabel, ViewPlan } from "../../../item/contract.ts";
+import type { EventKind, Goal, ItemKey, ItemKind, Part, QuestionKind, QuestionOption, State, Talk, Via, View, ViewLabel, ViewPlan, WaitKind } from "../../../item/contract.ts";
 import type { InfraLayer, Outcome, TaskKind, TaskState } from "../../../task/contract.ts";
 import type { Rates } from "../../../../web/src/api/types.ts";
 import type { CarFeedEntry, CarWait } from "../../../merge/car-feed.ts";
@@ -351,8 +351,8 @@ export type OverviewOldest = { item: ItemKey; since: string } | null;
 /** Call slots: reported now (`total`, `busy`) and the average in use over the last hour and day, from the runner model calls in each window. */
 export type OverviewSlots = { total: number; busy: number; avg1h: number; avg24h: number };
 /** A wait kind of item_state (src/item/contract.ts). */
-export type OverviewWaitKind = "ci" | "runner" | "pod" | "github" | "author" | "item" | "access" | "paused" | "backoff" | "infra";
-/** Why a train rebuild superseded a car (src/data/merge/types.ts RebuildReason); `other`: no reason stored (cars superseded before it was). */
+export type OverviewWaitKind = WaitKind;
+/** Why a train rebuild superseded a car (src/data/merge/types.ts RebuildReason); `other`: no reason stored (cars superseded before it was; cars that did not land and cut-over cars are not counted). */
 export type OverviewRebuildReason = "outside" | "left" | "ejected" | "silent" | "below" | "other";
 
 /**

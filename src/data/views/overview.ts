@@ -13,7 +13,7 @@ import { loadPaceUse } from "../control/audit.ts";
 import { loadTrips } from "../control/trips.ts";
 import type { TripRow } from "../control/types.ts";
 import { loadLaneState } from "../jobs/lanes.ts";
-import { ACTIVE_BATCH } from "../merge/types.ts";
+import { ACTIVE_BATCH, CLOSE_REASONS } from "../merge/types.ts";
 import { STATUS_FRESH_MS } from "../runners/helpers.ts";
 
 const HOUR_MS = 3_600_000;
@@ -109,7 +109,8 @@ export async function loadOverviewFacts(db: Db, repos: readonly string[], nowMs:
       any ? q.all(q.k.selectFrom("main.item_state").select((eb) => ["repo", eb.fn.countAll<number>().as("n")]).where("merge_head", "is not", null).where(inRepos("repo"))
         .groupBy("repo")) : none([]),
       any ? q.all(q.k.selectFrom("main.merge_batches").select((eb) => ["repo", "rebuild_reason", eb.fn.countAll<number>().as("n")])
-        .where("state", "=", "superseded").where("updated_at", ">=", dayAgo).where(inRepos("repo")).groupBy(["repo", "rebuild_reason"])) : none([]),
+        .where("state", "=", "superseded").where("updated_at", ">=", dayAgo).where(inRepos("repo"))
+        .where((eb) => eb.or([eb("rebuild_reason", "is", null), eb("rebuild_reason", "not in", [...CLOSE_REASONS])])).groupBy(["repo", "rebuild_reason"])) : none([]),
       any ? q.all(q.k.selectFrom("main.merge_car_runs as r").innerJoin("main.merge_batches as b", "b.id", "r.batch_id")
         .select(["r.repo", "r.batch_id", "b.pr_number", "r.workflow", "r.created_at"])
         .where("b.state", "in", ACTIVE_BATCH).where("r.started_at", "is", null).where("r.completed_at", "is", null).where("r.cancelled", "=", 0)
@@ -120,7 +121,8 @@ export async function loadOverviewFacts(db: Db, repos: readonly string[], nowMs:
         .where("b.pr_at", "is not", null).where("b.pr_at", "<", jobWaitBefore).where(inRepos("c.repo"))) : none([]),
       any ? q.all(q.k.selectFrom("main.tasks").select((eb) => ["state", eb.fn.countAll<number>().as("n")]).where("state", "in", ["queued", "running"]).where(inRepos("repo"))
         .groupBy("state")) : none([]),
-      q.all(q.k.selectFrom("main.jobs").select((eb) => ["state", eb.fn.countAll<number>().as("n")]).where("state", "in", ["queued", "running"]).groupBy("state")),
+      q.all(q.k.selectFrom("main.jobs").select((eb) => ["state", eb.fn.countAll<number>().as("n")]).where("state", "in", ["queued", "running"])
+        .where((eb) => eb.or([eb("repo", "is", null), inRepos("repo")])).groupBy("state")),
       q.all(q.k.selectFrom("main.jobs").select((eb) => ["step", eb.fn.countAll<number>().as("n")])
         .where("state", "=", "failed").where("started_at", ">=", dayAgo).where("ended_at", ">=", hourAgo)
         .where((eb) => eb.or([eb("repo", "is", null), inRepos("repo")])).groupBy("step")),
