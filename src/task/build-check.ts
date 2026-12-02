@@ -10,6 +10,7 @@ import { BuildError } from "../build/envs.ts";
 import { createTask, createTaskOnce, warmKeyOf } from "../build/tasks.ts";
 import { BUILD_CHECK_STEP, cancelTasks, loadLogTails, loadOpenTasks, loadTasks, TERMINAL, type TaskRecord } from "../data/build/index.ts";
 import { onTaskEnded } from "../data/build/index.ts";
+import { PARK_LEASED_RECHECK_MS, PARK_LOOK_MS, parkBackoffMs, parkPoint, wakeKey } from "../runner/park.ts";
 import { loadLatestMainHeads } from "../data/mirror/index.ts";
 import { InfraError } from "../effects/infra.ts";
 import { slugOf } from "../owners.ts";
@@ -31,26 +32,48 @@ const METADATA_ERR_ARTIFACT = "metadata-err.txt";
 // Without --locked: the session may have added a dependency, which Cargo resolves and fetches through the crate mirror here.
 const METADATA_SCRIPT = `cargo metadata --format-version 1 > /out/${METADATA_ARTIFACT} 2> /out/${METADATA_ERR_ARTIFACT}`;
 
-/** Resolves once build task `id` is in a terminal state or gone: each end signal (or any-task wake) reads it again. */
+/**
+ * Resolves once build task `id` is in a terminal state or gone: each end signal (or any-task wake) reads it again. In a task run
+ * whose job parks (src/runner/park.ts) the wait parks on the task's end: at once while the task is queued (the build queue waits
+ * for tens of minutes), after PARK_AFTER_MS once it runs, with a `wake_at` backstop that grows with the job's parks. The end
+ * wakes the job, and its resumed run asks for the same task (queue, createTaskOnce) and reads the result here.
+ */
 export async function awaitBuildTask(db: Db, id: number): Promise<void> {
-  const ended = async (): Promise<boolean> => {
-    const t = (await loadTasks(db, [id])).get(id);
-    return !t || TERMINAL.includes(t.state);
-  };
+  const park = parkPoint([wakeKey.build(id)]);
+  // Read here, in the run: the end signals call back outside it.
+  const backstop = park ? parkBackoffMs(PARK_LEASED_RECHECK_MS) : 0;
   await new Promise<void>((resolve, reject) => {
-    let busy = false, again = false, done = false;
+    let busy = false, again = false, done = false, queued = false;
+    const finish = (e?: unknown): void => {
+      if (done) return;
+      done = true;
+      off();
+      if (timer) clearInterval(timer);
+      if (e !== undefined) reject(e);
+      else resolve();
+    };
+    // Throws ParkedError when the wait parks now.
+    const look = async (): Promise<void> => { await park?.(Date.now() + backstop, { long: queued }); };
     const check = (): void => {
       if (done) return;
       if (busy) { again = true; return; }
       busy = true;
-      void ended().then((yes) => {
+      void (async () => {
+        const t = (await loadTasks(db, [id])).get(id);
+        // A run that parked from another of its waits goes no further, though this task ended.
+        if (!t || TERMINAL.includes(t.state)) return finish(park?.parked() ?? undefined);
+        queued = t.state === "queued";
+        await look();
+      })().then(() => {
         busy = false;
-        if (yes) { done = true; off(); resolve(); }
-        else if (again) { again = false; check(); }
-      }, (e: unknown) => { done = true; off(); reject(e); });
+        if (again) { again = false; check(); }
+      }, (e: unknown) => { busy = false; finish(e); });
     };
     // Subscribed before the first read, so an end between the two is not missed.
     const off = onTaskEnded(db, (ended) => { if (ended === null || ended === id) check(); });
+    // Parkable: looks again on its own, so the wait parks once it ran long enough, or at once when its job stops or parked.
+    const timer = park ? setInterval(() => { if (!busy && !done) void look().catch(finish); }, PARK_LOOK_MS) : null;
+    timer?.unref();
     check();
   });
 }

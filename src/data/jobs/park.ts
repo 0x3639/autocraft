@@ -7,7 +7,7 @@ import { releaseLeases } from "./leases.ts";
 import { jobsWrite } from "./queue.ts";
 import type { JobRow } from "./types.ts";
 
-/** A wake key: a class and an id (`call:5`, `workspace:7`, `task:9`). */
+/** A wake key: a class and an id (`call:5`, `workspace:7`, `task:9`, `build:3`). */
 const KEY = /^[a-z]+:\d+$/;
 
 /** The wake keys of the events parked jobs wait for. */
@@ -18,6 +18,8 @@ export const wakeKey = {
   workspace: (id: number | string): string => `workspace:${id}`,
   /** A task that stopped running (cancelled, superseded, ended). */
   task: (id: number | string): string => `task:${id}`,
+  /** A build task that ended: done, failed, cancelled or lost. */
+  build: (id: number | string): string => `build:${id}`,
 };
 
 /** The keys as jobs.wake_key holds them: each between bars, so one LIKE finds a key. */
@@ -39,10 +41,10 @@ const WOKEN = { state: "queued", wake_key: null, wake_at: null } as const;
  * event's wake updates the same row before it wakes (wakeJobs in its transaction), so it either waits for this transaction and
  * then finds the job `waiting`, or ends before it and `look` sees it. The open calls' caller stamp moves to `wakeAt`, so Task
  * Runners keep taking them while nobody polls, and a call put back in the queue while the job sleeps stays offered until the
- * woken job polls it again. Null, and nothing written, when the job no longer runs, a cancel or a stop at its
- * deadline was asked, or it parked `maxWaits` times already.
+ * woken job polls it again. Null, and nothing written, when the job no longer runs, or a cancel or a stop at its deadline was
+ * asked.
  */
-export async function parkJob(db: Db, id: number, o: { wakeAt: number; maxWaits: number; look: () => Promise<{ ready: boolean; keys: readonly string[]; calls: number[] }>; stampCalls?: (ids: number[], atMs: number) => Promise<void> }): Promise<"waiting" | "queued" | null> {
+export async function parkJob(db: Db, id: number, o: { wakeAt: number; look: () => Promise<{ ready: boolean; keys: readonly string[]; calls: number[] }>; stampCalls?: (ids: number[], atMs: number) => Promise<void> }): Promise<"waiting" | "queued" | null> {
   const q = queryDb(db);
   return await jobsWrite(db, async () => {
     const { ready, keys, calls } = await o.look();
@@ -50,8 +52,7 @@ export async function parkJob(db: Db, id: number, o: { wakeAt: number; maxWaits:
     const r = await q.get(q.k.updateTable("jobs").set((eb) => ({
       ...(ready ? WOKEN : { state: "waiting", wake_key: text, wake_at: new Date(o.wakeAt).toISOString() }),
       waits: eb("waits", "+", 1), resumes: eb("resumes", "+", 1), pid: null, progress: null,
-    })).where("id", "=", id).where("state", "=", "running").where("cancel_requested_at", "is", null).where("error", "is", null).where("waits", "<", o.maxWaits)
-      .returning("state"));
+    })).where("id", "=", id).where("state", "=", "running").where("cancel_requested_at", "is", null).where("error", "is", null).returning("state"));
     if (!r) return null;
     await releaseLeases(db, { jobIds: [id] });
     if (!ready && calls.length) await o.stampCalls?.(calls, o.wakeAt);
@@ -62,7 +63,8 @@ export async function parkJob(db: Db, id: number, o: { wakeAt: number; maxWaits:
 /**
  * Wakes the parked jobs that wait for any of `keys`: back to `queued`, where the runner starts them as resumed jobs. Called inside
  * the transaction that made the event (a call ended or requeued, a workspace ready, a task stopped), after its write to the row the
- * key names. Only row locks: a wake moves no job to running, and a parked job already counts as live for every enqueue rule.
+ * key names, or right after that write commits (a build task's end, src/data/build/ended.ts): a park reads the row for share, so
+ * the end either waits for the park and then wakes it, or commits first and the park's look sees it. Only row locks: a wake moves no job to running, and a parked job already counts as live for every enqueue rule.
  */
 export async function wakeJobs(db: Db, keys: readonly string[]): Promise<number> {
   const list = [...new Set(keys)].filter((k) => KEY.test(k));
