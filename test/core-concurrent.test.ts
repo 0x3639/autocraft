@@ -363,3 +363,73 @@ test("random histories on 4 connections keep the item invariants under item doma
     await t.close();
   }
 });
+
+// Streams (`stream:<table>:<key>`, Db.lockStreams): inserts that a reader pages by `id > cursor` commit in id order, so the
+// reader skips none while 4 connections insert. Each insert's transaction stays open a moment after its insert, as a caller's
+// transaction that it joins would: without the stream's lock a later id commits first and the cursor passes the earlier one.
+test("stream inserts commit in id order: a reader paging one workspace's calls, or one run's live events, by cursor misses none while 4 connections insert; other streams and item writes do not wait", { skip: needsPg }, async () => {
+  const { addWorkspaceCalls } = await import("../src/data/build/workspace-calls.ts");
+  const { loadWorkspaceCalls } = await import("../src/data/build/workspace-views.ts");
+  const { appendLiveChunk, loadLiveChunks } = await import("../src/data/inference/transcripts.ts");
+  const { streamDomain } = await import("../src/db/domains.ts");
+  const t = await testDatabase();
+  try {
+    const reader = await t.open({ app: true });
+    const workers: Db[] = [];
+    for (let i = 0; i < 4; i++) workers.push(await t.open({ app: true, rowWrites: true }));
+    const call = (w: number) => ({ workspace_id: w, n: null, tool: "test", args: "{}", state: "queued", result: null, created_at: "2026-12-01T00:00:00Z", started_at: null, deadline_at: null, finished_at: null, run_id: null });
+    const random = rng(7);
+
+    /** Runs `insert` 60 times on each worker while `read(cursor)` pages the stream; every id `insert` returned is read. */
+    async function follow(insert: (db: Db) => Promise<number>, read: (after: number) => Promise<number[]>): Promise<void> {
+      const inserted: number[] = [];
+      const seen = new Set<number>();
+      let cursor = 0, running = true;
+      const page = async () => { for (const id of await read(cursor)) { seen.add(id); cursor = Math.max(cursor, id); } };
+      const paging = (async () => { while (running) await page(); })();
+      await Promise.all(workers.map(async (db) => {
+        for (let i = 0; i < 60; i++) inserted.push(await db.write(async () => {
+          const id = await insert(db);
+          await sleep(random.int(0, 2));
+          return id;
+        }, { rows: true }));
+      }));
+      running = false;
+      await paging;
+      await page();
+      const missed = inserted.filter((id) => !seen.has(id));
+      assert.deepEqual(missed, [], `the reader's cursor passed ${missed.length} of ${inserted.length} rows before they committed`);
+    }
+
+    const W = 11;
+    await follow(async (db) => (await addWorkspaceCalls(db, [call(W)]))[0]!,
+      async (after) => (await loadWorkspaceCalls(reader, W, { after, limit: 200, ownTools: [] })).rows.map((r) => r.id));
+
+    const run = await reader.prepare(`INSERT INTO agent_runs (step, stage, prompt_id, prompt_version, provider, model, state, started_at)
+      VALUES ('task', 1, 'p', '1', 'claude', 'm', 'running', '2026-12-01T00:00:00Z') RETURNING id`).get() as { id: number };
+    const runId = Number(run.id);
+    await follow(async (db) => {
+      await appendLiveChunk(db, { runId, callId: 7, lines: ["{}"], omitted: 0, atMs: Date.now() }, 1 << 30);
+      return Number((await db.prepare("SELECT max(id) AS id FROM live_transcript_chunks WHERE run_id = ?").get(runId) as { id: number }).id);
+    }, async (after) => (await loadLiveChunks(reader, runId, after)).map((c) => c.id));
+
+    // One stream's insert waits for an open insert into it; another workspace's insert and another item's write do not, and a
+    // declared write that names the stream takes its lock at BEGIN, after its item's.
+    await setDomains(reader, "item,stream");
+    const [a, b] = [workers[0]!, workers[1]!];
+    const quick = (w: number) => b.write(() => addWorkspaceCalls(b, [call(w)]), { rows: true, lockTimeoutMs: 300 });
+    let release!: () => void;
+    const held = new Promise<void>((r) => { release = r; setTimeout(r, 30_000).unref(); });
+    const done = a.write(async () => { await addWorkspaceCalls(a, [call(W)]); await held; }, { locks: [A, streamDomain("workspace_calls", W)] });
+    await sleep(100);
+    await assert.rejects(quick(W), isLockTimeout, "an insert into the same stream waits");
+    await quick(W + 1);
+    await b.write(async () => undefined, { locks: [B], lockTimeoutMs: 300 });
+    release();
+    await done;
+    await quick(W);
+    await setDomains(reader, null);
+  } finally {
+    await t.close();
+  }
+});

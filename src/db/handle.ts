@@ -4,7 +4,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { Compilable, CompiledQuery, DatabaseConnection, Kysely, OperationNode, OperationNodeSource, SelectQueryNode, TransactionBuilder } from "kysely";
 import type { DatabaseSync } from "node:sqlite";
 import { bytesRead } from "./bytes-read.ts";
-import { domainLocks, domainsCover, RestartUnderWriter } from "./domains.ts";
+import { domainLockSql, domainLocks, domainsCover, RestartUnderWriter } from "./domains.ts";
 import { isConflict } from "./errors.ts";
 import { noteDomainRestart, noteDomainRetry, noteWriteLock, type LockKind } from "./lock-stats.ts";
 import type { DB, DbEvent, DbStats, Dialect, ListenOptions, NamedParams, ObserveOpts, Param, QueryOpts, Row, RunResult, Statement, Subscription, WriteOptions } from "./index.ts";
@@ -700,6 +700,20 @@ export class Handle implements QueryDb {
     if (tx?.mode !== "write" || tx.state !== "open" || !tx.shared) return;
     tx.restart ??= why;
     throw new RestartUnderWriter(`db: a transaction under the domains ${tx.locks!.join(", ")} reached ${why}: it runs again under the writer lock`);
+  }
+
+  async lockStreams(keys: readonly string[]): Promise<void> {
+    const locks = domainLocks(keys);
+    const other = locks.find((l) => l.cls !== "stream");
+    if (other) throw new Error(`db.lockStreams: "${other.key}" is not a stream (stream:<table>:<key>)`);
+    if (this.dialect !== "postgres" || !locks.length) return;
+    const tx = this.#current();
+    if (tx?.mode !== "write") throw new Error(`db.lockStreams(${keys.join(", ")}) outside a write transaction`);
+    const missing = tx.shared ? locks.filter((l) => !tx.locks!.includes(l.key)) : locks;
+    if (!missing.length) return;
+    const m = this.#meters.getStore();
+    if (m) m.statements++;
+    await this.#engine.script(domainLockSql(missing).join("; "), tx);
   }
 
   /**

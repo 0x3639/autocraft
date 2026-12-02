@@ -32,6 +32,12 @@ export const classOf = (key: string): string => {
 /** The domain of one item's core rows (row, events, tasks, runs, questions, effects). */
 export const itemDomain = (item: { repo: string; number: number }): string => `item:${item.repo}#${item.number}`;
 
+/**
+ * The insert lock of one stream (Db.lockStreams): the rows of `table` under `key`, which a reader pages by `id > cursor`. The
+ * key is what the reader pages within (one workspace's calls), so inserts into the table's other streams do not wait.
+ */
+export const streamDomain = (table: string, key: string | number): string => `stream:${table}:${key}`;
+
 /** FNV-1a over the key's UTF-8 bytes, as a signed 32-bit integer (advisory lock keys are int4). */
 function hash32(s: string): number {
   let h = 0x811c9dc5;
