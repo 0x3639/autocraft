@@ -1102,7 +1102,7 @@ export async function runSync(db: Db, client: Querier, opts: SyncOpts, now: Date
   return await withSettingsSnapshot(db, () => syncWith(db, client, opts, now, tracked, plan), Promise.resolve(settings));
 }
 
-export type SyncResult = { mode: string; items: number; stopped: boolean };
+export type SyncResult = { mode: string; items: number; stopped: boolean; catchupStopped: boolean };
 
 async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, tracked: string[], plan: SyncPlan): Promise<SyncResult> {
   const started = iso(now);
@@ -1116,6 +1116,8 @@ async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, trac
   let mode = "per-repo";
   let items: number;
   let stopped = false;
+  // The poll finished and only the hourly catch-up after it was cut short; its unread part waits for the next hourly catch-up.
+  let catchupStopped = false;
   // What the run records once it has read everything, in one write.
   let closing: (() => Promise<void>)[] = [];
   const state: Partial<SyncState> = {};
@@ -1156,7 +1158,7 @@ async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, trac
           await saveSyncState(db, { search_catchup_at: started });
           const c = await syncBySearch(db, client, tracked, iso(new Date(new Date(high).getTime() - CATCHUP_SPAN_MS)), iso(new Date(high)), closing, { pastBudget: opts.pastBudget });
           items += c.count;
-          stopped = c.stopped;
+          catchupStopped = c.stopped;
         }
         // One org-wide search covers every tracked repo, so each counts as synced now.
         // The search read every home-org repo, so errors of earlier runs other than not-found are stale; a failure of this run (at >= started) stays.
@@ -1164,7 +1166,7 @@ async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, trac
         if (plan.failing.size && home) closing.push(() => clearRepoFailures(db, tracked.filter((x) => ownerOf(x).toLowerCase() === home.toLowerCase()), { kinds: ["transient", "error"], before: started }));
         // Not the repos that were never read in full (no high water) or that cannot be read.
         closing.push(() => markReposSyncedByError(db, tracked, started));
-        console.log(`${slices}${stopped ? "; the catch-up stopped at the time budget" : ""}`);
+        console.log(`${slices}${catchupStopped ? "; the catch-up stopped at the time budget" : ""}`);
         if (polls && pollSeen) {
           state.polled_at = started;
           if (pollSeen.count) {
@@ -1174,7 +1176,7 @@ async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, trac
           }
         }
         const at = plan.state.repos_refreshed_at;
-        if (!stopped && (!at || now.getTime() - new Date(at).getTime() >= META_REFRESH_MS)) {
+        if (!catchupStopped && (!at || now.getTime() - new Date(at).getTime() >= META_REFRESH_MS)) {
           // First: a repo the listing finds gone was synced until now.
           await close();
           await refreshRepoList(db, client, tracked, plan.failing);
@@ -1199,7 +1201,7 @@ async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, trac
     await close();
   }
   // History written before ids were bound: one batched pass, nothing when every login is bound. Not after a poll past its budget.
-  if (!stopped && (opts.full || (!opts.only.length && plan.state.author_ids_backfilled_at === null))) {
+  if (!stopped && !catchupStopped && (opts.full || (!opts.only.length && plan.state.author_ids_backfilled_at === null))) {
     try {
       const { backfillAuthorIds } = await import("./author-ids.ts");
       const bound = await backfillAuthorIds(db, client);
@@ -1211,7 +1213,7 @@ async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, trac
       await saveSyncState(db, { author_ids_error: `${iso(new Date())} ${(e as { type?: string })?.type ?? ""} ${msg}` });
     }
   }
-  return { mode, items, stopped };
+  return { mode, items, stopped, catchupStopped };
 }
 
 /**
@@ -1329,9 +1331,11 @@ export async function syncPass(db: Db, client: Querier, opts: SyncOpts, o: { rea
   try {
     const reason = await o.reason();
     if (reason) {
-      const { mode, items, stopped } = await runSync(db, client, opts).finally(() => o.afterPoll?.());
-      await finishSyncRun(db, row, { endedAt: iso(new Date()), mode: stopped ? `${mode}, stopped at the time budget` : mode, items });
-      const stop = stopped ? "; stopped at the time budget, the next run polls on from the saved high water" : "";
+      const { mode, items, stopped, catchupStopped } = await runSync(db, client, opts).finally(() => o.afterPoll?.());
+      const cut = stopped ? `${mode}, stopped at the time budget` : catchupStopped ? `${mode}, catch-up stopped at the time budget` : mode;
+      await finishSyncRun(db, row, { endedAt: iso(new Date()), mode: cut, items });
+      const stop = stopped ? "; stopped at the time budget, the next run polls on from the saved high water"
+        : catchupStopped ? "; the poll finished, the catch-up was cut short at the time budget and waits for the next hourly one" : "";
       console.log(`sync: mode=${mode} items=${items} points=${client.spent} left=${client.remaining} (${reason})${stop}`);
     } else {
       // The webhooks' re-reads keep the mirror current; the chores below still run on their own schedules.
