@@ -17,12 +17,50 @@ import { AnswerTimeout, ConnectionLost, isConflict, isConnectionLost, lostAfterW
 import { COLUMNS } from "./types.ts";
 
 /**
- * Connections per process role: the database allows 100 direct connections, shared by every process of the instance, and each
- * process that listens holds one more outside its pool, except a job process the runner started, which listens through the
- * runner (src/db/ipc-listener.ts). Up to 32 job processes run at once (DEFAULT_MAX_JOBS): 32 x 1 pool = 32, the dashboard
- * 8 + 4 + 2 listeners, runner 4 + 1, planner 2, periodic 2 + 1 come to about 56, leaving room for CLI sessions.
+ * Connections per process role. Each process that listens holds one more outside its pool, except the runner's worker and job
+ * processes, which listen through the runner (src/db/ipc-listener.ts). Jobs run in the runner's worker pool (src/runner/pool.ts)
+ * hold no connection of their own: W workers x 8 pool, plus up to EXCLUSIVE_AT_ONCE lock connections each, within the runner's
+ * worker budget (src/runner/pool.ts poolSize, AUTOCRAFT_DB_CONNECTIONS_RUNNER), flat in the number of jobs. A job in a process of its own (`runner_pool_steps` leaves its step out) holds 1. The
+ * dashboard 8 + 4 + 2 listeners, runner 4 + 1, planner 2 and periodic 2 + 1 come to about 24 per replica.
  */
-export const POOL_MAX: Record<DbRole, number> = { dashboard: 8, "dashboard-remote": 4, runner: 4, job: 1, planner: 2, periodic: 2, cli: 1 };
+export const POOL_MAX: Record<DbRole, number> = { dashboard: 8, "dashboard-remote": 4, runner: 4, worker: 8, job: 1, planner: 2, periodic: 2, cli: 1 };
+/** Db.exclusive lock connections a worker process holds at once (each lock takes a connection of its own): later ones wait their turn. */
+export const EXCLUSIVE_AT_ONCE = 2;
+
+/** Up to `n` holders at once: `take` waits up to `ms` for a turn and returns what gives it back (once). */
+class Turns {
+  #free: number;
+  readonly #waiting: (() => void)[] = [];
+  constructor(n: number) {
+    this.#free = n;
+  }
+
+  async take(ms: number): Promise<() => void> {
+    if (this.#free > 0) this.#free--;
+    else {
+      await new Promise<void>((resolve, reject) => {
+        const go = (): void => { clearTimeout(timer); resolve(); };
+        const timer = setTimeout(() => {
+          const i = this.#waiting.indexOf(go);
+          if (i >= 0) this.#waiting.splice(i, 1);
+          reject(new Error(`no lock connection free within ${Math.round(ms)} ms`));
+        }, Math.max(1, ms));
+        this.#waiting.push(go);
+      });
+    }
+    let given = false;
+    return () => {
+      if (given) return;
+      given = true;
+      const next = this.#waiting.shift();
+      if (next) next();
+      else this.#free++;
+    };
+  }
+}
+
+/** This process's turns for Db.exclusive lock connections (a worker process's alone are capped). */
+const lockTurns = new Turns(EXCLUSIVE_AT_ONCE);
 
 /** Key of the one writer lock every write takes (a write transaction, or a write statement outside one), so writes run one at a time as on SQLite. */
 export const WRITER_LOCK = 0x61637772; // "acwr"
@@ -502,8 +540,11 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
     loneRowWrite: () => !!opts.rowWrites && !fenceSql(),
     exclusiveLock: async (name: string, waitMs: number) => {
       // A connection of its own, outside the pool (a job's pool has one connection), closed with the lock: closing the
-      // session releases it, and so does the server when this process dies (SERVER_KEEPALIVE).
-      const wait = Math.max(1, Math.floor(waitMs));
+      // session releases it, and so does the server when this process dies (SERVER_KEEPALIVE). A worker process runs many
+      // jobs, so its lock connections are capped (EXCLUSIVE_AT_ONCE); the wait for a turn counts toward `waitMs`.
+      const t0 = Date.now();
+      const turn = opts.role === "worker" ? await lockTurns.take(waitMs) : () => {};
+      const wait = Math.max(1, Math.floor(waitMs - (Date.now() - t0)));
       const c = new pg.Client({ connectionString: pgConnectionString(url), application_name: "autocraft-lock", keepAlive: true, keepAliveInitialDelayMillis: CLIENT_KEEPALIVE_MS, connectionTimeoutMillis: 10_000, query_timeout: wait + 5_000 });
       let held = false;
       c.on("error", () => (held = false));
@@ -520,9 +561,10 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
         held = true;
       } catch (e) {
         await end();
+        turn();
         throw e;
       }
-      return { release: end, held: () => held };
+      return { release: async () => { await end(); turn(); }, held: () => held };
     },
     exec: async (op: Op, text: string, args: Args, tx: Tx | undefined) => {
       const { text: q, values } = bindParams(parse(text), args, (i) => `$${i + 1}`);

@@ -586,7 +586,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   params TEXT NOT NULL,               -- JSON object, validated
   requested_by TEXT NOT NULL,         -- login, 'pipeline' (autopilot), 'cli' (a command-line run) or 'cli-queue' (queued by a command)
   requested_at TEXT NOT NULL,
-  state TEXT NOT NULL,                -- queued | running | done | failed | cancelled
+  state TEXT NOT NULL,                -- queued | running | waiting (parked, holds no process) | done | failed | cancelled
   started_at TEXT, ended_at TEXT,
   progress TEXT,                      -- one line, set while running
   summary TEXT,                       -- one line when done

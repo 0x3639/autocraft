@@ -1678,6 +1678,9 @@ export interface Jobs {
   db_round_trips: number | null;
   db_ms: number | null;
   effects: number | null;
+  wake_key: string | null;
+  wake_at: string | null;
+  waits: Generated<number>;
 }
 
 export interface LandingRefusals {
@@ -2667,6 +2670,8 @@ export interface RemoteRunnerCooloffs {
   reason: string | null;
   failures: Generated<number>;
   failures_since: number | null;
+  drop_cooloffs: Generated<number>;
+  drop_cooloff_at: number | null;
 }
 
 export interface RepoDeps {
@@ -3090,6 +3095,7 @@ export interface TaskRuns {
   first_call_id: string | null;
   pass_record: string | null;
   job_ends: Generated<number>;
+  requested_workspace_id: string | null;
 }
 
 export interface Tasks {
@@ -3279,6 +3285,7 @@ export interface WorkspaceCalls {
   agent_login: string | null;
   progress: string | null;
   parent_id: number | null;
+  held_by: string | null;
 }
 
 export interface WorkspaceSessions {
@@ -3339,6 +3346,8 @@ export interface Workspaces {
   warm_commit: string | null;
   fail_kind: string | null;
   toolchain: Generated<string>;
+  served_by: string | null;
+  served_until: string | null;
 }
 
 export interface WritePace {
@@ -3993,7 +4002,7 @@ export const COLUMNS = {
   jev_unsure: ["prompt_id", "ref", "input_hash", "answer", "at"],
   job_items: ["id", "job_id", "repo", "number", "outcome", "at", "ref"],
   job_log_chunks: ["job_id", "seq", "start", "next_start", "chunk", "at"],
-  jobs: ["id", "step", "params", "requested_by", "requested_at", "state", "started_at", "ended_at", "progress", "summary", "error", "usage", "log_path", "pid", "cancel_requested_at", "cancel_requested_by", "repo", "items", "acted", "resumes", "crash_resumes", "lease_skips", "lease_skip_keys", "db_statements", "db_round_trips", "db_ms", "effects"],
+  jobs: ["id", "step", "params", "requested_by", "requested_at", "state", "started_at", "ended_at", "progress", "summary", "error", "usage", "log_path", "pid", "cancel_requested_at", "cancel_requested_by", "repo", "items", "acted", "resumes", "crash_resumes", "lease_skips", "lease_skip_keys", "db_statements", "db_round_trips", "db_ms", "effects", "wake_key", "wake_at", "waits"],
   landing_refusals: ["repo", "number", "head", "why", "detail", "task_id", "at"],
   lane_next: ["lane", "total", "items", "at"],
   lane_state: ["kind", "step", "repo", "value", "job_id", "at"],
@@ -4070,7 +4079,7 @@ export const COLUMNS = {
   remote_liveness: ["id", "alive_at", "since"],
   remote_no_taker: ["repo", "since"],
   remote_passages: ["id", "call_id", "run_id", "user_login", "repo", "passage_id", "page", "at"],
-  remote_runner_cooloffs: ["token_id", "login", "until", "reason", "failures", "failures_since"],
+  remote_runner_cooloffs: ["token_id", "login", "until", "reason", "failures", "failures_since", "drop_cooloffs", "drop_cooloff_at"],
   repo_deps: ["repo", "upstream", "sha", "pins", "read_at"],
   repo_permissions: ["login", "repo", "permission", "checked_at"],
   repo_step_approvals: ["repo", "step", "by", "at"],
@@ -4104,7 +4113,7 @@ export const COLUMNS = {
   sync_requests: ["repo", "number", "event", "requested_at"],
   sync_runs: ["started_at", "ended_at", "mode", "items", "error"],
   sync_state: ["id", "org_high_water", "full_sync_cursor", "search_catchup_at", "repos_refreshed_at", "main_ci_polled_at", "releases_polled_at", "releases_offset", "rate_remaining", "rate_reset_at", "points_last_run", "full_points_last_run", "author_ids_backfilled_at", "author_ids_error", "app_install_sweep_at", "webhook_at", "webhook_started_at", "polled_at", "poll_missed_at", "poll_missed", "deliveries_checked_at"],
-  task_runs: ["id", "task_id", "try", "runner_login", "runner_helper", "call_id", "workspace_id", "claimed_at", "ended_at", "end_kind", "outcome", "layer", "error", "fault", "end_data", "gate", "turns", "cost", "transcript", "login_cuts", "cost_unreported", "first_call_id", "pass_record", "job_ends"],
+  task_runs: ["id", "task_id", "try", "runner_login", "runner_helper", "call_id", "workspace_id", "claimed_at", "ended_at", "end_kind", "outcome", "layer", "error", "fault", "end_data", "gate", "turns", "cost", "transcript", "login_cuts", "cost_unreported", "first_call_id", "pass_record", "job_ends", "requested_workspace_id"],
   tasks: ["id", "repo", "number", "kind", "scope", "pushes", "instruction", "trigger", "requested_by", "requested_via", "head_at_start", "state", "outcome", "result", "pushed_head", "tries", "infra_failures", "not_before", "session_id", "created_at", "ended_at"],
   token_usage: ["run_id", "agent", "stage", "model", "repo", "items", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "started_at", "ended_at", "cost_usd"],
   tracked_repos: ["name", "added_by", "added_at", "pipeline", "workflow", "switched_by", "switched_at"],
@@ -4119,9 +4128,9 @@ export const COLUMNS = {
   work_leases: ["key", "job_id", "step", "taken_at"],
   workflow_actions: ["id", "workflow_id", "repo", "number", "kind", "by", "head", "state", "reason", "comment_url", "attempts", "created_at", "updated_at", "done_at", "close_as"],
   workflow_events: ["id", "workflow_id", "repo", "number", "login", "via", "kind", "parsed", "line", "at", "seen_at"],
-  workspace_calls: ["id", "workspace_id", "n", "tool", "args", "state", "result", "created_at", "started_at", "deadline_at", "finished_at", "run_id", "agent_login", "progress", "parent_id"],
+  workspace_calls: ["id", "workspace_id", "n", "tool", "args", "state", "result", "created_at", "started_at", "deadline_at", "finished_at", "run_id", "agent_login", "progress", "parent_id", "held_by"],
   workspace_sessions: ["id", "kind", "repo", "base_sha", "item", "prompt", "env_id", "keep", "deadline_sec", "state", "outcome", "workspace_id", "remote_call_id", "job_id", "requested_by", "for_login", "created_at", "updated_at", "ended_at"],
-  workspaces: ["id", "repo", "base_sha", "base_commit", "app", "env_id", "state", "state_at", "pod", "pod_created_at", "create_tries", "pvc", "node", "limits", "checkpoint", "checkpoint_at", "last_call_at", "next_call", "error", "owner", "created_at", "updated_at", "ended_at", "remote_call_id", "volume_fresh", "resume_tries", "checkpoint_error", "restored", "restored_at", "layout", "prepared", "warm", "warm_commit", "fail_kind", "toolchain"],
+  workspaces: ["id", "repo", "base_sha", "base_commit", "app", "env_id", "state", "state_at", "pod", "pod_created_at", "create_tries", "pvc", "node", "limits", "checkpoint", "checkpoint_at", "last_call_at", "next_call", "error", "owner", "created_at", "updated_at", "ended_at", "remote_call_id", "volume_fresh", "resume_tries", "checkpoint_error", "restored", "restored_at", "layout", "prepared", "warm", "warm_commit", "fail_kind", "toolchain", "served_by", "served_until"],
   write_pace: ["at", "identity", "owner"],
 } as const;
 

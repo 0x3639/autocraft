@@ -8,6 +8,7 @@ import { clearLeases, jobsWrite, loadJobs, loadLaneState, loadRunning, markCance
 import { failRunning } from "../data/inference/index.ts";
 import { clearJobReplies, withdrawJobCalls } from "../data/runners/index.ts";
 import { MAX_RESUMES } from "./resuming.ts";
+import { PARKED_EXIT } from "./park.ts";
 import { hasConnectionLost } from "../db/errors.ts";
 
 /** Error text of jobs a runner stop or restart ended without resuming them (resumeJob); the autopilot does not count them as failures. */
@@ -79,14 +80,14 @@ export async function dropJobCalls(db: Db, reason: string, ids: number[], keepOp
   outsideJobs(db, await clearJobReplies(db, ids, { keepOpenRuns }));
 }
 
-/** A queued job is cancelled at once; a running one is marked and the runner stops it. Throws JobError 404 and 409. */
+/** A queued or parked job is cancelled at once; a running one is marked and the runner stops it. Throws JobError 404 and 409. */
 export async function cancelJob(db: Db, id: number, by: string): Promise<void> {
   const r = (await loadJobs(db, [id])).get(id);
   if (!r) throw new JobError(404, `no job ${id}`);
-  if (r.state === "queued") {
+  if (r.state === "queued" || r.state === "waiting") {
     const done = await jobsWrite(db, async () => {
       const cancelled = await markCancelQueued(db, { ids: [id] }, by);
-      // A job waiting to resume leaves its earlier run's remote calls behind.
+      // A job waiting to resume (a parked one too) leaves its earlier run's remote calls behind.
       if (cancelled[0] && Number(cancelled[0].resumes) > 0) await dropJobCalls(db, "The job was cancelled.", [id]);
       return cancelled.length > 0;
     });
@@ -128,12 +129,14 @@ export async function resumeJob(db: Db, id: number, why: string, kind: "graceful
 
 /**
  * Records the end of a job whose process closed: done on exit 0, cancelled when a cancel was asked, else failed with the
- * reason. With `stopping` (the runner stops) a job that the stop ended resumes (resumeJob): state `queued`. So does a job
+ * reason. A job its process parked (src/runner/park.ts) is `waiting`, or `queued` when its wait ended as it parked: nothing to record. With `stopping` (the runner stops) a job that the stop ended resumes (resumeJob): state `queued`. So does a job
  * whose database connection broke (DB_LOST_EXIT), counted as a crash resume (MAX_RESUMES), so a database that stays away
  * ends it failed; its error then counts as AutoCraft's own (INFRA_ERROR), not its items'.
  */
-export async function endJob(db: Db, id: number, code: number | null, signal: NodeJS.Signals | null, spawnError: string | null, stopping = false): Promise<{ state: "done" | "failed" | "cancelled" | "queued"; error: string | null } | null> {
+export async function endJob(db: Db, id: number, code: number | null, signal: NodeJS.Signals | null, spawnError: string | null, stopping = false): Promise<{ state: "done" | "failed" | "cancelled" | "queued" | "waiting"; error: string | null } | null> {
   const row = (await loadJobs(db, [id])).get(id);
+  // Its process exits PARKED_EXIT only once the park is written; a job running again by then is a later run's.
+  if (code === PARKED_EXIT) return row && (row.state === "waiting" || row.state === "queued") ? { state: row.state, error: null } : null;
   if (!row || row.state !== "running") return null;
   const finished = code === 0 && !DEADLINE_ERROR.test(row.error ?? "");
   // Stopped by the stop: the process exited on the stop signal (exec.ts exits 143) or was killed. Another exit is the job's own result.

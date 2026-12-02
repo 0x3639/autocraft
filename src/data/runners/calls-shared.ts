@@ -79,6 +79,7 @@ export const IDLE_FRESH_MS = scaled(45_000);
 /** A lease whose last heartbeat is at most this old shows its helper is running: three heartbeats (src/remote/protocol.ts HEARTBEAT_S, 30 s). */
 export const LIVE_LEASE_MS = 3 * scaled(30 * 1000);
 export const DROP_WINDOW_MS = scaled(2 * 3600_000);
+export const DROP_COOLOFF_RESET_MS = scaled(24 * 3600_000);
 export const FAILURE_WINDOW_MS = scaled(30 * 60_000);
 
 /** Prompts that judge an item: a lower tier never answers them. */

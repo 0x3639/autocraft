@@ -217,12 +217,13 @@ export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId
  * are not read yet; the same poll reads them. `what: "carry"`: AutoCraft opens the pull request that carries this one
  * (ItemRow.carry) and closes this one; `reason` says why it cannot push here. `what: "changes-requested"`: `reviewer` names the
  * writers whose review holds the PR (MergeFacts.changesRequested); a mirror event on the item re-checks it. `what: "dep-default"`:
- * the head pins `pin`, which is not on its repo's default branch; the sync checks again when that branch moves (src/deps/links.ts
- * recheckOffDefault) and tells the item; `unchecked`: GitHub could not say through the infra retry series, so it is held as off.
+ * the head pins `pin`, which is not on its repo's default branch nor on `branches` (its other integration branches); the sync
+ * checks again when the default branch moves and each OFF_DEFAULT_RECHECK_MS (src/deps/links.ts recheckOffDefault) and tells the
+ * item; `unchecked`: GitHub could not say through the infra retry series, so it is held as off.
  * `what: "dep-check"`: GitHub has not said yet whether pin `pin` is on its repo's default branch; the sync asks again on the infra
  * retry series and tells the item when it answers or the series runs out.
  */
-export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "upstream" | "deps" | "dep-default" | "dep-check" | "carry"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; item?: ItemKey; branch?: string; head?: string; pin?: PinRef; hidden?: true; unchecked?: true }>;
+export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "upstream" | "deps" | "dep-default" | "dep-check" | "carry"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; item?: ItemKey; branch?: string; head?: string; pin?: PinRef; hidden?: true; unchecked?: true; branches?: string[] }>;
 /** A commit of tracked repo `repo` (its name) that a PR head pins. */
 export type PinRef = { repo: string; commit: string };
 export type AuthorWait = WaitBase<"author", { what: "push" | "reply" | "ready"; asked?: string; askedBy?: string }>;
@@ -894,8 +895,10 @@ export type LinkFacts = {
   offDefault?: OffDefaultPin[];
 };
 /**
- * A pin on tracked repo `upstream` (its name) at `commit`, which is not on its default branch, read at PR head `head`; `crates`:
- * the crates that use it.
+ * A pin on tracked repo `upstream` (its name) at `commit`, which is not on any of its integration branches (its default branch,
+ * or one its pull requests merge into: `branches`, those other than the default branch), read at PR head `head`; `crates`: the
+ * crates that use it. `merged`: the upstream pull request holding the commit that merged into an integration branch by a squash
+ * or rebase, with its merge commit; `repinRan`: an automatic autorepin of that pull request ended on this item.
  */
 export type OffDefaultPin = {
   upstream: string; commit: string; crates: string[]; head: string;
@@ -905,12 +908,20 @@ export type OffDefaultPin = {
   check: "off" | "checking" | "failed";
   /** Moves of the upstream's default branch after which it was still off (OFF_DEFAULT_MOVES). */
   moves: number;
+  branches?: string[];
+  merged?: { number: number; commit: string };
+  repinRan?: boolean;
 };
 /**
  * Moves of an upstream's default branch without a pinned commit after which the PR's maintainers are asked how to go on: by
  * then the commit is unlikely to get there (a tag on a release branch, a squash-merged PR the mirror did not link).
  */
 export const OFF_DEFAULT_MOVES = 3;
+/**
+ * A pin found off its upstream's integration branches is checked again after this long even when the default branch did not
+ * move: the commit can reach another integration branch, or a pull request holding it can merge, with no event AutoCraft sees.
+ */
+export const OFF_DEFAULT_RECHECK_MS = 3600_000;
 /** `head`: the PR head a manifest link was read at (null for a text link); a person's `ignore` of the link names it. */
 export type WaitLink = { item: ItemKey; source: "manifest" | "body"; state: "open" | "merged" | "closed" | "unknown"; pin: string | null; head: string | null; atHead: boolean; repinRan: boolean };
 

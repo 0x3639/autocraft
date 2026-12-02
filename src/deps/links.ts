@@ -9,7 +9,7 @@ import { failPrDeps, findCycle, loadLinks, loadPrDeps, loadRepoDeps, loadWaitGra
 import { freshConfig, loadTrackedRepos, setting, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { loadItemRows } from "../data/item/index.ts";
 import { loadItems, loadLatestMainHeads } from "../data/mirror/index.ts";
-import { itemId, type ItemEvent, type ItemKey } from "../item/contract.ts";
+import { itemId, OFF_DEFAULT_RECHECK_MS, type ItemEvent, type ItemKey } from "../item/contract.ts";
 import { emit } from "../item/events.ts";
 import { depFiles, lockField } from "../build/mirror-sources.ts";
 import { perAlias } from "../github/aliased.ts";
@@ -216,6 +216,12 @@ function asksOf(pins: readonly DepPin[], self: string, u: Upstreams): DefaultAsk
   });
 }
 
+/** A pin's reading as stored (OnDefault): what holds it, or, while it is off, when it was checked and what else may end that. */
+function readingOf(upstream: string, r: Reading, seen: string | undefined, at: string, moves = 0): OnDefault {
+  const off = r.on ? {} : { checkedAt: at, ...(r.branches?.length ? { branches: r.branches } : {}), ...(r.merged ? { merged: r.merged } : {}) };
+  return { upstream, main: r.main, ...(seen ? { seen } : {}), on: r.on, ...(moves ? { moves } : {}), ...(r.branch ? { branch: r.branch } : {}), ...off };
+}
+
 /**
  * `pins` with each checked commit's reading (OnDefault). `main` is the default branch head GitHub compared the commit with, and
  * `seen` the mirror's head when it has one, since the check is made again when the mirror's head moves past both. A commit GitHub gave no answer for is stored as one failed try (`on` null), which
@@ -228,7 +234,7 @@ function withOnDefault(pins: readonly DepPin[], self: string, u: Upstreams, got:
     if (!name || name === self || !commit) return p;
     const r = got.get(defaultKey(p.repo, commit));
     const seen = u.mains.get(name);
-    return { ...p, onDefault: r ? { upstream: name, main: r.main, ...(seen ? { seen } : {}), on: r.on } : { upstream: name, main: "", ...(seen ? { seen } : {}), on: null, fails: 1, at } };
+    return { ...p, onDefault: r ? readingOf(name, r, seen, at) : { upstream: name, main: "", ...(seen ? { seen } : {}), on: null, fails: 1, at } };
   });
 }
 
@@ -270,7 +276,7 @@ export async function syncPrDeps(db: Db, client: Querier, now: Date = new Date()
     const reads = chunk.map((_, j) => { const f = files[j]; return f ? readDeps(f) : null; });
     let onDefault: Map<string, Reading>;
     try {
-      onDefault = await readOnDefault(client, reads.flatMap((r, j) => (r ? asksOf(r.pins, chunk[j]!.item.repo, upstreams!) : [])));
+      onDefault = await readOnDefault(client, reads.flatMap((r, j) => (r ? asksOf(r.pins, chunk[j]!.item.repo, upstreams!) : [])), now.getTime());
     } catch (e) {
       if (limited(e)) break;
       onDefault = new Map();
@@ -297,12 +303,14 @@ export async function syncPrDeps(db: Db, client: Querier, now: Date = new Date()
 }
 
 /**
- * The pins of open PR heads with a goal that the head changes (changedFrom) and whose commit is not known to be on its
- * upstream's default branch, checked again: one found off it once that branch's head in the mirror moved past the one it was
- * read at (a merge there can bring the commit), one with no answer yet on the infra retry series. A failed try is recorded
+ * The pins of open PR heads with a goal that the head changes (changedFrom) and whose commit is not known to be on one of its
+ * upstream's integration branches, checked again: one found off them once the default branch's head in the mirror moved past
+ * the one it was read at (a merge there can bring the commit), or OFF_DEFAULT_RECHECK_MS after its last check (the commit can
+ * reach another integration branch, or a pull request holding it merge, with no event the mirror sees), and one with no answer
+ * yet on the infra retry series. A failed try is recorded
  * with its count, so it waits out its backoff like a first try. A change the merge sees (the commit got there, an answer came,
  * the retry series ran out, or the branch moved OFF_DEFAULT_MOVES times without it) sends `links-changed` to its PR, which
- * decides again. DEPS_PER_PASS heads at most. Rate limits end the pass. Returns how many PRs it told.
+ * decides again, as does a squash-merged pull request found holding it (OnDefault.merged). DEPS_PER_PASS heads at most. Rate limits end the pass. Returns how many PRs it told.
  */
 export async function recheckOffDefault(db: Db, client: Querier, at: string): Promise<number> {
   const nowMs = Date.parse(at);
@@ -320,6 +328,7 @@ export async function recheckOffDefault(db: Db, client: Querier, at: string): Pr
     const d = p.onDefault;
     if (!d || d.on === true || !pinCommit(p) || !changedFrom(base.get(repo) ?? [], p) || !tryDue(d, nowMs)) return false;
     if (d.on === null) return true;
+    if (!d.checkedAt || nowMs - Date.parse(d.checkedAt) >= OFF_DEFAULT_RECHECK_MS) return true;
     const main = u.mains.get(d.upstream);
     return !!main && main !== d.main && main !== d.seen;
   };
@@ -327,12 +336,12 @@ export async function recheckOffDefault(db: Db, client: Querier, at: string): Pr
   if (!due.length) return 0;
   let got: Map<string, Reading>;
   try {
-    got = await readOnDefault(client, due.flatMap((x) => asksOf(x.pins.filter(dueIn(x.item.repo)), x.item.repo, u)));
+    got = await readOnDefault(client, due.flatMap((x) => asksOf(x.pins.filter(dueIn(x.item.repo)), x.item.repo, u)), nowMs);
   } catch (e) {
     if (limited(e)) return 0;
     got = new Map();
   }
-  const view = (d: OnDefault | undefined): string => (d ? `${pinCheck(d)}:${(d.moves ?? 0) >= OFF_DEFAULT_MOVES}` : "");
+  const view = (d: OnDefault | undefined): string => (d ? `${pinCheck(d)}:${(d.moves ?? 0) >= OFF_DEFAULT_MOVES}:${d.branches?.join(",") ?? ""}:${d.merged?.number ?? ""}` : "");
   let told = 0;
   for (const x of due) {
     const isDue = dueIn(x.item.repo);
@@ -345,9 +354,7 @@ export async function recheckOffDefault(db: Db, client: Querier, at: string): Pr
       // before (the mirror may only have caught up with it); an answer to a try that had none counts nothing yet.
       const moves = r && !r.on ? (d.moves ?? 0) + (d.on === false && r.main !== d.main ? 1 : 0) : 0;
       const seen = u.mains.get(d.upstream);
-      const next: OnDefault = r
-        ? { upstream: d.upstream, main: r.main, ...(seen ? { seen } : {}), on: r.on, ...(moves ? { moves } : {}) }
-        : { ...d, fails: (d.fails ?? 0) + 1, at };
+      const next: OnDefault = r ? readingOf(d.upstream, r, seen, at, moves) : { ...d, fails: (d.fails ?? 0) + 1, at, ...(d.on === false ? { checkedAt: at } : {}) };
       if (view(next) !== view(d)) changed = true;
       return { ...p, onDefault: next };
     });

@@ -9,6 +9,7 @@ import { isConflict } from "./errors.ts";
 import { noteDomainRestart, noteDomainRetry, noteWriteLock, type LockKind } from "./lock-stats.ts";
 import type { DB, DbEvent, DbStats, Dialect, ListenOptions, NamedParams, ObserveOpts, Param, QueryOpts, Row, RunResult, Statement, Subscription, WriteOptions } from "./index.ts";
 import type { QueryDb } from "./query-db.ts";
+import { refuseEnded } from "../runner/job-scope.ts";
 
 export type Op = "get" | "all" | "run";
 export type Args = readonly (Param | NamedParams)[];
@@ -337,6 +338,7 @@ export class Handle implements QueryDb {
   }
 
   async all<O>(q: Compilable<O>, o?: QueryOpts): Promise<O[]> {
+    refuseEnded();
     const c = q.compile();
     this.#refuseInRead(!WRITE_NODE.test(c.query.kind));
     const shared = this.#sharedReads();
@@ -501,6 +503,7 @@ export class Handle implements QueryDb {
    * Inside `together` it first sends the reads issued before it on the same connection or transaction.
    */
   async #forgetting<T>(write: () => Promise<T>): Promise<T> {
+    refuseEnded();
     if (this.#together.getStore()) await this.#flush(this.#current()?.trx ?? this.#engine.kysely);
     this.#sharedReads()?.clear();
     try {
@@ -622,6 +625,7 @@ export class Handle implements QueryDb {
 
   prepare(text: string): Statement {
     const exec = async (op: Op, args: Args) => {
+      refuseEnded();
       if (op === "run") this.#refuseInRead(SELECT_TEXT.test(text));
       const m = this.#meters.getStore();
       if (m) m.statements++;
@@ -686,6 +690,7 @@ export class Handle implements QueryDb {
   }
 
   async read<T>(fn: () => Promise<T>): Promise<T> {
+    refuseEnded();
     // On SQLite in memory a wave waiting outside would wait for the snapshot's connection, which `fn` may be waiting on.
     if (this.#together.getStore()) await this.#flush(this.#current()?.trx ?? this.#engine.kysely);
     return await this.#transaction("read", fn, {});

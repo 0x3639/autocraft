@@ -199,7 +199,7 @@ describe("user-local remote calls", async () => {
     assert.match(runs[1]!.error!, /lease expired/);
   });
 
-  test("three lost leases of distinct calls of one Task Runner within two hours cool it off for six hours; its next claim says why and until when; the user's other runner keeps claiming; an operator clears it", async () => {
+  test("three lost leases of distinct calls of one Task Runner within two hours cool it off for a short while; its next claim says why and until when; the user's other runner keeps claiming; an operator clears it", async () => {
     await db.run(db.k.insertInto("access").values({ login: "erin", role: "maintainer" }));
     const tokens = await mapSeq([1, 2], async () => (await createToken(db, "erin", "helper", { kind: "runner" })).row.id);
     const erin: Caller = { tokenId: tokens[0]!, login: "erin", role: "maintainer" };
@@ -236,7 +236,7 @@ describe("user-local remote calls", async () => {
     await lose(third.id, at(4));
     const reply = await claimCall(db, erin, claim(), canWrite);
     assert.equal(reply.lease, null);
-    assert.equal(reply.lease === null && reply.until, at(4) + 6 * 3600_000);
+    assert.ok(reply.lease === null && reply.until! > at(4) && reply.until! < at(4) + 3600_000, "the first cool-off is short");
     assert.match(reply.lease === null ? reply.reason ?? "" : "", /3 times within 2 hours/);
     assert.equal((await claimCall(db, other, claim(), canWrite)).lease?.id, third.id, "the same user's other Task Runner keeps claiming");
     assert.deepEqual(await clearCooloff(db, { tokenId: tokens[0]! }, "test"), [tokens[0]]);

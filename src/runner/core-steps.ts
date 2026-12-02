@@ -25,13 +25,14 @@ import { StoppedError } from "../agents/call.ts";
 import { withdrawCall } from "../remote/calls.ts";
 import { takeReplies } from "../data/runners/index.ts";
 import { earlierCallOf, HarnessFault } from "../task/session.ts";
+import { ParkedError, parkAlso, wakeKey } from "./park.ts";
 import { codeVersion, loadCoreHealth, released, releaseFaults, storeLayerHealth } from "./core-health.ts";
 import { emitAutoEligible } from "../item/auto-rule.ts";
 import { probedLayers, probeLayers } from "../effects/infra.ts";
 import { infraWaitLayers, itemsInStates, loadItemRows, mergeQueueRepos, waitsDue } from "../data/item/index.ts";
 import { overdueNotices } from "../item/notices.ts";
 import { dueEffects, insertEffects } from "../data/effects/index.ts";
-import { endedRunsOfRunningTasks, endRun, insertRun, liveRuns, loadTask, moveTask, queuedTasks, takeOverRun } from "../data/task/index.ts";
+import { endedRunsOfRunningTasks, endRun, insertRun, liveRuns, loadTask, moveTask, takeOverRun } from "../data/task/index.ts";
 import { freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { activeBatchRepos } from "../data/merge/index.ts";
 import { loadLaneState, loadLiveJobs, saveLaneState, saveSweepMark } from "../data/jobs/index.ts";
@@ -249,6 +250,7 @@ async function claimable(db: Db, now: string, only?: number): Promise<{ task: Ta
  */
 export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
   if (!(await coreOn(db))) return OFF;
+  if (o.taskId !== undefined) parkAlso([wakeKey.task(o.taskId)]);
   const clock = deps?.now ?? wall;
   const log = o.log ?? (() => {});
   const work: { task: Task; run: TaskRun }[] = [];
@@ -287,13 +289,17 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
     }
   }
 
+  // A run that parked (src/runner/park.ts) stays open: the job parks once every run here settled, and goes on from it when woken.
+  let parked: ParkedError | null = null;
   await Promise.all(work.map(async ({ task, run }) => {
     try {
       await execute(db, task, run, deps, clock, log);
     } catch (e) {
-      log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: ${e instanceof Error ? e.message : String(e)}`);
+      if (e instanceof ParkedError) parked ??= e;
+      else log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: ${e instanceof Error ? e.message : String(e)}`);
     }
   }));
+  if (parked) throw parked;
   return { did: work.length + lost };
 }
 
@@ -332,6 +338,7 @@ async function execute(db: Db, task: Task, run: TaskRun, deps: Partial<CoreDeps>
     const kind = deps?.kinds?.[task.kind] ?? KINDS[task.kind];
     end = kind.run ? await kind.run(db, task, run, { session, gate: g }) : await runTask(db, task, run, kind, session);
   } catch (e) {
+    if (e instanceof ParkedError) throw e;
     // runTask ends every failure itself, except a stop of its job (StoppedError), AutoCraft's own fault (HarnessFault) and a
     // fault before it ran. An own fault (FaultEnd) holds `harness` on health, and the task waits for a deploy of new code
     // (src/runner/core-health.ts releaseFaults), with no backoff and no try.

@@ -67,6 +67,7 @@ export async function leaseCall(db: Db, req: LeaseRequest): Promise<Lease | "lim
       }
       // The fast lane says nothing about the helper's other slots: only their claims mark it idle or busy.
       if (req.clearIdle) await q.run(q.k.updateTable("main.remote_helpers").set({ idle_claim_at: null }).where("token_id", "=", caller.tokenId));
+      // A job parked on the call sleeps on while the Task Runner runs it (the pool's host serves its workspace tools): its end wakes it.
       return { id: req.id, secret, runId, bundle: req.rewrite?.bundle ?? req.source.bundle, attempt: Number(r.attempt) };
     }, { lock: remoteLeaseLock(login) }).then((res) => {
       if (typeof res === "object" && res !== null) takeFromQueueCache(db, req.id);
