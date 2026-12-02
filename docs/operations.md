@@ -1051,6 +1051,25 @@ Running two replicas in Kubernetes:
 - `/data` is per pod (an `emptyDir`): caches, checkouts, fixup clones, the item snapshot, the reference search index, job log files and `HOME`; a new pod rebuilds them. The files that are not a cache are on one ReadWriteMany claim mounted by `subPath` at their usual paths, so every replica sees the same ones: `/data/reference` and `/data/artifacts`.
 - `terminationGracePeriodSeconds` stays above `AUTOCRAFT_STOP_TIMEOUT`, so a clean stop hands over without killing jobs.
 
+### Scale load test
+
+`pnpm loadtest:scale` runs the whole instance on one machine and checks whether writes and running tasks keep up with Task Runner and cluster capacity. It needs Docker (rootless works), `git` and `bwrap`, and makes no model call and no GitHub request. `--smoke` is a small run of 3 to 4 minutes (30 review tasks over 8 repos, 5 Task Runners); the full run (400 review tasks over 40 repos, 25 Task Runners with 4 slots each) takes up to 20 minutes.
+
+What runs: a throwaway Postgres with `max_connections` 200 (`scripts/pg-test.sh`); two dashboards; a runner leader and a standby (`AUTOCRAFT_RUNNER_REPLICAS=2`); a `periodic` copy whose chore is an idle process; and real Task Runners (`worker/autocraft.mjs work`). What is faked:
+
+| Part | Stand-in |
+|---|---|
+| The model | `scripts/loadtest/fake-harness.mjs` as the Task Runners' `claude`: replies with a clean review report after 2 to 10 minutes, scaled |
+| The cluster | `scripts/loadtest/cluster.mjs`, reached through `AUTOCRAFT_KUBE_FAKE=<url>` (`src/build/kube-fake.ts`): pods start after 7 minutes, scaled; exec answers the workspace helper with success |
+| GitHub reads and writes | `scripts/loadtest/fake-gh.mjs` first on `PATH` as `gh`; every call is logged to `logs/gh.jsonl` |
+| Repositories | local bare repositories in the fixup clone directory, also served by `git daemon`; `https://github.com/loadtest/` points at it through `GIT_CONFIG_*` |
+
+One maintainer asks for `review` on every PR at once. Faults: a rolling runner restart every 10 scaled minutes, one runner leader SIGKILL, one dashboard restart and one Task Runner SIGKILL. The worker SIGKILL fault waits for the worker pool.
+
+The test samples the writer lock and the connections every second (`src/db/lock-sample.ts`), reads the runner's `scale` mark, and prints the writer waits, the waiter and connection peaks per process role, tasks running against min(slots, open tasks) over time, the calls and the job memory per running task. It exits 1 when any of these holds: a lock or connect timeout in a log; a writer wait over 2 s; connections above the fixed processes' plus 8 × (8 + 1), or growing with running jobs; a task job held by a run that waits (no call, or a call no Task Runner holds) for over 2 scaled minutes; tasks running under 0.9 × min(slots, open tasks) for over 5 scaled minutes after the ramp; a leased call failed with "runner stopped"; job memory over 30 MB per running task; a task not ended. On today's process model (two connections per job, no parking) several of them fail by design: the test measures how far the instance is from the scale plan's targets.
+
+Options: `--tasks N`, `--repos N`, `--runners N`, `--slots N`, `--runner-jobs N` (sets `AUTOCRAFT_RUNNER_JOBS`), `--time-scale S` (default 0.1), `--max-minutes M`, `--no-faults`, `--dir D`. Logs, the job logs and `samples.json` stay in the work directory (default `~/.cache/scale-loadtest/<smoke|full>-<time>`); the Postgres container is removed at the end.
+
 ### Sandbox (bubblewrap)
 
 Tool-using Claude calls run in `bwrap` (see Pipeline runner). Docker's default profile blocks it in two places: the seccomp profile denies creating the user namespace, and the masked paths under `/proc` deny the `--proc /proc` mount. Tested with rootless Docker on a kernel that allows unprivileged user namespaces:
