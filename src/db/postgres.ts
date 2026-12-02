@@ -19,8 +19,8 @@ import { COLUMNS } from "./types.ts";
 /**
  * Connections per process role. Each process that listens holds one more outside its pool, except the runner's worker and job
  * processes, which listen through the runner (src/db/ipc-listener.ts). Jobs run in the runner's worker pool (src/runner/pool.ts)
- * hold no connection of their own: W workers (at most 8) x 8 pool, plus up to EXCLUSIVE_AT_ONCE lock connections each, is at
- * most 80, flat in the number of jobs. A job in a process of its own (`runner_pool_steps` leaves its step out) holds 1. The
+ * hold no connection of their own: W workers x 8 pool, plus up to EXCLUSIVE_AT_ONCE lock connections each, within the runner's
+ * worker budget (src/runner/pool.ts poolSize, AUTOCRAFT_DB_CONNECTIONS_RUNNER), flat in the number of jobs. A job in a process of its own (`runner_pool_steps` leaves its step out) holds 1. The
  * dashboard 8 + 4 + 2 listeners, runner 4 + 1, planner 2 and periodic 2 + 1 come to about 24 per replica.
  */
 export const POOL_MAX: Record<DbRole, number> = { dashboard: 8, "dashboard-remote": 4, runner: 4, worker: 8, job: 1, planner: 2, periodic: 2, cli: 1 };

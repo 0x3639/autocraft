@@ -9,23 +9,47 @@
 // - a worker whose beat stops (a job blocks its event loop) is restarted the same way; one that reports an ended job's work
 //   still running (`stuck`) takes no new jobs and is replaced once its jobs have ended.
 import { spawn, type ChildProcess } from "node:child_process";
-import { closeSync, openSync } from "node:fs";
-import { cpus } from "node:os";
+import { closeSync, openSync, readFileSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Db } from "../db/index.ts";
 import { dbEnv } from "../db/open.ts";
+import { EXCLUSIVE_AT_ONCE, POOL_MAX } from "../db/postgres.ts";
 import { forwardListens, LISTEN_VIA_ENV } from "../db/ipc-listener.ts";
 import { envVar } from "../env.ts";
 import { BEAT_MS, isPoolMessage, POOL_KIND, type FromWorker, type ToWorker } from "./worker-main.ts";
 
 const CLI = fileURLToPath(new URL("../cli.ts", import.meta.url));
 
-/** Worker processes: AUTOCRAFT_RUNNER_WORKERS, else one per CPU but one, from 2 to 8; 2 on SQLite, where writes go one at a time anyway. */
-export function poolSize(dialect: "sqlite" | "postgres", n: number = cpus().length): number {
+/**
+ * The database connections the runner's workers may hold in all (AUTOCRAFT_DB_CONNECTIONS_RUNNER): by default what a server of
+ * 200 connections leaves beside six replicas of the other processes at about 24 each.
+ */
+export const WORKER_CONNECTIONS_DEFAULT = 200 - 6 * 24;
+
+/** The CPUs this process may use: the container's CPU limit (cgroup v2 cpu.max) when lower than the CPUs it may run on. */
+export function cpuLimit(): number {
+  const n = availableParallelism();
+  try {
+    const [quota, period] = readFileSync("/sys/fs/cgroup/cpu.max", "utf8").trim().split(/\s+/);
+    if (quota !== "max" && Number(quota) > 0 && Number(period) > 0) return Math.max(1, Math.min(n, Math.ceil(Number(quota) / Number(period))));
+  } catch { /* no cgroup v2 limit to read */ }
+  return n;
+}
+
+/**
+ * Worker processes: AUTOCRAFT_RUNNER_WORKERS, else one per CPU of the container's limit but one, from 2 to 8; 2 on SQLite, where
+ * writes go one at a time anyway. On Postgres at most as many as the connection budget holds, each with its pool and its lock
+ * connections (src/db/postgres.ts), and at least 1.
+ */
+export function poolSize(dialect: "sqlite" | "postgres", n: number = cpuLimit()): number {
   const set = Number(envVar("RUNNER_WORKERS"));
-  if (Number.isInteger(set) && set > 0) return Math.min(set, 32);
-  return dialect === "sqlite" ? 2 : Math.min(8, Math.max(2, n - 1));
+  const want = Number.isInteger(set) && set > 0 ? Math.min(set, 32) : dialect === "sqlite" ? 2 : Math.min(8, Math.max(2, n - 1));
+  if (dialect === "sqlite") return want;
+  const budget = Number(envVar("DB_CONNECTIONS_RUNNER"));
+  const total = Number.isInteger(budget) && budget > 0 ? budget : WORKER_CONNECTIONS_DEFAULT;
+  return Math.max(1, Math.min(want, Math.floor(total / (POOL_MAX.worker + EXCLUSIVE_AT_ONCE))));
 }
 
 /** Jobs one worker runs at once (AUTOCRAFT_RUNNER_WORKER_JOBS, default 24). */
