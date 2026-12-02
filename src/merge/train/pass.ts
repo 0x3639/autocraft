@@ -18,7 +18,7 @@ import { CAR_PUBLISH_BACKOFF_MIN, CAR_PUBLISH_RETRY_MIN, CAR_PUBLISH_TRIES } fro
 import { BatchGit } from "../batch-git.ts";
 import { queueAuthors } from "./authors.ts";
 import { buildBurst, type BurstCar } from "./build.ts";
-import { githubCarCi, MEMBER_LEFT, NOT_GRANTED, silentCar, UNREPORTED_NOTE } from "./ci.ts";
+import { githubCarCi, MEMBER_LEFT, NOT_GRANTED, silentCar, TIP_MISSING, UNREPORTED_NOTE } from "./ci.ts";
 import { closeRule } from "./close.ts";
 import type { CarChange, CarPlace, MergeEvent, TrainPassResult } from "./events.ts";
 import { handleFailures, type FailureOptions } from "./failure.ts";
@@ -210,10 +210,15 @@ async function cutOver(ctx: PassCtx, train: Train): Promise<Train> {
 
 const START_TRY = /\(start try (\d+)\)/;
 
+/** The fixed refusals of a car's start, kept whole in its summary. */
+const fixedWhy = (error: string): string => (error === MEMBER_LEFT || error === NOT_GRANTED || error === TIP_MISSING ? error : oneLine(error));
+
 /**
  * Cars whose CI did not start (a push or PR creation that failed, or a pass that stopped between building and starting). A member no
- * longer queued at its car head leaves and the car is rebuilt without it; otherwise the start is tried again after each
- * CAR_PUBLISH_RETRY_MIN period, and after CAR_PUBLISH_TRIES the car ends, its PRs go back to the queue and the cars above are rebuilt.
+ * longer queued at its car head leaves and the car is rebuilt without it. A car whose tip is not in the git cache is rebuilt at once
+ * on its base (the same members on the same base give the same tip), without counting a start try, once the base is in the cache;
+ * a base that cannot be had counts as a try. Otherwise the start is tried again after each CAR_PUBLISH_RETRY_MIN period, and after
+ * CAR_PUBLISH_TRIES the car ends, its PRs go back to the queue and the cars above are rebuilt.
  */
 async function startPending(ctx: PassCtx, train: Train, rebuild: RebuildOptions): Promise<Train> {
   const queued = new Map(ctx.queue.map((w) => [w.item.number, w.head]));
@@ -233,8 +238,14 @@ async function startPending(ctx: PassCtx, train: Train, rebuild: RebuildOptions)
       train = { ...train, cars: train.cars.map((c) => (c.id === car.id ? { ...c, state: "open", pr: r.pr, fork: r.fork, prAt: r.at, summary: null } : c)) };
       continue;
     }
+    let why = fixedWhy(r.error);
+    if (r.error === TIP_MISSING) {
+      // Pushing again cannot bring the tip back; a rebuild on the same base makes the same commit again.
+      const missing = await baseMissing(ctx, stackOf(train), idx);
+      if (!missing) return await rebuildFrom(ctx, train, idx, car.base, TIP_MISSING, rebuild);
+      why = `${TIP_MISSING}, and ${missing}`;
+    }
     // A member that left or lost its grant shows in the queue by the next pass, which rebuilds without it.
-    const why = r.error === MEMBER_LEFT || r.error === NOT_GRANTED ? r.error : oneLine(r.error);
     if (tries + 1 >= CAR_PUBLISH_TRIES) {
       const summary = `${PUBLISH_FAILED_NOTE} ${tries + 1} tries: ${why}`.slice(0, 400);
       await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { state: "failed", summary }, onlyIf: ACTIVE_BATCH }]);
@@ -246,6 +257,26 @@ async function startPending(ctx: PassCtx, train: Train, rebuild: RebuildOptions)
     ctx.log(`  ${car.branch}: its CI did not start (try ${tries + 1}): ${why}`);
   }
   return train;
+}
+
+/**
+ * Brings the base of the stack's car `idx` into the git cache for its rebuild: the default branch for the bottom car, the tip of the
+ * car below (fetched from the branch it was pushed to) for a car above. Why the base is not there, or null when it is.
+ */
+async function baseMissing(ctx: PassCtx, stack: readonly Car[], idx: number): Promise<string | null> {
+  const car = stack[idx]!;
+  const below = idx > 0 ? stack[idx - 1]! : null;
+  try {
+    await ctx.git.init();
+    if (!await ctx.git.hasCommit(car.base)) {
+      if (below) await ctx.git.haveCar({ id: below.id, commit_sha: below.tip, branch: below.branch, fork: below.fork });
+      else await ctx.git.fetchMain(ownerOf(ctx.repo), ctx.repo, await branchOf(ctx.db, ctx.repo));
+    }
+    if (await ctx.git.hasCommit(car.base)) return null;
+    return `its base ${short(car.base)} could not be fetched`;
+  } catch (e) {
+    return `its base ${short(car.base)} could not be fetched: ${errorOf(e)}`;
+  }
 }
 
 /**
@@ -399,7 +430,8 @@ async function buildAndStart(ctx: PassCtx, train: Train, layers: Waiting[][], ma
       await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at }, onlyIf: ACTIVE_BATCH }]);
       cars.push({ ...car, state: "open", pr: r.pr, fork: r.fork, prAt: r.at });
     } else {
-      const summary = `CI not started (start try 1): ${r.error === MEMBER_LEFT || r.error === NOT_GRANTED ? r.error : oneLine(r.error)}`.slice(0, 400);
+      // A tip missing from the cache counts no try: the next pass rebuilds the car at once.
+      const summary = (r.error === TIP_MISSING ? `CI not started: ${TIP_MISSING}` : `CI not started (start try 1): ${fixedWhy(r.error)}`).slice(0, 400);
       await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { summary }, onlyIf: ACTIVE_BATCH }]);
       ctx.log(`  ${car.branch}: ${summary}`);
       cars.push({ ...car, summary });
