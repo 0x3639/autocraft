@@ -16,6 +16,7 @@ import { ParallelError, setStepParallel, stepParallelSetting } from "./concurren
 import { DEFAULT_MAX_JOBS, JOB_CAPACITY_MARK, Runner, runnerLockPath } from "./runner.ts";
 import { capacityOf, capacityText } from "./capacity.ts";
 import { scaleOf, scaleText, SCALE_MARK } from "./scale.ts";
+import { idleText } from "../sched/idle.ts";
 import { loadLaneState } from "../data/jobs/index.ts";
 import { loadSteps } from "./steps.ts";
 import { dbReady, startHealthServer } from "../health.ts";
@@ -416,6 +417,7 @@ async function pipeline(args: string[]): Promise<void> {
   if (cap) console.log(capacityText(cap));
   const scale = scaleOf(marks.get(`mark|${SCALE_MARK}|`)?.value);
   if (scale) console.log(`scale at ${scale.at.slice(11, 19)}: ${scaleText(scale)}`);
+  if (scale?.idle) console.log(`capacity at ${scale.at.slice(11, 19)}: ${idleText(scale.idle)}`);
   for (const l of s.limits) {
     console.log(`${l.step.padEnd(14)} ${String(l.usedToday).padStart(5)} / ${l.perDay === null ? "no limit" : l.perDay}${l.pausedReason ? `  ${l.pausedReason}` : ""}`);
   }

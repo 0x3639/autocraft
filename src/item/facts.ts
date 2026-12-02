@@ -987,7 +987,7 @@ const SLOT_STATES: WorkspaceStateName[] = ["requested", ...POD_STATES];
  * claim checks it again inside its write transaction (workspaceSlotFree), so task jobs claiming at once cannot over-claim.
  * `readyAt`: per repo, when its newest ready workspace got ready.
  */
-async function workspacePool(db: Db, envs: readonly EnvRecord[]): Promise<{ active: number; holders: Set<string>; readyAt: Map<string, string> }> {
+export async function workspacePool(db: Db, envs: readonly EnvRecord[]): Promise<{ active: number; holders: Set<string>; readyAt: Map<string, string> }> {
   const session = sessionEnvs(envs);
   if (session.length !== 1) return { active: 0, holders: new Set(), readyAt: new Map() };
   const env = session[0]!;
