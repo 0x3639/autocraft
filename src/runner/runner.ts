@@ -40,7 +40,9 @@ import { REMOTE_WAIT_CAP_MS } from "../remote/calls.ts";
 import { CALLER_STALE_MS, roomState, type JobCalls, type RoomState } from "../remote/room.ts";
 import { readScale, SCALE_EVERY_MS, SCALE_MARK } from "./scale.ts";
 import { CAPACITY_EVERY_MS, capacityText, readJobCapacity, type JobCapacity } from "./capacity.ts";
-import { admission, admit, admitted, roomGated, stalledTaskJobs, startRooms, taskCounts, type AdmissionMode } from "./admission.ts";
+import { admission, admissionIdle, admit, admitted, roomGated, stalledTaskJobs, startRooms, taskCounts, type AdmissionMode } from "./admission.ts";
+import { readIdle, type AdmissionIdle } from "../sched/idle-read.ts";
+import type { IdleReading } from "../sched/idle.ts";
 import { wakeDueJobs } from "./park.ts";
 import { jobsWithLeasedCalls } from "../data/runners/index.ts";
 import { toolHostMode } from "../build/workspace-host.ts";
@@ -199,6 +201,9 @@ export class Runner {
   /** Task admission as the last start read read it, and the task runs in flight the last start pass found stalled (src/runner/admission.ts). */
   private admitCfg: { mode: AdmissionMode; limit: number } | null = null;
   private stalled = 0;
+  /** Task admission's part of the idle-while-waiting check, from the last start pass, and the check's last reading (src/sched/idle.ts). */
+  private admissionIdle: AdmissionIdle | null = null;
+  private idlePrev: IdleReading | null = null;
   /** Planner passes that failed in a row (their detection, or queueing what it found), and when the planner runs again for it. */
   private planRetry: { times: number; at: number } | null = null;
   private readonly planThread: OffThread;
@@ -272,10 +277,18 @@ export class Runner {
       // The settings as the last start read read them, the capacity as the last start pass read it (the ceiling before any).
       const c = this.admitCfg;
       const a = c && admission(c.mode, c.limit, this.capacity?.c.max ?? this.o.maxJobs, this.o.maxJobs, { inFlight: 0, all: 0 });
-      const m = await readScale(this.db, new Map([...this.running].map(([id, r]) => [id, r.proc.pid])), this.scaleHighSince, Date.now(),
-        a ? { mode: a.mode, limit: a.limit, activeCap: a.activeCap, stalled: this.stalled } : undefined);
+      const nowMs = Date.now();
+      const [m, idle] = await Promise.all([
+        readScale(this.db, new Map([...this.running].map(([id, r]) => [id, r.proc.pid])), this.scaleHighSince, nowMs,
+          a ? { mode: a.mode, limit: a.limit, activeCap: a.activeCap, stalled: this.stalled } : undefined),
+        readIdle(this.db, { nowMs, prev: this.idlePrev, admission: this.admissionIdle }).catch((e: unknown) => {
+          this.fault("idle-while-waiting reading", e);
+          return null;
+        }),
+      ]);
       this.scaleHighSince = m.waitersHighSince;
-      await saveLaneState(this.db, [{ kind: "mark", step: SCALE_MARK, value: JSON.stringify(m) }]);
+      if (idle) this.idlePrev = idle;
+      await saveLaneState(this.db, [{ kind: "mark", step: SCALE_MARK, value: JSON.stringify(idle ? { ...m, idle } : m) }]);
       this.passed("scale reading");
     } catch (e) {
       this.fault("scale reading", e);
@@ -710,7 +723,10 @@ export class Runner {
     };
     const queued = tick.queued.sort((a, b) => Number(leased.has(b.id)) - Number(leased.has(a.id)) || (steps.get(b.step)?.priority ?? 0) - (steps.get(a.step)?.priority ?? 0) || claim(a, b) || a.id - b.id);
     this.jobsWaited = queued.length > 0;
-    if (!queued.length) return;
+    if (!queued.length) {
+      this.admissionIdle = null;
+      return;
+    }
     const running = live.filter((j) => j.state === "running");
     // Automatic jobs wait while the pipeline is off; they are cancelled when it is switched off. While it drains, nothing new starts.
     const st = state ?? await roomState(this.db);
@@ -732,6 +748,8 @@ export class Runner {
     }
     const pids: Promise<unknown>[] = [];
     const failed: { id: number; error: string }[] = [];
+    // The task jobs the job processes' cap left queued, for the idle-while-waiting check (admissionIdle).
+    const held: QueuedJob[] = [];
     try {
       for (const q of queued) {
         if (draining || (q.requested_by === AUTOPILOT_USER && !on)) continue;
@@ -741,8 +759,14 @@ export class Runner {
         // A running task job holds a process (pod waits and builds included unless it parks): the other-work share stays free for
         // readings, commands and the core's other short jobs.
         const verdict = admit(adm, this.running.size, job);
-        if (verdict === "full") return;
-        if (verdict === "wait") continue;
+        if (verdict === "full") {
+          held.push(...queued.slice(queued.indexOf(q)));
+          return;
+        }
+        if (verdict === "wait") {
+          if (this.running.size >= adm.activeCap) held.push(q);
+          continue;
+        }
         const step = steps.get(q.step);
         if (!step) {
           failed.push({ id: q.id, error: "This step does not exist in this build." });
@@ -774,6 +798,7 @@ export class Runner {
         }
       }
     } finally {
+      this.admissionIdle = admissionIdle(adm, this.running.size, held, new Map(live.map((j) => [j.id, j.requested_at])), Date.now());
       await Promise.all(pids);
       await failQueued(this.db, failed);
     }

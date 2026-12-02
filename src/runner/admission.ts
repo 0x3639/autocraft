@@ -13,7 +13,7 @@
 // A run whose call has waited in the queue for STALL_MS does not count toward the limit: the Task Runners that may take it are
 // offline or full, and runs held by them must not stop task starts that other Task Runners would serve. All runs in flight,
 // stalled ones included, stay within CEILING_FACTOR × the limit.
-import type { LiveJob } from "../data/jobs/index.ts";
+import type { LiveJob, QueuedJob } from "../data/jobs/index.ts";
 import type { QueuedCall } from "../data/runners/index.ts";
 import { jobRoom, type JobRoom, type RoomState } from "../remote/room.ts";
 import { scaled } from "../remote/time-scale.ts";
@@ -93,4 +93,22 @@ export function admitted(a: Admission, job: { task: boolean; resumed: boolean })
     a.inFlight++;
     a.all++;
   }
+}
+
+/**
+ * Task admission's part of the idle-while-waiting check (src/sched/idle.ts), from one start pass: its free units are the in-flight
+ * places left under `inflight` (the task job processes left under `jobs`), and its requests the new task jobs (`held`) the pass
+ * left queued because the job processes were at their cap, the first rule they met. `running`: the runner's job processes after
+ * the pass; `requestedAt`: when each job was queued.
+ */
+export function admissionIdle(a: Admission, running: number, held: readonly Pick<QueuedJob, "id" | "step" | "resumes">[], requestedAt: ReadonlyMap<number, string | undefined>, nowMs: number): { free: number; requests: { waitedMs: number; rule: string }[] } {
+  const free = a.limit === null ? Math.max(0, a.activeCap - running) : Math.max(0, Math.min(a.limit - a.inFlight, a.limit * CEILING_FACTOR - a.all));
+  const rule = `job processes at their cap (${a.activeCap} for task jobs)`;
+  return {
+    free,
+    requests: held.filter((j) => j.step === TASK && j.resumes === 0).map((j) => {
+      const at = requestedAt.get(j.id);
+      return { waitedMs: at ? nowMs - Date.parse(at) : 0, rule };
+    }),
+  };
 }

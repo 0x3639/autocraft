@@ -16,7 +16,7 @@ import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Requires, SandboxEnv, TaskResult, TaskStep } from "../../web/src/api/types.ts";
 import { envVar } from "../env.ts";
-import { envSettings, hashKey, newPodKey, type EnvHealth } from "./envs.ts";
+import { envSettings, hashKey, newPodKey, type EnvHeadWait, type EnvHealth } from "./envs.ts";
 import { computeCapacity, feedbackCapacity, overQuota, placeOrder, quotaHard, quotaRoom, toCapNode, type Capacity, type CapNode, type Res } from "./capacity.ts";
 import { classifyPodEnd, disruptionPolicy, MAX_DISRUPTIONS, pendingKind } from "./disruption.ts";
 import { guardedApi, inClusterApi, KubeError, type CapacityApi, type KResourceQuota, type ConfigMapApi, type ContainerStatus, type KPod, type KubeApi } from "./kube-api.ts";
@@ -196,6 +196,8 @@ type EnvCtx = {
   cluster: boolean;
   /** What this pass's claim read: the sizings of the queued tasks' repos and the other environments. */
   inputs: ClaimInputs | null;
+  /** Under cluster capacity, the head of the queue that did not fit this pass (its request) and how many default-size build pods would fit. */
+  headWait?: EnvHeadWait;
 };
 
 async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, firstRuns: Run[]): Promise<void> {
@@ -327,7 +329,10 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
     } else if (unschedulable || quotaFull) slots = active;
     else if (v) {
       const w = waiting as Res | null;
-      if (w) ctx.pending.push(`New tasks wait for build pod capacity: the next needs ${cpuText(w.cpu)} CPU and ${gib(w.mem)} of memory`);
+      if (w) {
+        ctx.pending.push(`New tasks wait for build pod capacity: the next needs ${cpuText(w.cpu)} CPU and ${gib(w.mem)} of memory`);
+        ctx.headWait = { cpuM: w.cpu, memBytes: w.mem, fits: v.cap.countFit(toRes(taskRequest(s))) };
+      }
       slots = Math.min(env.slots, active + v.cap.countFit(w ?? toRes(taskRequest(s))));
     }
   }
@@ -345,7 +350,7 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
     : !image ? { state: "fail", text: "No AutoCraft image is known for build pods: set AUTOCRAFT_IMAGE on the runner or the environment's image" }
     : backNow && backNow.until > now() && backNow.capacity ? { state: "warn", text: "New tasks wait for build pod capacity: the namespace's quota has no room" }
     : backNow && backNow.until > now() ? { state: "fail", text: `A build pod could not be created: ${backNow.why}`.slice(0, 300) }
-    : ctx.pending.length ? { state: "warn", text: ctx.pending[0]! }
+    : ctx.pending.length ? { state: "warn", text: ctx.pending[0]!, ...(ctx.headWait && { headWait: ctx.headWait }) }
     : !Object.keys(s.toolchainImages).length ? { state: "warn", text: "No toolchain image is set, so tasks that name a toolchain (every pipeline build) are not taken" }
     : null;
   await report(health, true);

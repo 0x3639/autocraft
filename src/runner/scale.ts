@@ -1,14 +1,15 @@
 // The `scale` mark: what limits how many writes and task runs the instance can carry, stored by the runner every
 // SCALE_EVERY_MS and read by the `scale` health check, `pipeline status` and the MCP stats tool. One small JSON value that
 // replaces the last: the writer lock from the server's side (src/db/lock-sample.ts), the runner process's own write-lock
-// times (src/db/lock-stats.ts), the connections per role, the task runs and jobs, the job processes' memory and the runner's
-// event-loop delay.
+// times (src/db/lock-stats.ts), the connections per role, the task runs and jobs, the job processes' memory, the runner's
+// event-loop delay, and the resources idle while work waits for them (src/sched/idle.ts, read beside it by the runner).
 import { readFile } from "node:fs/promises";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import type { Db } from "../db/index.ts";
 import { loadScaleCounts } from "../data/jobs/index.ts";
 import { sampleLocks, type LockSample } from "../db/lock-sample.ts";
 import { takeWriteLockTimes, type LockTimes, type LockWindow } from "../db/lock-stats.ts";
+import type { IdleReading } from "../sched/idle.ts";
 
 /** The lane_state mark (kind `mark`) the runner stores the reading in. */
 export const SCALE_MARK = "scale";
@@ -45,6 +46,8 @@ export type ScaleMark = {
   rss: { runnerMb: number; jobsMb: number; jobs: { id: number; mb: number }[] };
   /** The runner process's event-loop delay since the reading before, in ms (absent in older marks). */
   lag?: { p99: number; max: number };
+  /** Idle-while-waiting and held-but-idle per resource (src/sched/idle.ts); absent in older marks and when it could not be read. */
+  idle?: IdleReading;
 };
 
 let loopDelay: ReturnType<typeof monitorEventLoopDelay> | null = null;
