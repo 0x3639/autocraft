@@ -22,6 +22,8 @@ import type { RunEnd, Task } from "../src/task/contract.ts";
 import { rowViolations } from "./sim/property.ts";
 import { rng } from "./sim/generate.ts";
 import { needsPg, testDatabase } from "./test-db.ts";
+import { enqueue, runOutbox, type EffectSender } from "../src/effects/outbox.ts";
+import type { Effect } from "../src/effects/contract.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** Stores the setting and drops this process's cached reading of it, which would otherwise last up to DOMAINS_TTL_MS. */
@@ -359,6 +361,115 @@ test("random histories on 4 connections keep the item invariants under item doma
     const times = takeWriteLockTimes();
     assert.ok((times.shared?.writes ?? 0) > 0, "declared writes held the writer lock shared");
     assert.ok((times.domainRestarts ?? 0) > 0, "writes that reached breaker trips ran again under the writer lock");
+  } finally {
+    await t.close();
+  }
+});
+
+// ---- effects outbox ---------------------------------------------------------------------------------------------------
+
+/** One outbox send as the fake sender saw it. */
+type Sent = { id: number; item: string; start: number; end: number };
+
+/** A sender that records each send and takes a few milliseconds over it, as a GitHub call takes its time. */
+function recorder(sent: Sent[], ms: () => number = () => 2 + Math.floor(Math.random() * 8)): EffectSender {
+  return async (_db, row) => {
+    const start = performance.now();
+    await sleep(ms());
+    sent.push({ id: row.id, item: `${row.effect.item.repo}#${row.effect.item.number}`, start, end: performance.now() });
+    return { ok: true, result: null };
+  };
+}
+
+/** Problems with the sends: an effect sent other than once, or an item's effects sent out of id order or two at a time. */
+function sendProblems(sent: readonly Sent[], ids: readonly number[]): string[] {
+  const out: string[] = [];
+  const times = new Map<number, number>();
+  for (const s of sent) times.set(s.id, (times.get(s.id) ?? 0) + 1);
+  for (const id of ids) if (times.get(id) !== 1) out.push(`effect ${id} sent ${times.get(id) ?? 0} times`);
+  const byItem = new Map<string, Sent[]>();
+  for (const s of sent) (byItem.get(s.item) ?? byItem.set(s.item, []).get(s.item)!).push(s);
+  for (const [item, list] of byItem) {
+    list.sort((a, b) => a.start - b.start);
+    for (let i = 1; i < list.length; i++) {
+      if (list[i]!.id < list[i - 1]!.id) out.push(`${item}: effect ${list[i]!.id} sent after ${list[i - 1]!.id}`);
+      if (list[i]!.start < list[i - 1]!.end) out.push(`${item}: effects ${list[i - 1]!.id} and ${list[i]!.id} sent at the same time`);
+    }
+  }
+  return out;
+}
+
+const outboxEffects = (round: string, items: number, perItem: number): Effect[] =>
+  Array.from({ length: items * perItem }, (_, i) => {
+    const item = { repo: REPO, number: 1 + (i % items) };
+    // An ordered kind among plain comments: the outbox checks an ordered kind against older ones of its kind.
+    return i % 3 === 2 ? { item, as: null, key: `${round}:${i}`, kind: "comment-edit", commentId: String(i), body: "b" } : { item, as: null, key: `${round}:${i}`, kind: "comment", body: "b" };
+  });
+
+test("concurrent outbox runs send each effect once and an item's effects in order, one at a time, while another write holds the writer lock", { skip: needsPg, timeout: 60_000 }, async () => {
+  const t = await testDatabase();
+  try {
+    const db = await t.open({ app: true });
+    const runners = [await t.open(), await t.open(), await t.open()];
+    await db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1') ON CONFLICT (key) DO UPDATE SET value = excluded.value").run();
+    const now = () => new Date().toISOString();
+
+    // The outbox's own writes (claims, settles, give-backs) take only their row locks: the runs end while an undeclared
+    // write holds the writer lock exclusive.
+    const first = await enqueue(db, outboxEffects("a", 6, 5), now());
+    let release!: () => void;
+    let holding = true;
+    const held = db.write(async () => {
+      await db.prepare("INSERT INTO settings (key, value) VALUES ('outbox_test_hold', '1') ON CONFLICT (key) DO UPDATE SET value = excluded.value").run();
+      await new Promise<void>((r) => { release = r; setTimeout(r, 20_000).unref(); });
+      holding = false;
+    });
+    await sleep(100);
+    const sent: Sent[] = [];
+    await Promise.all(runners.map((r) => runOutbox(r, now(), { send: recorder(sent), limit: 7 })));
+    assert.ok(holding, "the runs ended only after the writer lock was free");
+    release();
+    await held;
+    assert.deepEqual(sendProblems(sent, first), []);
+
+    // Effects added while the runs go: an item's newer effect waits while another run holds its older one.
+    sent.length = 0;
+    const second = await enqueue(db, outboxEffects("b", 4, 4), now());
+    const added: number[] = [];
+    await Promise.all([
+      ...runners.map((r) => runOutbox(r, now(), { send: recorder(sent), limit: 5 })),
+      (async () => { for (let i = 0; i < 4; i++) { await sleep(15); added.push(...await enqueue(db, outboxEffects(`c${i}`, 4, 2), now())); } })(),
+    ]);
+    await runOutbox(runners[0]!, now(), { send: recorder(sent) });
+    assert.deepEqual(sendProblems(sent, [...second, ...added]), []);
+
+    // A run past its time gives back what it did not send; the next run sends the rest, nothing twice.
+    sent.length = 0;
+    const third = await enqueue(db, outboxEffects("d", 3, 4), now());
+    await runOutbox(runners[1]!, now(), { send: recorder(sent, () => 30), budgetMs: 40, atOnce: 1 });
+    assert.ok(sent.length > 0 && sent.length < third.length, `sent ${sent.length} of ${third.length} before the time was over`);
+    await runOutbox(runners[2]!, now(), { send: recorder(sent, () => 1) });
+    assert.deepEqual(sendProblems(sent, third), []);
+
+    // A plain comment's statements: a claim per item, a settle per effect and a read per page, nothing per effect beyond.
+    const fourth = await enqueue(db, outboxEffects("e", 5, 6), now());
+    const { stats } = await runners[0]!.meter(() => runOutbox(runners[0]!, now(), { send: recorder([], () => 0) }));
+    assert.ok(stats.statements < 2 * fourth.length, `${stats.statements} statements for ${fourth.length} effects`);
+
+    // A final failure writes its history line under its item's domain, beside a write of another item.
+    await setDomains(db, "item");
+    const [failing] = await enqueue(db, [{ item: key(1), as: null, key: "f", kind: "comment", body: "b" }], now());
+    let releaseOther!: () => void;
+    const other = db.write(async () => {
+      await db.prepare("SELECT 1").get();
+      await new Promise<void>((r) => { releaseOther = r; setTimeout(r, 30_000).unref(); });
+    }, { locks: [itemDomain(key(2))] });
+    await sleep(100);
+    const r = await runOutbox(runners[1]!, now(), { send: async () => ({ ok: false, error: "refused", retry: false }) });
+    releaseOther();
+    await other;
+    assert.equal(r.failed, 1);
+    assert.ok(await db.prepare("SELECT id FROM item_events WHERE event_key = ?").get(`effect-failed:${failing}`));
   } finally {
     await t.close();
   }

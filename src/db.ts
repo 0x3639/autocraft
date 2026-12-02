@@ -623,6 +623,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["review_gates", "failed_at", "TEXT"],
   // The jobs of its task that ended while a run was open and left it to the task's next job (takeOverRun): past RUN_TAKEOVERS_MAX the next job loses it.
   ["task_runs", "job_ends", "INTEGER NOT NULL DEFAULT 0"],
+  // When an outbox run's claim of a pending effect ends (src/effects/outbox.ts): while it holds, the item's later effects wait.
+  ["effects", "leased_until", "TEXT"],
 ];
 
 const STATE_INDEXES = [
