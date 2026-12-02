@@ -14,6 +14,7 @@ import { connectDb as openDb } from "../src/db/open.ts";
 import { rewriteScriptForPostgres } from "../src/db/params.ts";
 import { sampleLocks } from "../src/db/lock-sample.ts";
 import { takeWriteLockTimes } from "../src/db/lock-stats.ts";
+import { defaultWriteMode } from "../src/db/write-mode.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { needsPg, TEST_PG_URL, testDatabase } from "./test-db.ts";
 import type { Generated } from "kysely";
@@ -21,8 +22,11 @@ import type { Generated } from "kysely";
 /** The test table, for Kysely. */
 type T = { t: { id: Generated<number>; v: string | null } };
 
-// With the write gate (src/db/write-mode.ts), as an app database has, so a serializable write waits for a global one.
-const SCHEMA = "CREATE TABLE t (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v TEXT, b BYTEA); CREATE TABLE write_gate (id INTEGER PRIMARY KEY)";
+// With the settings and the write gate (src/db/write-mode.ts), as an app database has, so a serializable write waits for a
+// global one: a write reads whether the gate is there along with the settings.
+const SCHEMA = "CREATE TABLE t (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v TEXT, b BYTEA); CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT); CREATE TABLE write_gate (id INTEGER PRIMARY KEY)";
+/** Serializable writes (AUTOCRAFT_PG_WRITE_MODE=serializable) take no writer lock, so its waiters show in lock mode only. */
+const LOCK_ONLY = defaultWriteMode() === "serializable" && "about the writer lock, which serializable writes do not take";
 const count = async (db: Db): Promise<number> => ((await db.prepare("SELECT count(*) AS c FROM t").get()) as { c: number }).c;
 
 test("a read is one snapshot that refuses writes", { skip: needsPg }, async () => {
@@ -384,7 +388,7 @@ console.log("listening");
   }
 });
 
-test("the lock sample shows a write waiting for the writer lock and the holder's role, and the waiter's time is counted", { skip: needsPg }, async () => {
+test("the lock sample shows a write waiting for the writer lock and the holder's role, and the waiter's time is counted", { skip: needsPg || LOCK_ONLY }, async () => {
   const t = await testDatabase(SCHEMA);
   const holder = await connectDb(t.target, { role: "runner", migrate: false });
   try {
