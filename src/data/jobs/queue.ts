@@ -1,8 +1,9 @@
 // Enqueue, load, claim and list (M07 jobs).
-import type { Db } from "../../db/index.ts";
+import type { Compilable } from "kysely";
+import type { BatchResult, Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
-import { atomically, retryRows } from "../../db/rows.ts";
+import { retryRows } from "../../db/rows.ts";
 import { JOBS_DOMAIN } from "../../db/domains.ts";
 import { domainWrite } from "../../db/domain-write.ts";
 import { lastLeaseOf, remoteQueuedOf } from "../runners/fragments.ts";
@@ -18,6 +19,15 @@ const CALLER_STALE_MS = 75_000;
  * domains, so a transaction holding the writer lock shared under them runs again under it exclusive (domainWrite).
  */
 export const jobsWrite = <T>(db: Db, fn: () => Promise<T>): Promise<T> => domainWrite(db, [JOBS_DOMAIN], "the job queue", fn);
+
+/**
+ * Statements under the job queue's domain as one batch (QueryDb.batch: one round trip on Postgres); inside an open write they join it,
+ * as jobsWrite, and with `commit` end it. A batch's values are written into its text: ids, states, numbers and times only.
+ */
+export async function jobsBatch(db: Db, qs: readonly Compilable<unknown>[], o: { commit?: boolean } = {}): Promise<BatchResult[]> {
+  const q = queryDb(db);
+  return db.inTransaction("write") ? await jobsWrite(db, () => q.batch(qs, { commit: o.commit })) : await q.batch(qs, { locks: [JOBS_DOMAIN] });
+}
 
 /**
  * One `INSERT ... SELECT ... WHERE NOT EXISTS` (a queued or parked job with the same step and params) `RETURNING id`; maps input index to job id, refused indexes are duplicates. Validation stays in feature code.
@@ -143,10 +153,11 @@ function limitOf(params: string): number | null {
 export async function claimJob(db: Db, c: { id: number; step: string; repo: string | null; number: number | null; task?: number | null; lane?: string | null; cap: number | null; mutexSteps: string[]; logPath: string }): Promise<boolean> {
   const q = queryDb(db);
   const running = (eb: kx.AnyEb, alias: string): any => (kx.schemaEb(eb) as any).selectFrom(`jobs as ${alias}`).where(`${alias}.state`, "=", "running");
-  const res = await jobsWrite(db, () => q.run(q.k.updateTable("jobs").set({ state: "running", started_at: nowIso(), log_path: c.logPath })
+  const [res] = await jobsBatch(db, [q.k.updateTable("jobs").set({ state: "running", started_at: nowIso(), log_path: c.logPath })
     .where("id", "=", c.id).where("state", "=", "queued")
     .where((eb) => {
-      const same = running(eb, "s").where("s.step", "=", c.step).select(eb.lit(1).as("one"));
+      // The claimed row's own step and repo, not values: the batch's text carries no job parameters.
+      const same = running(eb, "s").whereRef("s.step", "=", "jobs.step").select(eb.lit(1).as("one"));
       const sameNumber = (e: kx.AnyEb) => (c.number === null ? e(numberOf(db, "s.params"), "is", null) : e(numberOf(db, "s.params"), "=", c.number));
       const perItem = c.lane === "approved" || c.lane === "item";
       const laneless = (e: kx.AnyEb) => e(e.fn.coalesce(kx.jsonText(db, "s.params", "$.lane"), e.val("")), "=", "");
@@ -159,27 +170,30 @@ export async function claimJob(db: Db, c: { id: number; step: string; repo: stri
         : perItem ? (e: kx.AnyEb) => e.or([sameNumber(e), ...(c.lane === "item" ? [e.and([laneless(e), e(numberOf(db, "s.params"), "is", null)])] : [])])
         : c.number !== null ? (e: kx.AnyEb) => e.or([laneless(e), e.and([perItemOf(db, e, "s.params"), sameNumber(e)])])
         : (e: kx.AnyEb) => e(e.fn.coalesce(kx.jsonText(db, "s.params", "$.lane"), e.val("")), "<>", "approved");
-      const sameWork = c.repo === null ? same : same.where((e: kx.AnyEb) => e.or([e("s.repo", "is", null), e.and([e("s.repo", "=", c.repo!), lane(e)])]));
+      const sameWork = c.repo === null ? same : same.where((e: kx.AnyEb) => e.or([e("s.repo", "is", null), e.and([e("s.repo", "=", e.ref("jobs.repo")), lane(e)])]));
       const conds = [eb.not(eb.exists(sameWork))];
       if (c.cap !== null && !perItem) {
-        const repos = running(eb, "p").where("p.step", "=", c.step).where((e: kx.AnyEb) => e.not(perItemOf(db, e, "p.params")));
+        const repos = running(eb, "p").whereRef("p.step", "=", "jobs.step").where((e: kx.AnyEb) => e.not(perItemOf(db, e, "p.params")));
         conds.push(eb.or([
           eb(repos.select((e: kx.AnyEb) => e.fn.count<number>(e.fn.coalesce("p.repo", e.val(""))).distinct().as("n")), "<", c.cap),
-          eb.exists(running(eb, "r").where("r.step", "=", c.step).where((e: kx.AnyEb) => e.and([e(e.fn.coalesce("r.repo", e.val("")), "=", c.repo ?? ""), e.not(perItemOf(db, e, "r.params"))])).select(eb.lit(1).as("one"))),
+          eb.exists(running(eb, "r").whereRef("r.step", "=", "jobs.step").where((e: kx.AnyEb) => e.and([e(e.fn.coalesce("r.repo", e.val("")), "=", e.fn.coalesce("jobs.repo", e.val(""))), e.not(perItemOf(db, e, "r.params"))])).select(eb.lit(1).as("one"))),
         ]));
       }
       if (c.mutexSteps.length) conds.push(eb.not(eb.exists(running(eb, "m").where("m.step", "in", c.mutexSteps).select(eb.lit(1).as("one")))));
       return eb.and(conds);
-    })));
-  return res.changes > 0;
+    })]);
+  return res!.changes > 0;
 }
 
 /**
- * One `updateFrom`, taking only row locks: each row sets the pid of a job the caller has just started, which nothing else
- * writes. Callers set one job at a time; several rows are tried again after a deadlock.
+ * One statement per row, in one batch that takes only row locks: each row sets the pid of a job the caller has just started,
+ * which nothing else writes. Callers set one job at a time; several rows are tried again after a deadlock.
  */
 export async function setPids(db: Db, rows: { id: number; pid: number }[]): Promise<number> {
-  return await retryRows(db, () => atomically(db, kx.chunks(rows).length, () => kx.updateFrom(db, "jobs", ["id"], rows)));
+  if (!rows.length) return 0;
+  const q = queryDb(db);
+  const out = await retryRows(db, () => q.batch(rows.map((r) => q.k.updateTable("jobs").set({ pid: r.pid }).where("id", "=", r.id)), { rows: true }));
+  return out.reduce((n, r) => n + r.changes, 0);
 }
 
 /** Fails queued jobs that cannot run (unknown step, no Task Runner); a job that left the queue meanwhile is untouched. */
