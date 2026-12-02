@@ -23,7 +23,7 @@ const place = (rows: { id: string }[], id: string) => {
 };
 
 test("the open question sits where it was asked: a later message and a sent one come below it", () => {
-  const rows = chatRows([said("e1", 1, "first"), asked(7, 2, "open"), said("e2", 3, "the answer")], [sent], 7, false);
+  const rows = chatRows([said("e1", 1, "first"), asked(7, 2, "open"), said("e2", 3, "the answer")], [sent], { id: 7, askedAt: at(2) });
   const q = place(rows, "q7");
   assert.equal(rows[q]!.k, "question");
   assert.ok(place(rows, "e1") < q);
@@ -32,23 +32,29 @@ test("the open question sits where it was asked: a later message and a sent one 
 });
 
 test("an answered question leaves the chat", () => {
-  const rows = chatRows([said("e1", 1, "first"), asked(3, 2, "answered"), asked(7, 4, "open"), said("e2", 5, "later")], [], 7, false);
+  const rows = chatRows([said("e1", 1, "first"), asked(3, 2, "answered"), asked(7, 4, "open"), said("e2", 5, "later")], [], { id: 7, askedAt: at(4) });
   assert.equal(rows.some((r) => r.id === "q3"), false);
   assert.equal(rows.filter((r) => r.k === "question").length, 1);
 });
 
-test("an open question whose entry is not loaded goes above the log while earlier pages remain, else below the log and above sent messages", () => {
+test("an open question whose entry is not loaded goes above the log when it was asked before the oldest loaded row, else below the log and above sent messages", () => {
   const log = [said("e1", 10, "first"), said("e2", 11, "second")];
-  const older = chatRows(log, [sent], 7, true);
+  const older = chatRows(log, [sent], { id: 7, askedAt: at(2) });
   assert.ok(place(older, "q7") < place(older, "e1"));
-  const caughtUp = chatRows(log, [sent], 7, false);
-  const q = place(caughtUp, "q7");
+  assert.equal(older[0]!.at, at(10));
+  const caughtUp = chatRows(log, [sent], { id: 8, askedAt: at(20) });
+  const q = place(caughtUp, "q8");
   assert.ok(place(caughtUp, "e2") < q);
   assert.ok(q < place(caughtUp, "sent-1"));
 });
 
+test("a question just asked stays at the bottom of a long chat until the log catches up", () => {
+  const rows = chatRows([said("e10", 10, "one"), said("e11", 11, "two")], [], { id: 8, askedAt: at(40) });
+  assert.deepEqual(rows.map((r) => r.id), ["e10", "e11", "q8"]);
+});
+
 test("GitHub activity on both sides of the open question does not fold across it", () => {
-  const rows = chatRows([github("c1", 1), asked(7, 2, "open"), github("c2", 3)], [], 7, false);
+  const rows = chatRows([github("c1", 1), asked(7, 2, "open"), github("c2", 3)], [], { id: 7, askedAt: at(2) });
   const stretches = rows.filter((r) => r.k === "github");
   assert.equal(stretches.length, 2);
   assert.ok(place(rows, "c1") < place(rows, "q7"));

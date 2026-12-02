@@ -18,11 +18,12 @@ export const onGithub = (e: ItemEntry) => e.group === "github" || (e.kind === "w
 
 /**
  * The chat rows: bookkeeping and answered or withdrawn questions leave it, GitHub stretches fold, the open question
- * (`openQuestionId`) sits where it was asked, and the messages sent from the box come last. When the open question's entry is
- * not loaded, its row goes first while earlier pages remain (it is older than anything loaded), else after the log's rows,
- * before the sent ones (the log has not caught up yet).
+ * (`open`, with the time it was asked) sits where it was asked, and the messages sent from the box come last. When the open
+ * question's entry is not loaded, its row goes first if it was asked before the oldest loaded row (an earlier page holds it),
+ * else after the log's rows, before the sent ones (the log has not caught up yet).
  */
-export function chatRows<S extends { id: string; at: string }>(entries: ItemEntry[], sent: S[], openQuestionId: number | null, hasOlder: boolean): Row<S>[] {
+export function chatRows<S extends { id: string; at: string }>(entries: ItemEntry[], sent: S[], open: { id: number; askedAt: string } | null): Row<S>[] {
+  const openQuestionId = open?.id ?? null;
   const out: Row<S>[] = [];
   let asked = false;
   for (const e of entries) {
@@ -48,14 +49,14 @@ export function chatRows<S extends { id: string; at: string }>(entries: ItemEntr
     } else out.push({ k: "line", id: e.id, at: e.at, e });
   }
   const mine: Row<S>[] = sent.map((s) => ({ k: "sent" as const, id: s.id, at: s.at, s }));
-  if (openQuestionId !== null && !asked) {
+  if (open && !asked) {
     // Its entry is not loaded: borrow a neighbour's time, so the row adds no day divider of its own.
-    const id = `q${openQuestionId}`;
-    if (hasOlder) {
-      const at = out[0]?.at ?? mine[0]?.at ?? new Date().toISOString();
-      out.unshift({ k: "question", id, at });
+    const id = `q${open.id}`;
+    const oldest = out[0];
+    if (oldest && Date.parse(open.askedAt) < Date.parse(oldest.at)) {
+      out.unshift({ k: "question", id, at: oldest.at });
     } else {
-      const at = out[out.length - 1]?.at ?? mine[0]?.at ?? new Date().toISOString();
+      const at = out[out.length - 1]?.at ?? mine[0]?.at ?? open.askedAt;
       out.push({ k: "question", id, at });
     }
   }

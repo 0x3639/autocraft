@@ -40,14 +40,15 @@ export function ItemChat({ d, entries, sent, me, hasOlder, loadingOlder, onOlder
   /** The reader has seen the chat: once per item, when a note to them scrolls into view or the chat has been in view a moment. */
   onNotesSeen: () => void;
 }) {
-  const rows = chatRows(entries, sent, d.question?.id ?? null, hasOlder);
+  const rows = chatRows(entries, sent, d.question ? { id: d.question.id, askedAt: d.question.askedAt } : null);
   const asked = rows.some((r) => r.k === "question");
   const log = useRef<HTMLOListElement>(null);
   const stuck = useRef(true);
   const olderFrom = useRef<number | null>(null);
   const [fresh, setFresh] = useState(false);
   const lastId = rows.length ? `${rows[rows.length - 1]!.id}:${sent.map((s) => s.state).join()}` : "";
-  const firstId = rows[0]?.id ?? "";
+  // The oldest loaded entry, not the first row: an unloaded open question stays the first row while older pages load.
+  const firstId = entries[0]?.id ?? "";
   const toBottom = () => { const el = log.current; if (el) el.scrollTop = el.scrollHeight; stuck.current = true; setFresh(false); };
 
   const mineLast = rows[rows.length - 1]?.k === "sent";
