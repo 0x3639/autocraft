@@ -346,7 +346,9 @@ async function main(): Promise<number> {
   };
   const fault = (l: string) => { faults.push(`${Math.round((Date.now() - t0) / 1000)} s: ${l}`); note(`fault: ${l}`); };
   const restartRunner = async (signal: NodeJS.Signals) => {
-    const name = await leaderName();
+    // Right after a takeover the new leader may not hold the lease yet: wait for it, up to the takeover bound.
+    let name = await leaderName();
+    for (let i = 0; !name && i < 20; i++) { await sleep(1000); name = await leaderName(); }
     if (!name) { fault(`runner ${signal}: no leader process found`); return; }
     const { p } = procs.get(name)!;
     fault(`runner leader ${name} ${signal}`);
@@ -364,7 +366,7 @@ async function main(): Promise<number> {
     // inside a window that leaves the work a fault interrupts time to finish: a pod start and the longest call, and a margin.
     const window = Math.max(sc(10 * 60_000), span - (POD_START_MS + CALL_MS[1] + 20_000));
     for (let ms = sc(10 * 60_000); ms <= window; ms += sc(10 * 60_000)) at(ms, () => restartRunner("SIGTERM"));
-    at(Math.round(window * 0.5), () => restartRunner("SIGKILL"));
+    at(Math.round(window * 0.35), () => restartRunner("SIGKILL"));
     at(Math.round(window * 0.3), async () => {
       fault("dashboard-2 restart");
       const { p } = procs.get("dashboard-2")!;
