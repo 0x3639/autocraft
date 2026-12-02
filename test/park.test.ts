@@ -186,3 +186,54 @@ test("with runner_park off the wait stays in the job's process", async () => {
   assert.equal(Number(job.waits), 0);
   await s.t.close();
 });
+
+/**
+ * The task's workspace as the real ready wait sees it (src/task/workspace.ts workspaceFor, a pod still starting): an enabled
+ * cluster environment and no cluster calls, since the wait only reads the workspace row. `made` collects the requests' log lines.
+ */
+async function startingWorkspace(db: Db, made: string[]): Promise<WorkspaceDeps> {
+  const { workspaceFor, workspaceAsIs } = await import("../src/task/workspace.ts");
+  await db.run(db.k.insertInto("repos").values({ name: item.repo, owner: "acme", visibility: "public", default_branch: "main", synced_at: new Date().toISOString() }));
+  await db.run(db.k.insertInto("build_envs").values({ id: "k8s", label: "cluster", kind: "kubernetes", enabled: 1, slots: 4, key_hash: "none", created_at: new Date().toISOString(),
+    settings: JSON.stringify({ image: "x", toolchainImages: { "rust-stable": "y" }, workspaceSlots: 4 }) }));
+  const env = (d: import("../src/db/index.ts").Db, stop?: () => Promise<void>) => ({ db: d, api: {} as never, log: (l: string) => void made.push(l), pollMs: 10, ...(stop && { stop }) });
+  return { ...workspace, workspaceFor: (d, s, seed, stop, run) => workspaceFor(d, s, seed, env(d, stop), run), workspaceAsIs: (d, s, id) => workspaceAsIs(d, s, id, env(d)) };
+}
+
+/** Runs `go` as a parking job's run and returns what it parked on. */
+async function parksOn(s: Awaited<ReturnType<typeof setup>>, go: () => Promise<unknown>): Promise<string[]> {
+  const { waits } = await s.job();
+  const thrown = await withParking({ db: s.db, jobId: s.jobId, waits: Number(waits) }, go).then(() => null, (e: unknown) => e);
+  assert.ok(thrown instanceof ParkedError, `the run parked: ${String(thrown)}`);
+  return thrown.req.on;
+}
+
+for (const how of ["park", "restart"] as const) {
+  test(`a run resumed after a ${how} while its workspace pod starts waits for that workspace in its session, and requests no second one`, async () => {
+    const s = await setup(true);
+    const made: string[] = [];
+    const ws = await startingWorkspace(s.db, made);
+    const task = (await loadTask(s.db, s.task.id))!;
+    const first = await parksOn(s, () => runTask(s.db, task, s.run, review, { turn: firstTurn(s.db, s.jobId), workspace: ws, inputs, taskState: async () => "running" }));
+    const wsKey = first.find((k) => k.startsWith("workspace:"))!;
+    assert.ok(wsKey, first.join(", "));
+    assert.equal(`workspace:${(await loadRun(s.db, s.run.id))!.workspaceId}`, wsKey, "the run noted its workspace when it was requested");
+    if (how === "park") {
+      assert.equal(await parkJob(s.db, s.jobId, { on: first, until: Date.now() + 60_000 }), "waiting");
+      await s.db.run(s.db.k.updateTable("jobs").set({ state: "queued", wake_key: null, wake_at: null }).where("id", "=", s.jobId));
+    } else {
+      const { resumeJob } = await import("../src/runner/lifecycle.ts");
+      assert.ok(await resumeJob(s.db, s.jobId, "the runner stopped", "graceful"));
+    }
+    await s.db.run(s.db.k.updateTable("jobs").set({ state: "running", started_at: new Date().toISOString() }).where("id", "=", s.jobId));
+    const { resumes } = await s.job();
+    const again = await parksOn(s, () => taskStep(s.db, new Date().toISOString(), { kinds: { review }, session: { turn: firstTurn(s.db, s.jobId), workspace: ws, inputs, taskState: async () => "running" } },
+      { taskId: s.task.id, job: { id: s.jobId, resumes: Number(resumes) } }));
+    assert.ok(again.includes(wsKey), `waits for ${wsKey} again: ${again.join(", ")}; requests: ${made.join(" | ")}`);
+    assert.equal((await s.db.all(s.db.k.selectFrom("workspaces").select("id"))).length, 1, made.join(" | "));
+    assert.ok(made.some((l) => l.includes("goes on for the run that requested it")), made.join(" | "));
+    assert.equal((await s.db.all(s.db.k.selectFrom("item_sessions").select("id"))).length, 1, "one session");
+    assert.equal((await loadRun(s.db, s.run.id))!.endedAt, null, "the same run goes on");
+    await s.t.close();
+  });
+}

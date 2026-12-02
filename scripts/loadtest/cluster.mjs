@@ -102,7 +102,7 @@ export function startCluster(o) {
       if (argv[0] !== "/opt/ws/ws") return out(argv[0] === "head" ? 0 : 1, "");
       switch (argv[1]) {
         case "untar": return out(0, `WS ok ${createHash("sha1").update(input).digest("hex")}\n`);
-        case "reseed": return out(0, `WS ok ${argv[2] ?? ""}\n`);
+        case "reseed": return out(0, `WS ok ${createHash("sha1").update(input).digest("hex")}\n`);
         case "run": return out(0, "WS exited 0 25 0\n");
         default: return out(0, "WS ok\n");
       }
