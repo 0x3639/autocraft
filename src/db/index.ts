@@ -132,6 +132,8 @@ export interface DbStats {
 export interface ListenOptions {
   /** The subscription does not keep the process alive: a cache that drops entries on a notification, not a wait for one. */
   background?: boolean;
+  /** Called with the new value each time the subscription's `listening()` changes. */
+  onListening?: (on: boolean) => void;
 }
 
 /** One `Db.listen` registration. */
@@ -174,8 +176,19 @@ export interface Db {
    * For code that reads or writes state outside the domains of the open transaction (WriteOptions.locks): when that
    * transaction holds the writer lock shared, it throws, and the outermost db.write rolls back and runs `fn` again under the
    * writer lock exclusive (also when the throw was caught on the way). Does nothing anywhere else. `why` names the state.
+   * With `keys`, only when the transaction's domains do not cover them.
    */
-  requireWriter(why: string): void;
+  requireWriter(why: string, keys?: readonly string[]): void;
+  /**
+   * Postgres: takes the insert locks of streams (`stream:<table>:<key>`, src/db/domains.ts streamDomain) until the open
+   * write transaction ends, in the domains' one order. A transaction that inserts into a stream takes its lock before the
+   * insert, so the stream's inserts commit in the order of their ids and a reader that pages it by `id > cursor` skips none.
+   * Taken whatever `writer_lock_domains` says: the inserts they order are row writes (WriteOptions.rows), which run alongside
+   * each other and alongside every transaction under the writer lock. A transaction that declared a key (WriteOptions.locks)
+   * took it at BEGIN; any other takes it here, after its other locks, as the stream class is the last in the order. Throws
+   * outside a write transaction (a lock would end with its one statement). SQLite writes one at a time and ignores it.
+   */
+  lockStreams(keys: readonly string[]): Promise<void>;
   /**
    * Runs `fn` with its Kysely SELECTs gathered into waves: the ones issued in the same event-loop turn go out together.
    * Postgres sends a wave as one statement, which reads one snapshot (each read a JSON array column of it; top-level

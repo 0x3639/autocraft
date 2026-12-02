@@ -143,7 +143,7 @@ test("an ejection that did not remove the failure sends the PR back to the queue
   const db = await migrated();
   try {
     const [parent] = await openBurst(db, [{ repo: REPO, base: "main1", tip: "tipP", below: null, root: "main1", members: [member(1), member(2), member(3)], state: "open" }], AT, "test");
-    await updateCars(db, [{ id: parent!.id, at: AT, set: { state: "failed" } }]);
+    await updateCars(db, REPO, [{ id: parent!.id, at: AT, set: { state: "failed" } }]);
     await recordEjections(db, [{ repo: REPO, number: 2, head: "head2", car: parent!.id, at: AT, source: "model", reason: "named by the model" }]);
     const [rebuilt] = await openBurst(db, [{ repo: REPO, base: "main1", tip: "tipC", below: null, root: "main1", members: [member(1), member(3)], parentId: parent!.id, state: "open" }], AT, "test");
     const w = worldOf(db, [waiting(1), waiting(3)]);
@@ -175,7 +175,7 @@ test("a car whose repin failed is rebuilt without the PRs that moved the pins, a
       }
       const asked = w.events.filter((e) => e.kind === "refused" && e.repin);
       assert.deepEqual(asked.map((e) => e.item.number), failures >= 2 ? [1] : [], failures >= 2 ? "the second failure asks once" : "the first failure asks nothing");
-      await updateCars(db, after.cars.map((c) => ({ id: c.id, at: LATER, set: { state: "superseded" } })));
+      await updateCars(db, REPO, after.cars.map((c) => ({ id: c.id, at: LATER, set: { state: "superseded" } })));
     }
   } finally {
     await db.close();

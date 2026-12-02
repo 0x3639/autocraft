@@ -1,5 +1,7 @@
 // The audit table: writers, the GitHub write log and typed readers (M06 control-b).
 import type { Expression, SqlBool } from "kysely";
+import { paceDomain } from "../../db/domains.ts";
+import { domainWrite } from "../../db/domain-write.ts";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
@@ -148,8 +150,9 @@ async function paceRows(db: Db, keys: readonly { identity: string; owner: string
 }
 
 /**
- * Inserts the `started` row after checking the pacing window under the writer lock; `pace: null` inserts without the check.
- * The caller sleeps for `wait` and retries. Call it outside a transaction: the row must commit before the GitHub call.
+ * Inserts the `started` row after checking the pacing window under the key's domain (paceDomain), which every write that
+ * reads and books the key's budget takes; `pace: null` inserts without the check. The caller sleeps for `wait` and retries.
+ * Call it outside a transaction: the row must commit before the GitHub call.
  */
 export async function beginWrite(db: Db, o: { at: string; login: string; action: string; target: string; details: Details; pace: WritePace | null }): Promise<{ id: number; paceOwner: string | null } | { wait: number }> {
   const q = queryDb(db);
@@ -158,7 +161,7 @@ export async function beginWrite(db: Db, o: { at: string; login: string; action:
   const started = { ...o.details, state: "started" };
   if (!o.pace) return { id: await insert(started), paceOwner: null };
   const pace = o.pace;
-  return await db.write(async () => {
+  return await paceWrite(db, pace, async () => {
     const now = Date.parse(o.at);
     const wait = paceWait(await paceRows(db, [pace], now), pace.bulk, now);
     if (wait > 0) return { wait };
@@ -166,14 +169,17 @@ export async function beginWrite(db: Db, o: { at: string; login: string; action:
   });
 }
 
+/** A write that reads and books one key's budget, under the key's domain (domainWrite: inside an open write it joins). */
+const paceWrite = <T>(db: Db, pace: { identity: string; owner: string }, fn: () => Promise<T>): Promise<T> => domainWrite(db, [paceDomain(pace)], "a GitHub write's budget", fn);
+
 /**
  * Records a paced write that leaves no audit row of its own (a check run's live output): checks the pacing window under the
- * writer lock, like beginWrite, and records the write in `write_pace`, where it counts toward the budget until the window has
+ * key's domain, like beginWrite, and records the write in `write_pace`, where it counts toward the budget until the window has
  * passed; older records are dropped. The caller sleeps for `wait` and retries.
  */
 export async function beginPacedWrite(db: Db, o: { at: string; pace: WritePace }): Promise<{ ok: true } | { wait: number }> {
   const q = queryDb(db);
-  return await db.write(async () => {
+  return await paceWrite(db, o.pace, async () => {
     const now = Date.parse(o.at);
     const wait = paceWait(await paceRows(db, [o.pace], now), o.pace.bulk, now);
     if (wait > 0) return { wait };

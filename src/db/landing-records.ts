@@ -18,6 +18,9 @@ const parse = (text: string | null): Old | null => {
  * Copies the records of finished tasks past the mark, oldest first, and moves the mark up to the oldest live task (or the newest
  * task). A resolution is keyed by its task; a refusal at a head is replaced only by one of a later task. Returns how many tasks it
  * read records from.
+ * The mark needs no stream lock on task inserts although item writes insert tasks alongside each other (writer-lock domains), so a
+ * task can commit after one with a larger id: the records it copies come only from older releases, whose writes take the writer
+ * lock exclusive, so such a task commits before any task with a larger id is inserted. This release records its landings itself.
  */
 export async function copyLandingRecords(db: Db): Promise<number> {
   const q = queryDb(db);

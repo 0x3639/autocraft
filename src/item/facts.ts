@@ -1021,8 +1021,8 @@ async function holdersOf(db: Db, rows: readonly { id: number; state: string }[])
 
 /**
  * Whether a model task of `item` may take a workspace now (podsOf's workspace fact for a pushing task, its readOnly fact for
- * any other, read afresh). A claim calls it inside its write transaction, which every writer takes in turn, so it sees every
- * claim before it.
+ * any other, read afresh). A claim calls it inside its write transaction under the workspace slots' domain (WORKSPACE_SLOTS),
+ * which every claim of a slot takes, so it sees every claim before it.
  */
 export async function workspaceSlotFree(db: Db, item: ItemKey, nowMs: number, pushes = true): Promise<boolean> {
   const envs = await loadEnvs(db, { enabled: true, nowMs });

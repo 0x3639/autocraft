@@ -1,4 +1,5 @@
 // Task writers (package build-a).
+import { envDomain } from "../../db/domains.ts";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
@@ -94,7 +95,8 @@ export async function cancelTasks(db: Db, sel: { ids: number[] } | { step: strin
 /**
  * Compare-and-set claim of a queued task for a pod environment: the task goes to `running` in the same transaction that inserts
  * its pod run (`claimed_at` and `started_at` are equal). Null when the task was no longer queued. A warm task's `heads` replace its
- * head, base and plan; `image` is the AutoCraft image all of the run's pods use. 3 statements.
+ * head, base and plan; `image` is the AutoCraft image all of the run's pods use. Under the environment's domain (envDomain):
+ * the compare-and-set keeps a task to one claim, also across environments. 3 statements.
  */
 export async function claimRun(db: Db, a: { envId: string; taskId: number; keyHash: string; pvc: string | null; stage: number; at: string; image?: string | null; heads?: { head: string; base: string | null; plan: unknown } }): Promise<{ task: TaskRecord; run: PodRun } | null> {
   const q = queryDb(db);
@@ -107,7 +109,7 @@ export async function claimRun(db: Db, a: { envId: string; taskId: number; keyHa
     const run = await q.get(q.k.insertInto("build_pod_runs").values({ task_id: a.taskId, env_id: a.envId, key_hash: a.keyHash, pvc: a.pvc ?? "", stage: a.stage, started_at: a.at, image: a.image ?? null }).returningAll());
     const task = (await loadTasks(db, [a.taskId])).get(a.taskId)!;
     return { task, run: run! };
-  });
+  }, { locks: [envDomain(a.envId)] });
 }
 
 /** Compare-and-set claim for worker environments (`claimed`); returns the ids that won, in pick order. A warm task's heads replace its head, base and plan. 2 statements. */
@@ -120,7 +122,7 @@ export async function claimTasks(db: Db, envId: string, picks: { id: number; hea
     const heads = picks.filter((p) => won.has(p.id) && p.head !== undefined).map((p) => ({ id: p.id, head_sha: p.head!, base_sha: p.base ?? null, plan: JSON.stringify(p.plan) }));
     if (heads.length) await kx.updateFrom(db, "build_tasks", ["id"], heads);
     return picks.map((p) => p.id).filter((id) => won.has(id));
-  });
+  }, { locks: [envDomain(envId)] });
 }
 
 /** Fails queued tasks no environment can run, each with its own summary (cut to 300 characters); returns how many were still queued. 1 statement. */

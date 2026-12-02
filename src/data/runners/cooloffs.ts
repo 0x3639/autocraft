@@ -78,6 +78,8 @@ export async function noteFailure(db: Db, runner: CoolRunner, now: number): Prom
     const fresh = !r || r.failures_since === null || Number(r.failures_since) < now - FAILURE_WINDOW_MS;
     const failures = fresh ? 1 : Number(r.failures) + 1;
     if (failures >= FAILURE_LIMIT) {
+      // The cool-off's audit row is outside the failure count's domain (failLease declares calls:runner:<token>).
+      db.requireWriter("a Task Runner's cool-off and its audit");
       await q.run(q.k.insertInto("main.remote_runner_cooloffs").values(cooloffRow(runner, now + FAILURE_COOLOFF_MS, FAILURE_REASON))
         .onConflict((oc) => oc.column("token_id").doUpdateSet(kx.excluded(["login", "until", "reason", "failures", "failures_since"]))));
       await q.run(q.k.deleteFrom("main.remote_lease_drops").where("token_id", "=", runner.tokenId));

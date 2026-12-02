@@ -32,6 +32,31 @@ export const classOf = (key: string): string => {
 /** The domain of one item's core rows (row, events, tasks, runs, questions, effects). */
 export const itemDomain = (item: { repo: string; number: number }): string => `item:${item.repo}#${item.number}`;
 
+/** The domain of one repo's merge train rows (cars, their members, runs, checks and ejections, the main mark). */
+export const mergeDomain = (repo: string): string => `merge:${repo}`;
+
+/**
+ * The domain of the job queue: the `jobs` rows' states (queued, running, ended) with their work leases and lane state. One key
+ * for every job: a claim's block rules reach across steps, repos and lanes (src/data/jobs/queue.ts claimJob), so claims,
+ * enqueues, resumes, ends and cancels all wait for each other.
+ */
+export const JOBS_DOMAIN = "jobs:queue";
+
+/** The domain of every workspace slot: a claim that checks the session environment's free slots and takes one. */
+export const WORKSPACE_SLOTS = "workspace:slots";
+
+/** The domain of one build environment's claims of queued build tasks (class workspace). */
+export const envDomain = (envId: string): string => `workspace:env:${envId}`;
+
+/** The domain of one GitHub write budget (src/data/control/audit.ts paceWait): its identity and the owner it is kept for. */
+export const paceDomain = (pace: { identity: string; owner: string }): string => `gh-pace:${pace.identity}\t${pace.owner}`;
+
+/**
+ * The insert lock of one stream (Db.lockStreams): the rows of `table` under `key`, which a reader pages by `id > cursor`. The
+ * key is what the reader pages within (one workspace's calls), so inserts into the table's other streams do not wait.
+ */
+export const streamDomain = (table: string, key: string | number): string => `stream:${table}:${key}`;
+
 /** FNV-1a over the key's UTF-8 bytes, as a signed 32-bit integer (advisory lock keys are int4). */
 function hash32(s: string): number {
   let h = 0x811c9dc5;

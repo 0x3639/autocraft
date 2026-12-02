@@ -7,7 +7,7 @@ import { approvedLaneJob, openRunCall, resumingJobs } from "../jobs/fragments.ts
 import { loadJobs } from "../jobs/index.ts";
 import { adoptableCall } from "./fragments.ts";
 import { finishCalls } from "./calls-unlease.ts";
-import { ITEM_WITHDRAWN_PREFIX, dropQueueCache, laneOfPrompt, queuedMsAfter } from "./calls-shared.ts";
+import { DECLARED_CALLS_MAX, ITEM_WITHDRAWN_PREFIX, callDomain, callsWrite, dropQueueCache, jobCallsDomain, laneOfPrompt, queuedMsAfter } from "./calls-shared.ts";
 import { itemsGoneExpr } from "./cross.ts";
 import { reuseKey } from "../../remote/reuse-key.ts";
 import type { NewCall } from "./types.ts";
@@ -62,13 +62,13 @@ function adoptEarlier(db: Db, jobId: number, startedMs: number, c: NewCall, hash
  */
 async function takeEarlier(db: Db, id: number, now: number): Promise<boolean> {
   const q = queryDb(db);
-  const r = await q.get(q.k.updateTable("main.remote_calls").set((eb) => {
+  const r = await callsWrite(db, [callDomain(id)], async () => await q.get(q.k.updateTable("main.remote_calls").set((eb) => {
     const w = schemaEb(eb) as any;
     return {
       queued_ms: w("queued_ms", "+", w.case().when(w.and([w("state", "=", "queued"), w("queued_since", "is not", null)])).then(greatest(db, [w.lit(0), w(least(db, [w.ref("seen_at"), w.val(now)]), "-", w.ref("queued_since"))])).else(w.lit(0)).end()),
       queued_since: w.case().when(w("state", "=", "queued")).then(now).else(w.ref("queued_since")).end(), seen_at: now,
     } as any;
-  }).where("id", "=", id).where((eb) => adoptableCall(eb)).returning("id"));
+  }).where("id", "=", id).where((eb) => adoptableCall(eb)).returning("id")));
   if (!r) return false;
   adopted.add(id);
   adoptedEarlier.add(id);
@@ -111,7 +111,7 @@ export async function enqueueCalls(db: Db, calls: NewCall[], now: number = Date.
     if (adoptedId === null) fresh.push({ c, at: ids.length - 1, hash });
   }
   if (fresh.length) {
-    await db.write(async () => {
+    const inserted = await callsWrite(db, [...new Set(fresh.map(({ c }) => jobCallsDomain(c.job.jobId)))], async () => {
       const rows = fresh.map(({ c, hash }) => {
         const parent = c.parentId === undefined ? undefined : parentRow.get(c.parentId);
         const forLogin = c.forLogin ?? parent?.for_login ?? null;
@@ -129,8 +129,9 @@ export async function enqueueCalls(db: Db, calls: NewCall[], now: number = Date.
       for (const b of batches(rows)) for (const r of await q.all(q.k.insertInto("main.remote_calls").values(b).returning("id"))) inserted.push(Number(r.id));
       const items = fresh.flatMap(({ c }, i) => c.items.map((it, pos) => ({ call_id: inserted[i]!, pos, repo: it.repo, number: it.number })));
       for (const b of batches(items)) await q.run(q.k.insertInto("main.remote_call_items").values(b));
-      fresh.forEach(({ c, at }, i) => { ids[at] = inserted[i]!; if (c.job.jobId !== null) adopted.add(inserted[i]!); });
+      return inserted;
     });
+    fresh.forEach(({ c, at }, i) => { ids[at] = inserted[i]!; if (c.job.jobId !== null) adopted.add(inserted[i]!); });
     dropQueueCache(db);
   }
   return ids as number[];
@@ -141,12 +142,23 @@ export async function enqueueCall(db: Db, call: NewCall, now?: number): Promise<
   return (await enqueueCalls(db, [call], now))[0]!;
 }
 
-/** Ends the calls `where` selects as failed with `reason` and finishes their runs, in one transaction. Returns the ids ended. */
-async function withdrawWhere(db: Db, reason: string, now: number, where: (eb: Eb) => Expression<SqlBool>): Promise<number[]> {
+/**
+ * Ends the calls `where` selects as failed with `reason` and finishes their runs, in one transaction. Returns the ids ended. Outside a
+ * transaction the calls are read first and none selected is no write. With `declare` (a `where` that reads only the calls' own
+ * rows and items, and the items' merged or closed state) the write runs under the domains of the calls read and ends those of
+ * them that `where` still selects.
+ */
+async function withdrawWhere(db: Db, reason: string, now: number, where: (eb: Eb) => Expression<SqlBool>, o: { declare?: boolean } = {}): Promise<number[]> {
   const q = queryDb(db);
-  const ended = await db.write(async () => {
+  let ids: number[] | null = null;
+  if (!db.inTransaction("write")) {
+    ids = (await q.all(q.k.selectFrom("main.remote_calls").select("id").where((eb) => where(eb)))).map((r) => Number(r.id));
+    if (!ids.length) return [];
+    if (!o.declare || ids.length > DECLARED_CALLS_MAX) ids = null;
+  }
+  const ended = await callsWrite(db, (ids ?? []).map(callDomain), async () => {
     const rows = await q.all(q.k.updateTable("main.remote_calls").set((eb) => ({ state: "failed", error: reason, ended_at: now, queued_ms: queuedMsAfter(db, eb, now), queued_since: null }) as any)
-      .where((eb) => where(eb)).returning(["id", "run_id"]));
+      .where((eb) => where(eb)).$if(ids !== null, (b) => b.where(inList(db, "id", ids!, "bigint"))).returning(["id", "run_id"]));
     await finishCalls(db, rows.filter((r) => r.run_id !== null).map((r) => ({ id: r.run_id!, state: "failed" as const, error: reason, summary: "withdrawn" })));
     return rows;
   });
@@ -160,7 +172,7 @@ export async function withdrawCalls(db: Db, rows: { id: number; reason: string }
   const now = opts.now ?? Date.now(), states = opts.states ?? ["queued", "leased"];
   const q = queryDb(db);
   const reasons = new Map(rows.map((r) => [r.id, r.reason]));
-  const ended = await db.write(async () => {
+  const ended = await callsWrite(db, reasons.size <= DECLARED_CALLS_MAX ? [...reasons.keys()].map(callDomain) : [], async () => {
     const out: { id: number; run_id: number | null }[] = [];
     for (const chunk of batches(rows.map((r) => ({ id: r.id, reason: r.reason })))) {
       const v = valuesTable(db, chunk, { id: "bigint", reason: "text" }, "v");
@@ -200,8 +212,8 @@ const onlyItem = (eb: Eb, it: { repo: string; number: number }): Expression<SqlB
  */
 export async function withdrawItemCalls(db: Db, refStr: string, reason: string): Promise<number> {
   const it = splitRef(refStr), now = Date.now();
-  const [free, bound] = [await withdrawWhere(db, `${ITEM_WITHDRAWN_PREFIX}${reason}`, now, (eb) => eb.and([eb("state", "=", "queued"), eb("for_login", "is", null), onlyItem(eb, it)])),
-    await withdrawWhere(db, reason, now, (eb) => eb.and([eb("state", "=", "queued"), eb("for_login", "is not", null), onlyItem(eb, it)]))];
+  const [free, bound] = [await withdrawWhere(db, `${ITEM_WITHDRAWN_PREFIX}${reason}`, now, (eb) => eb.and([eb("state", "=", "queued"), eb("for_login", "is", null), onlyItem(eb, it)]), { declare: true }),
+    await withdrawWhere(db, reason, now, (eb) => eb.and([eb("state", "=", "queued"), eb("for_login", "is not", null), onlyItem(eb, it)]), { declare: true })];
   return free.length + bound.length;
 }
 
@@ -216,7 +228,7 @@ export async function withdrawWorkCalls(db: Db, a: { ids: readonly number[]; ite
   return await withdrawWhere(db, a.reason, Date.now(), (eb) => eb.and([eb("state", "in", ["queued", "leased"]), eb.or([
     ...(a.ids.length ? [inList(db, "remote_calls.id", [...a.ids], "bigint")] : []),
     ...(prompts ? [eb.and([inList(db, "remote_calls.prompt_id", prompts.ids), onlyItem(eb, prompts.item)])] : []),
-  ])]));
+  ])]), { declare: true });
 }
 
 /**
@@ -248,7 +260,7 @@ export async function withdrawGoneCalls(db: Db, now: number = Date.now()): Promi
 
 const withdrawGone = async (db: Db, now: number, more: (eb: Eb) => Expression<SqlBool> | null): Promise<number[]> =>
   await withdrawWhere(db, `${ITEM_WITHDRAWN_PREFIX}every item it names was merged or closed`, now, (eb) => eb.and([eb("state", "=", "queued"), ...[more(eb)].filter((x) => x !== null),
-    itemsGoneExpr(eb, "remote_calls.id", { lane: "remote_calls.lane", promptId: "remote_calls.prompt_id", forLogin: "remote_calls.for_login" })]));
+    itemsGoneExpr(eb, "remote_calls.id", { lane: "remote_calls.lane", promptId: "remote_calls.prompt_id", forLogin: "remote_calls.for_login" })]), { declare: true });
 
 /** Sets the claim level of the queued calls of each item (the highest level named when a call has several items). */
 export async function setCallLevels(db: Db, rows: { ref: string; level: number }[]): Promise<number> {
