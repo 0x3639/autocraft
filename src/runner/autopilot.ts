@@ -26,6 +26,7 @@ import { enqueueJobs, loadDeadlineStops, loadLastJobPerStep, loadLaneInputs, loa
 import { loadTakerSignature } from "../data/runners/index.ts";
 import { trackedNames } from "../repos.ts";
 import { refreshOutsideHolds } from "../outside.ts";
+import { triageDue } from "../triage/select.ts";
 import type { Db } from "../db/index.ts";
 
 /** Fallback only: the planner normally runs on a content change, a finished job or a wait coming due. */
@@ -153,7 +154,13 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
   { name: "dupes-compare", detect: oneJob("dupes-compare") },
   {
     name: "labels",
-    detect: async (db, ctx) => (await withWriteRoom(db, ctx, "labels-apply", "labels-apply", ctx.tracked)).map((repo) => ({ step: "labels-apply", params: { repo } })),
+    detect: async (db, ctx) => {
+      // Only repos with an item due for labels: the lane's idle hold compares global topic counters, which move with any change on
+      // any repo, so it cannot keep a repo with nothing to label from being queued again.
+      const due = new Set((await triageDue(db, "label")).map((p) => p.facts.repo));
+      const repos = ctx.tracked.filter((repo) => due.has(repo));
+      return (await withWriteRoom(db, ctx, "labels-apply", "labels-apply", repos)).map((repo) => ({ step: "labels-apply", params: { repo } }));
+    },
   },
   {
     // The hourly self-evaluation of AutoCraft's own records, while the setting eval_repo names a tracked repo (also one whose switch is off).
