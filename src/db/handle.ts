@@ -17,6 +17,8 @@ export interface Tx {
   lockTimeoutMs?: number;
   /** The named lock the transaction takes in place of the writer lock (WriteOptions.lock). */
   lock?: string;
+  /** The transaction takes no writer lock (WriteOptions.rows). */
+  rows?: boolean;
   /** The connection the transaction runs on, recorded by the engine's driver at BEGIN. */
   conn?: DatabaseConnection;
   /** The transaction's Kysely (a Transaction<DB> typed as its base class, assigned through `unknown`: checking the subclass against the base over the full DB type is too large for the checker). */
@@ -72,6 +74,8 @@ export interface Engine {
    * in this process.
    */
   exclusiveLock?(name: string, waitMs: number): Promise<{ release: () => Promise<void>; held: () => boolean }>;
+  /** Whether a write statement outside a transaction takes no writer lock now, so a `rows` write of one statement may run alone (WriteOptions.lone). */
+  loneRowWrite?(): boolean;
   close(): Promise<void>;
 }
 
@@ -80,6 +84,8 @@ export interface Listener {
   listen(channel: string, fn: (payload: string | null) => void, o?: ListenOptions): Subscription;
   close(): Promise<void>;
 }
+
+const lockName = (o: { lock?: string; rows?: boolean }): string => (o.lock ? `the lock "${o.lock}"` : o.rows ? "row locks only" : "the writer lock");
 
 /** Write transactions holding the lock longer than this log their site. */
 const SLOW_HOLD_MS = 1000;
@@ -661,12 +667,14 @@ export class Handle implements QueryDb {
     const cur = this.#current();
     if (cur) {
       if (mode === "write" && cur.mode === "read") throw new Error("db.write inside db.read: a read snapshot cannot write");
-      // Taking a second lock inside a transaction could deadlock, and running under the outer lock alone would not exclude the inner one's other holders.
-      if (mode === "write" && cur.lock !== opts.lock) throw new Error(`db.write under ${opts.lock ? `the lock "${opts.lock}"` : "the writer lock"} inside a transaction under ${cur.lock ? `the lock "${cur.lock}"` : "the writer lock"}`);
+      // Taking a second lock inside a transaction could deadlock, and running under the outer lock alone would not exclude
+      // the inner one's other holders. A `rows` write needs no lock but its row locks, so it joins any write transaction.
+      if (mode === "write" && !opts.rows && (cur.lock !== opts.lock || cur.rows)) throw new Error(`db.write under ${lockName(opts)} inside a transaction under ${lockName(cur)}`);
       return fn();
     }
+    if (mode === "write" && opts.rows && opts.lone && this.#engine.loneRowWrite?.()) return fn();
     const site = mode === "write" ? siteError() : undefined;
-    const tx: Tx = { mode, state: "opening", lockTimeoutMs: opts.lockTimeoutMs, lock: opts.lock };
+    const tx: Tx = { mode, state: "opening", lockTimeoutMs: opts.lockTimeoutMs, lock: opts.lock, rows: opts.rows && !opts.lock };
     let lockedAt: number | undefined;
     let value: T;
     let failure: unknown;
@@ -698,7 +706,7 @@ export class Handle implements QueryDb {
         if (holdMs > SLOW_HOLD_MS) {
           const where = callSite(site);
           noteSlowHold(where, holdMs);
-          console.warn(`db: ${tx.lock ? `lock "${tx.lock}"` : "write lock"} held ${Math.round(holdMs)} ms by ${where}`);
+          console.warn(`db: ${tx.lock ? `lock "${tx.lock}"` : tx.rows ? "row write" : "write lock"} held ${Math.round(holdMs)} ms by ${where}`);
         }
         if (this.#observers.size) this.#emit({ kind: "write-lock", holdMs, site: this.#siteObservers ? callSite(site) : "" });
       }

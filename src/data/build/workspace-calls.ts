@@ -6,7 +6,8 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { callSince, leasedRunOf, leasedRunsOf, runOfCall } from "../runners/fragments.ts";
 import { runsOfCall } from "../inference/fragments.ts";
-import { atomically, patchRows } from "./row-patch.ts";
+import { atomically } from "../../db/rows.ts";
+import { patchRows } from "./row-patch.ts";
 import type { CallAccounting, NewWorkspaceCall, ToolCallQuery, WorkspaceCallRow } from "./types.ts";
 
 /** Tools whose results carry images. */

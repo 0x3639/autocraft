@@ -56,10 +56,23 @@ export interface WriteOptions {
   /**
    * Postgres: a named lock the transaction takes in place of the one writer lock, so it runs alongside other writes and
    * waits only for transactions under the same name. For a transaction whose read-then-write concerns only rows that
-   * writes under this name change, its other writes being compare-and-set. A fenced process takes the writer lock too. A
-   * write inside an open transaction must name the same lock. SQLite runs every write alone and ignores it.
+   * writes under this name change, its other writes being compare-and-set. A write inside an open transaction must name
+   * the same lock. SQLite runs every write alone and ignores it.
    */
   lock?: string;
+  /**
+   * Postgres: the transaction takes no writer lock, only its row locks (and a fenced process's fence check), so it never
+   * waits for another write transaction. For writes whose correctness needs no other row: a single-row compare-and-set,
+   * an upsert of values computed beforehand, or an append whose order one writer keeps. A statement that changes several
+   * rows lists them in key order, so two such writes cannot deadlock. With the setting `row_writes` stored as "off" it takes the writer lock as
+   * before. Joins any open write transaction; a write without `rows` inside a `rows` transaction throws. SQLite ignores it.
+   */
+  rows?: boolean;
+  /**
+   * With `rows`: `fn` sends one statement. Where a write statement outside a transaction takes no writer lock anyway
+   * (SQLite, and a rowWrites handle without a fence) it runs as that statement alone, with no transaction around it.
+   */
+  lone?: boolean;
 }
 
 /** One event for `db.observe`. */
@@ -139,7 +152,7 @@ export interface Db {
    */
   read<T>(fn: () => Promise<T>): Promise<T>;
   /**
-   * Runs `fn` in one write transaction (SQLite BEGIN IMMEDIATE; Postgres READ COMMITTED with the global writer lock),
+   * Runs `fn` in one write transaction (SQLite BEGIN IMMEDIATE; Postgres READ COMMITTED with the global writer lock, or the lock `opts` names),
    * committed when `fn` resolves and rolled back when it throws. Inside an open write transaction it joins that one;
    * inside a read snapshot it throws. Never retries itself.
    */

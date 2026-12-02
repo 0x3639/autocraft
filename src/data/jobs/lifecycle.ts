@@ -2,6 +2,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { atomically } from "../../db/rows.ts";
 import * as kx from "../../db/kx.ts";
 import { MAX_RESUMES, MAX_TOTAL_RESUMES } from "../../runner/resuming.ts";
 import { drainJobItems } from "./items.ts";
@@ -140,7 +141,11 @@ export async function loadRunning(db: Db): Promise<{ id: number; pid: number | n
   return await q.all(q.k.selectFrom("jobs").select(["id", "pid", "cancel_requested_at", "error"]).where("state", "=", "running").orderBy("id"));
 }
 
-/** One `UPDATE ... RETURNING` that writes progress or counts and returns the cancel flag, stop error and claim time (a select when the patch is empty). */
+/**
+ * One `UPDATE ... RETURNING` that writes progress or counts and returns the cancel flag, stop error and claim time (a select
+ * when the patch is empty). It takes only the job's row lock: it sets the job's own progress and counts, which its one
+ * pulse chain writes in order, and reads only that row.
+ */
 export async function pulseJob(db: Db, id: number, patch: JobPatch): Promise<JobFlags> {
   const q = queryDb(db);
   const set: { progress?: string | null; items?: number; acted?: number } = {};
@@ -149,7 +154,7 @@ export async function pulseJob(db: Db, id: number, patch: JobPatch): Promise<Job
   if (patch.acted !== undefined) set.acted = patch.acted;
   const cols = ["cancel_requested_at", "error", "started_at"] as const;
   const row = Object.keys(set).length
-    ? await q.get(q.k.updateTable("jobs").set(set).where("id", "=", id).returning([...cols]))
+    ? await atomically(db, 1, () => q.get(q.k.updateTable("jobs").set(set).where("id", "=", id).returning([...cols])))
     : await q.get(q.k.selectFrom("jobs").select([...cols]).where("id", "=", id));
   return row ?? { cancel_requested_at: null, error: null, started_at: null };
 }
