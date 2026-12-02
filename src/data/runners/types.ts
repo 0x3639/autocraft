@@ -58,7 +58,7 @@ export type QueuedWait = { parentId: number | null; queuedMs: number; queuedSinc
 export type CallPoll = { call: PollRow | null; liveness: { alive: boolean; since: number }; lost: boolean; gone: boolean; parentLive: boolean; queued: QueuedWait | null };
 
 export type UserSettings = {
-  reserve: Reserve; repos: string[]; /** Max calls at once: the most calls all the user's Task Runners run together (DEFAULT_MAX_CALLS without a row). */ maxCalls: number; interactiveSlots: number | null; manualOnly: boolean;
+  reserve: Reserve; repos: string[]; interactiveSlots: number | null; manualOnly: boolean;
   skipTasks: string[]; taskItems: "all" | "started" | "mine"; runnerPrivate: boolean;
   /** Fix red main on the user's Task Runners (src/remote/fix-red-main.ts): main-fix calls of `fixRedMainRepos` (empty: every repo), Manual only or not. */
   fixRedMain: boolean; fixRedMainRepos: string[];
@@ -72,6 +72,8 @@ export type RunnerRow = {
   loginRenewsAt?: number | null;
   /** Whether the runner runs an interactive lane, as its last status reported (HelperStatus.interactiveLane); null: not reported. */
   interactiveLane?: boolean | null;
+  /** The runner's Max calls at once (remote_helpers.max_calls, DEFAULT_MAX_CALLS when unset): the most leases it holds outside the own lane. */
+  maxCalls: number;
   /** Leases outside the own lane. */
   leased: number; ownLaneLeased: number; beatAt: number | null;
   /**
@@ -112,11 +114,15 @@ export type HelperInfo = {
   helperVersion: string | null; createdAt: string; expiresAt: string; canAgent: boolean; canAnswer: boolean; cooledUntil: string | null; cooledReason: string | null;
   /** Calls running now and the last error, as the helper last reported them. */
   busy: number | null; lastError: { text: string; at: string } | null;
+  /** The runner's Max calls at once. */
+  maxCalls: number;
 };
 
 export type ClaimCaller = { tokenId: number; login: string; role: Role; claimId?: string };
 export type ClaimFacts = {
-  role: Role | null; idle: boolean; cooled: { until: number; reason: string } | null; settings: UserSettings; leased: number; interactive: number;
+  role: Role | null; idle: boolean; cooled: { until: number; reason: string } | null; settings: UserSettings;
+  /** The calling runner's Max calls at once, and its leases outside the own lane; the user's interactive-lane leases. */
+  maxCalls: number; leased: number; interactive: number;
   signature: string; orphan: { id: number; runId: number | null; leaseSecretHash: string | null } | null; liveness: { alive: boolean; since: number };
   lost: number[]; gone: number[];
 };
@@ -127,8 +133,8 @@ export type LeaseSource = {
 export type LeaseClaim = { harness: string; harnessVersion: string; root?: string | null; requestId?: string | null; ownLane?: boolean };
 export type LeaseRequest = {
   id: number; caller: ClaimCaller; claim: LeaseClaim; model: string; now: number;
-  /** Leases the login may hold outside the own lane (null: no limit), and its interactive-lane leases. A lane lease counts toward no limit but its own. */
-  caps: { perLogin: number | null; interactive: number | null };
+  /** Leases the calling runner may hold outside the own lane (null: no limit), and its user's interactive-lane leases. A lane lease counts toward no limit but its own. */
+  caps: { perRunner: number | null; interactive: number | null };
   /** The call is for work the caller started or approved: checked in the lease statement; else the Manual only rules apply. */
   started: boolean;
   /** With `started`, or for a call bound to another person: the runner credentials whose reported model serves the call's tier. */

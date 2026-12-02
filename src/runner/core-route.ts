@@ -25,7 +25,7 @@ import { ensurePrompts } from "../data/prompts/index.ts";
 import { claudePromptOf } from "../prompts/index.ts";
 import { acceptedModels, tierOfModel } from "../remote/mode.ts";
 import type { Tier } from "../remote/protocol.ts";
-import { callsLeftOf, canWriteOf, freeSlotsOf, freshReady, isActive, settingsOf, takesCalls, tiersOf } from "../remote/view.ts";
+import { canWriteOf, freeSlotsOf, freshReady, isActive, settingsOf, takesCalls, tiersOf } from "../remote/view.ts";
 import { fixRedMainCovers } from "../remote/fix-red-main.ts";
 import { skipsIn, taskChoiceOf } from "../remote/my-tasks.ts";
 import { questionSlotsOf } from "../remote/interactive-slots.ts";
@@ -131,16 +131,16 @@ function loginState(v: RouteView, login: string, repo: string, tiers: readonly T
     const used = (s.leasedByLogin.get(key)?.interactive ?? 0) + (v.interactivePending.get(key) ?? 0);
     return slots - used > 0 ? { ok: true, room: slots - used, idle: slots - used } : { ok: false, why: "busy" };
   }
-  const left = callsLeftOf(s, login), pending = v.pending.get(key) ?? 0;
-  const slotsFree = (past: boolean) => takers.reduce((n, r) => n + freeSlotsOf(r, { past }), 0);
-  const roomOf = (past: boolean) => Math.min(slotsFree(past), left) - pending;
+  const pending = v.pending.get(key) ?? 0;
+  const slotsFree = (past: boolean, max = true) => takers.reduce((n, r) => n + freeSlotsOf(r, { past, max }), 0);
+  const roomOf = (past: boolean) => slotsFree(past) - pending;
   const room = roomOf(person);
   if (room > 0) return { ok: true, room, idle: roomOf(false) };
-  // The runners have free slots, but the user's Max calls at once is used up by calls and runs about to make one.
-  return { ok: false, why: slotsFree(person) - pending > 0 ? "at-limit" : "busy" };
+  // The runners have free slots, but each one's own Max calls at once is used up by calls and runs about to make one.
+  return { ok: false, why: slotsFree(person, false) - pending > 0 ? "at-limit" : "busy" };
 }
 
-/** Every slot the task could take is in use, or its user's Max calls at once is: a slot frees in time. */
+/** Every slot the task could take is in use, or its runners' Max calls at once are: a slot frees in time. */
 const full = (why: RunnerWhy | undefined): boolean => why === "busy" || why === "at-limit";
 
 /**
@@ -289,7 +289,7 @@ export function ruleTakesUp(r: RunnerFacts | undefined): boolean {
  * The route of one model kind of an item: the shared runners first (those whose users opted in for the repo, the task kind and the
  * item), then the approver's or starter's runner when none of them has room. Ready while one of them can take the task now. When
  * no shared runner can, the person's runner's facts, with `shared` when some shared runner is full (the task goes to whichever
- * frees first) and `sharedAtLimit` when each such runner is held by its user's Max calls at once rather than by its slots; without
+ * frees first) and `sharedAtLimit` when each such runner is held by its own Max calls at once rather than by its slots; without
  * a person, full opted-in runners read `busy`, or `at-limit` when only Max calls at once holds them. `redMain`: the item is a red-main PR (the
  * row's mark when absent). `routeAs`: the kind whose opt-in routes a task next() starts of this kind (TaskTrigger.routeAs).
  * `asker`: the person who asked for the task, whose work goes past background calls and counts for the item choice. A null row is
@@ -369,7 +369,7 @@ function doRoute(v: RouteView, task: Task, row: RouteRow, quiet: boolean): Route
 /**
  * Where a run of `task` claimed by `login` runs: a person's `do` on their own runner in its own lane, outside its limit; their
  * question on another user's runner on that user's Interactive slots; their change on a shared runner, and any other task, in one
- * of the runner's slots, counting toward its user's Max calls at once. The routes above bind it so (doRoute).
+ * of the runner's slots, counting toward that runner's own Max calls at once. The routes above bind it so (doRoute).
  */
 export function runLane(task: Pick<Task, "kind" | "pushes"> & { requestedBy: { login: string } | null }, login: string): "own" | "interactive" | "slots" {
   if (task.kind !== "do") return "slots";
