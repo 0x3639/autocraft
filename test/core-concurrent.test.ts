@@ -35,6 +35,7 @@ import type { Effect } from "../src/effects/contract.ts";
 import { rowViolations } from "./sim/property.ts";
 import { rng } from "./sim/generate.ts";
 import { needsPg, testDatabase } from "./test-db.ts";
+import { queryDb } from "../src/db/query-db.ts";
 import { savePick } from "../src/data/runners/picks.ts";
 import { submitLease } from "../src/data/runners/calls-submit.ts";
 import { withdrawCalls, withdrawItemCalls, withdrawWorkCalls } from "../src/data/runners/calls-queue.ts";
@@ -190,10 +191,11 @@ test("a declared write runs again after a deadlock; a nested write under other d
   }
 });
 
-test("a serializable write that joins a declared write runs again with its domain taken first, so it reads that write's commit; its site's later writes take the domain up front", { skip: needsPg || (!SERIALIZABLE && "serializable mode only") }, async () => {
+test("a serializable write that joins a declared write runs again with its domain taken first, so it reads that write's commit; its site's later writes take a site-wide domain up front, never one item's", { skip: needsPg || (!SERIALIZABLE && "serializable mode only") }, async () => {
   const t = await testDatabase(SCHEMA);
   try {
     const [a, b] = [await t.open(), await t.open()];
+    await setDomains(a, "item,jobs");
     await a.prepare("INSERT INTO r (id, v) VALUES (1, 0)").run();
     let release!: () => void;
     let begun!: () => void;
@@ -207,20 +209,68 @@ test("a serializable write that joins a declared write runs again with its domai
     }, { locks: [A] });
     await began;
     let tries = 0;
-    // Reads v, then joins a write under the same domain that records what it read in another table: nothing it writes
-    // conflicts with the declared write, so only the domain taken before its snapshot makes it read the commit.
-    const copy = () => b.write(async () => {
+    // Reads v, then joins a write under `key` that records what it read in another table: nothing it writes conflicts with
+    // the declared write, so only the domain taken before its snapshot makes it read the commit.
+    const copy = (key: string) => b.write(async () => {
       tries++;
       const v = Number((await b.prepare("SELECT v FROM r WHERE id = 1").get())!.v);
       release();
-      await b.write(() => b.prepare("INSERT INTO t (v) VALUES (?)").run(String(v)), { locks: [A] });
+      await b.write(() => b.prepare("INSERT INTO t (v) VALUES (?)").run(String(v)), { locks: [key] });
     });
-    await Promise.all([declared, copy()]);
+    const run = async (key: string): Promise<number> => {
+      tries = 0;
+      await copy(key);
+      return tries;
+    };
+    await Promise.all([declared, copy(A)]);
     assert.equal(tries, 2, "it ran again once");
-    tries = 0;
-    await copy();
-    assert.equal(tries, 1, "the site's next write took the domain up front");
-    assert.deepEqual((await a.prepare("SELECT v FROM t ORDER BY v").all()).map((r) => r.v), ["10", "10"], "each read the declared write's commit");
+    assert.equal(await run(A), 2, "one item's domain is not taken up front by the site's next write");
+    assert.equal(await run(JOBS_DOMAIN), 2);
+    assert.equal(await run(JOBS_DOMAIN), 1, "the site's next write took the job queue's domain up front");
+    assert.deepEqual((await a.prepare("SELECT v FROM t ORDER BY v").all()).map((r) => r.v), ["10", "10", "10", "10"], "each read the declared write's commit");
+  } finally {
+    await t.close();
+  }
+});
+
+test("a serializable write that took a domain first and committed by a batch releases it: a declared write of that domain runs next", { skip: needsPg || (!SERIALIZABLE && "serializable mode only") }, async () => {
+  const t = await testDatabase(SCHEMA);
+  try {
+    const [a, b] = [await t.open(), await t.open()];
+    await setDomains(a, "item");
+    const qa = queryDb(a);
+    let tries = 0;
+    // Joins a batch under the item's domain, which commits the transaction: the second try holds the domain from before BEGIN.
+    await a.write(async () => {
+      tries++;
+      await a.prepare("UPDATE r SET v = 1 WHERE id = 0").run();
+      await qa.batch([(qa.k as any).insertInto("r").values({ id: tries, v: 1 })], { locks: [A], commit: true });
+    });
+    assert.equal(tries, 2, "it ran again with the domain taken first");
+    await b.write(() => b.prepare("INSERT INTO r (id, v) VALUES (50, 1)").run(), { locks: [A], lockTimeoutMs: 1_000 });
+  } finally {
+    await t.close();
+  }
+});
+
+test("a declared write that reaches state outside its domains runs again holding them: a declared write of the same domain waits for it", { skip: needsPg || (!SERIALIZABLE && "serializable mode only") }, async () => {
+  const t = await testDatabase(SCHEMA);
+  try {
+    const [a, b] = [await t.open(), await t.open()];
+    await setDomains(a, "workspace");
+    let tries = 0;
+    let other = "";
+    await a.write(async () => {
+      tries++;
+      if (tries === 1) a.requireWriter("a test's shared state");
+      try {
+        await b.write(() => b.prepare("INSERT INTO r (id, v) VALUES (7, 7)").run(), { locks: [WORKSPACE_SLOTS], lockTimeoutMs: 300 });
+        other = "ran beside it";
+      } catch (e) {
+        other = isLockTimeout(e) ? "waited" : String(e);
+      }
+    }, { locks: [WORKSPACE_SLOTS] });
+    assert.deepEqual([tries, other], [2, "waited"]);
   } finally {
     await t.close();
   }

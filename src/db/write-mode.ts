@@ -6,11 +6,12 @@
 // - `serializable`: an undeclared write runs SERIALIZABLE with no writer lock; Postgres fails one of two writes whose reads
 //   and writes would not fit one after the other (40001), or that deadlock (40P01), and the handle runs that write's whole
 //   function again (src/db/handle.ts), up to SERIAL_TRIES times in all. A write function therefore makes no effect outside
-//   the database before its commit: it queues it with Db.afterCommit. A declared write (WriteOptions.locks) runs READ
-//   COMMITTED under its domains' locks alone, whatever classes `writer_lock_domains` enables: the checks that count shared
-//   state (workspace slots, the job queue, a login's picks, a repo's merge train, a GitHub write budget) queue on their
-//   domain instead of failing on each other. A declared write that reaches state outside its domains (Db.requireWriter) runs
-//   again as a serializable write.
+//   the database before its commit: it queues it with Db.afterCommit. A declared write (WriteOptions.locks) whose classes
+//   `writer_lock_domains` all enables runs READ COMMITTED under its domains' locks alone: the checks that count shared state
+//   (workspace slots, the job queue, a login's picks, a repo's merge train, a GitHub write budget) queue on their domain
+//   instead of failing on each other. One that reaches state outside its domains (Db.requireWriter) runs again as a
+//   serializable write that takes its domains first (below). Any other declared write runs SERIALIZABLE and takes first the
+//   domains of enabled classes it names.
 //
 // Joins. Postgres checks only serializable transactions against each other, not against the declared READ COMMITTED ones.
 // A serializable write that joins a declared write (domainWrite, or db.write with `locks` inside it) therefore needs that
@@ -18,8 +19,11 @@
 // domain committed. An advisory lock is taken by a SELECT, which takes the snapshot before it waits, so the write rolls back
 // and runs again with those domains taken first as session-level locks on its connection, in the same round trip as its BEGIN
 // but before it (`SELECT pg_advisory_lock(...); COMMIT; BEGIN ...`), and released right after its COMMIT or ROLLBACK (a
-// lost connection releases them with its session). The handle remembers the domains each call site joined, so later writes
-// from that site take them up front (src/db/handle.ts). Session locks are taken in the domains' one order, before the gate,
+// lost connection releases them with its session; a connection whose release fails is ended). Only domains of enabled
+// classes count: the declared writes of the others run SERIALIZABLE too. The handle remembers, per call site, the joined
+// domains that are the same on every call (the job queue, the workspace slots, a GitHub write budget), so later writes from
+// that site take them up front (src/db/handle.ts); the domain of one item, workspace, call or job is taken again only by the
+// write that joined it. Session locks are taken in the domains' one order, before the gate,
 // as a declared write takes its domain locks before the gate, so no wait cycle forms.
 //
 // What stays open: an undeclared serializable write that reads state a declared write owns, without joining that write,

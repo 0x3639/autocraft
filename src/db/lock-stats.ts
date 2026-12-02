@@ -74,10 +74,27 @@ export function noteDomainRestart(): void {
   window.restarts++;
 }
 
-/** Counts a serializable try that failed on a conflict and runs again, and logs it, so every process's retries reach its log. */
-export function noteSerialRetry(site?: string): void {
+/** Most call sites whose retries are counted for the log. */
+const RETRY_SITES = 500;
+/** Serializable tries run again per call site in this process, and the count its last log line reached. */
+const retriesAt = new Map<string, { n: number; logged: number }>();
+
+/**
+ * Counts a serializable try that failed on a conflict and runs again, and logs the first of its site and then every
+ * 100th, with the tries since the site's last line (`N more`), so every process's retries reach its log
+ * (scripts/loadtest/scale.ts adds them up).
+ */
+export function noteSerialRetry(site = ""): void {
   window.serialRetries++;
-  console.warn(`db: serializable write ran again${site ? ` at ${site}` : ""}`);
+  let c = retriesAt.get(site);
+  if (!c) {
+    if (retriesAt.size >= RETRY_SITES) return;
+    retriesAt.set(site, (c = { n: 0, logged: 0 }));
+  }
+  c.n++;
+  if (c.n !== 1 && c.n % 100 !== 0) return;
+  console.warn(`db: serializable write ran again (${c.n - c.logged} more, ${c.n} in this process) at ${site || "an unknown site"}`);
+  c.logged = c.n;
 }
 
 export function noteSerialFailure(): void {

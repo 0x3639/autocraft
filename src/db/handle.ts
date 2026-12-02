@@ -4,7 +4,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { Compilable, CompiledQuery, DatabaseConnection, Kysely, OperationNode, OperationNodeSource, SelectQueryNode, TransactionBuilder } from "kysely";
 import type { DatabaseSync } from "node:sqlite";
 import { bytesRead } from "./bytes-read.ts";
-import { domainLockSql, domainLocks, domainsCover, RestartUnderWriter } from "./domains.ts";
+import { classOf, domainLockSql, domainLocks, domainsCover, JOBS_DOMAIN, RestartUnderWriter, WORKSPACE_SLOTS } from "./domains.ts";
 import { isConflict } from "./errors.ts";
 import { noteDomainRestart, noteDomainRetry, noteSerialFailure, noteSerialRetry, noteWriteLock, type LockKind } from "./lock-stats.ts";
 import { SERIAL_TRIES, serialBackoffMs, SerializationGaveUp } from "./write-mode.ts";
@@ -33,8 +33,9 @@ export interface Tx {
   /** Set by the engine at BEGIN: the transaction runs SERIALIZABLE (Postgres, `pg_write_mode` serializable). */
   serializable?: boolean;
   /**
-   * Set by the engine at BEGIN with `shared`: a declared write in `pg_write_mode` serializable, which holds its domains' locks
-   * and no writer lock. One that reaches state outside its domains runs again as a serializable write.
+   * Set by the engine at BEGIN with `shared`: a declared write in `pg_write_mode` serializable whose classes are all enabled,
+   * which holds its domains' locks and no writer lock. One that reaches state outside its domains runs again as a
+   * serializable write that takes them first.
    */
   noWriter?: boolean;
   /** The write's call site (#transaction): the key of the domains its site joined, and of the undeclared-write log. */
@@ -46,6 +47,11 @@ export interface Tx {
   preLocks?: () => readonly string[];
   /** Set by the engine: the domains it took as session locks before BEGIN; it releases them after COMMIT or ROLLBACK. */
   sessionLocks?: readonly string[];
+  /**
+   * Set by the engine at BEGIN on a serializable write: the domain classes whose declared writes run under their locks
+   * (`writer_lock_domains`). A join needs only the domains of these classes.
+   */
+  lockedClasses?: ReadonlySet<string>;
   /** Set by a join the session locks do not cover: the domains it needs; the transaction runs again with them taken first. */
   rejoin?: Set<string>;
   /** Set by Db.requireWriter: the state outside the domains that the transaction reached; it runs again under the writer lock exclusive. */
@@ -190,15 +196,24 @@ class RejoinDomains extends Error {
 
 /** Most call sites the join cache and the undeclared-write counts keep. */
 const SITES = 500;
+/** Most domains the join cache keeps for one call site. */
+const SITE_KEYS = 8;
 /** The domains each call site's serializable writes joined (src/db/write-mode.ts, joins): its later writes take them first. */
 const joinedAt = new Map<string, readonly string[]>();
 /** Undeclared serializable writes per call site in this process. */
 const undeclaredAt = new Map<string, number>();
 
+/**
+ * A domain that is the same on every call of a site, so the site's later writes may take it up front: the job queue, the
+ * workspace slots, a GitHub write budget (few, one per identity and owner). A key of one item, workspace, call or job is
+ * taken only by the write that joined it.
+ */
+const siteWide = (key: string): boolean => key === JOBS_DOMAIN || key === WORKSPACE_SLOTS || classOf(key) === "gh-pace";
+
 function rememberJoins(site: string, keys: readonly string[]): void {
   const before = joinedAt.get(site);
-  const all = [...new Set([...(before ?? []), ...keys])];
-  if (before && all.length === before.length) return;
+  const all = [...new Set([...(before ?? []), ...keys.filter(siteWide)])].slice(0, SITE_KEYS);
+  if (all.length === (before?.length ?? 0)) return;
   if (!before && joinedAt.size >= SITES) return;
   joinedAt.set(site, all);
   console.warn(`db: serializable write at ${site || "an unknown site"} runs again with the domains ${all.join(", ")} taken first`);
@@ -212,11 +227,14 @@ function noteUndeclared(site: string): void {
   if (10 ** Math.round(Math.log10(n)) === n) console.warn(`db: undeclared serializable write at ${site || "an unknown site"} (${n} in this process)`);
 }
 
-/** The first stack frame outside src/db/, Kysely and node internals: the code that made the call. */
+/** Helpers that only wrap a write of their caller's, whose frames callSite skips. */
+const WRITE_HELPERS = /^at (async )?(jobsWrite|jobsBatch|callsWrite|paceWrite) /;
+
+/** The first stack frame outside src/db/, the write helpers, Kysely and node internals: the code that made the call. */
 export function callSite(e: Error): string {
   for (const line of (e.stack ?? "").split("\n").slice(1)) {
     const f = line.trim();
-    if (/\/src\/db\/|node_modules|\(node:|at node:/.test(f)) continue;
+    if (/\/src\/db\/|node_modules|\(node:|at node:/.test(f) || WRITE_HELPERS.test(f)) continue;
     return f.replace(/^at (async )?/, "");
   }
   return "";
@@ -776,7 +794,7 @@ export class Handle implements QueryDb {
    * The mark also fails the transaction at its end if the code catches the throw.
    */
   #joinDomains(tx: Tx, keys: readonly string[]): void {
-    const missing = domainLocks(keys).filter((l) => l.cls !== "stream" && !tx.sessionLocks?.includes(l.key));
+    const missing = domainLocks(keys).filter((l) => l.cls !== "stream" && (tx.lockedClasses?.has(l.cls) ?? true) && !tx.sessionLocks?.includes(l.key));
     if (!missing.length) return;
     for (const l of missing) (tx.rejoin ??= new Set()).add(l.key);
     throw new RejoinDomains(missing.map((l) => l.key));
@@ -835,9 +853,11 @@ export class Handle implements QueryDb {
           attempt = 0;
           continue;
         }
-        // The run without domains starts its tries afresh: a serializable one runs again on a conflict like any other.
+        // The run without domains starts its tries afresh: a serializable one runs again on a conflict like any other, and
+        // takes the domains it declared first, so the declared writes of those domains still wait for it.
         if (tx?.restart !== undefined) {
           noteDomainRestart();
+          first = [...new Set([...first, ...(locks ?? []).filter((k) => classOf(k) !== "stream")])];
           locks = undefined;
           attempt = 0;
           continue;
@@ -865,6 +885,7 @@ export class Handle implements QueryDb {
     const cur = this.#current();
     if (cur) {
       if (mode === "write" && cur.mode === "read") throw new Error("db.write inside db.read: a read snapshot cannot write");
+      if (opts.joinAny && !cur.serializable) opts = { ...opts, locks: undefined };
       // Taking a second lock inside a transaction could deadlock, and running under the outer lock alone would not exclude
       // the inner one's other holders. A `rows` write needs no lock but its row locks, so it joins any write transaction;
       // one with domains joins a transaction under the writer lock exclusive (declared or not), or a shared one whose domains
@@ -952,9 +973,10 @@ export class Handle implements QueryDb {
     return await this.#forgetting(() => this.#settingsWrite(settings, async () => {
       const cur = this.#current();
       // Inside an open transaction: #transaction checks that the locks fit, as for a nested write, and the statements join it.
-      // A transaction that will roll back to run again (requireWriter, a caught conflict) is not committed here: #transaction ends it.
+      // A transaction that will roll back to run again (requireWriter, a caught conflict, a join of domains it does not hold)
+      // is not committed here: #transaction ends it.
       if (cur) {
-        const commit = !!opts.commit && cur.restart === undefined && cur.conflict === undefined;
+        const commit = !!opts.commit && cur.restart === undefined && cur.conflict === undefined && cur.rejoin === undefined;
         return await this.#transaction("write", async () => (send ? await send(compiled, cur, { commit }) : await this.#inTurn(compiled)), opts);
       }
       if (!send) return await this.write(() => this.#inTurn(compiled), opts);

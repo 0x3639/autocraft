@@ -74,9 +74,17 @@ export interface WriteOptions {
    * otherwise it takes the writer lock exclusive. It is run again, up to 3 more times, after a deadlock or serialization
    * failure, so `fn` must be safe to run again (effects outside it, as everywhere). Code that reaches state outside the
    * domains calls Db.requireWriter. A nested write with `locks` must name domains of the open transaction (or join one
-   * under the writer lock exclusive); a nested write without them joins. SQLite ignores it.
+   * under the writer lock exclusive); a nested write without them joins. In `pg_write_mode` serializable it runs READ
+   * COMMITTED under its domains' locks alone while every class named is enabled, else SERIALIZABLE; a serializable
+   * transaction it joins takes its domains (src/db/write-mode.ts). SQLite ignores it.
    */
   locks?: readonly string[];
+  /**
+   * With `locks`, inside an open write transaction: the domains bind only a serializable transaction, which takes them as
+   * it joins; any other joins as a write without `locks` does. For writes whose rows change by compare-and-set either way,
+   * so the open transaction's own lock decides what they wait for. Outermost it changes nothing.
+   */
+  joinAny?: boolean;
   /**
    * Postgres: the transaction takes no writer lock, only its row locks (and a fenced process's fence check), so it waits
    * only for transactions that hold the same rows. For writes whose correctness needs no other row: a single-row
