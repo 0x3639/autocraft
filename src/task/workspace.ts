@@ -29,7 +29,7 @@ import type { GateInput, ItemSession, KindModule, SessionInput } from "./contrac
 import { cloneUpstreams, type UpstreamClones } from "./upstreams.ts";
 import { PARK_RECHECK_MS, parkPoint, wakeKey } from "../runner/park.ts";
 import { domainWrite } from "../db/domain-write.ts";
-import { WORKSPACE_SLOTS } from "../db/domains.ts";
+import { itemDomain } from "../db/domains.ts";
 
 export type Seed = ReturnType<KindModule["seed"]>;
 /**
@@ -100,8 +100,10 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
   const make = async (why: string | null): Promise<number> => {
     if (session.workspaceId !== null) await endWorkspace(db, Number(session.workspaceId), now());
     const envId = await sessionEnv(db);
-    // A requested workspace counts against the slots, so it is recorded under the workspace slots' domain, as every claim of a slot is.
-    const id = await domainWrite(db, [WORKSPACE_SLOTS], "the workspace slots", async () => {
+    // Under the item's domain, not the workspace slots': the claim that started the run counted its slot as an unplaced run, and
+    // this write moves that count to the workspace row and the session that holds it in one commit, so a claim counting the
+    // slots meanwhile counts it once either way (src/item/facts.ts workspacePool).
+    const id = await domainWrite(db, [itemDomain(session.item)], "the workspace slots", async () => {
       const w = await createWorkspace(db, { repo, baseSha: at, envId, limits: { deadlineSec: SESSION_WORKSPACE_DEADLINE_SEC }, owner: `${ITEM_SESSION_WORKSPACE_OWNER} ${session.id}` }, now());
       if (await updateSession(db, session.id, { workspaceId: String(w), head: at })) return w;
       await endWorkspace(db, w, now());
