@@ -590,7 +590,7 @@ describe("next() on a pull request", () => {
       INSERT INTO main_ci (repo, head_sha, branch, state, failing, checks, committed_at, first_seen_at, state_changed_at, updated_at) VALUES ('lib', '${MAIN}', 'main', 'green', '[]', '[]', '${NOW}', '${NOW}', '${NOW}', '${NOW}');
       INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES
         ('app', 5, 'pr', 'OPEN', '${H}', 'use-lib', 'acme/app', ''), ('app', 9, 'pr', 'OPEN', '${H}', 'nine', 'acme/app', ''),
-        ('lib', 12, 'pr', 'OPEN', '${UP}', 'feature', 'acme/lib', '');`);
+        ('app', 11, 'pr', 'OPEN', '${H}', 'eleven', 'acme/app', ''), ('lib', 12, 'pr', 'OPEN', '${UP}', 'feature', 'acme/lib', '');`);
     const start = async (number: number) => {
       const item = { repo: "app", number };
       await ensureItemRow(db, item, "pr", NOW);
@@ -598,12 +598,12 @@ describe("next() on a pull request", () => {
       await writeItemRow(db, { ...r, state: "working", goal: "merge", approved: MIRA, started: MIRA }, r.version);
       return item;
     };
-    const app5 = await start(5), app9 = await start(9);
+    const app5 = await start(5), app9 = await start(9), app11 = await start(11);
     // A read of the head as the sync stores it: the pin, and whether lib's default branch holds its commit.
     const toml = (rev: string) => `[dependencies]\nlib-core = { git = "https://github.com/acme/lib", rev = "${rev}" }\n`;
-    const readAt = async (item: { repo: string; number: number }, rev: string, on: boolean, moves?: number) => {
+    const readAt = async (item: { repo: string; number: number }, rev: string, on: boolean, moves?: number, merged?: { number: number; commit: string }) => {
       const pins = readDeps(new Map([["Cargo.toml", toml(rev)]])).pins
-        .map((p) => ({ ...p, onDefault: { upstream: "lib", main: MAIN, on, ...(moves ? { moves } : {}) } }));
+        .map((p) => ({ ...p, onDefault: { upstream: "lib", main: MAIN, on, ...(moves ? { moves } : {}), ...(merged ? { merged } : {}) } }));
       await savePrDeps(db, item, { head: H, ecosystems: ["cargo"], pins, readAt: NOW });
       await computeLinks(db, item, NOW);
     };
@@ -639,6 +639,16 @@ describe("next() on a pull request", () => {
     await moveTask(db, repin.id, ["queued"], { state: "done", outcome: "pushed", at: NOW });
     const asked = await decideAt(app5);
     assert.ok(asked.type === "ask" && asked.ask.cause.kind === "decision" && asked.ask.cause.rule === "pin-off-default", JSON.stringify(asked));
+
+    // A pin left behind by a squash merge of the upstream PR holding it: repinned to that merge commit, then asked if still off.
+    const SQ = "5".repeat(40), MERGE = "6".repeat(40);
+    await readAt(app11, SQ, false, 0, { number: 7, commit: MERGE });
+    const squashed = await decideAt(app11);
+    assert.ok(squashed.type === "start-task" && squashed.task.trigger.preset === "autorepin" && squashed.task.trigger.upstream?.repo === "lib" && squashed.task.trigger.upstream.number === 7, JSON.stringify(squashed));
+    const sqRepin = await insertTask(db, { ...squashed.task, item: app11 }, NOW);
+    await moveTask(db, sqRepin.id, ["queued"], { state: "done", outcome: "pushed", at: NOW });
+    const sqAsked = await decideAt(app11);
+    assert.ok(sqAsked.type === "ask" && sqAsked.ask.cause.kind === "decision" && sqAsked.ask.cause.rule === "pin-off-default", JSON.stringify(sqAsked));
 
     // "Go on with the pin as it is": an ignore of the pin at this head lets it go to the merge queue.
     const f5 = await factsOf(app5);
