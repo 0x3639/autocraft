@@ -155,7 +155,7 @@ A repo's page adds its **Repo guidance** (Markdown, one per repo, added to its r
 
 ### Downloads (`/downloads`)
 
-Release downloads, issues, merged pull requests and stars across the tracked apps (`GET /api/downloads?range=&app=`): platforms, processors, formats, versions and release health. The counts are GitHub's. Read only.
+Release downloads, issues, merged pull requests and stars across the tracked apps (`GET /api/downloads?range=&app=`): platforms, processors, formats, versions and release health. The counts are GitHub's release downloads plus the pulls of each app's container image on GHCR (read from the package page, which has no API) and Docker Hub, counted as Linux Flatpak downloads of the app's newest release. Read only.
 
 ### Audit log (`/audit`, operators and maintainers)
 

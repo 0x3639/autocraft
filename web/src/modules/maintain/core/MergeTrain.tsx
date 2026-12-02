@@ -67,8 +67,8 @@ function Car({ c, repo, byNumber, now }: { c: QueueCarShape; repo: string; byNum
       <span aria-hidden className={cn("absolute left-0 top-1 size-3 rounded-full border-2", DOT[c.phase])} />
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm">
         <span className="font-semibold">{t("Car {n}", { n: c.index })}</span>
+        {c.pr !== null && c.prUrl && <TextLink href={c.prUrl} className="code text-xs" aria-label={t("Integration PR #{n} on GitHub", { n: c.pr })}>(#{c.pr})</TextLink>}
         <Badge tone={PHASE_TONE[c.phase]}>{phaseText(c, now)}</Badge>
-        {c.pr !== null && c.prUrl && <TextLink href={c.prUrl} className="code text-xs" aria-label={t("Integration PR #{n} on GitHub", { n: c.pr })}>PR #{c.pr}</TextLink>}
       </div>
       <CarDetail c={c} now={now} />
       {c.members.length > 0 && <ul aria-label={t("PRs in car {n}", { n: c.index })} className="mt-1">{c.members.map((n) => <Member key={n} e={byNumber.get(n)} number={n} repo={repo} />)}</ul>}

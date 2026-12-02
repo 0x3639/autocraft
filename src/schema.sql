@@ -311,7 +311,7 @@ CREATE TABLE IF NOT EXISTS remote_helpers (
   harness TEXT NOT NULL,
   models TEXT NOT NULL, reserve TEXT NOT NULL, usage TEXT,
   reported_at INTEGER NOT NULL,       -- ms since epoch
-  slots INTEGER, busy INTEGER,        -- calls the helper runs at once (its --parallel slots and the fast lane), and how many run now
+  slots INTEGER, busy INTEGER,        -- calls the helper runs at once (its user's Max calls at once and the fast lane), and how many run now
   last_error TEXT,                    -- JSON { text, at }: the helper's last failure that no success has cleared
   helper_version TEXT                 -- the helper's version from its latest status or claim
 );

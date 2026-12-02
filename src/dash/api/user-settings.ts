@@ -43,7 +43,7 @@ export async function setSettings(db: Db, req: Req): Promise<SettingsReply> {
   for (const k of Object.keys(body)) if (!known.includes(k)) throw new HttpError(400, `unknown setting ${k}`);
   if (known.every((k) => body[k] === undefined)) throw new HttpError(400, `send ${known.join(", ")} or several of them`);
   if (req.user.role === "viewer") throw new HttpError(403, "viewers have no settings to change");
-  let reserve, repos, tasks, maxCalls: number | null | undefined, slots: number | undefined, manual: boolean | undefined, priv: boolean | undefined, items: TaskItems | undefined;
+  let reserve, repos, tasks, maxCalls: number | undefined, slots: number | undefined, manual: boolean | undefined, priv: boolean | undefined, items: TaskItems | undefined;
   let fixOn: boolean | undefined, fixRepos: string[] | undefined;
   try {
     if (body.reserve !== undefined) reserve = parseReserve(body.reserve);

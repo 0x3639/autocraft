@@ -1,7 +1,7 @@
 // The reducer (design 2.6): for one item, in one transaction, lock the row, load its facts, apply the event, call next(),
 // write the state, the event line and the effects. Idempotent. T1.3.
 import type { Db } from "../db/index.ts";
-import { AUTO_RULE, itemId, proposalOf, startedByPerson, triesKey } from "./contract.ts";
+import { AUTO_RULE, itemId, proposalOf, startedByPerson, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
 import { t } from "../i18n/index.ts";
 import type { Ask, Carry, Cause, DroppedWork, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, Reduced, State, Tries, UpdateFirst, Via, Wait } from "./contract.ts";
 import { askedBy, DIFF_UNREAD_MAX, HARNESS_KINDS, INFRA_LAYERS, WORK_TRIES_MAX, type CannotBlock, type FailedEnd, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState, type TaskTrigger, type UnreadEnd } from "../task/contract.ts";
@@ -347,7 +347,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       if (!startedByPerson(row)) {
         Object.assign(row, {
           goal: m.goal, fullReview: m.fullReview, afterReview: m.afterReview, started: m.started, approved: m.approved, acceptedHead: m.acceptedHead, seenHead: m.seenHead,
-          weight: m.weight, parts: m.parts, updateFirst: first, droppedWork: m.droppedWork ?? null,
+          weight: m.weight, weightAuto: m.weightAuto ?? false, parts: m.parts, updateFirst: first, droppedWork: m.droppedWork ?? null,
         });
       }
       Object.assign(row, { requests: [...requests, ...row.requests], triesSince: event.at });
@@ -376,7 +376,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       const requests = m.requests.map(({ taskId: _, ...spec }): TaskSpec => ({ ...spec, item: row.item, headAtStart: null }));
       Object.assign(row, {
         goal: m.goal, fullReview: m.fullReview, afterReview: m.afterReview, started: m.started, approved: m.approved, acceptedHead: m.acceptedHead, seenHead: m.seenHead,
-        weight: m.weight, parts: m.parts, updateFirst: null, requests: [...requests, ...row.requests], triesSince: event.at,
+        weight: m.weight, weightAuto: m.weightAuto ?? false, parts: m.parts, updateFirst: null, requests: [...requests, ...row.requests], triesSince: event.at,
       });
       it.line = `${itemId(event.to)} was closed; the work goes on here`;
       break;
@@ -397,6 +397,8 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       if (row.kind === "pr" && head !== null && ruleTakesUp(f?.runner.review) && row.state === "idle" && row.goal === null && row.parked === null) {
         const by = { login: AUTO_RULE, at: event.at, via: "auto" as const };
         Object.assign(row, { goal: "merge", fullReview: false, started: by, approved: by, acceptedHead: head });
+        // Automatic work ranks below a person's; a weight a person gave before stays.
+        if (row.weightAuto || row.weight === WEIGHT_DEFAULT) Object.assign(row, { weight: WEIGHT_AUTO, weightAuto: true });
       }
       break;
     }
@@ -545,7 +547,7 @@ function commandIntent(it: Intent, applied: ReturnType<typeof applyCommands>, at
 }
 
 /** The row's intent a command can change, without the weight and the head the person saw. */
-const intentOf = ({ weight: _w, seenHead: _s, ...rest }: ItemRow): string => JSON.stringify(rest);
+const intentOf = ({ weight: _w, weightAuto: _a, seenHead: _s, ...rest }: ItemRow): string => JSON.stringify(rest);
 
 /**
  * applyCommands at the head the commands work from. While our push is ahead of the mirror (next() waits for the mirror) that

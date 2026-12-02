@@ -15,9 +15,9 @@ import {
   ArgError, checkArgs, cutMiddle, FILE_MAX_BYTES, GLOB_LIMIT, IMAGE_EDGE, IMAGE_MAX_BYTES, imageMime, imageSize, isToolName, OUTPUT_CAP, podPath,
   READ_LINE_CHARS, seconds, SESSION_IMAGES, SRC_ROOT, TOOL_DEFINITIONS, WORK_ROOT, type Args, type Rect, type WorkspaceToolName,
 } from "./workspace-tool-specs.ts";
-import { DEPENDENCIES_CALL_MS, fetchDependencies } from "./workspace-fetch.ts";
+import { adoptSeedFetches, DEPENDENCIES_CALL_MS, fetchDependencies, NEEDS_DEPENDENCIES, seedFetchWait } from "./workspace-fetch.ts";
 import { READY_LIMIT_MS } from "./workspace-launch.ts";
-import { CALL_GRACE_MS, cleanOutput, execHelper, resumeWorkspace, takeCallNumber, type WsHeader, type WsRaw } from "./workspaces.ts";
+import { CALL_GRACE_MS, cleanOutput, execHelper, isWorkspaceInfra, resumeWorkspace, takeCallNumber, type WsHeader, type WsRaw } from "./workspaces.ts";
 
 /** The MCP server of a workspace session's tools. Claude Code reserves the name `workspace` and drops a server so named. */
 export const WORKSPACE_SERVER = "work";
@@ -70,7 +70,7 @@ const READY_POLL_MS = 3000;
 
 /** Bookkeeping a call row's result carries, read back when a session is rebuilt. Numbers only, so SQL can read them. */
 type Acct = { ms?: number; bytes?: number; bg?: 1; limit?: number; ref?: number; ended?: 0 | 1; images?: number };
-type Out = WorkspaceToolResult & { acct?: Acct };
+type Out = WorkspaceToolResult & { acct?: Acct; infra?: true };
 /**
  * A shell command whose time still counts: running ones, and background ones. Times are the job's: the pod's call files
  * are writable by the session, so what they say about a command is advisory (the pod's own limits are the hard bounds).
@@ -183,21 +183,28 @@ export class WorkspaceSession {
         if (!isToolName(name)) throw new Refused(`there is no workspace tool ${JSON.stringify(name.slice(0, 64))}`);
         const checked = checkArgs(name, args);
         await this.whenReady();
-        out = await this.run(name, checked, row);
+        // A tool that needs the dependencies waits for the seed's fetch, which runs beside the model call.
+        const held = NEEDS_DEPENDENCIES.has(name) ? await seedFetchWait(this.db, this.workspaceId) : null;
+        out = held !== null ? { text: held, isError: true } : await this.run(name, checked, row);
       } catch (e) {
         if (e instanceof Refused || e instanceof ArgError) out = { text: `refused: ${e.message}`, isError: true };
         else {
           state = "failed";
-          out = { text: `failed: ${cleanOutput(Buffer.from(String(e instanceof Error ? e.message : e))).slice(0, 2000)}`, isError: true };
+          out = { text: `failed: ${cleanOutput(Buffer.from(String(e instanceof Error ? e.message : e))).slice(0, 2000)}`, isError: true, ...(isWorkspaceInfra(e) && { infra: true as const }) };
         }
       }
     }
-    const { acct, ...result } = out;
+    const { acct, infra, ...result } = out;
     const at = new Date().toISOString();
-    await markCalls(this.db, [{ id: row, set: { state, result: JSON.stringify({ ...result, ...(acct ? { acct } : {}) }), started_at: this.startedAt.get(row) ?? at, finished_at: at } }]);
+    await markCalls(this.db, [{ id: row, set: { state, result: JSON.stringify({ ...result, ...(acct ? { acct } : {}), ...(infra && { infra }) }), started_at: this.startedAt.get(row) ?? at, finished_at: at } }]);
     this.startedAt.delete(row);
     await this.touch();
     return result;
+  }
+
+  /** Takes over the seed fetch of the workspace that a process that ended left running (adoptSeedFetches). */
+  async adoptSeedFetch(): Promise<void> {
+    await adoptSeedFetches(this.db, this.api, this.workspaceId);
   }
 
   /** Returns once the workspace is ready, resuming a parked one; throws when it cannot come back. Calls that wait at once share one wait. */

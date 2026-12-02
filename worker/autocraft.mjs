@@ -20,7 +20,7 @@
 //   autocraft service install | uninstall | status  runs `work` as a systemd user unit or launchd agent
 //   autocraft runner status | logs | pause | resume | reserve  readiness and plan usage, the service log, pausing, the usage reserve
 //   autocraft queue | calls | settings | repos ...  the server's tools as commands (MCP over HTTP); `call <tool>` reaches any tool
-//   autocraft work [--parallel N] [--no-auto-update]  claims, runs and submits in a loop; updates itself when the server has a newer runner
+//   autocraft work [--no-auto-update]  claims, runs and submits in a loop, up to the user's Max calls at once; updates itself when the server has a newer runner
 //   autocraft claim                   claims one call; prints its lease id
 //   autocraft run [--detach] [<lease>]  runs a claimed lease (claims one when none is given)
 //   autocraft wait <lease>            waits for a detached run (at most 9 minutes)
@@ -42,7 +42,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.10.0";
+export const HELPER_VERSION = "1.12.0";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -100,7 +100,7 @@ export const ROUTES = {
 export const ENCODINGS = /** @type {const} */ (["gzip+base64"]);
 /** @typedef {(typeof ENCODINGS)[number]} Encoding */
 /** @typedef {{ encoding: Encoding, body: string }} Envelope  `body`: base64 of the gzip of the plain JSON body */
-/** @typedef {({ lease: null, retryAfter: number, reserve: Reserve, reason?: string, until?: number, encodings?: Encoding[], ownLane?: true, interactiveSlots?: number } | { lease: { id: number, secret: string, title: string, requiredHelper: string }, reserve: Reserve, encodings?: Encoding[], ownLane?: true, interactiveSlots?: number }) & { currentHelper?: string }} ClaimReply */
+/** @typedef {({ lease: null, retryAfter: number, reserve: Reserve, reason?: string, until?: number, encodings?: Encoding[], ownLane?: true, interactiveSlots?: number } | { lease: { id: number, secret: string, title: string, requiredHelper: string }, reserve: Reserve, encodings?: Encoding[], ownLane?: true, interactiveSlots?: number }) & { currentHelper?: string, maxCalls?: number }} ClaimReply */
 /** @typedef {"ready" | "quota-held" | "paused" | "cooled-off" | "sandbox-failed" | "version-refused" | "harness-missing" | "failing" | "login-refresh"} Readiness */
 /** @typedef {{ usedPercent: number, resetsAt: string | null }} UsageWindow */
 /** @typedef {{ fiveHour: UsageWindow | null, weekly: UsageWindow | null, at: string }} UsageReading */
@@ -1403,12 +1403,20 @@ const codexAdapter = {
 // re-open a path below them (a harness installed in ~/.claude/local, the helper's Codex home and session stores).
 
 export const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
-const MAC_MAX_SLOTS = 16;
+/** The largest Max calls at once (src/data/runners/calls-shared.ts MAX_CALLS_MAX). */
+const MAX_CALLS_MAX = 64;
+/** macOS slots: the most calls the slots run at once, the fast lane, the own lane and up to 4 interactive lanes. */
+const MAC_MAX_SLOTS = MAX_CALLS_MAX + 6;
 
 /** Platform files every process reads: libraries, frameworks, zoneinfo, certificates and configuration in /etc. */
 const MAC_SYSTEM = ["/usr/lib", "/usr/share", "/usr/libexec", "/usr/bin", "/usr/sbin", "/bin", "/sbin", "/System/Library", "/System/Cryptexes", "/System/Volumes/Preboot/Cryptexes", "/System/iOSSupport", "/Library/Apple", "/Library/Preferences", "/Library/Filesystems/NetFSPlugins", "/private/etc", "/private/var/db"];
 /** Software installed for all users (Homebrew, MacPorts, Nix): a Node-based harness and the libraries it links. Not Homebrew's etc or var, which may hold user data. */
 const MAC_SOFTWARE = [...["/opt/homebrew", "/usr/local"].flatMap((p) => ["Cellar", "Caskroom", "opt", "lib", "libexec", "bin"].map((d) => `${p}/${d}`)), "/opt/local/lib", "/opt/local/libexec", "/opt/local/bin", "/nix/store"];
+/**
+ * Homebrew OpenSSL's configuration and CA bundle, read-only: a Homebrew-built Node opens openssl.cnf at start and exits
+ * when it can't. The rest of etc, and openssl@N/private where keys go, stay closed.
+ */
+const MAC_OPENSSL = ["/opt/homebrew", "/usr/local"].map((p) => `(regex #"^${p}/etc/(openssl@[0-9.]+/((openssl|ct_log_list)\\.cnf$|cert\\.pem$|certs/)|ca-certificates/)")`);
 /** Code the loader maps. */
 const MAC_EXEC = ["/usr/lib", "/System/Library", "/System/Cryptexes", "/System/Volumes/Preboot/Cryptexes", "/System/iOSSupport", "/Library/Apple"];
 /** Mach services: directory and user lookups, logging, power, TLS trust, network configuration and DNS. */
@@ -1469,7 +1477,7 @@ export function macProfile(p) {
     '(allow file-read* file-test-existence (literal "/"))',
     '(allow file-read-metadata file-test-existence (literal "/etc") (literal "/tmp") (literal "/var") (literal "/private") (literal "/System") (literal "/System/Volumes") (literal "/System/Volumes/Data") (literal "/Users") (subpath "/private/var"))',
     "; system files and software installed for all users",
-    ...list("allow file-read* file-test-existence", [...MAC_SYSTEM, ...MAC_SOFTWARE].map((d) => `(subpath ${sbStr(d)})`)),
+    ...list("allow file-read* file-test-existence", [...[...MAC_SYSTEM, ...MAC_SOFTWARE].map((d) => `(subpath ${sbStr(d)})`), ...MAC_OPENSSL]),
     ...list("allow file-map-executable", [...MAC_EXEC, ...MAC_SOFTWARE].map((d) => `(subpath ${sbStr(d)})`)),
     "; network: outbound only, DNS through mDNSResponder",
     '(allow network-outbound (remote ip "*:*"))',
@@ -1577,6 +1585,22 @@ function stopOrphan(root) {
 /** The lowest free slot, held until `release`. @param {string} base @returns {{ n: number, release: () => void }} */
 function holdSlot(base) {
   for (let n = 0; n < MAC_MAX_SLOTS; n++) { const release = takeSlot(base, n); if (release) return { n, release }; }
+  throw new Error(`all ${MAC_MAX_SLOTS} slots are busy`);
+}
+
+/**
+ * A free slot for the slots' next claim, held until `release`. Slots whose sessions wait for follow-ups go first, the one a claim
+ * named longest ago first (a claim offers only its slot's sessions), then the lowest free one, whose cached trees are most
+ * likely current. @param {string} base @param {Map<number, number>} offered when a claim last named each slot; updated
+ */
+function holdClaimSlot(base, offered) {
+  const withSessions = new Set(existsSync(sessionsDir()) ? readdirSync(sessionsDir()).flatMap((f) => { const m = /^(\d+)\.json$/.exec(f); const slot = m ? readSession(Number(m[1]))?.slot : undefined; return slot === undefined ? [] : [slot]; }) : []);
+  const order = [...[...withSessions].sort((a, b) => (offered.get(a) ?? 0) - (offered.get(b) ?? 0)), ...Array.from({ length: MAC_MAX_SLOTS }, (_, n) => n).filter((n) => !withSessions.has(n))];
+  for (const n of order) {
+    if (n >= MAC_MAX_SLOTS) continue;
+    const release = takeSlot(base, n);
+    if (release) { offered.set(n, Date.now()); return { n, release }; }
+  }
   throw new Error(`all ${MAC_MAX_SLOTS} slots are busy`);
 }
 
@@ -4040,17 +4064,56 @@ export async function releaseOrphans(now = Date.now()) {
 /** A `work` whose credential the server refuses (revoked, expired) claims again this often. */
 const REVOKED_RETRY_MS = scaled(10 * 60_000);
 
-/** `--parallel N` of `work` (1 when absent). @param {string[]} argv */
-function parallelOf(argv) {
+/**
+ * `argv` without `--parallel N`, which services installed by runners before 1.12.0 still pass: the calls a runner runs at once
+ * follow the user's Max calls at once. Says so when it drops one. @param {string[]} argv
+ */
+function dropParallel(argv) {
   const i = argv.indexOf("--parallel");
-  const n = i >= 0 ? Number(argv[i + 1]) : 1;
-  if (!Number.isInteger(n) || n < 1 || n > 16) throw new Error("--parallel takes a number from 1 to 16");
-  return n;
+  if (i < 0) return argv;
+  console.log("--parallel is ignored: the runner runs up to your Max calls at once (Connect page, or autocraft settings set --max-calls N)");
+  return [...argv.slice(0, i), ...argv.slice(i + 2)];
+}
+
+/** A full set of slots looks again this often, besides when a call ends or Max calls at once rises. */
+const SLOTS_RECHECK_MS = scaled(60_000);
+
+/**
+ * The slots of `work`: claims while fewer than `limit()` calls run, one claim out at a time, and starts each leased call at once.
+ * `claim` makes one claim with the waits its reply asks for, and gives the leased call's `run`, null when it leased none, or
+ * "stop". A lowered limit lets running calls finish and claims nothing until fewer run; `changed()` (the limit rose) and a call's
+ * end wake a full set. `done` settles once `signal` aborts or `claim` says stop, and the running calls have ended.
+ * @param {{ limit: () => number, claim: () => Promise<{ run: Promise<unknown> } | null | "stop">, signal: AbortSignal }} o
+ * @returns {{ done: Promise<void>, changed: () => void, running: () => number }}
+ */
+export function runSlots(o) {
+  /** @type {Set<Promise<unknown>>} */
+  const running = new Set();
+  let room = new AbortController();
+  const done = (async () => {
+    try {
+      while (!o.signal.aborted) {
+        if (running.size >= o.limit()) {
+          room = new AbortController();
+          await sleep(SLOTS_RECHECK_MS, undefined, { signal: AbortSignal.any([o.signal, room.signal]) }).catch(() => {});
+          continue;
+        }
+        const got = await o.claim();
+        if (got === "stop") break;
+        if (!got) continue;
+        const p = got.run.catch(() => {}).finally(() => { running.delete(p); room.abort(); });
+        running.add(p);
+      }
+    } finally {
+      await Promise.all(running);
+    }
+  })();
+  return { done, changed: () => room.abort(), running: () => running.size };
 }
 
 /** @param {string[]} argv */
 async function cmdWork(argv) {
-  const n = parallelOf(argv);
+  argv = dropParallel(argv);
   if (migrateAtStart()) {
     // This process started the autocraft service and asked its own (old) service to stop: it claims nothing meanwhile.
     console.log(`waiting for the ${LEGACY_SERVICE} service to stop; the ${SERVICE_NAME} service takes over`);
@@ -4061,19 +4124,19 @@ async function cmdWork(argv) {
     if (stoppedBy) return 0;
     console.log(`the ${LEGACY_SERVICE} service did not stop; claiming as it is`);
   }
+  // A harness whose login refreshes in place runs one call at a time: parallel calls must not share it.
   const exclusive = adapterOf(loadConfig());
-  if (exclusive.exclusive && n > 1) throw new Error(`${exclusive.id} runs one call at a time: its login refreshes in place and must not be shared by parallel calls`);
   const problem = platformProblem();
   if (problem) throw new Error(problem);
   // A failed canary holds the helper (sandbox-failed, see checkReady) and runs again after a while; the process stays up.
   try { requireCanary(); } catch (e) { console.log(msg(e)); }
-  // One more slot beside the N that takes only short calls and the follow-ups of this helper's sessions, so a lint check or a
-  // fix turn never waits for a long run to end. Not for a harness that runs one call at a time, nor past the macOS slots.
-  const fast = !exclusive.exclusive && !(process.platform === "darwin" && n >= MAC_MAX_SLOTS);
+  // One more slot beside the slots that takes only short calls and the follow-ups of this helper's sessions, so a lint check or
+  // a fix turn never waits for a long run to end. Not for a harness that runs one call at a time.
+  const fast = !exclusive.exclusive;
   // And one beside them that takes only calls bound to this user (their own conversation turns and those calls' follow-ups),
-  // which the server counts toward no slot: they run while the slots are busy. Not for a harness that runs one call at a time,
-  // nor past the macOS slots. It is not reported as a slot.
-  const own = !exclusive.exclusive && !(process.platform === "darwin" && n + (fast ? 1 : 0) >= MAC_MAX_SLOTS);
+  // which the server counts toward no slot: they run while the slots are busy. Not for a harness that runs one call at a time.
+  // It is not reported as a slot.
+  const own = !exclusive.exclusive;
   // Whether the own lane runs: the slots then leave the bound calls to it (Claim.withOwnLane). It stops against a server without it.
   let ownLaneOn = own;
   // The interactive lanes run where the own lane does (same slot limits).
@@ -4129,8 +4192,23 @@ async function cmdWork(argv) {
   // A hold of an earlier process (its pid may be ours now) ends with it.
   updateHelperStatus(({ hold, ...s }) => (hold && hold.pid !== process.pid && alive(hold.pid) ? { ...s, hold } : s));
   for (const id of await releaseOrphans()) console.log(`gave back lease ${id}: the helper process that ran it stopped`);
+  // The slots run up to the user's Max calls at once together, as the latest claim reply of any lane gave it (ClaimReply.maxCalls).
+  // One until a reply says, and with a server that leaves it out. A lowered limit lets running calls finish.
+  let maxCalls = 1;
+  const slotLimit = () => (exclusive.exclusive ? 1 : maxCalls);
+  // Wakes the slots when Max calls at once rose (runSlots).
+  let slotsChanged = () => {};
+  /** @param {ClaimReply} r */
+  const noteMaxCalls = (r) => {
+    if (typeof r.maxCalls !== "number" || r.maxCalls === maxCalls) return;
+    const was = maxCalls;
+    maxCalls = r.maxCalls;
+    capacity.slots = slotLimit() + (fast ? 1 : 0);
+    if (!exclusive.exclusive) console.log(`Max calls at once: ${maxCalls}${maxCalls < was ? "; running calls finish" : ""}`);
+    slotsChanged();
+  };
   // Status reports carry these (sendStatus); the loops below count busy around each run.
-  capacity.slots = n + (fast ? 1 : 0);
+  capacity.slots = slotLimit() + (fast ? 1 : 0);
   capacity.busy = 0;
   capacity.interactive = interactiveOn;
   let idleSaid = "", heldSaid = "", failures = 0, notBefore = 0;
@@ -4144,10 +4222,13 @@ async function cmdWork(argv) {
   };
   /** @param {boolean} fastLane @param {boolean} [ownLane] @param {boolean} [interactiveLane] */
   const loop = async (fastLane, ownLane = false, interactiveLane = false) => {
-    // macOS: each loop holds one slot for its lifetime, so its claims name that slot's root and sessions.
+    // macOS: each lane holds one slot for its lifetime, so its claims name that slot's root and sessions.
     const held = process.platform === "darwin" ? holdSlot(slotBase()) : null;
     try { await claimLoop(held?.n, fastLane, ownLane, interactiveLane); } finally { held?.release(); }
   };
+  // macOS: when a slot's claim last named it, so the slots holding sessions are offered in turn (holdClaimSlot).
+  /** @type {Map<number, number>} */
+  const offered = new Map();
   // Interactive lanes (Claim.interactiveLane): one loop runs from the start and the server's reply tells how many the user's
   // Interactive slots allow; the rest start then. A loop beyond the slots, or with 0, waits quietly.
   let interactiveLoops = interactiveOn ? 1 : 0;
@@ -4159,84 +4240,131 @@ async function cmdWork(argv) {
     interactiveLoops--;
     console.log(`an interactive lane ended: ${msg(e)}`);
   })); } };
-  /** @param {number | undefined} slot @param {boolean} fastLane @param {boolean} ownLane @param {boolean} [interactiveLane] */
-  const claimLoop = async (slot, fastLane, ownLane, interactiveLane = false) => {
+  /**
+   * Claims and runs calls of one lane until the helper stops or updates. A lane runs one call at a time; the slots (`many`) run
+   * up to slotLimit() calls together (runSlots).
+   * @param {number | undefined} lifeSlot the macOS slot a lane holds @param {boolean} fastLane @param {boolean} ownLane @param {boolean} [interactiveLane] @param {boolean} [many]
+   */
+  const claimLoop = async (lifeSlot, fastLane, ownLane, interactiveLane = false, many = false) => {
     let claimId = newClaimId();
     let blockedRun = 0;
-    while (!ac.signal.aborted && !updating) {
-      if (Date.now() < notBefore) { await pause(notBefore - Date.now()); continue; }
+    // macOS: the slot the slots' next claim names; the call it leases keeps it, and the next claim holds another. A claim retried
+    // with the same id keeps its slot, as the lease it may have taken names that slot's root.
+    /** @type {{ n: number, release: () => void } | null} */
+    let claimSlot = null;
+    /**
+     * One claim, with the waits its outcome asks for: the run of the call it leased, null when it leased none, "stop" when the
+     * lane ends. @returns {Promise<{ run: () => Promise<Awaited<ReturnType<typeof runLease>>>, ownLaneUnknown: boolean, interactiveUnknown: boolean } | null | "stop">}
+     */
+    const next = async () => {
+      if (Date.now() < notBefore) { await pause(notBefore - Date.now()); return null; }
+      if (many && process.platform === "darwin" && !claimSlot) claimSlot = holdClaimSlot(slotBase(), offered);
+      const slot = many ? claimSlot?.n : lifeSlot;
       let r;
       try { r = await claimOnce(loadConfig(), slot, fastLane, claimId, ac.signal, ownLane, ownLaneOn, interactiveLane); claimId = newClaimId(); blockedRun = 0; } catch (e) {
-        if (ac.signal.aborted) break;
+        if (ac.signal.aborted) return "stop";
         // A claim lost in transit may have leased a call: the next try sends the same id and gets that lease back.
         if (!transient(e)) claimId = newClaimId();
         if (e instanceof HttpError && e.status === 409) void checkUpdate(undefined);
         blockedRun = e instanceof ProxyBlocked ? blockedRun + 1 : 0;
         if (blockedRun >= 10) {
           if (blockedRun === 10) console.log("the server's replies are blocked by a proxy, or the credential was revoked; run autocraft login if this persists");
-          await pause(REVOKED_RETRY_MS); continue;
+          await pause(REVOKED_RETRY_MS); return null;
         }
         if (e instanceof HttpError && !(e instanceof ProxyBlocked) && (e.status === 401 || e.status === 403)) {
           // A revoked or expired credential: the process stays up (no restart loop of its service) and looks again now and then.
           const line = `credential revoked or expired (${msg(e)}); run \`autocraft login <server-url>\``;
           if (line !== heldSaid) { console.log(`not claiming: ${line}; checking again every ${Math.round(REVOKED_RETRY_MS / 60_000)} min`); heldSaid = line; idleSaid = ""; }
-          await pause(REVOKED_RETRY_MS); continue;
+          await pause(REVOKED_RETRY_MS); return null;
         }
-        console.log(`claim failed: ${msg(e)}; retrying in ${Math.round(scaled(60_000) / 1000)} s`); await pause(scaled(60_000)); continue;
+        console.log(`claim failed: ${msg(e)}; retrying in ${Math.round(scaled(60_000) / 1000)} s`); await pause(scaled(60_000)); return null;
       }
       if ("held" in r) {
         // An external wait on this machine: the usage is read again every minute, and the status kept fresh.
         const line = heldLine(r.held);
         if (line !== heldSaid) { console.log(`not claiming: ${line}`); heldSaid = line; idleSaid = ""; }
         await pause(holdRetryDelay());
-        continue;
+        return null;
       }
       if (heldSaid) { console.log("ready again"); heldSaid = ""; }
+      noteMaxCalls(r);
       if (r.currentHelper) void checkUpdate(r.currentHelper);
       // A server older than the own lane ignores the field and offers any call: the lane runs what it got and then stops.
       const ownLaneUnknown = ownLane && r.ownLane !== true;
       if (ownLaneUnknown) ownLaneOn = false;
-      if (ownLaneUnknown && !r.lease) { console.log("the server has no own lane for calls bound to you; that lane stops"); return; }
+      if (ownLaneUnknown && !r.lease) { console.log("the server has no own lane for calls bound to you; that lane stops"); return "stop"; }
       // A server older than the interactive lane ignores the field and offers any call: the lane runs what it got and then stops.
       const interactiveUnknown = interactiveLane && typeof r.interactiveSlots !== "number";
       if (interactiveLane && !interactiveUnknown) startInteractive(r.interactiveSlots ?? 0);
-      if (interactiveUnknown && !r.lease) { console.log("the server has no interactive lane; that lane stops"); return; }
+      if (interactiveUnknown && !r.lease) { console.log("the server has no interactive lane; that lane stops"); return "stop"; }
       if (!r.lease) {
-        if (interactiveLane) { await pause(Math.max(TIME_SCALE, r.retryAfter) * 1000); continue; }
+        // The next claim may name another slot, so the slots holding sessions take turns.
+        if (claimSlot) { claimSlot.release(); claimSlot = null; }
+        if (interactiveLane) { await pause(Math.max(TIME_SCALE, r.retryAfter) * 1000); return null; }
         // The own lane waits quietly: the slots' loops say what the helper is doing.
-        if (ownLane) { await pause(Math.max(TIME_SCALE, r.retryAfter) * 1000); continue; }
+        if (ownLane) { await pause(Math.max(TIME_SCALE, r.retryAfter) * 1000); return null; }
         const say = r.reason ? `no calls for this helper: ${r.reason}${r.until ? ` (until ${new Date(r.until).toLocaleString()})` : ""}` : `no task queued; claiming again in ${r.retryAfter} s`;
         if (idleSaid !== say) { console.log(say); idleSaid = say; }
         await pause(Math.max(TIME_SCALE, r.retryAfter) * 1000);
-        continue;
+        return null;
       }
       idleSaid = "";
       console.log(`lease ${r.lease.id}${fastLane ? " (fast lane)" : interactiveLane ? " (interactive lane)" : ownLane ? " (own lane)" : ""}: ${r.lease.title}`);
       const counted = !ownLane && !interactiveLane;
-      if (counted) capacity.busy++;
-      let s;
-      try { s = await runLease(loadConfig(), r.lease.id, { signal: ac.signal, slotHeld: slot !== undefined }); } finally { if (counted) capacity.busy--; }
-      console.log(s.line);
-      if (ownLaneUnknown) { console.log("the server has no own lane for calls bound to you; that lane stops"); return; }
-      if (interactiveUnknown) { console.log("the server has no interactive lane; that lane stops"); return; }
-      if (s.hold) {
-        hold(s.hold.readiness, s.line, s.hold.ms === null ? null : Date.now() + s.hold.ms);
-        if (s.hold.readiness === "version-refused") void checkUpdate(undefined);
-      } else if (s.state === "submitted") {
-        if (failures >= FAILURES_TO_HOLD) clearHold("failing");
-        failures = 0; notBefore = 0;
-      } else if ((s.state === "failed" || s.state === "released") && !s.noStrike && !ac.signal.aborted) {
-        // A broken helper fails every call: it waits longer after each failure in a row, and holds after FAILURES_TO_HOLD.
-        // A released call also goes back to the queue, and claiming at once would likely hand it straight back.
-        failures++;
-        const wait = failureWait(failures);
-        notBefore = Math.max(notBefore, Date.now() + wait);
-        if (failures >= FAILURES_TO_HOLD) hold("failing", `${failures} calls failed in a row; the last: ${s.line}`, Date.now() + wait);
-        else console.log(`${failures === 1 ? "the call did not finish" : `${failures} calls in a row did not finish`}; claiming again in ${wait / 60_000} min`);
+      const id = r.lease.id, kept = claimSlot;
+      claimSlot = null;
+      const run = async () => {
+        if (counted) capacity.busy++;
+        let s;
+        try { s = await runLease(loadConfig(), id, { signal: ac.signal, slotHeld: slot !== undefined }); } finally { if (counted) capacity.busy--; kept?.release(); }
+        console.log(s.line);
+        return s;
+      };
+      return { run, ownLaneUnknown, interactiveUnknown };
+    };
+    try {
+      if (many) {
+        const slots = runSlots({
+          limit: slotLimit, signal: AbortSignal.any([ac.signal, wake.signal]),
+          claim: async () => {
+            const n = await next();
+            return n === null || n === "stop" ? n : { run: n.run().then(settle, (e) => console.log(`a call ended with an error: ${msg(e)}`)) };
+          },
+        });
+        slotsChanged = slots.changed;
+        await slots.done;
+        return;
       }
+      while (!ac.signal.aborted && !updating) {
+        const n = await next();
+        if (n === "stop") return;
+        if (!n) continue;
+        const s = await n.run();
+        if (n.ownLaneUnknown) { console.log("the server has no own lane for calls bound to you; that lane stops"); return; }
+        if (n.interactiveUnknown) { console.log("the server has no interactive lane; that lane stops"); return; }
+        settle(s);
+      }
+    } finally { /** @type {{ release: () => void } | null} */ (claimSlot)?.release(); }
+  };
+  /** What a finished call means for claiming: a hold, the end of a run of failures, or a longer wait after another one. @param {Awaited<ReturnType<typeof runLease>>} s */
+  const settle = (s) => {
+    if (s.hold) {
+      hold(s.hold.readiness, s.line, s.hold.ms === null ? null : Date.now() + s.hold.ms);
+      if (s.hold.readiness === "version-refused") void checkUpdate(undefined);
+    } else if (s.state === "submitted") {
+      if (failures >= FAILURES_TO_HOLD) clearHold("failing");
+      failures = 0; notBefore = 0;
+    } else if ((s.state === "failed" || s.state === "released") && !s.noStrike && !ac.signal.aborted) {
+      // A broken helper fails every call: it waits longer after each failure in a row, and holds after FAILURES_TO_HOLD.
+      // A released call also goes back to the queue, and claiming at once would likely hand it straight back.
+      failures++;
+      const wait = failureWait(failures);
+      notBefore = Math.max(notBefore, Date.now() + wait);
+      if (failures >= FAILURES_TO_HOLD) hold("failing", `${failures} calls failed in a row; the last: ${s.line}`, Date.now() + wait);
+      else console.log(`${failures === 1 ? "the call did not finish" : `${failures} calls in a row did not finish`}; claiming again in ${wait / 60_000} min`);
     }
   };
-  await Promise.all([...Array.from({ length: n }, () => loop(false)), ...(fast ? [loop(true)] : []), ...(own ? [loop(false, true)] : []), ...(interactiveOn ? [loop(false, false, true)] : [])]);
+  await Promise.all([claimLoop(undefined, false, false, false, true), ...(fast ? [loop(true)] : []), ...(own ? [loop(false, true)] : []), ...(interactiveOn ? [loop(false, false, true)] : [])]);
   await Promise.all(interactiveRuns);
   if (updating && !ac.signal.aborted) {
     const { version, staged } = updating;
@@ -4872,9 +5000,9 @@ function lingerOff() {
   return r.status === 0 && r.stdout.trim() === "no";
 }
 
-/** `service install [--parallel N] | uninstall | status`. @param {string[]} argv */
+/** `service install | uninstall | status`. @param {string[]} argv */
 async function cmdService(argv) {
-  const [action, ...rest] = argv;
+  const [action, ...given] = argv;
   const mac = process.platform === "darwin";
   if (!mac && process.platform !== "linux") throw new Error("service runs on Linux (a systemd user unit) and macOS (a launchd agent)");
   const file = mac ? launchdPlistFile(SERVICE_NAME) : systemdUnitFile(SERVICE_NAME);
@@ -4882,7 +5010,7 @@ async function cmdService(argv) {
   const job = `gui/${myUid()}/${SERVICE_NAME}`;
   const logLine = mac ? `log: tail -f ${log}` : `log: journalctl --user -u ${SERVICE_NAME} -f`;
   if (action === "install") {
-    parallelOf(rest);
+    const rest = dropParallel(given);
     needLogin(loadConfig());
     const run = [process.execPath, realpathSync(self), "work", ...rest];
     const env = Object.fromEntries(SERVICE_ENV.flatMap((k) => (process.env[k] ? [[k, String(process.env[k])]] : [])));
@@ -4922,14 +5050,14 @@ async function cmdService(argv) {
     return 0;
   }
   if (action === "status") {
-    if (!existsSync(file)) { console.log("no service installed: autocraft service install [--parallel N]"); return 3; }
+    if (!existsSync(file)) { console.log("no service installed: autocraft service install"); return 3; }
     const r = mac ? sys("/bin/launchctl", ["print", job]) : sys("systemctl", ["--user", "status", SERVICE_NAME, "--no-pager", "--lines", "10"]);
     const out = mac ? r.out.split("\n").filter((l) => /^\s*(state|pid|last exit code|runs) =/.test(l)).map((l) => l.trim()).join("\n") : r.out;
     console.log(r.ok || out ? out || "loaded" : "installed, not loaded");
     console.log(logLine);
     return r.ok ? 0 : 3;
   }
-  throw new Error("usage: autocraft service install [--parallel N] | uninstall | status");
+  throw new Error("usage: autocraft service install | uninstall | status");
 }
 
 // ---------------------------------------------------------------------------
@@ -5239,7 +5367,7 @@ export const CLI_COMMANDS = [
   { path: ["calls", "unpick"], tool: "unpick_model_call", args: ["id"], usage: "<id>", summary: "end a pick", why: pickWhy, needs: N_MAINT },
   { path: ["calls", "mine"], tool: "my_work", usage: "", summary: "today's calls on your machine, and your Task Runners", why: () => "needs one of your Task Runners reporting in, while the server is in the user-local inference mode", needs: N_LOCAL },
   { path: ["settings"], tool: "my_settings", usage: "", summary: "your reserve, repos, calls at once, interactive slots, manual only and Fix red main", why: () => "only maintainers and operators have settings", needs: N_MAINT },
-  { path: ["settings", "set"], tool: "set_my_settings", usage: "[--reserve <5h> <weekly>] [--max-calls N | --no-max-calls] [--repos <a,b>|all] [--interactive-slots N] [--manual-only on|off] [--fix-red-main on|off] [--fix-red-main-repos <a,b>|all]", summary: "change them, as the Connect page does", why: () => "only maintainers and operators have settings", needs: N_MAINT, example: `autocraft settings set --max-calls 4 --manual-only off` },
+  { path: ["settings", "set"], tool: "set_my_settings", usage: "[--reserve <5h> <weekly>] [--max-calls N] [--repos <a,b>|all] [--interactive-slots N] [--manual-only on|off] [--fix-red-main on|off] [--fix-red-main-repos <a,b>|all]", summary: "change them, as the Connect page does", why: () => "only maintainers and operators have settings", needs: N_MAINT, example: `autocraft settings set --max-calls 4 --manual-only off` },
   { path: ["workspace"], tool: "list_workspaces", usage: "[--repo R] [--all] [--all-users] [--limit N]", summary: "your live workspaces (--all adds ended ones; --all-users: an operator sees every user's, audited)", why: workspaceWhy, needs: N_WORKSPACE },
   { path: ["workspace", "base"], tool: "workspace_base", args: ["repo"], usage: "<repo>", summary: "the default-branch commit a workspace checks out by default", why: workspaceWhy, needs: N_WORKSPACE },
   { path: ["workspace", "open"], tool: "workspace_open", args: ["repo"], files: { "patch-file": "patch" }, usage: "<repo> [--base SHA] [--patch-file F] [--hours N] [--env ID]", summary: "open a workspace on a default-branch commit; --patch-file: a git diff against it, applied first", why: workspaceWhy, needs: N_WORKSPACE, example: `autocraft workspace open designcraft --hours 4` },
@@ -5595,7 +5723,7 @@ export function queueSummary(text) {
   for (const [repo, { prs, cars }] of byRepo) {
     out.push(repo, "  queued PRs:");
     if (!prs.length) out.push("    none");
-    for (const p of prs) out.push(`    ${p.item}  place ${p.place ?? "-"}  weight ${p.weight ?? "-"}  ${[p.state, p.line].filter(Boolean).join(": ")}${p.car ? `  (car ${p.car})` : ""}`);
+    for (const p of prs) out.push(`    ${p.item}  place ${p.place ?? "-"}  weight ${p.weight ?? "-"}  ${[p.state, p.line].filter(Boolean).join(": ")}${p.car ? `  (car ${p.car}${p.carPr ? ` (#${p.carPr})` : ""})` : ""}`);
     out.push("  cars, bottom first:");
     if (!cars.length) out.push("    none");
     for (const c of cars) {
@@ -5739,7 +5867,7 @@ const LOCAL_SETUP = [
   { topic: "runner", path: ["setup"], line: "setup [<url>] [--yes]", summary: "find what this machine lacks and install it, asking first; then doctor" },
   { topic: "runner", path: ["doctor"], line: "doctor", summary: "check platform, sandbox, harness, login and server" },
   { topic: "runner", path: ["update"], line: "update", summary: "replace this file with the server's current runner" },
-  { topic: "runner", path: ["service"], line: "service install [--parallel N] | uninstall | status", summary: "run `work` as a systemd user unit (Linux) or launchd agent (macOS)" },
+  { topic: "runner", path: ["service"], line: "service install | uninstall | status", summary: "run `work` as a systemd user unit (Linux) or launchd agent (macOS)" },
   { topic: "runner", path: ["runner"], line: "runner status", summary: "whether the runner claims now, with plan usage, reserve and pause" },
   { topic: "runner", path: ["runner"], line: "runner logs [-n N] [-f]", summary: "the service's log (journalctl on Linux, service.log on macOS)" },
   { topic: "runner", path: ["runner"], line: "runner pause | resume", summary: "claim nothing until the plan window resets; resume ends a pause or a hold" },
@@ -5748,7 +5876,7 @@ const LOCAL_SETUP = [
 /** @type {readonly LocalCommand[]} */
 const LOCAL_TAIL = [
   { topic: "admin", path: ["call"], line: "call [<tool> [args] | --guide]", summary: "raw access to any server tool: alone it lists them; `call <tool> --help` shows its arguments; --guide prints the server's instructions", example: "autocraft call get_item --item designcraft#1557" },
-  { topic: "task", path: ["work"], line: "work [--parallel N] [--no-auto-update]", summary: "claim, run and submit in a loop (what the service runs); updates itself when the server has a newer runner" },
+  { topic: "task", path: ["work"], line: "work [--no-auto-update]", summary: "claim, run and submit in a loop (what the service runs), up to your Max calls at once together (settings set --max-calls N); updates itself when the server has a newer runner" },
   { topic: "task", path: ["claim"], line: "claim", summary: "claim one call; prints its lease id" },
   { topic: "task", path: ["run"], line: "run [--detach] [<lease>]", summary: "run a claimed lease, or claim and run one" },
   { topic: "task", path: ["wait"], line: "wait <lease>", summary: "wait for a detached run (returns after at most 9 minutes)" },

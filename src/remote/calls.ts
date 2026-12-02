@@ -383,7 +383,7 @@ export async function claimableCalls(db: Db, caller: Caller, opts: { tiers?: rea
   const x = await claimReads(db, caller, nowMs);
   const set = x.facts.settings;
   if (x.facts.cooled !== null) return 0;
-  if (set.maxCalls !== null && x.facts.leased >= set.maxCalls) return 0;
+  if (x.facts.leased >= set.maxCalls) return 0;
   // A tier counts when the model the helper would use for it is of an accepted family; without a model, when the tier accepts any.
   const tiers = new Set((opts.tiers ?? TIERS).filter((t) => x.accepted[t].length > 0 && (opts.models?.[t] === undefined || familyOf(opts.models[t]!, x.accepted[t]) !== null)));
   const w = claimView(x, nowMs);
@@ -452,7 +452,9 @@ async function claimNew(db: Db, caller: Caller, claim: Claim, canWrite: (repo: s
   const c = await prepareClaim(db, caller, claim, canWrite, nowMs);
   if ("reply" in c) return c.reply;
   const live = hold ? () => !hold.ticket.gone && !hold.waits.closed : () => true;
-  const answer = async (r: ClaimReply): Promise<ClaimReply> => (claim.interactiveLane ? { ...r, interactiveSlots: c.slots() } : r);
+  // Every reply carries the user's Max calls at once as the latest try read it: the helper runs up to that many calls. Set on the
+  // reply itself, which keeps how long it was held (claim-wait.ts heldMsOf).
+  const answer = async (r: ClaimReply): Promise<ClaimReply> => Object.assign(r, { maxCalls: await c.maxCalls(nowMs) }, claim.interactiveLane ? { interactiveSlots: c.slots() } : {});
   const first = await c.attempt(nowMs, { quick: false, live });
   if (first) return await answer(first);
   await c.idle(nowMs);
@@ -468,7 +470,7 @@ async function claimNew(db: Db, caller: Caller, claim: Claim, canWrite: (repo: s
  * nothing to take and no reason to give.
  */
 async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (repo: string) => Promise<boolean>, nowMs: number):
-  Promise<{ reply: ClaimReply } | { attempt: ClaimTry; idle: (nowMs: number) => Promise<void>; empty: (nowMs: number, held: boolean) => Promise<EmptyReply>; slots: () => number }> {
+  Promise<{ reply: ClaimReply } | { attempt: ClaimTry; idle: (nowMs: number) => Promise<void>; empty: (nowMs: number, held: boolean) => Promise<EmptyReply>; slots: () => number; maxCalls: (nowMs: number) => Promise<number> }> {
   if (olderVersion(claim.helperVersion, REQUIRED_HELPER)) throw new HttpError(409, `helper ${claim.helperVersion} is older than ${REQUIRED_HELPER}, the oldest this server accepts; download the current helper from ${ROUTES.helper}`);
   // The first try's wave carries the repeat's orphan lease and the expiry's lost and gone calls. A repeat the dashboard no
   // longer remembers (it restarted in between): the lease the first claim took cannot be given out again, as only its secret's
@@ -490,7 +492,7 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
   // What the latest full try took, for a quick try's look at the queue.
   let tiers = new Set<Tier>(), repos: ReadonlySet<string> | null = null, accepted: Record<Tier, string[]> | null = null, floors: Partial<Record<Tier, Effort>> = {};
   // The user's settings as the latest full try read them, and when.
-  let last: { at: number; reserve: Reserve; slots: number } | null = null;
+  let last: { at: number; reserve: Reserve; slots: number; maxCalls: number } | null = null;
   // Calls the latest try could have taken but for their time limit (Claim.maxTimeoutSeconds): the claim then counts as no
   // idle helper's, so other runners do not pass over those calls for it, and its empty reply says why.
   let tooLong = 0;
@@ -509,7 +511,7 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
     pending = null;
     const f = x.facts, set = f.settings;
     const slots = lane ? slotsOf(set, caller.role) : 0;
-    last = { at: now, reserve: set.reserve, slots };
+    last = { at: now, reserve: set.reserve, slots, maxCalls: set.maxCalls };
     // A held claim outlives the route's credential check: a credential removed, expired or demoted meanwhile ends the hold untaken.
     if (f.role !== caller.role) return { lease: null, retryAfter: CLAIM_RETRY_S, reason: "this Task Runner credential was removed or its user's role changed", reserve: set.reserve };
     accepted = x.accepted;
@@ -534,7 +536,7 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
     const max = set.maxCalls;
     // An interactive-lane claim is bounded by the user's Interactive slots alone; Max calls at once and the pipeline slots do not apply to it.
     if (lane && !slots) return { lease: null, retryAfter: CLAIM_RETRY_S, reason: "your Interactive slots are 0 (Connect page, My settings)", reserve: set.reserve };
-    const full = !lane && max !== null && f.leased >= max;
+    const full = !lane && f.leased >= max;
     let limited = full && !own;
     // The caller's picks of calls it may no longer take end: they would hold the calls from every other user.
     const unpick: number[] = [];
@@ -557,7 +559,7 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
         const cut = room !== null && r.timeoutMs > room;
         if (cut && room < LOGIN_CUT_MIN_MS) { tooLong++; continue; }
         const got = await leaseOne(db, caller, claim, r, cut ? Math.floor(room / 1000) * 1000 : null, {
-          perLogin: lane || max === null || own ? null : r.parent_id !== null ? max + 1 : max, interactive: lane ? slots : null,
+          perLogin: lane || own ? null : r.parent_id !== null ? max + 1 : max, interactive: lane ? slots : null,
         }, started, started || took ? tierTokens(w.view, r.tier) : null, !fast && !own && !lane && f.idle, live);
         // The client left, or shutdown answered the claim: nothing is leased to nobody.
         if (got === "gone") return null;
@@ -591,6 +593,7 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
       ...(!tooLong && oldHelper && { reason: `${oldHelper} queued workspace call${oldHelper === 1 ? "" : "s"} need a helper of ${WORKSPACE_HELPER} or newer, this one is ${claim.helperVersion}: update the Task Runner` }),
       ...(tooLong && { reason: `${tooLong} queued call${tooLong === 1 ? " needs" : "s need"} more time than the ${Math.max(0, Math.floor((claim.maxTimeoutSeconds! * 1000 - (now - nowMs)) / 60_000))} min this Task Runner's harness login has before its refresh` }) }),
     slots: () => last?.slots ?? 0,
+    maxCalls: async (now) => last?.maxCalls ?? settingsOf(await runners.loadRunnerSnapshot(db, now), login).maxCalls,
   };
 }
 

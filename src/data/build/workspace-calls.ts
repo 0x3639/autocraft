@@ -6,7 +6,7 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { callSince, leasedRunOf, leasedRunsOf, runOfCall } from "../runners/fragments.ts";
 import { runsOfCall } from "../inference/fragments.ts";
-import { patchRows } from "./row-patch.ts";
+import { atomically, patchRows } from "./row-patch.ts";
 import type { CallAccounting, NewWorkspaceCall, ToolCallQuery, WorkspaceCallRow } from "./types.ts";
 
 /** Tools whose results carry images. */
@@ -37,13 +37,14 @@ export async function loadWorkspaceCallSince(db: Db, workspaceId: number, callId
   return { firstWorkAt: first?.created_at ?? null, stats };
 }
 
-/** Batched insert returning ids, in row order. */
+/** Batched insert returning ids, in row order; one batch is one statement on its own (atomically). */
 export async function addWorkspaceCalls(db: Db, rows: NewWorkspaceCall[]): Promise<number[]> {
   if (!rows.length) return [];
   const q = queryDb(db);
-  return await db.write(async () => {
+  const parts = kx.batches(rows);
+  return await atomically(db, parts.length, async () => {
     const ids: number[] = [];
-    for (const part of kx.batches(rows)) ids.push(...(await q.all(q.k.insertInto("main.workspace_calls").values(part).returning("id"))).map((r) => Number(r.id)));
+    for (const part of parts) ids.push(...(await q.all(q.k.insertInto("main.workspace_calls").values(part).returning("id"))).map((r) => Number(r.id)));
     return ids;
   });
 }
@@ -174,9 +175,10 @@ export function stubbedImages(stored: string, note: string): string | null {
 export async function stubImages(db: Db, rows: { id: number; stored: string; stubbed: string }[]): Promise<number> {
   if (!rows.length) return 0;
   const q = queryDb(db);
-  return await db.write(async () => {
+  const parts = kx.chunks(rows);
+  return await atomically(db, parts.length, async () => {
     let n = 0;
-    for (const part of kx.chunks(rows)) {
+    for (const part of parts) {
       const v = kx.valuesTable(db, part, { id: "bigint", stored: "text", stubbed: "text" }, "v");
       n += Number((await q.run(q.k.updateTable("main.workspace_calls").from(v).set((eb) => ({ result: eb.ref("v.stubbed") }))
         .whereRef("main.workspace_calls.id", "=", "v.id").whereRef("main.workspace_calls.result", "=", "v.stored"))).changes);
@@ -203,4 +205,13 @@ export async function pruneWorkspaceImageBatch(db: Db, nowMs: number, after: num
   });
   await stubImages(db, stubs);
   return { rows: rows.length, last: Number(rows.at(-1)!.id) };
+}
+
+/** The `seed` calls of the workspaces still marked running, oldest first. 1 statement. */
+export async function loadRunningSeeds(db: Db, workspaceIds: number[]): Promise<{ id: number; workspace_id: number; args: string; deadline_at: string | null }[]> {
+  if (!workspaceIds.length) return [];
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.workspace_calls").select(["id", "workspace_id", "args", "deadline_at"])
+    .where(kx.inList(db, "workspace_id", workspaceIds, "bigint")).where("tool", "=", "seed").where("state", "=", "running").orderBy("id"));
+  return rows.map((r) => ({ id: Number(r.id), workspace_id: Number(r.workspace_id), args: r.args, deadline_at: r.deadline_at }));
 }

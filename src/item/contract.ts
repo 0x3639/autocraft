@@ -54,6 +54,8 @@ export const WEIGHT_MIN = 1;
 export const WEIGHT_MAX = 10;
 export const WEIGHT_DEFAULT = 5;
 export const WEIGHT_WORDS = { urgent: 10, high: 8, low: 2 } as const;
+/** The weight of work the automatic merge rule started: the `low` weight, below the person default (ItemRow.weightAuto). */
+export const WEIGHT_AUTO: number = WEIGHT_WORDS.low;
 
 // ---- states (2.2) ---------------------------------------------------------------------------------------------------------
 
@@ -190,17 +192,23 @@ type WaitBase<K extends WaitKind, D> = { kind: K; ref: WaitRefs[K]; since: strin
  * head's failing `checks` are the default branch's, red at `sha` (CiFacts.onDefault); a `main-ci` or `main-moved` event re-checks it. `redMainPr`:
  * the repo's red-main PR is open or opening. `close` (ref `queue:<repo>`): what the merge train's close rule waits for before a car
  * takes the PR (MergeEvent `car-place`). `car` (ref `batch:<id>`): the car is car `index` of `of` in the train, counting from the
- * bottom, with about `minutesLeft` of CI left (rounded to 5; null before its CI started).
+ * bottom, with about `minutesLeft` of CI left (rounded to 5; null before its CI started); `pr`: the car's integration PR once open.
  */
 export type CiWait = WaitBase<"ci", {
   head: string; running: number; total: number; batch?: number; held?: string; until?: string; reruns?: number; reportBy?: string; restart?: true; build?: true;
-  main?: { sha: string; checks: string[]; redMainPr?: true }; close?: CloseWait; car?: { index: number; of: number; minutesLeft: number | null };
+  main?: { sha: string; checks: string[]; redMainPr?: true }; close?: CloseWait; car?: { index: number; of: number; minutesLeft: number | null; pr?: { number: number; url: string } };
 }>;
-/** Why a runner wait waits: busy means every slot of a ready runner is in use. */
-/** `no-model`: the runner offers no accepted model of a tier the task needs. */
-export type RunnerWhy = "offline" | "busy" | "quota-held" | "login-refresh" | "not-ready" | "no-model" | "not-opted-in" | "manual-only";
-/** `shared`: shared runners are tried first and all their slots are taken; `login`'s runner is the fallback. */
-export type RunnerWait = WaitBase<"runner", { task: TaskKind; taskId?: number; login?: string; offlineSince?: string; why?: RunnerWhy; shared?: true }>;
+/**
+ * Why a runner wait waits: `busy` means every slot of a ready runner is in use; `at-limit` that its runners have free slots but its
+ * user's Max calls at once is used up (by calls, and by claimed runs that will make one); `no-model` that the runner offers no
+ * accepted model of a tier the task needs. No `why`: a runner that may take the task has room, and the task waits for its claim.
+ */
+export type RunnerWhy = "offline" | "busy" | "at-limit" | "quota-held" | "login-refresh" | "not-ready" | "no-model" | "not-opted-in" | "manual-only";
+/**
+ * `shared`: shared runners are tried first and are full; `login`'s runner is the fallback. `sharedAtLimit`: each of them is held by
+ * its user's Max calls at once, not by its slots.
+ */
+export type RunnerWait = WaitBase<"runner", { task: TaskKind; taskId?: number; login?: string; offlineSince?: string; why?: RunnerWhy; shared?: true; sharedAtLimit?: true }>;
 export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId?: string; unhealthy?: string }>;
 /**
  * `subject`: which call GitHub refused, for `what: "refused"`. `what: "upstream"`: an autorepin's upstream pull request that only
@@ -467,7 +475,7 @@ export type Carry = {
   off?: string;
 };
 /** What the carrying pull request takes over from the carried one, as it was when the carry was sent. */
-export type Carried = Pick<ItemRow, "goal" | "fullReview" | "afterReview" | "started" | "approved" | "acceptedHead" | "seenHead" | "weight" | "parts" | "requests" | "updateFirst" | "droppedWork">;
+export type Carried = Pick<ItemRow, "goal" | "fullReview" | "afterReview" | "started" | "approved" | "acceptedHead" | "seenHead" | "weight" | "weightAuto" | "parts" | "requests" | "updateFirst" | "droppedWork">;
 /**
  * The PR a carrying PR carries, and its author, whom AutoCraft addresses on the carrying PR in place of itself (facts.ts prAuthor);
  * null when GitHub named none, so AutoCraft addresses no author there.
@@ -493,6 +501,11 @@ export type ItemRow = {
    */
   seenHead: string | null;
   weight: number;
+  /**
+   * The weight is the automatic merge rule's default (WEIGHT_AUTO), not a number a person gave. A person's start, approval or
+   * command without a weight replaces it with WEIGHT_DEFAULT; a weight a person gave clears the flag and is never replaced.
+   */
+  weightAuto?: boolean;
   parts: Part[];
   /** Set by an `ask author`; cleared by the reducer when the author pushes or comments after it. */
   authorAsk: AuthorAsk | null;
@@ -579,8 +592,10 @@ export type Talk = { state: "own" | "opted-in" | "busy" | "none"; ahead?: number
 export type RunnerFacts = {
   /** The person whose runner takes it when no shared (opted-in) runner has room (approver or starter), or null when only opted-in runners may. */
   first: string | null;
-  /** Not ready, and some shared runner would take it but has all its slots taken: it goes to whichever runner frees first. */
+  /** Some shared runner would take it but is full (its slots or its user's Max calls at once): it goes to whichever runner frees first. */
   shared?: true;
+  /** With `shared`: every such runner is held by its user's Max calls at once, not by its slots. */
+  sharedAtLimit?: true;
   /** A runner that may take a model task of this item is ready now. */
   ready: boolean;
   offlineSince?: string;
@@ -739,7 +754,7 @@ export type MergeFacts = {
    * runs were rerun; the car waits for that rerun's result. `ci`: from the car's integration PR's stored checks at the car's tip,
    * with the repo's optional checks left out, how many still run of how many; absent while none are stored there.
    */
-  batch: { id: number; ref: string; rerun?: boolean; ci?: { running: number; total: number } } | null;
+  batch: { id: number; ref: string; pr?: { number: number; url: string }; rerun?: boolean; ci?: { running: number; total: number } } | null;
   /**
    * Where the train last placed the PR at its head (MergeEvent `car-place`), as the item's `ci` wait keeps it: the close rule's wait
    * in the queue, or its car's place in the train while it is still in that car. Null: no place told yet.
@@ -794,6 +809,18 @@ export function runsAs(row: Pick<ItemRow, "approved">): string | null {
 }
 
 /** The person who approved the item, else the person who started it; null when only the automatic merge rule did, or nobody. */
+/** The part of an item's row the Task Runner routing reads (src/runner/core-route.ts): an ItemRow is one. */
+export type RouteRow = Pick<ItemRow, "item" | "kind" | "state" | "weight" | "approved" | "started" | "redMain"> & { wait: Pick<Wait, "kind"> | null };
+
+/**
+ * Work the automatic rule took up and no person started or approved: the only work a switch or the surge breaker pauses
+ * (owner, 11-28). A person's start, approval or `take` (which moves the rule's approval to the taker) makes it theirs.
+ */
+export const automatic = (row: Pick<ItemRow, "approved" | "started">): boolean => {
+  const by = [row.started, row.approved].filter((b) => b !== null);
+  return by.length > 0 && by.every((b) => b.login === AUTO_RULE);
+};
+
 export function personOf(row: Pick<ItemRow, "approved" | "started">): string | null {
   return [row.approved?.login, row.started?.login].find((l): l is string => !!l && l !== AUTO_RULE) ?? null;
 }
@@ -1169,7 +1196,7 @@ export type View = {
   /**
    * `place` of `of` in the repo's merge queue. `batch`: the car the PR is in; `car`: that car's place in the train (CiWait `car`).
    */
-  queue: { place: number; of: number; batch: number | null; car?: { index: number; of: number; minutesLeft: number | null } } | null;
+  queue: { place: number; of: number; batch: number | null; car?: { index: number; of: number; minutesLeft: number | null; pr?: { number: number; url: string } } } | null;
   /** An issue's implementation PR; a PR's issue. */
   link: ItemKey | null;
   /** An issue's newest plan; older revisions stay with their tasks and in the history. Null for a PR and an issue never planned. */

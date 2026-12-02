@@ -35,7 +35,7 @@ import { JOB_DEADLINE_ENV, RUNNER_FAILING_MS, stepDeadlineMin, stepNoProgressMin
 import { envVar } from "../env.ts";
 import { REMOTE_WAIT_CAP_MS } from "../remote/calls.ts";
 import { CALLER_STALE_MS, jobRoom, roomState, type JobCalls, type RoomState } from "../remote/room.ts";
-import { CAPACITY_EVERY_MS, capacityText, readJobCapacity, type JobCapacity } from "./capacity.ts";
+import { CAPACITY_EVERY_MS, capacityText, JOBS_OTHER, readJobCapacity, type JobCapacity } from "./capacity.ts";
 import { claimJob, failQueued, loadLiveJobs, loadRunnerTick, markDeadlineStops, saveLaneState, setPids, type LogCursor, type QueuedJob, type RunningState } from "../data/jobs/index.ts";
 import { loadSyncState, hasSyncRequests } from "../data/mirror/index.ts";
 import { exclusive } from "../async-seq.ts";
@@ -592,7 +592,7 @@ export class Runner {
   }
 
   /**
-   * Starts queued jobs: security first (priority 2), then by id. A job whose step calls Claude starts only while a Task Runner
+   * Starts queued jobs: security first (priority 2), then by id; `task` jobs only while JOBS_OTHER processes stay free. A job whose step calls Claude starts only while a Task Runner
    * user who would take its calls (its repo, its step's task and, for a lane job, its item; the people whose started work it is
    * first) has a slot left after the queued calls that user would take (src/remote/room.ts jobRoom), so processes do not sit
    * waiting for slots, unless no job of its step runs. Calls no free runner takes hold nobody's room. A job without a repo param
@@ -628,6 +628,9 @@ export class Runner {
       for (const q of queued) {
         if (draining || (q.requested_by === AUTOPILOT_USER && !on)) continue;
         if (this.running.size >= maxJobs) return;
+        // A task job holds its process for its whole run (pod waits and builds included): the capacity's other-work share stays
+        // free for readings, commands and the core's other short jobs.
+        if (q.step === "task" && this.running.size >= Math.max(1, maxJobs - JOBS_OTHER)) continue;
         const step = steps.get(q.step);
         if (!step) {
           failed.push({ id: q.id, error: "This step does not exist in this build." });

@@ -11,6 +11,7 @@ import { frame } from "../../itemtools/server/tools.ts";
 import * as modelQueue from "../api/model-queue.ts";
 import * as userSettings from "../api/user-settings.ts";
 import { MAX_RESERVE, userReserve } from "../../remote/reserve.ts";
+import { MAX_CALLS_MAX } from "../../remote/max-calls.ts";
 import { parseItemRef } from "../api/item-ref.ts";
 import * as v2Queue from "../api/v2/queue.ts";
 import * as adm from "../api/admin.ts";
@@ -156,7 +157,7 @@ function args(raw: unknown, spec: Record<string, Kind>, required: string[] = [])
       continue;
     }
     if (t === "limit" || t === "reserve" || t === "count") {
-      const [lo, hi] = t === "limit" ? [1, LIST_MAX] : t === "reserve" ? [0, MAX_RESERVE] : [k === "max_calls" ? 1 : 0, 1_000_000];
+      const [lo, hi] = t === "limit" ? [1, LIST_MAX] : t === "reserve" ? [0, MAX_RESERVE] : k === "max_calls" ? [1, MAX_CALLS_MAX] : [0, 1_000_000];
       if (!Number.isInteger(v) || (v as number) < lo || (v as number) > hi) throw new BadArgs(`"${k}" must be a whole number from ${lo} to ${hi}`);
       out[k] = v as number;
       continue;
@@ -676,8 +677,7 @@ export const SETTINGS_TOOLS = [
         reserve_five_hour: { type: "integer", minimum: 0, maximum: 90, description: "Percent of the 5-hour plan window kept free." },
         reserve_weekly: { type: "integer", minimum: 0, maximum: 90, description: "Percent of the weekly plan window kept free." },
         repos: { type: "array", items: { type: "string" }, description: "Repos your Task Runners take calls from; [\"all\"] or an empty list takes every repo." },
-        max_calls: { type: "integer", minimum: 1, description: "The most calls your Task Runners run at once." },
-        no_max_calls: { type: "boolean", description: "Remove the limit on calls at once." },
+        max_calls: { type: "integer", minimum: 1, maximum: 64, description: "Max calls at once: the most calls your Task Runners run together (4 until set); each Task Runner runs up to this many." },
         interactive_slots: { type: "integer", minimum: 0, description: "Slots for interactive calls such as Discord replies." },
         manual_only: { type: "boolean", description: "Take only the calls you picked, calls for work you started or approved, and follow-ups of your own sessions." },
         fix_red_main: { type: "boolean", description: "Take Fix red main calls of fix_red_main_repos on repos where Fix red main is on, also under manual only; it adds no other work." },
@@ -1150,9 +1150,9 @@ async function listMergeQueue(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const staff = user.role !== "viewer";
   const prs = page.map((e) => ({
     item: `${e.item.repo}#${e.item.number}`, title: e.title, author: e.author, state: e.label, line: e.line, place: e.place, weight: e.weight,
-    car: e.car ? `${e.car.index} of ${e.car.of}` : null, approvedBy: staff ? e.approver : null, refused: e.refused, link: link(env, itemPath(e.item.repo, e.item.number)),
+    car: e.car ? e.car.index : null, carPr: e.car?.pr ?? null, approvedBy: staff ? e.approver : null, refused: e.refused, link: link(env, itemPath(e.item.repo, e.item.number)),
   }));
-  const cars = queue.repos.flatMap((r) => r.cars.map((c) => ({ repo: r.repo, car: `${c.index} of ${c.of}`, state: c.state, pr: c.pr, members: c.members.map((n) => `${r.repo}#${n}`), minutesLeft: c.minutesLeft,
+  const cars = queue.repos.flatMap((r) => r.cars.map((c) => ({ repo: r.repo, car: c.index, state: c.state, pr: c.pr, members: c.members.map((n) => `${r.repo}#${n}`), minutesLeft: c.minutesLeft,
     waitsOn: c.waitText, checks: c.checks.map((k) => ({ name: k.name, state: k.state, role: k.role, url: k.url })), openedAt: c.openedAt, ciStartedAt: c.ciStartedAt, ciEndsAt: c.ciEndsAt,
     feed: c.feed.map((f) => ({ at: f.at, event: f.kind, pr: f.number, detail: f.text })) })));
   const header = `${all.length} PR${all.length === 1 ? "" : "s"} in the merge queue; showing ${prs.length}.${next !== null ? ` More: call again with cursor "${next}".` : ""}`;
@@ -1178,8 +1178,8 @@ async function pickModelCall(env: McpEnv, raw: unknown, pick: boolean): Promise<
   return { text: pick ? `Picked model call ${a.id as string}: your user's Task Runners take it next.` : `Ended the pick of model call ${a.id as string}.` };
 }
 
-const settingsText = (r: { reserve: { fiveHour: number; weekly: number }; repos: string[]; maxCalls: number | null; interactiveSlots: number; manualOnly: boolean; fixRedMain: boolean; fixRedMainRepos: string[] }): string =>
-  `reserve kept free: 5-hour ${r.reserve.fiveHour}%, weekly ${r.reserve.weekly}%\nrepos: ${r.repos.length ? r.repos.join(", ") : "all"}\nmax calls at once: ${r.maxCalls ?? "no limit"}\ninteractive slots: ${r.interactiveSlots}\nmanual only: ${r.manualOnly ? "on" : "off"}` +
+const settingsText = (r: { reserve: { fiveHour: number; weekly: number }; repos: string[]; maxCalls: number; interactiveSlots: number; manualOnly: boolean; fixRedMain: boolean; fixRedMainRepos: string[] }): string =>
+  `reserve kept free: 5-hour ${r.reserve.fiveHour}%, weekly ${r.reserve.weekly}%\nrepos: ${r.repos.length ? r.repos.join(", ") : "all"}\nmax calls at once: ${r.maxCalls}\ninteractive slots: ${r.interactiveSlots}\nmanual only: ${r.manualOnly ? "on" : "off"}` +
   `\nfix red main: ${r.fixRedMain ? `on, ${r.fixRedMainRepos.length ? r.fixRedMainRepos.join(", ") : "all repos"}` : "off"}`;
 
 /** my_settings: GET /api/me/settings. */
@@ -1190,7 +1190,7 @@ async function mySettings(env: McpEnv, raw: unknown): Promise<ToolResult> {
 
 /** set_my_settings: PUT /api/me/settings, with its checks and audit rows. */
 async function setMySettings(env: McpEnv, raw: unknown): Promise<ToolResult> {
-  const a = args(raw, { reserve_five_hour: "reserve", reserve_weekly: "reserve", repos: "repos", max_calls: "count", no_max_calls: "flag", interactive_slots: "count", manual_only: "flag", fix_red_main: "flag", fix_red_main_repos: "repos" });
+  const a = args(raw, { reserve_five_hour: "reserve", reserve_weekly: "reserve", repos: "repos", max_calls: "count", interactive_slots: "count", manual_only: "flag", fix_red_main: "flag", fix_red_main_repos: "repos" });
   const user = await env.user(true);
   const body: Record<string, unknown> = {};
   if (a.reserve_five_hour !== undefined || a.reserve_weekly !== undefined) {
@@ -1198,14 +1198,12 @@ async function setMySettings(env: McpEnv, raw: unknown): Promise<ToolResult> {
     body.reserve = { fiveHour: a.reserve_five_hour ?? was.fiveHour, weekly: a.reserve_weekly ?? was.weekly };
   }
   if (a.repos !== undefined) body.repos = (a.repos as unknown as string[]).includes("all") ? [] : a.repos;
-  if (a.max_calls !== undefined && a.no_max_calls) throw new BadArgs("give max_calls or no_max_calls, not both");
   if (a.max_calls !== undefined) body.maxCalls = a.max_calls;
-  if (a.no_max_calls) body.maxCalls = null;
   if (a.interactive_slots !== undefined) body.interactiveSlots = a.interactive_slots;
   if (a.manual_only !== undefined) body.manualOnly = a.manual_only;
   if (a.fix_red_main !== undefined) body.fixRedMain = a.fix_red_main;
   if (a.fix_red_main_repos !== undefined) body.fixRedMainRepos = (a.fix_red_main_repos as unknown as string[]).includes("all") ? [] : a.fix_red_main_repos;
-  if (!Object.keys(body).length) throw new BadArgs("send reserve_five_hour, reserve_weekly, repos, max_calls, no_max_calls, interactive_slots, manual_only, fix_red_main or fix_red_main_repos");
+  if (!Object.keys(body).length) throw new BadArgs("send reserve_five_hour, reserve_weekly, repos, max_calls, interactive_slots, manual_only, fix_red_main or fix_red_main_repos");
   const reply = await userSettings.setSettings(env.db, reqOf(user, { method: "PUT", json: body }));
   return { text: `Saved.\n${settingsText(reply)}` };
 }

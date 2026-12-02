@@ -4,6 +4,7 @@ import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import { loadTrackedRepos } from "../control/index.ts";
+import { DEFAULT_MAX_CALLS } from "./calls-shared.ts";
 import { loadQueue } from "./calls-read.ts";
 import { manualOnlyExpr } from "./fragments.ts";
 import { runnerCredentials, runnerRowOf, STATUS_FRESH_MS } from "./helpers.ts";
@@ -22,7 +23,7 @@ export function readyRunnersOf(s: RunnerSnapshot, tiersOf: (models: RunnerRow["m
     if (r.role === null || r.readiness !== "ready" || r.reportedAt === null || r.reportedAt < s.at - STATUS_FRESH_MS || s.cooled.has(r.tokenId)) continue;
     const set = s.settings.get(login);
     const slots = (r.slots ?? 1) - ((r.slots ?? 1) >= 2 ? 1 : 0);
-    const left = set?.maxCalls == null ? Infinity : Math.max(0, set.maxCalls - (s.leasedByLogin.get(login)?.leased ?? 0));
+    const left = Math.max(0, (set?.maxCalls ?? DEFAULT_MAX_CALLS) - (s.leasedByLogin.get(login)?.leased ?? 0));
     out.push({
       tokenId: r.tokenId, login: r.login, role: r.role, manual: set?.manualOnly ?? false, tiers: tiersOf(r.models), free: Math.min(left, Math.max(0, slots - r.leased)),
       repos: set?.repos.length ? new Set(set.repos) : null, skip: new Set(set?.skipTasks ?? []),

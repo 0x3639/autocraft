@@ -206,10 +206,10 @@ export const SKILLS: readonly SkillDef[] = [
   {
     kind: "skill", id: "weight", name: "weight", usage: "urgent | high | low | weight <1-10>", aliases: ["urgent", "high", "low"], entry: null,
     summary: tk("Set the item's weight: heavier items go first."),
-    does: tk("Sets the weight that orders tasks and the merge queue: urgent is 10, high 8, low 2, and weight <1-10> an exact value; normal is 5. Alone it re-weights a started item; beside a command it weights the work the command starts."),
+    does: tk("Sets the weight that orders tasks and the merge queue: urgent is 10, high 8, low 2, and weight <1-10> an exact value; a person's start is 5 and work the automatic merge rule starts is 2, until a person starts or commands it. Alone it re-weights a started item; beside a command it weights the work the command starts."),
     back: tk("As the plan said before."),
     example: "urgent",
-    routerHint: "Sets the item's priority: urgent (10), high (8), low (2) or an exact weight from 1 to 10; normal is 5. People say: urgent, this is high priority, low priority, weight 7, do this first. It starts no work by itself.",
+    routerHint: "Sets the item's priority: urgent (10), high (8), low (2) or an exact weight from 1 to 10; a person's start is 5 and automatic work is 2. People say: urgent, this is high priority, low priority, weight 7, do this first. It starts no work by itself.",
     applies: { kinds: ANY }, takes: ["weight"], steps: [], approvesMerge: false, risk: "low", who: STAFF, available: true,
   },
   {
@@ -359,7 +359,7 @@ export const YES_TRAILERS: readonly string[] = ["please", "thanks", "thank you",
 export const WEIGHT_HELP: readonly { word: string; weight: string }[] = [
   { word: "urgent", weight: tk("10, first in every queue") },
   { word: "high", weight: "8" },
-  { word: tk("(none)"), weight: tk("5, normal") },
+  { word: tk("(none)"), weight: tk("5, a person's start; automatic work starts at 2") },
   { word: "low", weight: "2" },
   { word: "weight <1-10>", weight: tk("an exact value") },
 ];

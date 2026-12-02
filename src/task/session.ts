@@ -16,13 +16,14 @@ import { repoDocsFor } from "../sandbox/repo-docs.ts";
 import { DISCUSSION_QUERY, fitDiscussion, liveEntries, mirrorEntries, type LivePr, type Writers } from "./review/discussion.ts";
 import {
   addGateRecord, bindTaskSession, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, liveTasksMany, loadPassRecord, loadTask, loginCutsOf, markStop, noteRun,
-  savePassRecord, sessionsOf, taskStops, updateSession,
+  runsOf, savePassRecord, sessionsOf, taskStops, updateSession,
 } from "../data/task/index.ts";
 import { adoptCall, ASK_PROMPT, loadCalls, withdrawCalls } from "../data/runners/index.ts";
 import { liveBoundCalls, loadWorkspaces } from "../data/build/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { awaitCall, type Outcome as CallOutcome } from "../remote/calls.ts";
 import { queueWorkspaceCall, type WorkspaceCallRequest } from "../build/workspace-call.ts";
+import { STOPPED_STREAK, workspaceStoppedFor } from "../build/workspace-relay.ts";
 import { BuildError } from "../build/envs.ts";
 import { isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { finishCallRun } from "../agents/runs.ts";
@@ -56,6 +57,11 @@ import { REFERENCE_SERVER } from "../remote/bundle.ts";
 import { ciLogPath, PR_DIFF_PATH, REPO_DOC_NAMES, REPO_DOCS_DIR, workspaceDeps, type DependencyFetch, type InputFile, type Seed, type WorkspaceDeps, type WorkspaceRef } from "./workspace.ts";
 import type { UpstreamClones } from "./upstreams.ts";
 import { withoutBotBlocks } from "../itemtools/server/bot-text.ts";
+
+/** How a run that ended because its workspace stopped answering begins its error. */
+const WORKSPACE_STOPPED = "the workspace stopped answering";
+/** The ends of a task its workspace stopping may cause; the next one is the work's outcome. */
+const WORKSPACE_STOPS_MAX = 2;
 
 /** Turns one try sends at most, whatever they are (the task, report requests, gate follow-ups); past it the try fails. */
 export const TRY_TURNS_MAX = 8;
@@ -432,11 +438,13 @@ export function unusableMessage(why: string): string {
   return `AutoCraft could not take your change from /work/src: ${why}.\n\nMake the change smaller and keep it to source text: remove build output, generated or vendored files and large data from /work/src, then reply with the JSON report again. If the task cannot be done so, say so in the report with outcome failed.`;
 }
 
-/** The note a session gets when its tree's dependencies could not all be fetched at seed: a missing crate is not the code's fault. */
+/**
+ * The note a session gets about its tree's dependencies: the crates a changed Cargo.lock needs could not be fetched (no crate
+ * mirror), or they are being fetched beside the call, which a command that needs them waits for.
+ */
 export function dependencyNote(f: DependencyFetch | undefined): string | null {
   if (f?.state === "no-mirror") return "Note: the Cargo.lock files changed since the workspace's warm cache was built, and this workspace has no crate mirror, so the new crates were not fetched. A build that fails on a missing crate is not a fault of the code.";
-  if (f?.state === "failed" && f.node) return `Note: fetching and installing the packages of pnpm-lock.yaml failed at seed, so node_modules may be missing or incomplete. A build, check or test that fails on a missing package is not a fault of the code. The fetch said: ${f.text.trim().split("\n").slice(-3).join(" / ").slice(0, 400)}`;
-  if (f?.state === "failed") return `Note: fetching the crates of the changed Cargo.lock files failed at seed, so some may be missing. A build that fails on a missing crate is not a fault of the code. The fetch said: ${f.text.trim().split("\n").slice(-3).join(" / ").slice(0, 400)}`;
+  if (f?.state === "started") return `Note: AutoCraft is ${f.node ? "fetching and installing the packages of pnpm-lock.yaml" : "fetching the crates of the changed Cargo.lock files"} while you start. Reading files works at once; shell, app_start and fetch_dependencies wait until the fetch ends, and if it failed, they return what it said instead of running once; call them again after that.`;
   return null;
 }
 
@@ -970,6 +978,19 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
       }
       // What the fix turn did not clear is not posted.
       if (problems.length && kind.strip) report = kind.strip(report, problems);
+    }
+    if (report.outcome === "failed") {
+      // A session that failed because its workspace stopped answering is the workspace layer's failure, tried again once the
+      // layer works, up to WORKSPACE_STOPS_MAX times for the task (one head); past that, or when the record cannot be read, it
+      // is the work's outcome as reported, so the model's cost stays bounded.
+      const callId = Number(r.callId), wsId = Number(ws.id);
+      const down = Number.isSafeInteger(callId) && Number.isSafeInteger(wsId) ? await workspaceStoppedFor(db, wsId, callId).catch(() => null) : null;
+      const earlier = down === null ? Infinity
+        : await runsOf(db, task.id).then((rs) => rs.filter((x) => x.end?.end === "infra" && x.end.error.startsWith(WORKSPACE_STOPPED)).length, () => Infinity);
+      if (down !== null && earlier < WORKSPACE_STOPS_MAX) {
+        await c.stopIfEnded();
+        return { end: "infra", layer: "workspace", error: `${WORKSPACE_STOPPED}: its last ${STOPPED_STREAK} tool calls failed (${down.slice(0, 300)})` };
+      }
     }
     if (report.outcome !== "pushed") return withModel(kind.end(task, report, c.input), r.model);
     if (readOnly) return failed("a read-only task reported a push");

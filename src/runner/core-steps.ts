@@ -13,12 +13,11 @@ import { queueMergeCheckEffects } from "../merge/check.ts";
 import { KINDS } from "../task/kinds/index.ts";
 import { HARNESS_KINDS, type InfraLayer, type KindModule, type RunEnd, type Task, type TaskKind, type TaskRun } from "../task/contract.ts";
 import { itemId, refs, type Facts, type ItemKey, type ItemRow, type ItemEvent, type RecheckEvent, type RecheckKey } from "../item/contract.ts";
-import { loadQuiet } from "../data/security/index.ts";
 import { drainInbox, emit } from "../item/events.ts";
 import { inboxDue, releaseFailedInbox, unrepliedMessages } from "../data/item/index.ts";
 import { t } from "../i18n/index.ts";
 import { recheckItem, reduce, reduceItem } from "../item/reduce.ts";
-import { loadFacts, workspaceSlotFree } from "../item/facts.ts";
+import { loadFacts, loadFactsMany, workspaceSlotFree } from "../item/facts.ts";
 import { queuedHold } from "../item/next.ts";
 import { sweep } from "../item/sweep.ts";
 import { infraLayerOf } from "../effects/infra.ts";
@@ -36,7 +35,7 @@ import { freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/c
 import { activeBatchRepos } from "../data/merge/index.ts";
 import { loadLaneState, loadLiveJobs, saveLaneState, saveSweepMark } from "../data/jobs/index.ts";
 import { MESSAGE_PREFIX, READ_STEP } from "../commands/request.ts";
-import { loadRouteView, routeTasks } from "./core-route.ts";
+import { keepAhead, loadRouteView, primeAhead, queuedCands, routeRunnable } from "./core-route.ts";
 import { Client, type Querier } from "../mirror.ts";
 import { ciReadWork, readCi } from "../item/ci-poll.ts";
 import { clearPassFaults, loadPassFaults, recordPassFault, type PassKind } from "./core-pass-faults.ts";
@@ -85,6 +84,8 @@ export const LAYER_PROBE_MS = 5 * 60_000;
  */
 export async function itemStep(db: Db, now: string, deps?: Partial<CoreDeps>, _o?: StepOptions): Promise<StepReport> {
   if (!(await coreOn(db))) return OFF;
+  // The facts of the items it reduces read the queue ahead of each (core-route.ts aheadFor): one pass, outside the writes.
+  await primeAhead(db, Date.parse(now)).catch((e: unknown) => console.error(`core: queue ahead not read for the item lines: ${e instanceof Error ? e.message : String(e)}`));
   const flips = await healthFlips(db, now, deps);
   // Events a commit stored and never applied (a crash, a failed reduce whose retry came due).
   const drained = await drainInbox(db, now);
@@ -149,46 +150,77 @@ export async function itemWork(db: Db, now: string): Promise<boolean> {
 /** Runs this process executes now: the task step neither claims nor reaps them. */
 const executing = new Set<number>();
 
+/** How long this process reuses a task's answer to "does it wait for a runner": the schedule's passes and task jobs read it again within seconds. */
+const RUNNABLE_KEEP_MS = 10_000;
+const runnableKept = new Map<number, { at: number; yes: boolean }>();
+
 /**
- * Every queued model task a Task Runner may take now with the login it is bound to, in claim order (core-route.ts routeTasks:
- * heaviest item first, shared runners first, people's work before work nobody asked for): a read-only task whatever
- * its item waits on, a pushing one of an item that works or waits for a runner, none in its backoff. The schedule and every
- * task job read the same order over all queued tasks, so a job claims only what this order gives its task.
+ * The facts of `items` by item id, null for one whose facts could not be read: one batch read, and when it fails, each item on its
+ * own, so one item's failure leaves the others' tasks routable. A failed item's tasks wait for a runner pass that can read it.
+ */
+async function factsOf(db: Db, items: readonly ItemKey[], now: string): Promise<Map<string, Facts | null>> {
+  const out = new Map<string, Facts | null>();
+  try {
+    const got = await loadFactsMany(db, [...items], now);
+    for (const k of items) out.set(itemId(k), got.get(itemId(k)) ?? null);
+    return out;
+  } catch {
+    for (const k of items) {
+      try {
+        out.set(itemId(k), await loadFacts(db, k, now));
+      } catch (e) {
+        console.error(`core: facts of ${itemId(k)} not read for task routing: ${e instanceof Error ? e.message : String(e)}`);
+        out.set(itemId(k), null);
+      }
+    }
+    return out;
+  }
+}
+
+/**
+ * Every queued model task a Task Runner may claim now with the login it is bound to, in claim order (core-route.ts routeRunnable:
+ * heaviest item first, shared runners first, people's work before work nobody asked for), of every queued task: a read-only task
+ * whatever its item waits on, a pushing one of an item that works or waits for a runner, none in its backoff; and of those only
+ * the tasks whose hold (src/item/next.ts queuedHold) is the runner wait, so a paused task, or one waiting for a pod or an infra
+ * layer, holds no runner's room ahead of the tasks behind it. Automatic work a switch pauses is left out before any facts are
+ * read; the other holds are read for the tasks the pass would bind, and kept RUNNABLE_KEEP_MS. The schedule and every task job
+ * read the same order over all queued tasks, so a job claims only what this order gives its task.
  */
 async function routedTasks(db: Db, now: string): Promise<Map<number, { task: Task; login: string }>> {
-  const queued = (await queuedTasks(db, { limit: 500 })).filter((t) => !HARNESS_KINDS.includes(t.kind) && !(t.notBefore !== null && t.notBefore > now));
-  if (!queued.length) return new Map();
-  const rows = await loadItemRows(db, queued.map((t) => t.item));
-  const cands = queued.flatMap((task) => {
-    const row = rows.get(itemId(task.item));
-    return row && (!task.pushes || row.state === "working" || (row.state === "waiting" && row.wait?.kind === "runner")) ? [{ task, row }] : [];
-  });
-  cands.sort((a, b) => b.row.weight - a.row.weight || a.task.id - b.task.id);
-  // A question on a quiet pull request runs only on its sender's own runner (core-route.ts asksElsewhere).
-  const asks = [...new Set(cands.flatMap(({ task, row }) => (task.kind === "do" && !task.pushes && row.kind === "pr" ? [itemId(task.item)] : [])))];
-  const quiet = asks.length ? await loadQuiet(db, asks) : new Set<string>();
-  const routes = routeTasks(await loadRouteView(db, Date.parse(now)), cands.map((c) => ({ ...c, quiet: quiet.has(itemId(c.task.item))})));
+  const cands = await queuedCands(db, now);
+  if (!cands.length) return new Map();
+  const nowMs = Date.parse(now);
+  for (const [id, k] of runnableKept) if (nowMs - k.at >= RUNNABLE_KEEP_MS || nowMs < k.at) runnableKept.delete(id);
+  const runnable = async (batch: readonly { task: Task }[]): Promise<Set<number>> => {
+    const fresh = batch.filter(({ task }) => !runnableKept.has(task.id));
+    if (fresh.length) {
+      const facts = await factsOf(db, [...new Map(fresh.map(({ task }) => [itemId(task.item), task.item] as const)).values()], now);
+      for (const { task } of fresh) {
+        const f = facts.get(itemId(task.item));
+        const hold = f ? queuedHold(task, f) : null;
+        runnableKept.set(task.id, { at: nowMs, yes: !!hold && hold !== "harness" && hold.kind === "runner" });
+      }
+    }
+    return new Set(batch.flatMap(({ task }) => (runnableKept.get(task.id)?.yes ? [task.id] : [])));
+  };
+  const routes = await routeRunnable(await loadRouteView(db, nowMs), cands, runnable, (ahead) => keepAhead(db, nowMs, ahead));
   return new Map(cands.flatMap(({ task }) => { const r = routes.get(task.id); return r ? [[task.id, { task, login: r.login }] as const] : []; }));
 }
 
 /**
  * The queued tasks a Task Runner may claim now (routedTasks), each with the login it goes to, of those `only` names (every one
- * when absent): a task whose hold (src/item/next.ts queuedHold) is the runner wait. A pause, a backoff, an infra or a pod
- * wait keeps a task queued. Harness tasks are claimed by the reducer itself.
+ * when absent), each whose hold is still the runner wait on facts read now (the routing may reuse an answer some seconds old).
+ * Harness tasks are claimed by the reducer itself.
  */
 async function claimable(db: Db, now: string, only?: number): Promise<{ task: Task; login: string }[]> {
   const routed = [...(await routedTasks(db, now)).values()].filter(({ task }) => only === undefined || task.id === only);
-  const facts = new Map<string, Facts | null>();
-  const out: { task: Task; login: string }[] = [];
-  for (const r of routed) {
-    const id = itemId(r.task.item);
-    if (!facts.has(id)) facts.set(id, await loadFacts(db, r.task.item, now));
-    const f = facts.get(id);
-    if (!f) continue;
-    const hold = queuedHold(r.task, f);
-    if (hold !== "harness" && hold.kind === "runner") out.push(r);
-  }
-  return out;
+  if (!routed.length) return [];
+  const facts = await factsOf(db, [...new Map(routed.map(({ task }) => [itemId(task.item), task.item] as const)).values()], now);
+  return routed.filter(({ task }) => {
+    const f = facts.get(itemId(task.item));
+    const hold = f ? queuedHold(task, f) : null;
+    return !!hold && hold !== "harness" && hold.kind === "runner";
+  });
 }
 
 /**
@@ -230,7 +262,10 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
     else if (await lose(db, task, run, clock(), "the job that ran it ended")) lost++;
   }
 
-  for (const { task, login } of await claimable(db, now, o.taskId)) {
+  for (const { task: routed, login } of await claimable(db, now, o.taskId)) {
+    // The routing reads tasks without their instruction (queuedRouteCands): the run gets the whole task.
+    const task = await loadTask(db, routed.id);
+    if (!task) continue;
     try {
       const claimed = await claim(db, task, login, clock());
       if (claimed) work.push(claimed);
@@ -337,11 +372,9 @@ function endEvent(task: Task, runId: number, end: RunEnd, at: string): ItemEvent
 }
 
 /**
- * The tasks a task job may be due for, read cheaply for the schedule: queued model tasks for which a runner is free, of items
- * that wait for a Task Runner (or work on another task), and read-only ones (a chat) whatever the item waits on, since an item
- * with a goal goes on while its chat runs beside it (src/item/next.ts liveDecision); harness tasks the reducer claimed; and
- * tasks with an open run. The job itself decides (taskStep with its task), so a job queued for a task that cannot run ends
- * having done nothing.
+ * The tasks a task job is due for: the queued model tasks the routing binds now (routedTasks: those whose hold is the runner wait,
+ * bound to a runner with room); harness tasks the reducer claimed; and tasks with an open run. The job itself decides (taskStep
+ * with its task) on facts read then, so a job queued for a task whose hold changed meanwhile ends having done nothing.
  */
 export async function taskWork(db: Db, now: string): Promise<Task[]> {
   const out = new Map<number, Task>();
