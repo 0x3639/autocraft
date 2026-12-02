@@ -361,5 +361,21 @@ test("a session that fails after its last fetch_dependencies call failed in Auto
   assert.ok(work.end === "outcome" && work.outcome === "failed", "cargo refusing the change is the work's failure");
   const fetchedLater = await runWith(32, [mirror, { text: "cargo fetch finished in 3 s through the crate mirror." }]);
   assert.ok(fetchedLater.end === "outcome" && fetchedLater.outcome === "failed", "a later fetch that worked leaves the failure the work's");
+
+  // Three infra fetch rows in a row are the mirror's failure, not the workspace having stopped.
+  const three = await runWith(33, [mirror, mirror, mirror]);
+  assert.ok(three.end === "infra" && three.layer === "network" && three.error.startsWith(DEPENDENCY_FETCH_DOWN), JSON.stringify(three));
+
+  // Past the cap of earlier ends for the task, the run ends with the outcome the session reported.
+  const tried = new Date().toISOString();
+  await db.run(db.k.insertInto("tasks").values({ id: 34, repo: "demo", number: 7, kind: "do", scope: "read-only", state: "running", created_at: tried }));
+  for (let i = 1; i <= 2; i++) {
+    await db.run(db.k.insertInto("task_runs").values({
+      task_id: 34, try: 1, runner_login: "maintainer", claimed_at: tried, ended_at: tried, end_kind: "infra", layer: "network",
+      error: `${DEPENDENCY_FETCH_DOWN}: the crate mirror did not accept connections`, turns: 1, cost: 0,
+    }));
+  }
+  const capped = await runWith(34, [mirror, mirror, mirror]);
+  assert.ok(capped.end === "outcome" && capped.outcome === "failed", JSON.stringify(capped));
   await t.close();
 });

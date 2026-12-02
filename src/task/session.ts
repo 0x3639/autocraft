@@ -64,6 +64,8 @@ const WORKSPACE_STOPPED = "the workspace stopped answering";
 const WORKSPACE_STOPS_MAX = 2;
 /** How a run that ended because its last fetch_dependencies call failed in AutoCraft's infrastructure begins its error. */
 export const DEPENDENCY_FETCH_DOWN = "fetch_dependencies failed in AutoCraft's infrastructure";
+/** The ends of a task its dependency fetch failing in AutoCraft's infrastructure may cause; the next one is the work's outcome. */
+const DEPENDENCY_FETCH_DOWNS_MAX = 2;
 
 /** Turns one try sends at most, whatever they are (the task, report requests, gate follow-ups); past it the try fails. */
 export const TRY_TURNS_MAX = 8;
@@ -986,21 +988,30 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
       // layer works, up to WORKSPACE_STOPS_MAX times for the task (one head); past that, or when the record cannot be read, it
       // is the work's outcome as reported, so the model's cost stays bounded.
       const callId = Number(r.callId), wsId = Number(ws.id);
-      const down = Number.isSafeInteger(callId) && Number.isSafeInteger(wsId) ? await workspaceStoppedFor(db, wsId, callId).catch(() => null) : null;
-      const earlier = down === null ? Infinity
-        : await runsOf(db, task.id).then((rs) => rs.filter((x) => x.end?.end === "infra" && x.end.error.startsWith(WORKSPACE_STOPPED)).length, () => Infinity);
-      if (down !== null && earlier < WORKSPACE_STOPS_MAX) {
-        await c.stopIfEnded();
-        return { end: "infra", layer: "workspace", error: `${WORKSPACE_STOPPED}: its last ${STOPPED_STREAK} tool calls failed (${down.slice(0, 300)})` };
-      }
       // A session that failed after its last dependency fetch failed in AutoCraft's infrastructure (the mirror, the fetch pod,
       // the cluster, the workspace) failed on that layer, not on the work: the run is that layer's failure, retried and then
-      // waiting on the layer like any other, never a try or a person's question. When the record cannot be read, it is the
-      // work's outcome as reported.
+      // waiting on the layer like any other, never a try or a person's question, up to DEPENDENCY_FETCH_DOWNS_MAX times for
+      // the task; past that, or when the record cannot be read, it is the work's outcome as reported, so the model's cost stays
+      // bounded. This is checked before the workspace stopping, as the fetch rows are marked infra too and would otherwise
+      // read as the workspace having stopped.
       const fetchDown = Number.isSafeInteger(callId) && Number.isSafeInteger(wsId) ? await dependencyFetchDownFor(db, wsId, callId).catch(() => null) : null;
       if (fetchDown) {
-        await c.stopIfEnded();
-        return { end: "infra", layer: fetchDown.layer, error: `${DEPENDENCY_FETCH_DOWN}: ${fetchDown.text.slice(0, 300)}` };
+        const earlierFetch = await runsOf(db, task.id).then((rs) => rs.filter((x) => x.end?.end === "infra" && x.end.error.startsWith(DEPENDENCY_FETCH_DOWN)).length, () => Infinity);
+        if (earlierFetch < DEPENDENCY_FETCH_DOWNS_MAX) {
+          await c.stopIfEnded();
+          return { end: "infra", layer: fetchDown.layer, error: `${DEPENDENCY_FETCH_DOWN}: ${fetchDown.text.slice(0, 300)}` };
+        }
+      } else {
+        // A session that failed because its workspace stopped answering is the workspace layer's failure, tried again once the
+        // layer works, up to WORKSPACE_STOPS_MAX times for the task (one head); past that, or when the record cannot be read,
+        // it is the work's outcome as reported.
+        const down = Number.isSafeInteger(callId) && Number.isSafeInteger(wsId) ? await workspaceStoppedFor(db, wsId, callId).catch(() => null) : null;
+        const earlier = down === null ? Infinity
+          : await runsOf(db, task.id).then((rs) => rs.filter((x) => x.end?.end === "infra" && x.end.error.startsWith(WORKSPACE_STOPPED)).length, () => Infinity);
+        if (down !== null && earlier < WORKSPACE_STOPS_MAX) {
+          await c.stopIfEnded();
+          return { end: "infra", layer: "workspace", error: `${WORKSPACE_STOPPED}: its last ${STOPPED_STREAK} tool calls failed (${down.slice(0, 300)})` };
+        }
       }
     }
     if (report.outcome !== "pushed") return withModel(kind.end(task, report, c.input), r.model);
