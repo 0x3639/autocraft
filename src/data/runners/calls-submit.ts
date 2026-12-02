@@ -110,7 +110,6 @@ export async function refuseLease(db: Db, lease: LiveLease, to: RefusalRetry, a:
       if (Number(up.changes) !== 1) return false;
       await bury(db, [{ id: lease.id, hash: lease.secretHash }], now);
       await wakeJobs(db, [wakeKey.call(lease.id)]);
-    await wakeJobs(db, [wakeKey.call(lease.id)]);
       const where = "token" in to ? "another Task Runner" : `the ${to.tier} tier (${to.model})`;
       if (lease.runId !== null) await finishRuns(db, [{ id: lease.runId, state: "failed", ...(a.usage && { tokens: a.usage }), error: a.error, summary: `refused by ${by}; retried on ${where}`, ...(a.output && { output: a.output }), refusal: "retried" }]);
       return true;

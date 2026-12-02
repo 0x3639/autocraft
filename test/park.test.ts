@@ -111,6 +111,30 @@ test("a task run waiting for a Task Runner parks its job; the lease wakes it and
   await s.t.close();
 });
 
+test("parallel waits park the job on every queued call, so a lease of any of them wakes it", async () => {
+  const s = await setup(true);
+  const task = (await loadTask(s.db, s.task.id))!;
+  const session = { db: s.db, task, run: s.run } as unknown as TurnRequest;
+  const turn = firstTurn(s.db, s.jobId);
+  // Two passes wait side by side, as a review's parallel passes do; the first rejection is the one that reaches the job's host.
+  const thrown = await withParking({ db: s.db, jobId: s.jobId, waits: 0 }, async () => {
+    const settled = await Promise.allSettled([turn({ ...session, prompt: "a", resume: null, readOnly: true }), turn({ ...session, prompt: "b", resume: null, readOnly: true })]);
+    const r = settled.find((x): x is PromiseRejectedResult => x.status === "rejected");
+    if (r) throw r.reason;
+  }).then(() => null, (e: unknown) => e);
+  assert.ok(thrown instanceof ParkedError, String(thrown));
+  const [a, b] = await s.calls();
+  assert.equal(await parkJob(s.db, s.jobId, { ...thrown.req, on: thrown.req.on.filter((k) => k !== `call:${b!.id}`) }), "waiting");
+  const parked = await s.job();
+  assert.ok(parked.wake_key!.includes(`|call:${a!.id}|`) && parked.wake_key!.includes(`|call:${b!.id}|`), parked.wake_key!);
+  // A lease of the second call wakes the job.
+  await s.db.run(s.db.k.updateTable("remote_calls").set({ state: "failed" }).where("id", "=", a!.id));
+  const lease = await s.lease();
+  assert.equal(lease.id, b!.id);
+  assert.equal((await s.job()).state, "queued");
+  await s.t.close();
+});
+
 test("the runner tick wakes a parked job whose time came, and only that one", async () => {
   const s = await setup(true);
   const now = new Date().toISOString();
@@ -188,7 +212,11 @@ for (const how of ["park", "restart"] as const) {
     const first = await parksOn(s, () => runTask(s.db, task, s.run, review, { turn: firstTurn(s.db, s.jobId), workspace: ws, inputs, taskState: async () => "running" }));
     const wsKey = first.find((k) => k.startsWith("workspace:"))!;
     assert.ok(wsKey, first.join(", "));
-    assert.equal(`workspace:${(await loadRun(s.db, s.run.id))!.workspaceId}`, wsKey, "the run noted its workspace when it was requested");
+    assert.equal(`workspace:${(await loadRun(s.db, s.run.id))!.requestedWorkspaceId}`, wsKey, "the run noted its workspace when it was requested");
+    assert.equal((await loadRun(s.db, s.run.id))!.workspaceId, null, "it works in no workspace until one is ready");
+    // Claimed long before FIRST_CALL_WAIT_MS, with its pod still starting: it holds none of its runner's call slots.
+    const { liveRunLanes } = await import("../src/data/task/index.ts");
+    assert.deepEqual((await liveRunLanes(s.db, Date.now())).map((l) => l.calling), [false]);
     if (how === "park") {
       assert.equal(await parkJob(s.db, s.jobId, { on: first, until: Date.now() + 60_000 }), "waiting");
       await s.db.run(s.db.k.updateTable("jobs").set({ state: "queued", wake_key: null, wake_at: null }).where("id", "=", s.jobId));

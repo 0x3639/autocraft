@@ -294,6 +294,13 @@ export async function queuedCallsOf(db: Db, ids: number[]): Promise<number[]> {
   return rows.filter((r) => r.state === "queued").map((r) => Number(r.id));
 }
 
+/** Job `jobId`'s calls still queued or leased (Postgres: locked for share inside a write), for its park. */
+export async function openCallsOfJob(db: Db, jobId: number): Promise<{ id: number; state: string }[]> {
+  const q = queryDb(db);
+  const sel = q.k.selectFrom("main.remote_calls").select(["id", "state"]).where("job_id", "=", jobId).where("state", "in", ["queued", "leased"]).orderBy("id");
+  return (await q.all(db.dialect === "postgres" && db.inTransaction("write") ? sel.forShare() : sel)).map((r) => ({ id: Number(r.id), state: r.state }));
+}
+
 /** Whether job `jobId` has a call a Task Runner holds: its process serves that call's workspace tools, so it does not park. */
 export async function jobHasLeasedCall(db: Db, jobId: number): Promise<boolean> {
   const q = queryDb(db);

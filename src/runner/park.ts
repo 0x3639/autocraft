@@ -11,9 +11,9 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { scoped } from "./job-scope.ts";
 import type { Db } from "../db/index.ts";
 import { SETTINGS, type SettingsSnapshot } from "../data/control/index.ts";
-import { parkJob as writePark, wakeDue, wakeKeysOf } from "../data/jobs/index.ts";
+import { parkJob as writePark, wakeDue, wakeKey, wakeKeysOf } from "../data/jobs/index.ts";
 import { startingWorkspacesOf } from "../data/build/index.ts";
-import { jobHasLeasedCall, markCallersSeen, queuedCallsOf } from "../data/runners/index.ts";
+import { jobHasLeasedCall, markCallersSeen, openCallsOfJob, queuedCallsOf } from "../data/runners/index.ts";
 import { runningTasksOf } from "../data/task/index.ts";
 import { scaled } from "../remote/time-scale.ts";
 
@@ -106,17 +106,25 @@ export function parkPoint(on: readonly string[]): ParkCheck | null {
 const idsOf = (keys: readonly string[], cls: string): number[] => keys.filter((k) => k.startsWith(`${cls}:`)).map((k) => Number(k.slice(cls.length + 1)));
 
 /**
- * Writes the park of running job `jobId` (src/data/jobs/park.ts parkJob): `waiting` on `req`, or `queued` at once when its wait
- * ended meanwhile (a call no longer queued, a workspace no longer starting, a task no longer running, or a call of the job leased);
- * null when the job may not park now (it no longer runs, a cancel or deadline stop was asked, WAITS_MAX reached).
+ * Writes the park of running job `jobId` (src/data/jobs/park.ts parkJob): `waiting` on `req` and on every call of the job still
+ * queued (parallel waits, such as a review's passes, each throw with their own call, and only the first reaches the host), or
+ * `queued` at once when its wait ended meanwhile (a call no longer queued, a workspace no longer starting, a task no longer
+ * running, or a call of the job leased); null when the job may not park now (it no longer runs, a cancel or deadline stop was
+ * asked, WAITS_MAX reached).
  */
 export async function parkJob(db: Db, jobId: number, req: ParkRequest): Promise<"waiting" | "queued" | null> {
-  const calls = idsOf(req.on, "call"), workspaces = idsOf(req.on, "workspace"), tasks = idsOf(req.on, "task");
+  const named = idsOf(req.on, "call"), workspaces = idsOf(req.on, "workspace"), tasks = idsOf(req.on, "task");
   return await writePark(db, jobId, {
-    keys: req.on, wakeAt: req.until, maxWaits: WAITS_MAX, calls,
+    wakeAt: req.until, maxWaits: WAITS_MAX,
     stampCalls: (ids, at) => markCallersSeen(db, ids, at),
-    ready: async () => (await queuedCallsOf(db, calls)).length < calls.length || (await startingWorkspacesOf(db, workspaces)).length < workspaces.length
-      || (await runningTasksOf(db, tasks)).length < tasks.length || await jobHasLeasedCall(db, jobId),
+    look: async () => {
+      const open = await openCallsOfJob(db, jobId);
+      const queued = open.filter((c) => c.state === "queued").map((c) => c.id);
+      const calls = [...new Set([...named, ...queued])];
+      const ready = open.some((c) => c.state === "leased") || (await queuedCallsOf(db, named)).length < named.length
+        || (await startingWorkspacesOf(db, workspaces)).length < workspaces.length || (await runningTasksOf(db, tasks)).length < tasks.length;
+      return { ready, calls, keys: [...new Set([...req.on, ...queued.map((id) => wakeKey.call(id))])] };
+    },
   });
 }
 

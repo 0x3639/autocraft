@@ -80,13 +80,14 @@ export async function bindTaskSession(db: Db, taskId: number, sessionId: number)
 }
 
 /** Records the workspace and the latest model call of a live run (its first in first_call_id), and adds a turn's cost (`addCostUnreported`: turns that reported none). 1 statement. */
-export async function noteRun(db: Db, runId: number, p: { callId?: string | null; workspaceId?: string | null; addTurns?: number; addCost?: number; addCostUnreported?: number; addLoginCuts?: number }): Promise<void> {
-  if (p.callId === undefined && p.workspaceId === undefined && !p.addTurns && !p.addCost && !p.addCostUnreported && !p.addLoginCuts) return;
+export async function noteRun(db: Db, runId: number, p: { callId?: string | null; workspaceId?: string | null; requestedWorkspaceId?: string; addTurns?: number; addCost?: number; addCostUnreported?: number; addLoginCuts?: number }): Promise<void> {
+  if (p.callId === undefined && p.workspaceId === undefined && p.requestedWorkspaceId === undefined && !p.addTurns && !p.addCost && !p.addCostUnreported && !p.addLoginCuts) return;
   const q = queryDb(db);
   await db.write(async () => await q.run(q.k.updateTable("main.task_runs").set((eb) => ({
     ...(p.callId !== undefined && { call_id: p.callId }),
     ...(p.callId != null && { first_call_id: eb.fn.coalesce("first_call_id", eb.val(p.callId)) }),
     ...(p.workspaceId !== undefined && { workspace_id: p.workspaceId }),
+    ...(p.requestedWorkspaceId !== undefined && { requested_workspace_id: p.requestedWorkspaceId }),
     ...(p.addTurns && { turns: eb("turns", "+", p.addTurns) }),
     ...(p.addCost && { cost: eb("cost", "+", p.addCost) }),
     ...(p.addCostUnreported && { cost_unreported: eb("cost_unreported", "+", p.addCostUnreported) }),

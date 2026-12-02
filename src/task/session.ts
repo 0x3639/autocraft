@@ -712,7 +712,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     await bindTaskSession(db, task.id, session.id);
     // A run its job left before its first call goes on in the workspace it requested; a new request is noted on the run at once.
     ws = await w.workspaceFor(db, session, seed, stopIfEnded, {
-      ...(run.callId === null && run.workspaceId !== null && { own: run.workspaceId }), requested: async (id) => await noteRun(db, run.id, { workspaceId: id }),
+      ...(run.callId === null && run.requestedWorkspaceId != null && { own: run.requestedWorkspaceId }), requested: async (id) => await noteRun(db, run.id, { requestedWorkspaceId: id }),
     });
     await noteRun(db, run.id, { workspaceId: ws.id });
     const { input, files } = await sessionInput(db, task, session, { run, inputs: deps.inputs, kind, ...(ws.upstreams && { upstreams: ws.upstreams }) });

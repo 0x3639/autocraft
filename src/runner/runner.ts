@@ -319,15 +319,20 @@ export class Runner {
     this.workerUpdateTick();
     await this.autopilot(read);
     await this.coreTick(read);
-    if (await this.wakeParked()) read.stale = true;
+    if (await this.wakeParked(read)) read.stale = true;
     await this.startJobs(read);
   }
 
   private wokeAt = 0;
 
-  /** Wakes the parked jobs whose `wake_at` has come (src/runner/park.ts), every WAKE_EVERY_MS; true when it woke one. */
-  private async wakeParked(): Promise<boolean> {
+  /**
+   * Wakes the parked jobs whose `wake_at` has come (src/runner/park.ts), every WAKE_EVERY_MS; true when it woke one. Nothing to do
+   * when the tick's reading of the live jobs has no parked job due.
+   */
+  private async wakeParked(read: TickReads): Promise<boolean> {
     if (Date.now() - this.wokeAt < WAKE_EVERY_MS) return false;
+    const now = new Date().toISOString();
+    if (!read.stale && read.wave && !read.wave.live.some((j) => j.state === "waiting" && j.wake_at != null && j.wake_at <= now)) return false;
     this.wokeAt = Date.now();
     try {
       const ids = await wakeDueJobs(this.db);

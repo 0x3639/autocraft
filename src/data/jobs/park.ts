@@ -33,19 +33,19 @@ const WOKEN = { state: "queued", wake_key: null, wake_at: null } as const;
 
 /**
  * Parks running job `id`: `waiting` with its wake keys and `wakeAt`, one more wait and one more resume (its next run is a resumed
- * run: it adopts the calls this run left, src/runner/resuming.ts), its process and work leases given up. `ready` runs first in the
- * same transaction and reads (Postgres: locks for share) the rows the keys name: when the wait already ended (an event came
- * before the park could see it) the job goes straight back to `queued`. An event's wake updates the same row before it wakes
- * (wakeJobs in its transaction), so it either waits for this transaction and then finds the job `waiting`, or ends before it
- * and `ready` sees it. `calls`: the job's queued calls, whose caller stamp moves to `wakeAt` so Task Runners keep taking them
- * while nobody polls. Null, and nothing written, when the job no longer runs, a cancel or a stop at its deadline was asked, or it
- * parked `maxWaits` times already.
+ * run: it adopts the calls this run left, src/runner/resuming.ts), its process and work leases given up. `look` runs first in the
+ * same transaction and reads (Postgres: locks for share) the rows the wait is on, giving the wake keys, the queued calls and
+ * whether the wait already ended (an event came before the park could see it): then the job goes straight back to `queued`. An
+ * event's wake updates the same row before it wakes (wakeJobs in its transaction), so it either waits for this transaction and
+ * then finds the job `waiting`, or ends before it and `look` sees it. The queued calls' caller stamp moves to `wakeAt` so Task
+ * Runners keep taking them while nobody polls. Null, and nothing written, when the job no longer runs, a cancel or a stop at its
+ * deadline was asked, or it parked `maxWaits` times already.
  */
-export async function parkJob(db: Db, id: number, o: { keys: readonly string[]; wakeAt: number; maxWaits: number; ready: () => Promise<boolean>; stampCalls?: (ids: number[], atMs: number) => Promise<void>; calls?: number[] }): Promise<"waiting" | "queued" | null> {
+export async function parkJob(db: Db, id: number, o: { wakeAt: number; maxWaits: number; look: () => Promise<{ ready: boolean; keys: readonly string[]; calls: number[] }>; stampCalls?: (ids: number[], atMs: number) => Promise<void> }): Promise<"waiting" | "queued" | null> {
   const q = queryDb(db);
-  const text = wakeKeyText(o.keys);
   return await jobsWrite(db, async () => {
-    const ready = await o.ready();
+    const { ready, keys, calls } = await o.look();
+    const text = wakeKeyText(keys);
     const r = await q.get(q.k.updateTable("jobs").set((eb) => ({
       ...(ready ? WOKEN : { state: "waiting", wake_key: text, wake_at: new Date(o.wakeAt).toISOString() }),
       waits: eb("waits", "+", 1), resumes: eb("resumes", "+", 1), pid: null, progress: null,
@@ -53,7 +53,7 @@ export async function parkJob(db: Db, id: number, o: { keys: readonly string[]; 
       .returning("state"));
     if (!r) return null;
     await releaseLeases(db, { jobIds: [id] });
-    if (!ready && o.calls?.length) await o.stampCalls?.(o.calls, o.wakeAt);
+    if (!ready && calls.length) await o.stampCalls?.(calls, o.wakeAt);
     return ready ? "queued" : "waiting";
   });
 }
