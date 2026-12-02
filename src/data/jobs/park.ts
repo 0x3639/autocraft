@@ -98,7 +98,14 @@ function parkStatement(db: Db, id: number, o: { wakeAt: number; keys: readonly s
   const T = (name: string) => sql.table(name);
   const w = o.wait;
   const inList = (list: readonly number[], not = false) => kx.inList(db, "id", [...list], "bigint", not);
-  const ctes: RawBuilder<unknown>[] = [sql`own AS (SELECT id FROM ${T("main.remote_calls")} WHERE job_id = ${sql.lit(id)} AND state IN (${OPEN_CALL}) FOR SHARE)`];
+  // The job's calls, read once and locked: its open ones, and (with `since`) those that ended unread since its run began, as
+  // callsEndedSince counts them. A call that ends while the park waits for its lock is read as it is after that end, so its end
+  // either makes the park ready or the call stays among the wake keys.
+  const endedUnread = w.since === undefined ? sql`` : sql` OR (ended_at >= ${sql.lit(w.since)} AND state IN ('done', 'failed') AND consumed_at IS NULL)`;
+  const ctes: RawBuilder<unknown>[] = [
+    sql`mine AS (SELECT id, state FROM ${T("main.remote_calls")} WHERE job_id = ${sql.lit(id)} AND (state IN (${OPEN_CALL})${endedUnread}) FOR SHARE)`,
+    sql`own AS (SELECT id FROM mine WHERE state IN (${OPEN_CALL}))`,
+  ];
   const ended: RawBuilder<unknown>[] = [];
   // Each wait's rows, locked for share, and its end: fewer of them still waiting than it named.
   const rows = (name: string, table: string, list: readonly number[], waiting: RawBuilder<unknown>): void => {
@@ -110,11 +117,7 @@ function parkStatement(db: Db, id: number, o: { wakeAt: number; keys: readonly s
   rows("ws", "main.workspaces", w.workspaces, sql`state IN (${lits(STARTING)})`);
   rows("tk", "main.tasks", w.tasks, sql`state = 'running'`);
   rows("bt", "build_tasks", w.builds, sql`state NOT IN (${lits(TERMINAL)})`);
-  if (w.since !== undefined) {
-    // As callsEndedSince: done or failed, with no read mark.
-    ended.push(sql`EXISTS (SELECT 1 FROM ${T("main.remote_calls")} WHERE job_id = ${sql.lit(id)} AND ended_at >= ${sql.lit(w.since)}
-      AND state IN ('done', 'failed') AND consumed_at IS NULL)`);
-  }
+  if (w.since !== undefined) ended.push(sql`EXISTS (SELECT 1 FROM mine WHERE state IN ('done', 'failed'))`);
   const others = w.calls.length ? sql`WHERE ${inList(w.calls, true)}` : sql``;
   ctes.push(sql`look AS (SELECT ${ended.length ? sql.join(ended, sql` OR `) : sql`false`} AS ready,
     (SELECT string_agg('call:' || id, '|' ORDER BY id) FROM own ${others}) AS more)`);

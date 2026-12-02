@@ -16,7 +16,7 @@ import { repoDocsFor } from "../sandbox/repo-docs.ts";
 import { DISCUSSION_QUERY, fitDiscussion, liveEntries, mirrorEntries, type LivePr, type Writers } from "./review/discussion.ts";
 import {
   addGateRecord, bindTaskSession, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, liveTasksMany, loadPassRecord, loadTask, loginCutsOf, markStop, noteRun,
-  runsOf, savePassRecord, sessionsOf, taskStops, updateSession, beginStage, endStage, loadStage,
+  runsOf, savePassRecord, sessionsOf, taskStops, updateSession, beginStage, endStage, loadStage, restartStage,
 } from "../data/task/index.ts";
 import { gateStage, inStage, stageRef, type GateStageData, type GateStageRow } from "./journal.ts";
 import { PARK_LEASED_RECHECK_MS, PARK_RECHECK_MS, ParkedError, parkPoint, wakeKey } from "../runner/park.ts";
@@ -42,9 +42,9 @@ import type { Tier } from "../remote/protocol.ts";
 import { cachedDiff, gh, ghDiff, type DiffResult } from "./review/diff.ts";
 import { prDiffOrGit } from "./review/own-diffs.ts";
 import { exec, fixupDir, Git } from "../github/git.ts";
-import { readConfig, SETTINGS } from "../data/control/index.ts";
+import { ownPushLanded, readConfig, SETTINGS } from "../data/control/index.ts";
 import {
-  GATE_REFUSALS_MAX, HARNESS_KINDS, LOGIN_CUTS_MAX, OUTCOMES, deniedPush, SESSION_LIMIT_DEFAULTS, STOPS_CONTINUED_MAX,
+  GATE_REFUSALS_MAX, GATE_STEPS, HARNESS_KINDS, LOGIN_CUTS_MAX, OUTCOMES, deniedPush, SESSION_LIMIT_DEFAULTS, STOPS_CONTINUED_MAX,
   type CannotBlock, type OutcomeEnd, type GateInput, type GateProblem, type GateRecord, type GateResult, type ItemSession, type ItemStanding, type KindModule, type PassContext, type PassPlan, type PassRecord, type RunEnd, type SessionForm, type SessionInput, type StoppedEnd, type TurnCut, type TurnStopLimit,
   type SessionReport, type Task, type TaskRun, type TaskState, type TextProblem,
 } from "./contract.ts";
@@ -958,15 +958,37 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
   const queued = async (callId: string): Promise<void> => await noteRun(db, run.id, { callId });
   // The gate stage of a pushed report: recorded before the gate starts and given its result when it returns, so a park or a
   // restart inside the gate goes on from here. Null when the try goes on to another turn (`prompt` is its message).
+  // The stage's result, first in the journal, then in the run's gate records. The record names the commit it judged: a later try
+  // pushes it again when the push failed in the github layer (implement's beforeRun).
+  const settled = async (st: GateStageRow, g: GateResult): Promise<void> => {
+    await endStage(db, run.id, st.stage, g, c.now());
+    await c.record(db, run.id, { at: c.now(), turn: st.data.turn, commit: st.data.input.commit, result: g });
+  };
+  // An open stage a later job goes on from, as the gate can take it, or null when the session must be asked for its report again.
+  // A push of the stage's commit that landed is the gate's pass (the job stopped before the stage took its result). The change
+  // is a commit in the clone of the pod that made it; in another pod it is made again from the workspace's tree, which must give
+  // the same diff.
+  const replayable = async (st: GateStageRow): Promise<GateStageRow | null> => {
+    const { commit } = st.data.input;
+    if (task.kind !== "implement" && await ownPushLanded(db, { repo: task.item.repo, number: task.item.number, to: commit })) {
+      const g: GateResult = { pass: true, head: commit, steps: GATE_STEPS.map((step) => ({ step, ok: true as const })) };
+      await settled(st, g);
+      return { ...st, result: g };
+    }
+    if (await (c.w.hasChange?.(task.item.repo, commit) ?? true)) return st;
+    const change = await c.w.readChange(db, ws, c.seed.ref, commitMessage(task, st.data.report));
+    if (!change || !("commit" in change) || JSON.stringify(change.diff) !== JSON.stringify(st.data.input.diff)) return null;
+    const data: GateStageData = { ...st.data, input: { ...st.data.input, commit: change.commit } };
+    await restartStage(db, run.id, st.stage, data);
+    return { ...st, data };
+  };
   const atGate = async (st: GateStageRow, end: OutcomeEnd): Promise<RunEnd | null> => {
     const input: GateInput = { ...st.data.input, task };
     let g = st.result;
     if (!g) {
       await c.stopIfEnded();
       g = await inStage(stageRef(run.id, st.stage), () => c.gateOf(db, input));
-      // The record names the commit it judged: a later try pushes it again when the push failed in the github layer (implement's beforeRun).
-      await c.record(db, run.id, { at: c.now(), turn: st.data.turn, commit: input.commit, result: g });
-      await endStage(db, run.id, st.stage, g, c.now());
+      await settled(st, g);
     }
     // A push that opened a PR (an implementation's own branch) names it on the result, so the issue moves to it.
     if (g.pass) return { ...end, pushedHead: g.head, ...(g.pr !== undefined && { result: { ...end.result, openedPr: g.pr } }) };
@@ -1001,7 +1023,12 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
       resume = st.data.call;
       const end = withModel(kind.end(task, st.data.report, c.input), st.data.model);
       if (end.end !== "outcome" || end.outcome !== "pushed") return end;
-      const out = await atGate(st, end);
+      const ready = st.result ? st : await replayable(st);
+      if (!ready) {
+        prompt = LOST_REPLY_MESSAGE;
+        continue;
+      }
+      const out = await atGate(ready, end);
       if (out) return out;
       continue;
     }

@@ -11,7 +11,7 @@ import { createTask, createTaskOnce, warmKeyOf } from "../build/tasks.ts";
 import { BUILD_CHECK_STEP, cancelTasks, markTaskRead, type NewTask, loadLogTails, loadOpenTasks, loadTasks, TERMINAL, type TaskRecord } from "../data/build/index.ts";
 import { onTaskEnded } from "../data/build/index.ts";
 import { PARK_LEASED_RECHECK_MS, PARK_LOOK_MS, parkBackoffMs, parkPoint, parkWith, wakeKey } from "../runner/park.ts";
-import { currentScope, scoped } from "../runner/job-scope.ts";
+import { scoped } from "../runner/job-scope.ts";
 import { currentStage } from "./journal.ts";
 import { loadLatestMainHeads } from "../data/mirror/index.ts";
 import { InfraError } from "../effects/infra.ts";
@@ -37,7 +37,7 @@ const METADATA_SCRIPT = `cargo metadata --format-version 1 > /out/${METADATA_ART
 /**
  * This execution of the job's run (a process, or a worker's turn at the job; a resumed job is a new one): when it first asked for
  * a gate build task, and the tasks whose end its waits returned, whose results it has read. The read is also kept on the task
- * (build_tasks.read_by), naming the run's stage that read it (src/task/journal.ts), so a later execution knows it too.
+ * (build_tasks.read_by) when a task run's stage read it (src/task/journal.ts), so a later execution knows it too.
  */
 const execution = scoped(() => ({ began: new Date().toISOString(), read: new Set<number>() }));
 
@@ -46,11 +46,11 @@ const execution = scoped(() => ({ began: new Date().toISOString(), read: new Set
  * whose job parks (src/runner/park.ts) the wait parks on the task's end: at once while the task is queued (the build queue waits
  * for tens of minutes), after PARK_AFTER_MS once it runs, with a `wake_at` backstop that grows with the job's parks. A park from
  * a wait beside it (the gate's lint and build-test) waits for this task's end too. The end wakes the job, and its resumed run
- * asks for the same task (queue, createTaskOnce) and reads the result here. The task is then marked read by the run's stage, or
- * by the job outside a stage.
+ * asks for the same task (queue, createTaskOnce) and reads the result here. Inside a task run's stage the task is then marked
+ * read by that stage; outside one only this execution knows it read it.
  */
 export async function awaitBuildTask(db: Db, id: number): Promise<void> {
-  const by = currentStage() ?? (currentScope() ? `job:${currentScope()!.jobId}` : null);
+  const stage = currentStage();
   const key = wakeKey.build(id);
   const park = parkPoint([key]);
   const beside = parkWith([key]);
@@ -94,7 +94,7 @@ export async function awaitBuildTask(db: Db, id: number): Promise<void> {
     timer?.unref();
     check();
   });
-  if (by !== null) await markTaskRead(db, id, by);
+  if (stage !== null) await markTaskRead(db, id, stage);
 }
 
 /**

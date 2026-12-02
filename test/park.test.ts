@@ -23,11 +23,11 @@ const { PROTOCOL_VERSION } = await import("../src/remote/protocol.ts");
 const { createToken } = await import("../src/dash/mcp/tokens.ts");
 const { cancelJob } = await import("../src/runner/lifecycle.ts");
 const { taskStep } = await import("../src/runner/core-steps.ts");
-const { earlierCallOf, runTask } = await import("../src/task/session.ts");
+const { earlierCallOf, LOST_REPLY_MESSAGE, runTask } = await import("../src/task/session.ts");
 const { Runner } = await import("../src/runner/runner.ts");
 const { ParkedError, parkJob, parksIn, wakeDueJobs, withParking } = await import("../src/runner/park.ts");
 const { HEAD, REPORT, firstTurn, inputs, item, review, workspace } = await import("./park-steps.ts");
-const { testDatabase } = await import("./test-db.ts");
+const { needsPg, testDatabase } = await import("./test-db.ts");
 const { failQueuedTasks, loadTasks } = await import("../src/data/build/index.ts");
 const { awaitBuildTask, gateTaskOnce, LINT_STEP } = await import("../src/task/build-check.ts");
 const { JobScope } = await import("../src/runner/job-scope.ts");
@@ -357,6 +357,75 @@ test("a run parked at its gate's build tasks goes on from its gate stage when wo
   // The stage read the tasks: outside it, the same input gets a new task, also in a later execution.
   const again = await new JobScope(s.jobId, () => {}).run(() => gateTaskOnce(s.db, build("changed"), async () => false));
   assert.notEqual(again, changed);
+  await s.t.close();
+});
+
+test("a gate stage whose commit this pod's clone lacks makes it again from the workspace, or asks the session when the tree changed", async () => {
+  const s = await setup(true);
+  const fix: KindModule = { ...review, kind: "fix", prompt: () => "fix", scopeSentence: () => "Fixes it." };
+  const pushing = await insertTask(s.db, { item, kind: "fix", scope: null, pushes: true, instruction: null, trigger: { parts: [1] }, requestedBy: null, headAtStart: HEAD }, CLAIMED);
+  assert.ok(await moveTask(s.db, pushing.id, ["queued"], { state: "running", at: CLAIMED }));
+  const run = await insertRun(s.db, { taskId: pushing.id, try: 1, runner: { login: "bob", helper: null }, callId: null, workspaceId: null, claimedAt: CLAIMED });
+  const diff = (patch: string) => [{ path: "src/lib.rs", status: "modified" as const, patch }];
+  let tree = diff("diff --git a/src/lib.rs b/src/lib.rs\n"), commits = 0;
+  const prompts: string[] = [], gated: string[] = [];
+  let stop = true;
+  const deps: SessionDeps = {
+    async turn(o) {
+      prompts.push(o.prompt);
+      await o.queued?.("41");
+      return { callId: "41", report: { outcome: "pushed", summary: "Fix it" }, cost: 0 };
+    },
+    earlierCall: async () => "read",
+    workspace: { ...workspace, hasChange: async () => false, async readChange() { return { commit: String(++commits).repeat(40), diff: tree }; } },
+    inputs, recordGate: async () => {}, taskState: async () => "running",
+    // The first gate is cut off (as by a restart in another pod); the later ones pass.
+    gate: async (_d, input) => {
+      gated.push(input.commit);
+      if (stop) throw new ParkedError({ on: [`task:${pushing.id}`], until: Date.now() + 60_000 });
+      return { pass: true, head: input.commit, steps: [] };
+    },
+  };
+  const execute = () => new JobScope(s.jobId, () => {}).run(() => withParking({ db: s.db, jobId: s.jobId, waits: 0 }, async () =>
+    await runTask(s.db, (await loadTask(s.db, pushing.id))!, (await loadRun(s.db, run.id))!, fix, deps)));
+  assert.ok(await execute().then(() => false, (e: unknown) => e instanceof ParkedError));
+  stop = false;
+  const end = await execute();
+  assert.equal(end.end === "outcome" && end.outcome, "pushed");
+  assert.deepEqual(gated, ["1".repeat(40), "2".repeat(40)], "the gate checks the change made again from the same tree");
+  assert.deepEqual(prompts, ["fix"]);
+
+  // The tree no longer gives the recorded diff: the session is asked for its report, and its change is read again.
+  await s.db.run(s.db.k.updateTable("task_run_stages").set({ result: null, ended_at: null }));
+  tree = diff("diff --git a/src/lib.rs b/src/lib.rs\n+other\n");
+  await execute();
+  assert.equal(prompts[1], LOST_REPLY_MESSAGE);
+  await s.t.close();
+});
+
+test("a call of the job that ends while the park waits for its row lock is not lost: the park sends the job back to the queue", { skip: needsPg }, async () => {
+  const s = await setup(true);
+  const now = Date.now();
+  const call = Number((await s.db.get(s.db.k.insertInto("remote_calls").values({
+    job_id: s.jobId, step: "task", stage: 7, prompt_id: "task.review", prompt_version: "v", tier: "top", effort: "medium", asked_model: "opus",
+    bundle: JSON.stringify({ promptId: "task.review", stdin: "review", system: null, mcpServers: [], hints: {}, maxTurns: null }), state: "queued",
+    items: "[]", repo: item.repo, since: now, seen_at: now, queued_since: now, max_attempts: 2, timeout_ms: 1_200_000,
+  }).returning("id")))!.id);
+  // Another connection ends the call and holds its row until the park waits for it.
+  const other = await s.t.open({ app: true });
+  let release!: () => void, holding!: () => void;
+  const held = new Promise<void>((r) => { release = r; }), locked = new Promise<void>((r) => { holding = r; });
+  const ending = other.write(async () => {
+    await other.run(other.k.updateTable("remote_calls").set({ state: "done", ended_at: Date.now(), reply: "{}" }).where("id", "=", call));
+    holding();
+    await held;
+  }, { rows: true });
+  await locked;
+  const parking = parkJob(s.db, s.jobId, { on: [`task:${s.task.id}`], until: Date.now() + 60_000, since: now - 1000 });
+  await sleep(300);
+  release();
+  await ending;
+  assert.equal(await parking, "queued", "the call's end, unread, sends the job back at once");
   await s.t.close();
 });
 
