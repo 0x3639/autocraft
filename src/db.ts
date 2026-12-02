@@ -649,6 +649,9 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["workspace_calls", "held_by", "TEXT"],
   // A gate build task's input (src/build/tasks.ts inputKeyOf): a run that asks again for the same input gets this task back.
   ["build_tasks", "input_key", "TEXT"],
+  // The task run stage that read a gate build task's result (src/task/build-check.ts: `<run id>/<stage>`, or `job:<id>` for a
+  // read outside a stage): only that stage, resumed, gets the ended task back.
+  ["build_tasks", "read_by", "TEXT"],
 ];
 
 const STATE_INDEXES = [

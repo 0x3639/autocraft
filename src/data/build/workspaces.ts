@@ -137,7 +137,7 @@ export async function moveWorkspaces(db: Db, moves: WorkspaceMove[], now: string
 }
 
 /** The states a workspace starts in: a ready wait goes on while it is in one. */
-const STARTING: readonly WorkspaceStateName[] = ["requested", "starting", "seeding"];
+export const STARTING: readonly WorkspaceStateName[] = ["requested", "starting", "seeding"];
 
 /**
  * Of workspaces `ids`, those still starting (requested, starting or seeding); inside a write on Postgres their rows are locked for

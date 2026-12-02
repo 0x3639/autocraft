@@ -32,6 +32,9 @@ const { failQueuedTasks, loadTasks } = await import("../src/data/build/index.ts"
 const { awaitBuildTask, gateTaskOnce, LINT_STEP } = await import("../src/task/build-check.ts");
 const { JobScope } = await import("../src/runner/job-scope.ts");
 type TurnRequest = import("../src/task/session.ts").TurnRequest;
+type SessionDeps = import("../src/task/session.ts").SessionDeps;
+type KindModule = import("../src/task/contract.ts").KindModule;
+type GateResult = import("../src/task/contract.ts").GateResult;
 type WorkspaceDeps = import("../src/task/workspace.ts").WorkspaceDeps;
 
 type Db = Awaited<ReturnType<Awaited<ReturnType<typeof testDatabase>>["open"]>>;
@@ -253,6 +256,59 @@ test("a run waiting for a queued gate build task parks its job at once; the task
   assert.equal(read.id, task!.id, "the resumed run reads the task it waited for, not a new one");
   assert.equal(read.state, "failed");
   assert.equal((await s.db.all(s.db.k.selectFrom("build_tasks").select("id"))).length, 1, "nothing was queued again");
+  await s.t.close();
+});
+
+test("a run parked at its gate's build tasks goes on from its gate stage when woken: the session is not asked again and no build task is queued twice", async () => {
+  const s = await setup(true);
+  const fix: KindModule = { ...review, kind: "fix", prompt: () => "fix", scopeSentence: () => "Fixes it." };
+  const pushing = await insertTask(s.db, { item, kind: "fix", scope: null, pushes: true, instruction: null, trigger: { parts: [1] }, requestedBy: null, headAtStart: HEAD }, CLAIMED);
+  assert.ok(await moveTask(s.db, pushing.id, ["queued"], { state: "running", at: CLAIMED }));
+  const run = await insertRun(s.db, { taskId: pushing.id, try: 1, runner: { login: "bob", helper: null }, callId: null, workspaceId: null, claimedAt: CLAIMED });
+  const prompts: string[] = [];
+  const build = (name: string) => ({
+    jobId: s.jobId, step: LINT_STEP, repo: item.repo, number: item.number, headSha: HEAD, baseSha: "b".repeat(40), requires: { os: "linux" as const, toolchains: ["rust-stable"] },
+    plan: [{ name, cmd: ["true"], network: "none" as const, timeoutSec: 60 }],
+  });
+  // The gate's two build tasks one after the other, as the lint of a failing change and then of its base waits for them.
+  const gate = async (): Promise<GateResult> => {
+    for (const name of ["changed", "base"]) await awaitBuildTask(s.db, await gateTaskOnce(s.db, build(name), async () => false));
+    return { pass: true, head: "3".repeat(40), steps: [] };
+  };
+  const deps: SessionDeps = {
+    async turn(o) {
+      prompts.push(o.prompt);
+      await o.queued?.("41");
+      return { callId: "41", report: { outcome: "pushed", summary: "Fix it" }, cost: 0 };
+    },
+    earlierCall: async () => "read",
+    workspace: { ...workspace, async readChange() { return { commit: "2".repeat(40), diff: [{ path: "src/lib.rs", status: "modified", patch: "diff --git a/src/lib.rs b/src/lib.rs\n" }] }; } },
+    inputs, gate, recordGate: async () => {}, taskState: async () => "running",
+  };
+  // One execution of the job: a fresh scope, as a woken or restarted job's process has.
+  const execute = (waits: number) => new JobScope(s.jobId, () => {}).run(() => withParking({ db: s.db, jobId: s.jobId, waits }, async () =>
+    await runTask(s.db, (await loadTask(s.db, pushing.id))!, (await loadRun(s.db, run.id))!, fix, deps)));
+  const parkOn = async (waits: number): Promise<number> => {
+    const e = await execute(waits).then(() => null, (x: unknown) => x);
+    assert.ok(e instanceof ParkedError, "the queued build task parks the run");
+    assert.equal(await parkJob(s.db, s.jobId, e.req), "waiting");
+    const ids = (await s.db.all(s.db.k.selectFrom("build_tasks").select("id").where("state", "=", "queued"))).map((r) => r.id);
+    assert.equal(ids.length, 1);
+    await failQueuedTasks(s.db, [{ id: ids[0]!, summary: "no environment runs it" }], new Date().toISOString());
+    assert.equal((await s.job()).state, "queued", "the build task's end woke the job");
+    await s.db.run(s.db.k.updateTable("jobs").set({ state: "running", started_at: new Date().toISOString() }).where("id", "=", s.jobId));
+    return ids[0]!;
+  };
+  const changed = await parkOn(0);
+  await parkOn(1);
+  // Woken after the second task ended, in yet another execution: the stage reads both tasks it waited for and pushes.
+  const end = await execute(2);
+  assert.equal(end.end === "outcome" && end.outcome, "pushed");
+  assert.deepEqual(prompts, ["fix"], "the session gave its report once and was never asked for it again");
+  assert.equal((await s.db.all(s.db.k.selectFrom("build_tasks").select("id"))).length, 2, "each build task was queued once");
+  // The stage read the tasks: outside it, the same input gets a new task, also in a later execution.
+  const again = await new JobScope(s.jobId, () => {}).run(() => gateTaskOnce(s.db, build("changed"), async () => false));
+  assert.notEqual(again, changed);
   await s.t.close();
 });
 

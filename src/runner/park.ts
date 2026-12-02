@@ -169,13 +169,13 @@ const idsOf = (keys: readonly string[], cls: string): number[] => keys.filter((k
  * first reaches the host), or `queued` at once when its wait ended meanwhile (a call no longer open, a workspace no longer
  * starting, a task no longer running, a build task that ended, or a call of the job that ended since its run began and whose end
  * no wait took: one a parallel wait parked on); null when the job may not park now (it no longer runs, a cancel or deadline stop
- * was asked).
+ * was asked). On Postgres one statement in one round trip; `look` is SQLite's reads of the same rows.
  */
 export async function parkJob(db: Db, jobId: number, req: ParkRequest): Promise<"waiting" | "queued" | null> {
   const since = req.since;
   const named = idsOf(req.on, "call"), workspaces = idsOf(req.on, "workspace"), tasks = idsOf(req.on, "task"), builds = idsOf(req.on, "build");
   return await writePark(db, jobId, {
-    wakeAt: req.until,
+    wakeAt: req.until, keys: req.on, wait: { calls: named, workspaces, tasks, builds, ...(since !== undefined && { since }) },
     stampCalls: (ids, at) => markCallersSeen(db, ids, at),
     look: async () => {
       const open = (await openCallsOfJob(db, jobId)).map((c) => c.id);
