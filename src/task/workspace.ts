@@ -184,10 +184,10 @@ export async function workspaceAsIs(db: Db, session: ItemSession, id: string, en
  * env's stop check and logs a change of the workspace's state. While the pod starts, a task run's job may park (src/runner/park.ts):
  * the workspace leaving its start wakes it, and its resumed run finds the session's workspace here again.
  */
-async function readyRow(e: WorkspaceEnv, id: number): Promise<WorkspaceRow | { lost: string }> {
+async function readyRow(e: WorkspaceEnv, id: number, o: { park?: boolean } = {}): Promise<WorkspaceRow | { lost: string }> {
   const now = e.now ?? Date.now;
   const until = now() + READY_LIMIT_MS;
-  const park = parkPoint([wakeKey.workspace(id)]);
+  const park = o.park === false ? null : parkPoint([wakeKey.workspace(id)]);
   let seen: string | null = null;
   for (;;) {
     await e.stop?.();
@@ -204,6 +204,18 @@ async function readyRow(e: WorkspaceEnv, id: number): Promise<WorkspaceRow | { l
     await park?.(Math.min(until, now() + PARK_RECHECK_MS));
     await sleep(e.pollMs ?? 3000);
   }
+}
+
+/**
+ * Brings the session's workspace back before the harness runs something in it: the launcher parks it while the run waits on
+ * something that does not use it (workspace_wait_park: a gate build task, a queued model call), so a step after such a wait (the
+ * inputs before the next turn, the change read after a resumed job) finds it parked. The wait stays in the job's process: these
+ * steps sit between journal stages, where a park would replay them. Infra (layer workspace) when it will not come back.
+ */
+async function usable(db: Db, api: KubeApi, id: number): Promise<void> {
+  if ((await getWorkspace(db, id))?.state === "ready") return;
+  const r = await readyRow({ db, api, log: () => {} }, id, { park: false });
+  if ("lost" in r) throw new InfraError("workspace", r.lost);
 }
 
 /**
@@ -241,6 +253,7 @@ export const REPO_DOC_NAMES = ["AGENTS.txt", "ROADMAP.md"] as const;
 export async function placeInputs(db: Db, ws: WorkspaceRef, input: SessionInput, files: InputFile[] = [], api?: KubeApi): Promise<void> {
   if (!files.length) return;
   const a = api ?? clusterApi(db);
+  await usable(db, a, Number(ws.id));
   for (const f of files) {
     if (!f.path.startsWith(`${INPUT_DIR}/`)) throw new Error(`input ${f.path} is outside ${INPUT_DIR}`);
     const body = Buffer.from(f.text);
@@ -268,8 +281,10 @@ git clean -fdq`;
  * (layer pod), any other failure infra on the workspace layer.
  */
 export async function restoreTree(db: Db, ws: WorkspaceRef, base: string, api?: KubeApi, changed?: () => Promise<void>): Promise<boolean> {
+  const a = api ?? clusterApi(db);
+  await usable(db, a, Number(ws.id));
   const run = async (sh: string): Promise<string> => {
-    const r = await execWs(db, api ?? clusterApi(db), Number(ws.id), ["run", "120", "--", "sh", "-c", sh, "restore", base], { tool: "restore", args: { base }, timeoutMs: 130_000 });
+    const r = await execWs(db, a, Number(ws.id), ["run", "120", "--", "sh", "-c", sh, "restore", base], { tool: "restore", args: { base }, timeoutMs: 130_000 });
     if (r.header?.kind !== "status" || r.header.state !== "exited" || r.header.exit !== 0) {
       throw new InfraError(r.transport ? "pod" : "workspace", `the tree could not be put back at ${base.slice(0, 8)}: ${r.error ?? describeHeader(r.header)} ${r.output.trim().split("\n").pop()?.slice(0, 200) ?? ""}`.trim());
     }
@@ -296,7 +311,9 @@ export type ReadChange = { commit: string; diff: GateInput["diff"] } | { unusabl
  * apply on `base` is `unusable`, a problem of the change.
  */
 export async function readChange(db: Db, ws: WorkspaceRef, base: string, message = "AutoCraft change", api?: KubeApi): Promise<ReadChange | null> {
-  const r = await workspaceDiff(db, api ?? clusterApi(db), Number(ws.id), Date.now, "item-session");
+  const a = api ?? clusterApi(db);
+  await usable(db, a, Number(ws.id));
+  const r = await workspaceDiff(db, a, Number(ws.id), Date.now, "item-session");
   if (!r.ok) {
     if (r.change) return { unusable: r.reason };
     throw new InfraError(r.infra ? "pod" : "workspace", r.reason);
