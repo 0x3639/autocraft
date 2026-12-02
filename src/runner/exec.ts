@@ -85,6 +85,9 @@ export async function execJob(id: number): Promise<number> {
     })();
   });
   const { value: { code, result }, stats } = await db.meter(() => runJob(db, id, row, { runs, usageJson, fail, pulse, tracked, settings }));
+  // The runner exits this process once the result is recorded: the after-commit work of the writes the step left running in the
+  // background (re-checks, a gate build cancel, the re-step of an item) would be lost, so it ends first.
+  await db.settled();
   // The outcome, the last progress and counts, and what the job cost the database, in one write.
   ran.ending = (async () => {
     const patch = await pulse.end();
