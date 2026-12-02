@@ -400,13 +400,18 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
     endData = json({ why: end.why, ...(end.result ? { result: end.result } : {}), ...(end.cannot ? { cannot: end.cannot } : {}) } satisfies OutcomeData);
   }
   else endData = json({ result: end.result, ...(end.pushedHead ? { pushedHead: end.pushedHead } : {}) } satisfies OutcomeData);
-  return db.write(async () => (await q.run(q.k.updateTable("task_runs").set({
+  return db.write(async () => {
+    const ended = (await q.run(q.k.updateTable("task_runs").set({
     ended_at: o.at, end_kind: end.end === "fault" || end.end === "stopped" || end.end === "unread" ? "infra" : end.end, outcome: end.end === "outcome" ? end.outcome : null,
     layer: end.end === "infra" ? end.layer : end.end === "stopped" ? STOP_LAYERS.stopped : end.end === "unread" ? UNREAD_LAYER : own ? "harness" : null, fault: own ? "own" : null, error, end_data: endData,
     ...(o.turns !== undefined && { turns: o.turns }), ...(o.cost !== undefined && { cost: o.cost }), transcript: o.transcript ?? null,
     // A run the task goes on from (a stop, an infra end) keeps its passes record for the next try; any other end drops it.
     ...(end.end !== "stopped" && end.end !== "infra" && { pass_record: null }),
-  }).where("id", "=", id).where("ended_at", "is", null))).changes === 1);
+    }).where("id", "=", id).where("ended_at", "is", null))).changes === 1;
+    // The run's journal serves only its own next job; a later try starts its stages afresh.
+    if (ended) await q.run(q.k.deleteFrom("main.task_run_stages").where("run_id", "=", id));
+    return ended;
+  });
 }
 
 /** Whether a run ended on AutoCraft's own fault (FaultEnd) after `after`, or ever when `after` is null. */
@@ -438,6 +443,8 @@ export async function addGateRecord(db: Db, runId: number, record: GateRecord): 
     const r = await q.get(q.k.selectFrom("task_runs").select("gate").where("id", "=", runId));
     if (!r) return;
     const gate = parse<GateRecord[]>(r.gate, []);
+    // One record per gate pass: a journaled stage's replay writes its record again when a stop came before it.
+    if (record.commit !== undefined && gate.some((g) => g.turn === record.turn && g.commit === record.commit)) return;
     gate.push(record);
     await q.run(q.k.updateTable("task_runs").set({ gate: json(gate) }).where("id", "=", runId));
   });
@@ -539,3 +546,4 @@ export async function endedRunsOfRunningTasks(db: Db, o?: { taskId?: number }): 
 }
 export * from "./sessions.ts";
 export * from "./stops.ts";
+export * from "./stages.ts";

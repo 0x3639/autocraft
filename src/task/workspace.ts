@@ -308,6 +308,13 @@ export async function readChange(db: Db, ws: WorkspaceRef, base: string, message
   return { commit: made.commit, diff: await commitDiff(g, base, made.commit) };
 }
 
+/** Whether AutoCraft's clone of `repo` holds `commit`: the clone lives on the pod's own disk, so a change made in another pod is not there. */
+export async function hasChange(repo: string, commit: string): Promise<boolean> {
+  const g = new Git(exec, fixupDir(), repo);
+  await g.init();
+  return (await g.git(["cat-file", "-e", `${commit}^{commit}`])).code === 0;
+}
+
 /** Applies `diff` on `base` in a scratch index of AutoCraft's clone and commits the tree; the clone fetches `base` when it lacks it. */
 async function commitOf(g: Git, repo: string, base: string, diff: string, message: string, who: { name: string; email: string }): Promise<{ commit: string } | { unusable: string }> {
   if ((await g.git(["cat-file", "-e", `${base}^{commit}`])).code !== 0) {
@@ -384,6 +391,8 @@ export type WorkspaceDeps = {
   /** Puts the tree back at `base` and says whether it had changed (restoreTree); a fake without it has a tree nothing changes. */
   restoreTree?(db: Db, ws: WorkspaceRef, base: string, changed?: () => Promise<void>): Promise<boolean>;
   readChange(db: Db, ws: WorkspaceRef, base: string, message: string): Promise<ReadChange | null>;
+  /** Whether AutoCraft's clone of `repo` holds `commit` (a change readChange made, in this pod's clone); a fake without it holds every one. */
+  hasChange?(repo: string, commit: string): Promise<boolean>;
   releaseWorkspace(db: Db, ws: WorkspaceRef): Promise<void>;
 };
 export const workspaceDeps: WorkspaceDeps = {
@@ -392,5 +401,6 @@ export const workspaceDeps: WorkspaceDeps = {
   placeInputs: (db, ws, input, files) => placeInputs(db, ws, input, files),
   restoreTree: (db, ws, base, changed) => restoreTree(db, ws, base, undefined, changed),
   readChange: (db, ws, base, message) => readChange(db, ws, base, message),
+  hasChange: (repo, commit) => hasChange(repo, commit),
   releaseWorkspace,
 };

@@ -307,6 +307,7 @@ export interface BuildTasks {
   warm_version: string | null;
   warm_rev: number | null;
   input_key: string | null;
+  read_by: string | null;
 }
 
 export interface ChangeSeq {
@@ -3058,6 +3059,15 @@ export interface SyncState {
   deliveries_checked_at: string | null;
 }
 
+export interface TaskRunStages {
+  run_id: number;
+  stage: string;
+  data: string;
+  result: string | null;
+  started_at: string;
+  ended_at: string | null;
+}
+
 export interface TaskRuns {
   id: Generated<number>;
   task_id: number;
@@ -3582,6 +3592,7 @@ export interface DB {
   sync_requests: SyncRequests;
   sync_runs: SyncRuns;
   sync_state: SyncState;
+  task_run_stages: TaskRunStages;
   task_runs: TaskRuns;
   tasks: Tasks;
   token_usage: TokenUsage;
@@ -3838,6 +3849,7 @@ export interface DB {
   "main.sync_requests": SyncRequests;
   "main.sync_runs": SyncRuns;
   "main.sync_state": SyncState;
+  "main.task_run_stages": TaskRunStages;
   "main.task_runs": TaskRuns;
   "main.tasks": Tasks;
   "main.token_usage": TokenUsage;
@@ -3884,7 +3896,7 @@ export const COLUMNS = {
   build_sizes: ["repo", "memory_request_bytes", "memory_limit_bytes", "updated_at", "reason", "warm_target", "memory_source"],
   build_state: ["key", "value", "updated_at"],
   build_task_logs: ["task_id", "seq", "step", "chunk"],
-  build_tasks: ["id", "job_id", "step", "repo", "number", "head_sha", "base_sha", "requires", "priority", "plan", "state", "env_id", "attempts", "queued_at", "claimed_at", "started_at", "ended_at", "heartbeat_at", "cancel_requested_at", "results", "summary", "log_bytes", "artifact_bytes", "patch", "warm_key", "warm_role", "sandbox_env", "warm_image", "warm_version", "warm_rev", "input_key"],
+  build_tasks: ["id", "job_id", "step", "repo", "number", "head_sha", "base_sha", "requires", "priority", "plan", "state", "env_id", "attempts", "queued_at", "claimed_at", "started_at", "ended_at", "heartbeat_at", "cancel_requested_at", "results", "summary", "log_bytes", "artifact_bytes", "patch", "warm_key", "warm_role", "sandbox_env", "warm_image", "warm_version", "warm_rev", "input_key", "read_by"],
   change_seq: ["topic", "seq", "at"],
   chat_conversations: ["id", "repo", "number", "is_main", "title", "created_at", "created_by"],
   chat_messages: ["id", "conversation_id", "author", "via", "kind", "body", "payload", "workflow_event_id", "turn_id", "workflow_id", "github_comment_id", "at"],
@@ -4098,6 +4110,7 @@ export const COLUMNS = {
   sync_requests: ["repo", "number", "event", "requested_at"],
   sync_runs: ["started_at", "ended_at", "mode", "items", "error"],
   sync_state: ["id", "org_high_water", "full_sync_cursor", "search_catchup_at", "repos_refreshed_at", "main_ci_polled_at", "releases_polled_at", "releases_offset", "rate_remaining", "rate_reset_at", "points_last_run", "full_points_last_run", "author_ids_backfilled_at", "author_ids_error", "app_install_sweep_at", "webhook_at", "webhook_started_at", "polled_at", "poll_missed_at", "poll_missed", "deliveries_checked_at"],
+  task_run_stages: ["run_id", "stage", "data", "result", "started_at", "ended_at"],
   task_runs: ["id", "task_id", "try", "runner_login", "runner_helper", "call_id", "workspace_id", "claimed_at", "ended_at", "end_kind", "outcome", "layer", "error", "fault", "end_data", "gate", "turns", "cost", "transcript", "login_cuts", "cost_unreported", "first_call_id", "pass_record", "job_ends", "requested_workspace_id"],
   tasks: ["id", "repo", "number", "kind", "scope", "pushes", "instruction", "trigger", "requested_by", "requested_via", "head_at_start", "state", "outcome", "result", "pushed_head", "tries", "infra_failures", "not_before", "session_id", "created_at", "ended_at"],
   token_usage: ["run_id", "agent", "stage", "model", "repo", "items", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "started_at", "ended_at", "cost_usd"],
