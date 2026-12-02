@@ -1022,7 +1022,9 @@ Writer-lock domains (setting `writer_lock_domains`). Some write transactions nam
 
 The `calls` class covers model calls: a pick (one login's picks), a resumed run taking its earlier call, new calls of a job, a lease's end (submit, failure, stop, refusal, return, release; with the Task Runner's failure count) and withdrawals of calls chosen by id or item; a lease takes its login's own named lock, as before. Withdrawals over more than 64 calls, or chosen by job, keep the writer lock exclusive, and a Task Runner's cool-off runs again under it.
 
-- Enable a class: `autocraft-server db lock-domains item,jobs` (a comma list, from `item`, `merge`, `jobs`, `calls`, `workspace`, `gh-pace`, `stream`; every class but `stream` has declared writes).
+The `stream` class orders inserts that a reader pages by `id > cursor`: an insert into one workspace's calls takes `stream:workspace_calls:<workspace>` until it commits, whatever the setting says, because those inserts are row writes that run alongside each other anyway. So the calls of a workspace commit in id order and the dashboard's live refresh skips none. A run's live transcript events are kept in order by the lock on the run's row.
+
+- Enable a class: `autocraft-server db lock-domains item,jobs` (a comma list, from `item`, `merge`, `jobs`, `calls`, `workspace`, `gh-pace`, `stream`; every class has declared writes, and the `stream` locks are taken whatever the setting says).
 - Roll back: `autocraft-server db lock-domains none`. `db lock-domains` shows the setting.
 - Each process reads the setting at most 5 seconds old, so a change reaches every process within seconds without a restart.
 - `pipeline status` and the `scale` mark show the shared holders of the writer lock, the sessions waiting for a domain lock, the shared writes' wait and hold times beside the exclusive ones, and the declared writes run again after a deadlock or under the writer lock.

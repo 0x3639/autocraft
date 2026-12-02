@@ -7,6 +7,7 @@ import { queryDb } from "../../db/query-db.ts";
 import { callSince, leasedRunOf, leasedRunsOf, runOfCall } from "../runners/fragments.ts";
 import { runsOfCall } from "../inference/fragments.ts";
 import { atomically } from "../../db/rows.ts";
+import { streamDomain } from "../../db/domains.ts";
 import { patchRows } from "./row-patch.ts";
 import type { CallAccounting, NewWorkspaceCall, ToolCallQuery, WorkspaceCallRow } from "./types.ts";
 
@@ -38,12 +39,16 @@ export async function loadWorkspaceCallSince(db: Db, workspaceId: number, callId
   return { firstWorkAt: first?.created_at ?? null, stats };
 }
 
-/** Batched insert returning ids, in row order; one batch is one statement on its own (atomically). */
+/**
+ * Batched insert returning ids, in row order: one statement per batch, after the insert locks of the workspaces' call streams,
+ * so a workspace's calls commit in id order and the dashboard's live refresh (loadWorkspaceCalls `after`) skips none.
+ */
 export async function addWorkspaceCalls(db: Db, rows: NewWorkspaceCall[]): Promise<number[]> {
   if (!rows.length) return [];
   const q = queryDb(db);
   const parts = kx.batches(rows);
-  return await atomically(db, parts.length, async () => {
+  return await atomically(db, parts.length + 1, async () => {
+    await db.lockStreams([...new Set(rows.map((r) => streamDomain("workspace_calls", r.workspace_id)))]);
     const ids: number[] = [];
     for (const part of parts) ids.push(...(await q.all(q.k.insertInto("main.workspace_calls").values(part).returning("id"))).map((r) => Number(r.id)));
     return ids;

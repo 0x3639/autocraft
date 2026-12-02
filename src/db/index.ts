@@ -179,6 +179,16 @@ export interface Db {
    */
   requireWriter(why: string): void;
   /**
+   * Postgres: takes the insert locks of streams (`stream:<table>:<key>`, src/db/domains.ts streamDomain) until the open
+   * write transaction ends, in the domains' one order. A transaction that inserts into a stream takes its lock before the
+   * insert, so the stream's inserts commit in the order of their ids and a reader that pages it by `id > cursor` skips none.
+   * Taken whatever `writer_lock_domains` says: the inserts they order are row writes (WriteOptions.rows), which run alongside
+   * each other and alongside every transaction under the writer lock. A transaction that declared a key (WriteOptions.locks)
+   * took it at BEGIN; any other takes it here, after its other locks, as the stream class is the last in the order. Throws
+   * outside a write transaction (a lock would end with its one statement). SQLite writes one at a time and ignores it.
+   */
+  lockStreams(keys: readonly string[]): Promise<void>;
+  /**
    * Runs `fn` with its Kysely SELECTs gathered into waves: the ones issued in the same event-loop turn go out together.
    * Postgres sends a wave as one statement, which reads one snapshot (each read a JSON array column of it; top-level
    * booleans come back as 1/0 as on the plain path); past 40 reads, and for `alone` reads, it sends more statements at
