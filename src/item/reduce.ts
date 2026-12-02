@@ -11,7 +11,7 @@ import * as taskData from "../data/task/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { releaseEjection } from "../data/merge/index.ts";
-import { resolutionBranches } from "../data/landing/index.ts";
+import { carFixesAt, pruneCarFixes, resolutionBranches } from "../data/landing/index.ts";
 import { droppedPushes, headAccepted, loadFacts, prefetchReads, prefetchSensitive, readPins } from "./facts.ts";
 import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, next } from "./next.ts";
 import { answersQuestion, applyCommands, recommendedImplement, reviewedOf, withInstructions } from "../commands/apply.ts";
@@ -63,6 +63,8 @@ export type ReduceDeps = {
   droppedPushes: typeof droppedPushes;
   /** The branches that hold the PR's conflict resolutions for a batch (src/data/landing). */
   resolutionBranches: typeof resolutionBranches;
+  /** The PR's car fixes at its head that the car builder still merged (not retired), and its car_fixes rows dropped: it ended. */
+  carFixesEnded: (db: Db, item: ItemKey, head: string | null) => Promise<{ car: number; tip: string; commit: string }[]>;
   next: typeof next;
   applyCommands: typeof applyCommands;
   answer: typeof answer;
@@ -95,6 +97,12 @@ export type ReduceDeps = {
   trackedRepos: (db: Db) => Promise<string[]>;
 };
 
+async function carFixesEnded(db: Db, item: ItemKey, head: string | null): Promise<{ car: number; tip: string; commit: string }[]> {
+  const fixes = head ? await carFixesAt(db, item, head) : [];
+  await pruneCarFixes(db, item);
+  return fixes.map((f) => ({ car: f.car, tip: f.tip, commit: f.commit }));
+}
+
 async function mirrorKind(db: Db, item: ItemKey): Promise<ItemKind | null> {
   const row = (await loadItems(db, [item], "ref")).get(itemId(item));
   return row?.kind === "pr" || row?.kind === "issue" ? row.kind : null;
@@ -106,7 +114,7 @@ export const REDUCE_DEPS: ReduceDeps = {
   insertEventLine: itemData.insertEventLine, insertTask: taskData.insertTask,
   loadTask: taskData.loadTask, loadRun: taskData.loadRun, taskStops: taskData.taskStops, moveTask: taskData.moveTask, insertRun: taskData.insertRun,
   itemKindOf: mirrorKind,
-  loadFacts, headAccepted, droppedPushes, resolutionBranches, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
+  loadFacts, headAccepted, droppedPushes, resolutionBranches, carFixesEnded, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
   tripForPostMerge, liftMergeBreakers,
   // Through a wrapper: events.ts imports this module, so its binding is read at call time.
   emit: (db, ...events) => emit(db, ...events),
@@ -512,6 +520,11 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
             batch: m.car, carFix: { car: m.car, tip: m.tip, base: m.base, failing: m.failing },
           };
           break;
+        // The car stopped waiting for its CI fix (its wait ran out): the fix stops, and the PR waits in the car as before.
+        case "car-fix-ended":
+          if (row.mergeRefused?.carFix?.car === m.car) row.mergeRefused = null;
+          for (const t of liveList(f)) if (t.kind === "ci-fix" && t.trigger.carFix?.car === m.car) it.moves.push(cancelMove(t.id, event.at));
+          break;
         // Out of the car, with the approval kept: the facts read the ejection (MergeFacts.ejected) and next() starts its ci-fix.
         case "ejected":
           if (row.mergeStarted?.call.by === "batch" && row.mergeStarted.call.batch === m.car) row.mergeStarted = null;
@@ -884,6 +897,8 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | 
     case "failed-twice":
       // The final failure counts too: the question's cause (two work tries at the head) reads the sum of `tries`.
       it.moves.push({ id: task.id, from: LIVE, patch: failedTry() });
+      // A car's CI fix asks nobody: the train goes on with the car as a red car with no fix.
+      if (task.trigger.carFix) break;
       {
         const own = end.end === "outcome" && end.own === true && (tries.own ?? 0) >= tries.work;
         if (!fixStops(it.row, task, { kind: "failed-twice", own })) break;
@@ -1246,7 +1261,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     // 3. next().
     let n = d.next(facts);
     if (it.merged !== null) n = { type: "done", state: "merged", why: "the merge call returned merged" };
-    if (task && end?.end === "outcome" && taskData.endsWithoutProgress(task, end.outcome, end.result ?? null) && !taskData.notOursEnd(task, end.outcome, end.result ?? null) && n.type === "start-task" && n.task.taskId === undefined && n.task.kind === task.kind) {
+    if (task && !task.trigger.carFix && end?.end === "outcome" && taskData.endsWithoutProgress(task, end.outcome, end.result ?? null) && !taskData.notOursEnd(task, end.outcome, end.result ?? null) && n.type === "start-task" && n.task.taskId === undefined && n.task.kind === task.kind) {
       // The task ended without progress (nothing to do, a reply from a pushing kind, a delta review with no verdict), yet its trigger still holds: that counts as a failed try (design 3.4).
       // A CI fix that found the failure not the PR's is none: next() updates the branch or reruns the failed jobs after it.
       const r = d.retryRule(triesOf(facts0, task), { end: "trigger-holds" }, at);
@@ -1346,17 +1361,22 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
       // A follow-up issue closing as fixed, or a revert merging, may end a pause of the repo's merges.
       await d.liftMergeBreakers(db, [item.repo]);
     }
-    // The branches that held the PR's conflict resolutions for a batch are AutoCraft's own: they go once the PR ended.
+    // The branches that held the PR's conflict resolutions and car fixes are AutoCraft's own: they go once the PR ended, and so do
+    // its car fixes. Those at its head that a car merged with it go to the post-merge review.
+    let carFixes: { car: number; tip: string; commit: string }[] = [];
     if ((entering("merged") || entering("closed")) && facts.kind === "pr") {
       for (const b of await d.resolutionBranches(db, item)) {
         effects.push({ item, as: null, key: `delete-resolution:${itemId(item)}:${b.remote}:${b.branch}`, kind: "delete-branch", branch: b.branch, remote: b.remote });
       }
+      const landed = entering("merged") && original.mergeStarted?.call.by === "batch";
+      const fixes = await d.carFixesEnded(db, item, facts.github.head);
+      if (landed) carFixes = fixes;
     }
     if (entering("merged")) {
       effects.push(...(await d.followUpEffects(db, item, at)));
       const sha = it.merged ?? (event?.kind === "merged" ? event.sha : null) ?? (facts.kind === "pr" ? facts.github.head : null);
-      if (sha && (await d.postMergeReviewDue(db, original, sha))) {
-        await d.insertTask(db, { item, kind: "review", scope: "post-merge", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: sha }, at);
+      if (sha && (await d.postMergeReviewDue(db, original, sha, { carFixed: carFixes.length > 0 }))) {
+        await d.insertTask(db, { item, kind: "review", scope: "post-merge", pushes: false, instruction: null, trigger: carFixes.length ? { carFixes } : {}, requestedBy: null, headAtStart: sha }, at);
         started = true;
       }
     }

@@ -3869,18 +3869,22 @@ CREATE INDEX IF NOT EXISTS resolutions_item ON resolutions(repo, number, head);
 CREATE UNIQUE INDEX IF NOT EXISTS resolutions_task ON resolutions(task_id);
 -- A merge train car's CI fix: the commit on the car's tip that makes the car pass a job its PRs pass alone, kept for the PR the car
 -- ended with, at its head, onto the commit before that PR's merge in the car (`base`). The car builder merges it in that PR's place.
+-- The rows of a PR go once it merges or closes.
 CREATE TABLE IF NOT EXISTS car_fixes (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   repo TEXT NOT NULL,
   number INTEGER NOT NULL,
   head TEXT NOT NULL,
   base TEXT NOT NULL,
+  tip TEXT NOT NULL,                  -- the car tip the fix was made on: the fix's diff is commit_sha against it
   commit_sha TEXT NOT NULL,
+  jobs TEXT NOT NULL DEFAULT '[]',    -- JSON [job]: the failing jobs (checkFamily) the fix was made for
   remote TEXT,
   branch TEXT,
   car INTEGER NOT NULL,
   task_id INTEGER,
-  at TEXT NOT NULL
+  at TEXT NOT NULL,
+  retired_at TEXT                     -- a car rebuilt with the fix failed the same job: the car builder no longer merges it
 );
 CREATE INDEX IF NOT EXISTS car_fixes_repo ON car_fixes(repo, number);
 CREATE UNIQUE INDEX IF NOT EXISTS car_fixes_task ON car_fixes(task_id);

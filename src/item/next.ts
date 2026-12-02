@@ -664,7 +664,7 @@ function layersOf(kind: TaskKind): InfraLayer[] {
 export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness" {
   const f = facts;
   const id = "id" in task ? task.id : task.taskId;
-  const key = triesKey({ kind: task.kind, id });
+  const key = triesKey({ kind: task.kind, id, trigger: task.trigger });
   const tries: Tries | undefined = key ? f.tries[key] : undefined;
   // paused: the switches and the surge breaker pause only automatic work, never a task a person asked for (owner, 11-28).
   const pause = f.paused[task.kind];
@@ -1202,9 +1202,10 @@ function workTries(t: Tries | undefined): number {
  */
 function start(f: Facts, kind: TaskKind, scope: TaskScope | null, trigger: TaskTrigger, why: string): Next {
   const head = headOf(f);
-  const key = triesKey({ kind });
+  const key = triesKey({ kind, trigger });
   const t = key ? f.tries[key] : undefined;
-  if (t && workTries(t) >= WORK_TRIES_MAX) {
+  // A car's CI fix asks nobody: once it ends, made or not, the train goes on (src/merge/train/failure.ts).
+  if (t && key !== "ci-fix:car" && workTries(t) >= WORK_TRIES_MAX) {
     const own = (t.own ?? 0) >= workTries(t);
     return { type: "ask", ask: failedTwiceAsk({ kind, scope, instruction: null, trigger, headAtStart: head }, t.lastTaskId ?? 0, undefined, own), why: `${why}; two tries failed at this head` };
   }

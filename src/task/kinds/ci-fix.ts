@@ -15,6 +15,7 @@ import { SCOPE_SENTENCES, type GateInput, type KindModule, type RunEnd, type Tas
 import { InfraError } from "../../effects/infra.ts";
 import { loadBatches } from "../../data/merge/index.ts";
 import { addCarFix, recordRefusal, resolutionAt } from "../../data/landing/index.ts";
+import { checkFamily } from "../../mainci/no-new.ts";
 import { ownerOf, slugOf, splitSlug } from "../../owners.ts";
 import { logsFirst, runTask, type SessionDeps } from "../session.ts";
 import { carFixBranch, gate, gateDeps, pushResolution, type GateDeps, type ResolutionPush } from "../gate.ts";
@@ -34,7 +35,7 @@ export const ciFixKind: KindModule = {
   prompt: (input) => ciFixText(input, { redMain: onRedMain(input.task) }),
   scopeSentence: () => SCOPE_SENTENCES["ci-fix"]!,
   end: (task, report) => pushingEnd(report, task.item.repo, {}, report.notThePrs === true && !onRedMain(task) ? { notThePrs: true } : {}),
-  run: (db, task, run, deps) => runCiFix(db, task, run, { session: deps.session }),
+  run: (db, task, run, deps) => runCiFix(db, task, run, { session: deps.session, gate: deps.gate }),
 };
 
 /**
@@ -57,6 +58,8 @@ export const readTested: TestedRead = async (repo, number, head) => {
 
 export type CiFixDeps = {
   session: SessionDeps;
+  /** The gate's seams (the task step passes them): a car's CI fix runs the gate with its push replaced by carFixPush. */
+  gate?: GateDeps;
   /** The push of a car's CI fix to AutoCraft's own branch (`pushResolution` to carFixBranch). */
   carFixPush?: (db: Db, input: GateInput) => Promise<ResolutionPush>;
   tested?: TestedRead;
@@ -213,10 +216,11 @@ export async function runCiFix(db: Db, task: Task, run: TaskRun, depsIn: CiFixDe
 /**
  * One try of a merge train car's CI fix (`trigger.carFix`): the item session works in a workspace seeded at the car's tip, the commit
  * whose CI failed, and its change is a commit on that tip. The gate judges it against the PR's head with the commit before the PR's
- * merge in the car as the other parent, and its push goes to AutoCraft's own branch (carFixBranch), never to the PR's branch. The
- * commit is recorded as the PR's car fix at its head onto that commit (car_fixes): the train rebuilds the car with it. A tip gone from
- * AutoCraft's clone and from GitHub (the car was superseded and its branch deleted) ends with nothing to do. GitHub refusing the push
- * to AutoCraft's branch for good fails the try.
+ * merge in the car as the other parent, and its push goes to AutoCraft's own branch (carFixBranch), never to the PR's branch: the
+ * gate always runs here with that push, whatever gate the session carries. The commit is recorded as the PR's car fix at its head
+ * onto that commit (car_fixes) and in the result (`carFix`), with no pushed head of the PR: the train rebuilds the car with it. A tip
+ * gone from AutoCraft's clone and from GitHub (the car was superseded and its branch deleted) ends with nothing to do. GitHub refusing
+ * the push to AutoCraft's branch for good fails the try.
  */
 async function runCarFix(db: Db, task: Task, run: TaskRun, deps: CiFixDeps, fix: { car: number; tip: string; base: string }): Promise<RunEnd> {
   const head = task.headAtStart;
@@ -249,7 +253,8 @@ async function runCarFix(db: Db, task: Task, run: TaskRun, deps: CiFixDeps, fix:
       return { ok: true, head: r.head };
     },
   };
-  const gateOf = deps.session.gate ?? ((d: Db, i: GateInput) => gate(d, i, { ...gateDeps, ...push }));
+  // Never the session's own gate: in production it pushes to the PR's branch (pushPrHead).
+  const gateOf = (d: Db, i: GateInput) => gate(d, i, { ...(deps.gate ?? gateDeps), ...push });
   const end = await runTask(db, task, run, kind, { ...deps.session, gate: gateOf });
   const refused = denied as string | null;
   if (refused !== null && !(end.end === "outcome" && end.outcome === "pushed")) {
@@ -258,14 +263,17 @@ async function runCarFix(db: Db, task: Task, run: TaskRun, deps: CiFixDeps, fix:
   }
   const at = kept as { remote: string; branch: string } | null;
   if (end.end !== "outcome" || end.outcome !== "pushed" || !end.pushedHead) return end;
+  const commit = end.pushedHead;
+  const jobs = [...new Set((task.trigger.failingChecks ?? []).map(checkFamily))];
   try {
     await addCarFix(db, task.item.repo, {
-      number: task.item.number, head, base: fix.base, commit: end.pushedHead, remote: at?.remote ?? null, branch: at?.branch ?? null, car: fix.car, taskId: task.id,
-      at: (deps.now ?? (() => new Date().toISOString()))(),
+      number: task.item.number, head, base: fix.base, tip: fix.tip, commit, jobs, remote: at?.remote ?? null, branch: at?.branch ?? null, car: fix.car,
+      taskId: task.id, at: (deps.now ?? (() => new Date().toISOString()))(),
     });
   } catch (e) {
     return harnessError(e);
   }
   const summary = `${end.result.summary}\n\nThe fix of merge car ${fix.car} is ${at ? `on AutoCraft's branch ${at.branch}` : "kept by AutoCraft"}: the merge queue rebuilds the car with it, and nothing was pushed to the pull request's branch.`;
-  return { ...end, result: { ...end.result, summary } };
+  const carFix = { commit, tip: fix.tip, ...(at ? { remote: at.remote, branch: at.branch } : {}) };
+  return { end: "outcome", outcome: "pushed", result: { ...end.result, summary, carFix } };
 }

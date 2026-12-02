@@ -78,25 +78,56 @@ export async function resolutionBranches(db: Db, item: Key): Promise<{ remote: s
 }
 
 /**
- * A merge train car's CI fix: `commit`, on the car's tip, makes the car pass a job its PRs pass alone. It is kept for the PR the car
- * ended with, at its head, onto `base`, the commit before that PR's merge in the car; it is on AutoCraft's branch `branch` of
- * `remote` (owner/name).
+ * A merge train car's CI fix: `commit`, made on the car's `tip`, makes the car pass the failing `jobs` (checkFamily) its PRs pass alone.
+ * It is kept for the PR the car ended with, at its head, onto `base`, the commit before that PR's merge in the car; it is on
+ * AutoCraft's branch `branch` of `remote` (owner/name). `retiredAt`: a car rebuilt with it failed one of those jobs again, so the car
+ * builder no longer merges it.
  */
-export type CarFix = { number: number; head: string; base: string; commit: string; remote: string | null; branch: string | null; car: number; at: string };
+export type CarFix = {
+  id: number; number: number; head: string; base: string; tip: string; commit: string; jobs: string[]; remote: string | null; branch: string | null;
+  car: number; at: string; retiredAt: string | null;
+};
 
 /** Records a car's CI fix; a try of the same task again replaces it. 1 statement. */
-export async function addCarFix(db: Db, repo: string, f: CarFix & { taskId: number | null }): Promise<void> {
+export async function addCarFix(db: Db, repo: string, f: Omit<CarFix, "id" | "retiredAt"> & { taskId: number | null }): Promise<void> {
   const q = queryDb(db);
   await db.write(() => q.run(q.k.insertInto("main.car_fixes").values({
-    repo, number: f.number, head: f.head, base: f.base, commit_sha: f.commit, remote: f.remote, branch: f.branch, car: f.car, task_id: f.taskId, at: f.at,
-  }).onConflict((oc) => oc.column("task_id").doUpdateSet(kx.excluded(["head", "base", "commit_sha", "remote", "branch", "car", "at"])))));
+    repo, number: f.number, head: f.head, base: f.base, tip: f.tip, commit_sha: f.commit, jobs: JSON.stringify(f.jobs), remote: f.remote, branch: f.branch,
+    car: f.car, task_id: f.taskId, at: f.at,
+  }).onConflict((oc) => oc.column("task_id").doUpdateSet(kx.excluded(["head", "base", "tip", "commit_sha", "jobs", "remote", "branch", "car", "at"])))));
 }
 
-/** The repo's car fixes, newest first. 1 statement. */
+const carFixOf = (r: { id: number | string; number: number | string; head: string; base: string; tip: string; commit_sha: string; jobs: string; remote: string | null; branch: string | null; car: number | string; at: string; retired_at: string | null }): CarFix => ({
+  id: Number(r.id), number: Number(r.number), head: r.head, base: r.base, tip: r.tip, commit: r.commit_sha, jobs: JSON.parse(r.jobs || "[]") as string[],
+  remote: r.remote, branch: r.branch, car: Number(r.car), at: r.at, retiredAt: r.retired_at,
+});
+
+/** The repo's car fixes the car builder may merge (none retired), newest first. 1 statement. */
 export async function carFixesOf(db: Db, repo: string): Promise<CarFix[]> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("car_fixes").selectAll().where("repo", "=", repo).orderBy("id", "desc"), { label: "landing.car-fixes" });
-  return rows.map((r) => ({ number: Number(r.number), head: r.head, base: r.base, commit: r.commit_sha, remote: r.remote, branch: r.branch, car: Number(r.car), at: r.at }));
+  const rows = await q.all(q.k.selectFrom("car_fixes").selectAll().where("repo", "=", repo).where("retired_at", "is", null).orderBy("id", "desc"), { label: "landing.car-fixes" });
+  return rows.map(carFixOf);
+}
+
+/** The car fixes of the PR at `head` that are not retired, newest first. 1 statement. */
+export async function carFixesAt(db: Db, item: Key, head: string): Promise<CarFix[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("car_fixes").selectAll().where("repo", "=", item.repo).where("number", "=", item.number).where("head", "=", head)
+    .where("retired_at", "is", null).orderBy("id", "desc"), { label: "landing.car-fixes-at" });
+  return rows.map(carFixOf);
+}
+
+/** Retires car fixes (CarFix.retiredAt). 1 statement. */
+export async function retireCarFixes(db: Db, ids: readonly number[], at: string): Promise<void> {
+  if (!ids.length) return;
+  const q = queryDb(db);
+  await db.write(() => q.run(q.k.updateTable("main.car_fixes").set({ retired_at: at }).where(kx.inList(db, "id", [...ids], "bigint")).where("retired_at", "is", null)));
+}
+
+/** Drops the PR's car fixes once it merged or closed. 1 statement. */
+export async function pruneCarFixes(db: Db, item: Key): Promise<void> {
+  const q = queryDb(db);
+  await db.write(() => q.run(q.k.deleteFrom("main.car_fixes").where("repo", "=", item.repo).where("number", "=", item.number)));
 }
 
 /**

@@ -243,7 +243,8 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
   const triesLeft = new Map<number, number>();
   const stalledTasks = new Set<number>();
   for (const t of taskRows) {
-    const key = triesKey({ kind: t.kind as TaskKind, id: Number(t.id) }) as TriesKey;
+    const trigger = parse<TaskTrigger>(t.trigger as string | null, {});
+    const key = triesKey({ kind: t.kind as TaskKind, id: Number(t.id), trigger }) as TriesKey;
     keyOfTask.set(Number(t.id), key);
     if (t.state === "running") running.add(Number(t.id));
     const e = (out[key] ??= { head, since, work: 0, infra: 0 });
@@ -252,7 +253,6 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     e.work += Number(t.tries);
     // An end that leaves the trigger in place counts as one failed work try (design 3.4); `tries` is raised only by failed runs.
     const result = parse<TaskResult | null>(t.result as string | null, null);
-    const trigger = parse<TaskTrigger>(t.trigger as string | null, {});
     const shape = { kind: t.kind as TaskKind, scope: t.scope as Task["scope"], pushes: Number(t.pushes) === 1, trigger };
     if (t.kind === "update" && trigger.notOurs) (e.updatedFor ??= []).push(trigger.notOurs.main);
     const notOurs = t.state === "done" && notOursEnd(shape, t.outcome as Task["outcome"], result);

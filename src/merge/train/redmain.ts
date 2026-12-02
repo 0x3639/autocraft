@@ -60,8 +60,8 @@ export function outsideFailures(cars: readonly { car: Car; failing: readonly Fai
   return [...out.values()];
 }
 
-/** A check run on a commit, as GitHub lists it (the latest of each name). */
-export type CommitCheck = { name: string; status: string; conclusion: string | null };
+/** A check run on a commit, as GitHub lists it (the latest of each name). `suite`: the id of its check suite. */
+export type CommitCheck = { name: string; status: string; conclusion: string | null; suite?: number };
 
 const PASSED = new Set(["success", "skipped", "neutral"]);
 
@@ -86,21 +86,97 @@ export function passedJobs(checks: readonly CommitCheck[]): Set<string> {
   return out;
 }
 
-/** The jobs (passedJobs) that passed on commit `sha`, from its check runs; null when they cannot be read. */
-export async function passedOn(ctx: PassCtx, sha: string): Promise<Set<string> | null> {
+// Reads of a fixed commit that cannot change any more are kept for this process: check runs once every one passed (a rerun of failed
+// jobs leaves them as they are), and the workflow runs of a head once every one completed.
+const KEPT_MAX = 2000;
+const keptChecks = new Map<string, CommitCheck[]>();
+const keptRuns = new Map<string, Map<number, string | null>>();
+const keep = <T>(m: Map<string, T>, key: string, v: T): void => {
+  if (m.size >= KEPT_MAX) m.delete(m.keys().next().value!);
+  m.set(key, v);
+};
+
+/** The latest check runs on commit `sha`; null when they cannot be read. */
+async function commitChecks(ctx: PassCtx, sha: string): Promise<CommitCheck[] | null> {
+  const key = `${ctx.repo}@${sha}`;
+  const kept = keptChecks.get(key);
+  if (kept) return kept;
   const checks: CommitCheck[] = [];
   try {
-    const r = await ctx.deps.exec("gh", ["api", "--paginate", `repos/${slugOf(ctx.repo)}/commits/${sha}/check-runs?per_page=100&filter=latest`, "--jq", ".check_runs[] | {name, status, conclusion}"]);
+    const r = await ctx.deps.exec("gh", ["api", "--paginate", `repos/${slugOf(ctx.repo)}/commits/${sha}/check-runs?per_page=100&filter=latest`, "--jq", ".check_runs[] | {name, status, conclusion, suite: .check_suite.id}"]);
     if (r.code !== 0) return null;
     for (const line of r.stdout.split("\n")) {
       if (!line.trim()) continue;
-      const c = JSON.parse(line) as { name?: string; status?: string; conclusion?: string | null };
-      if (c.name) checks.push({ name: c.name, status: c.status ?? "", conclusion: c.conclusion ?? null });
+      const c = JSON.parse(line) as { name?: string; status?: string; conclusion?: string | null; suite?: number | null };
+      if (c.name) checks.push({ name: c.name, status: c.status ?? "", conclusion: c.conclusion ?? null, ...(typeof c.suite === "number" ? { suite: c.suite } : {}) });
     }
   } catch {
     return null;
   }
-  return passedJobs(checks);
+  if (checks.length && checks.every((c) => c.status === "completed" && PASSED.has(c.conclusion ?? ""))) keep(keptChecks, key, checks);
+  return checks;
+}
+
+/** The jobs (passedJobs) that passed on commit `sha`, from its check runs; null when they cannot be read. */
+export async function passedOn(ctx: PassCtx, sha: string): Promise<Set<string> | null> {
+  const checks = await commitChecks(ctx, sha);
+  return checks ? passedJobs(checks) : null;
+}
+
+/**
+ * The base commit of each pull_request workflow run on PR `number`'s `head`, by the run's check suite: the default-branch commit
+ * GitHub merged the head with for that run (null when the run names none). Null when the runs cannot be read.
+ */
+async function prRunBases(ctx: PassCtx, number: number, head: string): Promise<Map<number, string | null> | null> {
+  const key = `${ctx.repo}#${number}@${head}`;
+  const kept = keptRuns.get(key);
+  if (kept) return kept;
+  const jq = `.workflow_runs[] | {suite: .check_suite_id, event, status, base: ([.pull_requests[]? | select(.number == ${number}) | .base.sha][0])}`;
+  const out = new Map<number, string | null>();
+  let done = true;
+  try {
+    const r = await ctx.deps.exec("gh", ["api", "--paginate", `repos/${slugOf(ctx.repo)}/actions/runs?head_sha=${head}&per_page=100`, "--jq", jq]);
+    if (r.code !== 0) return null;
+    for (const line of r.stdout.split("\n")) {
+      if (!line.trim()) continue;
+      const run = JSON.parse(line) as { suite?: number | null; event?: string; status?: string; base?: string | null };
+      if (run.status !== "completed") done = false;
+      if (typeof run.suite === "number" && run.event === "pull_request") out.set(run.suite, typeof run.base === "string" && run.base ? run.base : null);
+    }
+  } catch {
+    return null;
+  }
+  if (done) keep(keptRuns, key, out);
+  return out;
+}
+
+/**
+ * Whether every one of `jobs` passed on PR `number`'s `head` tested with the default-branch commit `root` or a later one: the head
+ * contains `root`, or each job has a passing check whose pull_request run merged the head with a default-branch commit that
+ * contains `root`. False when that cannot be shown (a commit missing from the cache, runs that cannot be read).
+ */
+export async function passedOnRootOrLater(ctx: PassCtx, number: number, head: string, root: string, jobs: readonly string[]): Promise<boolean> {
+  const checks = await commitChecks(ctx, head);
+  if (!checks) return false;
+  const passed = passedJobs(checks);
+  if (jobs.some((j) => !passed.has(j))) return false;
+  const contains = async (sha: string): Promise<boolean> => sha === root || (await ctx.git.git(["merge-base", "--is-ancestor", root, sha])).code === 0;
+  if (await contains(head)) return true;
+  const bases = await prRunBases(ctx, number, head);
+  if (!bases) return false;
+  const ok = new Map<string, boolean>();
+  for (const j of jobs) {
+    const suites = new Set(checks.filter((c) => checkFamily(c.name) === j && c.conclusion === "success" && c.suite !== undefined).map((c) => c.suite!));
+    let shown = false;
+    for (const suite of suites) {
+      const base = bases.get(suite);
+      if (!base) continue;
+      if (!ok.has(base)) ok.set(base, await contains(base));
+      if (ok.get(base)) { shown = true; break; }
+    }
+    if (!shown) return false;
+  }
+  return true;
 }
 
 /**

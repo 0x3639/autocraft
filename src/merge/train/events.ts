@@ -44,6 +44,8 @@ export type MergeEvent =
    * `base` (the commit before its merge in the car), which the car builder merges in its place. Nothing is pushed to its branch.
    */
   | { kind: "needs-car-fix"; item: ItemKey; head: string; car: number; tip: string; base: string; failing: FailingTest[] }
+  /** Car `car` stopped waiting for its CI fix (`reason`): the core cancels the fix task if it still runs, and the ask ends. */
+  | { kind: "car-fix-ended"; item: ItemKey; head: string; car: number; reason: string }
   /** The PR's place changed (queue wait, or car n of m and minutes left); the core's wait and status read it. */
   | { kind: "car-place"; item: ItemKey; head: string; place: CarPlace }
   /** The repo's queue runs dry (merge_dry_run): what the pass would have done with the item at `head`; nothing reached GitHub. */

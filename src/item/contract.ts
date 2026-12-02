@@ -576,10 +576,14 @@ export type Tries = {
   /** `update`: the default-branch heads (as the mirror read them) of the updates next() started at the head after such an end (TaskTrigger.notOurs). */
   updatedFor?: (string | null)[];
 };
-/** The key of `FactsBase.tries`: the kind, or `do:<taskId>` for a do task. */
-export type TriesKey = Exclude<TaskKind, "do"> | `do:${number}`;
+/**
+ * The key of `FactsBase.tries`: the kind, `do:<taskId>` for a do task, or `ci-fix:car` for a merge train car's CI fix
+ * (TaskTrigger.carFix), which never counts toward the PR's own ci-fix tries.
+ */
+export type TriesKey = Exclude<TaskKind, "do"> | `do:${number}` | "ci-fix:car";
 /** The tries key of a task; null for a do spec not yet inserted (it has no tries). */
-export function triesKey(task: { kind: TaskKind; id?: number; taskId?: number }): TriesKey | null {
+export function triesKey(task: { kind: TaskKind; id?: number; taskId?: number; trigger?: { carFix?: unknown } }): TriesKey | null {
+  if (task.kind === "ci-fix" && task.trigger?.carFix) return "ci-fix:car";
   if (task.kind !== "do") return task.kind;
   const id = task.id ?? task.taskId;
   return id === undefined ? null : `do:${id}`;

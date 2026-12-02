@@ -9,15 +9,19 @@
 //    parts, so the first part that fails holds the culprit and the parts below it land.
 // 4. A car rebuilt after an ejection that shows the same failure: the ejection was wrong. The PR goes back to the queue and the car
 //    is handled as case 3.
-// 5. A car of two or more PRs whose failing jobs passed on the default-branch commit the cars are built on and on every member's own
-//    head fails only from combining them (a generated file each PR changes going stale, say): ahead of cases 2 and 3, the car's last
-//    PR gets a CI fix of the car (`needs-car-fix`), made on AutoCraft's side and never pushed to its branch. The car waits while the
-//    fix runs and is rebuilt with it once made (build.ts); a fix that ended with nothing, or a rebuilt car that fails again, goes on
-//    as cases 1 to 3. One car fix per car and the car rebuilt from it.
+// 5. A car of two or more PRs whose log traces no culprit, and whose failing jobs passed on the default-branch commit the cars are
+//    built on and on every member's head tested with that commit or a later one, fails only from combining them (a generated file
+//    each PR changes going stale, say). Before the model is asked, and never while a car below still runs, the car's last PR gets a
+//    CI fix of the car (`needs-car-fix`), made on AutoCraft's side and never pushed to its branch. The car waits while the fix runs,
+//    at most carFixWaitMs from the ask, and is rebuilt with it once made and the PR is back in the queue (build.ts); a fix that ended
+//    with nothing, a wait that ran out, or a car rebuilt with the fix that fails one of its jobs again (the fix is retired) goes on as
+//    cases 1 to 3. One car fix per PR head, in any car.
 //
 // Every ejection is a merge_ejections row whose outcome is settled by the rebuilt cars: `held` when the failure left with the PR,
 // `wrong` when it stayed. decideFailure is pure; handleFailures reads the facts, decides and carries the verdict out.
+import { carFixesAt, retireCarFixes } from "../../data/landing/index.ts";
 import { loadTask, tasksOf } from "../../data/task/index.ts";
+import { CAR_FIX_WAIT_MIN_MS } from "../../stages/registry.ts";
 import { loadCars, loadEjections, loadPrHeadFailures, loadTrain, openBurst, recordEjections, settleEjections, updateCars, type CarUpdate } from "../../data/merge/index.ts";
 import { ACTIVE_BATCH } from "../../data/merge/types.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
@@ -32,7 +36,7 @@ import { buildCar } from "./build.ts";
 import { CAR_FIX_NOTE, failingOf as storedFailing, UNREPORTED_NOTE } from "./ci.ts";
 import { culpritAsk, culpritsOf, modelCulpritCalls, traceCulprits, type CulpritCalls } from "./culprit.ts";
 import { rebuildFrom, stackOf, type RebuildOptions } from "./outside.ts";
-import { carBaseline, handleRedMain, mainRerunWaits, newFailures, outsideFailures, passedOn, passedOnRoot } from "./redmain.ts";
+import { carBaseline, handleRedMain, mainRerunWaits, newFailures, outsideFailures, passedOn, passedOnRoot, passedOnRootOrLater } from "./redmain.ts";
 import { carFixLookup, resolutionEvents, resolutionLookup } from "./resolve.ts";
 import type { Car, CarCiReading, CarMember, Culprit, Ejection, FailureFacts, FailureVerdict, NewCar, Params, PassCtx, Train } from "./types.ts";
 
@@ -197,19 +201,39 @@ async function readCarFailure(ctx: PassCtx, car: Car): Promise<CiFailure | null>
 }
 
 /**
- * Case 5's test: every one of `failing` names a check whose job (checkFamily) passed on the default-branch commit the cars are built
- * on and on each member's own head (redmain.ts passedOn), and neither this car nor the car it was rebuilt from had a CI fix. Reads
- * stop at the first commit that did not pass them.
+ * Case 5's test, once the log traced no culprit: every one of `failing` names a check whose job (checkFamily) passed on the
+ * default-branch commit `root` the cars are built on and on each member's head tested with `root` or a later default-branch commit
+ * (redmain.ts passedOnRootOrLater), so the PRs fail it only together. False for a car that asked its fix already, and when the car's
+ * last PR had a car fix asked at its head before, in any car. Reads stop at the first commit that does not show it.
  */
 async function combinedFailure(ctx: PassCtx, car: Car, failing: readonly FailingTest[]): Promise<boolean> {
-  if (car.fixAt !== null || !failing.length || failing.some((f) => f.check === undefined)) return false;
-  if (car.parentId !== null && (await loadCars(ctx.db, [car.parentId])).get(car.parentId)?.fixAt) return false;
+  const last = car.members[car.members.length - 1];
+  if (!last || car.fixAt !== null || !failing.length || failing.some((f) => f.check === undefined)) return false;
+  const tasks = await tasksOf(ctx.db, { repo: ctx.repo, number: last.number }, { limit: 50 });
+  if (tasks.some((t) => t.kind === "ci-fix" && t.trigger.carFix && t.headAtStart === last.head)) return false;
   const jobs = [...new Set(failing.map((f) => checkFamily(f.check!)))];
-  for (const sha of [car.root, ...car.members.map((m) => m.head)]) {
-    const passed = await passedOn(ctx, sha);
-    if (!passed || jobs.some((j) => !passed.has(j))) return false;
-  }
+  const atRoot = await passedOn(ctx, car.root);
+  if (!atRoot || jobs.some((j) => !atRoot.has(j))) return false;
+  for (const m of car.members) if (!(await passedOnRootOrLater(ctx, m.number, m.head, car.root, jobs))) return false;
   return true;
+}
+
+/**
+ * Retires the car fixes this car was built with (built after the fix was made) whose jobs it fails again: the car builder no longer
+ * merges them, and the car goes on as a red car with no fix.
+ */
+async function retireFailedFixes(ctx: PassCtx, car: Car, failing: readonly FailingTest[]): Promise<void> {
+  const jobs = new Set(failing.flatMap((f) => (f.check ? [checkFamily(f.check)] : [])));
+  if (!jobs.size) return;
+  const ids: number[] = [];
+  for (const m of car.members) {
+    for (const f of await carFixesAt(ctx.db, { repo: ctx.repo, number: m.number }, m.head)) {
+      if (f.at <= car.createdAt && f.jobs.some((j) => jobs.has(j))) ids.push(f.id);
+    }
+  }
+  if (!ids.length) return;
+  await retireCarFixes(ctx.db, ids, ctx.now.toISOString());
+  ctx.log(`  ${car.branch}: the car built with AutoCraft's CI fix fails the same job again; the fix is retired`);
 }
 
 const isRunning = (r: CarCiReading | undefined): boolean => !r || (r.state !== "green" && r.state !== "failed");
@@ -239,7 +263,6 @@ export async function failureFacts(ctx: PassCtx, train: Train, car: Car, reading
     if (car.ciReruns === 0) return { ...facts, knownFlake: true };
   }
   if (car.members.length < 2) return facts;
-  if (car.culpritCall === null && await combinedFailure(ctx, car, failing)) return { ...facts, combined: true };
   const readLog = o.readLog ?? readCarFailure;
   const logs = new Map<number, CiFailure>();
   const logOf = async (c: Car): Promise<CiFailure | null> => {
@@ -262,6 +285,9 @@ export async function failureFacts(ctx: PassCtx, train: Train, car: Car, reading
     for (const a of above) if (a.failing.length) more.push(...await traced(a.car));
     return { ...facts, culprits: [...own, ...more] };
   }
+  // The log names no PR: a failure the PRs have only together gets a CI fix of the car before the model is asked, once no car
+  // below still runs (as the model's read waits for it).
+  if (car.culpritCall === null && !belowRunning && await combinedFailure(ctx, car, failing)) return { ...facts, combined: true };
   const calls = o.culprit === undefined ? modelCulpritCalls : o.culprit;
   const cars = [car, ...aboveCars];
   if (car.culpritCall !== null) {
@@ -365,25 +391,52 @@ async function carFixTask(ctx: PassCtx, car: Car): Promise<Task | null> {
   return tasks.reverse().find((t) => t.kind === "ci-fix" && t.trigger.carFix?.car === car.id) ?? null;
 }
 
-const fixWaitNote = (task: Task): string => `${CAR_FIX_NOTE}; its CI fix runs in task #${task.id}`;
+/** How long a car waits for its CI fix, from the ask: twice the repo's CI time, at least CAR_FIX_WAIT_MIN_MS. */
+export const carFixWaitMs = (ciMs: number): number => Math.max(CAR_FIX_WAIT_MIN_MS, 2 * ciMs);
+const fixUntil = (ctx: PassCtx, fixAt: string): string => new Date(Date.parse(fixAt) + carFixWaitMs(ctx.params.ciMs)).toISOString();
+/** The wait in the car's summary: what it waits for and when the wait ends at the latest. */
+const fixWaitNote = (what: string, until: string): string => `${CAR_FIX_NOTE}; it waits for ${what}, until ${until.slice(11, 16)} UTC at the latest`;
+/** The summary of a car whose CI fix was asked but is not coming, ahead of the reason. */
+const NO_CAR_FIX = "it is handled as a red car with no CI fix of the car";
+const isLive = (t: Task): boolean => t.state === "queued" || t.state === "running";
 
 /**
- * Case 5 for a car whose CI fix was asked: it waits while the fix task runs, and once the fix is made the car and every car above it
- * are rebuilt, the fix merged in its PR's place. Null when no fix is coming (no task started, or it ended without one): the car is
- * handled as any red car.
+ * Case 5 for a car whose CI fix was asked: it waits while the fix task runs, and once the fix is made and the fixed PR is back in the
+ * merge queue at its head, the car and every car above it are rebuilt, the fix merged in its PR's place. The wait ends at
+ * carFixWaitMs after the ask: a fix task still running is cancelled (`car-fix-ended`). Null when no fix is coming (no task started,
+ * it ended without one, or the wait ran out): the car is handled as any red car.
  */
 async function carFixed(ctx: PassCtx, train: Train, car: Car, o: FailureOptions): Promise<Train | null> {
   const task = await carFixTask(ctx, car);
-  if (!task) return null;
+  const last = car.members[car.members.length - 1];
   const at = ctx.now.toISOString();
-  if (task.state === "queued" || task.state === "running") {
-    const summary = fixWaitNote(task);
+  // No fix is coming: the summary stops naming the wait, so the car reads as failed (queue-view.ts carPhase) until its verdict.
+  const ended = async (reason: string): Promise<null> => {
+    if (ctx.dryRun || !car.summary?.startsWith(CAR_FIX_NOTE)) return null;
+    await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { summary: `${NO_CAR_FIX}: ${reason}` }, onlyIf: ACTIVE_BATCH }]);
+    ctx.log(`  ${car.branch}: ${NO_CAR_FIX}: ${reason}`);
+    return null;
+  };
+  if (!task || !last) return await ended("no CI fix of the car started");
+  const until = fixUntil(ctx, car.fixAt!);
+  if (at >= until) {
+    if (isLive(task) && !ctx.dryRun) {
+      await ctx.emit({ kind: "car-fix-ended", item: { repo: ctx.repo, number: last.number }, head: last.head, car: car.id, reason: `the car's wait for it ended at ${until.slice(11, 16)} UTC` });
+    }
+    return await ended(`its CI fix in task #${task.id} did not end before ${until.slice(11, 16)} UTC`);
+  }
+  const wait = async (what: string): Promise<Train> => {
+    const summary = fixWaitNote(what, until);
     if (!ctx.dryRun && (car.fixTask !== task.id || car.summary !== summary)) {
       await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { fixTask: task.id, summary }, onlyIf: ACTIVE_BATCH }]);
     }
     return train;
-  }
-  if (task.state !== "done" || task.outcome !== "pushed" || ctx.dryRun) return null;
+  };
+  if (isLive(task)) return await wait(`its CI fix in task #${task.id}`);
+  if (task.state !== "done" || task.outcome !== "pushed") return await ended(`its CI fix in task #${task.id} ended with no fix`);
+  if (ctx.dryRun) return null;
+  // The rebuild keeps only PRs queued at their car head: the fixed PR comes back to the queue once the core read the task's end.
+  if (!ctx.queue.some((w) => w.item.number === last.number && w.head === last.head)) return await wait(`#${last.number} to be back in the merge queue with the fix from task #${task.id}`);
   const reason = `${CAR_FIX_NOTE}; AutoCraft's CI fix from task #${task.id} is in, and the car is rebuilt with it`;
   ctx.log(`  ${car.branch}: ${reason}`);
   const after = await rebuildFrom(ctx, train, stackOf(train).findIndex((c) => c.id === car.id), car.base, `Closing: ${reason}.`, o.rebuild ?? {});
@@ -393,8 +446,8 @@ async function carFixed(ctx: PassCtx, train: Train, car: Car, o: FailureOptions)
 
 /**
  * Case 5: asks the core for the car's CI fix on its last PR (`needs-car-fix`, applied as it is emitted) and records the ask on the
- * car. The train after once the core started the task, or null when it did not (the PR is held, or the event waits to be applied):
- * the car is then handled as one with no fix.
+ * car. The train after once the core started the task, or null when it did not (the PR is held): the ask ends (`car-fix-ended`),
+ * and the car is handled as one with no fix.
  */
 async function askCarFix(ctx: PassCtx, train: Train, car: Car, facts: RedFacts): Promise<Train | null> {
   const last = car.members[car.members.length - 1]!;
@@ -408,11 +461,18 @@ async function askCarFix(ctx: PassCtx, train: Train, car: Car, facts: RedFacts):
     return train;
   }
   const at = ctx.now.toISOString();
-  await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { fixAt: at, summary: `${CAR_FIX_NOTE}; a CI fix of the car is asked on #${last.number}` }, onlyIf: ACTIVE_BATCH }]);
+  const until = fixUntil(ctx, at);
+  await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { fixAt: at, summary: fixWaitNote(`its CI fix on #${last.number} to start`, until) }, onlyIf: ACTIVE_BATCH }]);
   await ctx.emit({ kind: "needs-car-fix", item: { repo: ctx.repo, number: last.number }, head: last.head, car: car.id, tip: car.tip, base, failing });
   const task = await carFixTask(ctx, { ...car, fixAt: at });
-  if (!task) { ctx.log(`  ${car.branch}: ${CAR_FIX_NOTE}; #${last.number} started no CI fix of the car`); return null; }
-  await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { fixTask: task.id, summary: fixWaitNote(task) }, onlyIf: ACTIVE_BATCH }]);
+  if (!task) {
+    const reason = `#${last.number} started no CI fix of the car`;
+    ctx.log(`  ${car.branch}: ${CAR_FIX_NOTE}; ${reason}`);
+    await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { summary: `${NO_CAR_FIX}: ${reason}` }, onlyIf: ACTIVE_BATCH }]);
+    await ctx.emit({ kind: "car-fix-ended", item: { repo: ctx.repo, number: last.number }, head: last.head, car: car.id, reason });
+    return null;
+  }
+  await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { fixTask: task.id, summary: fixWaitNote(`its CI fix in task #${task.id}`, until) }, onlyIf: ACTIVE_BATCH }]);
   ctx.log(`  ${car.branch}: ${CAR_FIX_NOTE}; its CI fix runs in task #${task.id} on #${last.number}`);
   return await loadTrain(ctx.db, ctx.repo);
 }
@@ -574,6 +634,7 @@ export async function handleFailures(ctx: PassCtx, train: Train, readings: Reado
     }
     return train;
   }
+  if (facts.failing !== "unread" && !ctx.dryRun) await retireFailedFixes(ctx, car, facts.failing);
   let verdict = await verdictOf(ctx, train, car, reading, facts, idx);
   if (verdict.kind === "car-fix") {
     const asked = await askCarFix(ctx, train, car, facts);

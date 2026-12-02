@@ -316,12 +316,15 @@ export interface CarFixes {
   number: number;
   head: string;
   base: string;
+  tip: string;
   commit_sha: string;
+  jobs: Generated<string>;
   remote: string | null;
   branch: string | null;
   car: number;
   task_id: number | null;
   at: string;
+  retired_at: string | null;
 }
 
 export interface ChangeSeq {
@@ -3921,7 +3924,7 @@ export const COLUMNS = {
   build_state: ["key", "value", "updated_at"],
   build_task_logs: ["task_id", "seq", "step", "chunk"],
   build_tasks: ["id", "job_id", "step", "repo", "number", "head_sha", "base_sha", "requires", "priority", "plan", "state", "env_id", "attempts", "queued_at", "claimed_at", "started_at", "ended_at", "heartbeat_at", "cancel_requested_at", "results", "summary", "log_bytes", "artifact_bytes", "patch", "warm_key", "warm_role", "sandbox_env", "warm_image", "warm_version", "warm_rev", "input_key", "read_by"],
-  car_fixes: ["id", "repo", "number", "head", "base", "commit_sha", "remote", "branch", "car", "task_id", "at"],
+  car_fixes: ["id", "repo", "number", "head", "base", "tip", "commit_sha", "jobs", "remote", "branch", "car", "task_id", "at", "retired_at"],
   change_seq: ["topic", "seq", "at"],
   chat_conversations: ["id", "repo", "number", "is_main", "title", "created_at", "created_by"],
   chat_messages: ["id", "conversation_id", "author", "via", "kind", "body", "payload", "workflow_event_id", "turn_id", "workflow_id", "github_comment_id", "at"],

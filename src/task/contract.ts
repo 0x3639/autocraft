@@ -58,6 +58,11 @@ export type TaskTrigger = {
    * merge in the car (car_fixes), which the car builder merges in its place. Nothing is pushed to the PR's branch.
    */
   carFix?: { car: number; tip: string; base: string };
+  /**
+   * `review` post-merge of a PR a merge train car landed with AutoCraft's CI fix of the car: each fix commit with the car tip it
+   * was made on, so the review reads the fix's own diff beside the PR's.
+   */
+  carFixes?: { car: number; tip: string; commit: string }[];
   /** `review` delta: the commits since the accepted head. */
   from?: string;
   /** The review task whose findings a fix makes, or the question an answer came from. */
@@ -253,6 +258,11 @@ export type TaskResult = {
    * `nothing-to-do` (kept): `commit` is null, the default branch merged cleanly and the batch merges the head as it is.
    */
   resolution?: { commit: string | null; base: string; remote?: string; branch?: string };
+  /**
+   * `ci-fix` of a merge train car (TaskTrigger.carFix), outcome `pushed` with no pushed head of the PR: the fix commit on the car's
+   * `tip`, on AutoCraft's branch `branch` of `remote` (owner/name) and recorded in car_fixes.
+   */
+  carFix?: { commit: string; tip: string; remote?: string; branch?: string };
   /** Review: the owner statements the change goes against, each with the review's one-line reason. Staff only; never posted. */
   conflicts?: StatementConflict[];
   /** Review run as a variant other than the production review (src/task/review/variant.ts): its calls with time and cost. */

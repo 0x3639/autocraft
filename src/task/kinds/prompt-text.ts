@@ -138,7 +138,7 @@ function carFixText(i: SessionInput, car: number): string {
   return turnText("task.ci-fix", i.task.item, [
     `Task ${i.task.id}: make the failing checks of merge car ${car} pass. ${ref(i)} is the last pull request merged into the car.`,
     "",
-    `/work/src holds the car's tip ${tip}: the default branch with every pull request of the car merged, a clean tree. Each pull request passes these checks on its own, and so does the default branch: the failure comes from merging them together (a generated or shared file that is stale once they are combined, for example).`,
+    `/work/src holds the car's tip ${tip}: the default branch with every pull request of the car merged, a clean tree. GitHub reports these checks passing on the default-branch commit the car is built on, and on each pull request's head as CI tested it with that commit or a later one of the default branch. The car's log named no pull request as the cause. So the failure most likely comes from merging them together (a generated or shared file that is stale once they are combined, for example); check that against the logs before you change anything.`,
     "Fix the combination in this tree: regenerate or adjust what the combined changes need. AutoCraft keeps your change with the car and merges it with this pull request's merge; nothing is pushed to the pull request's branch.",
     "Leave your change in the working tree; do not commit, stash or reset it. AutoCraft reads the change, checks it and keeps it.",
     "If the failure does not come from combining the pull requests (a flake, or a failure one of them has on its own), report nothing to do and say so.",
