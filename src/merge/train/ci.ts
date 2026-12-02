@@ -8,7 +8,7 @@
 // AutoCraft's build and test of the tip is the check (src/merge/no-ci.ts).
 import { cancelTasks } from "../../data/build/index.ts";
 import { loadItemRows } from "../../data/item/index.ts";
-import { loadCarRuns, loadCars, loadPrHeadFailures, loadRunApprovals, recordCarChecks, recordCarRuns, RUNS_DENIED, savePrHeadFailures, tipBuildPassed, updateCars, type CarPatch, type CheckFailures } from "../../data/merge/index.ts";
+import { loadCarChecks, loadCarRuns, loadCars, loadPrHeadFailures, loadRunApprovals, recordCarChecks, recordCarRuns, RUNS_DENIED, savePrHeadFailures, tipBuildPassed, updateCars, type CarPatch, type CheckFailures } from "../../data/merge/index.ts";
 import type { Db } from "../../db/index.ts";
 import { cloneTask, createTask, getTask, TERMINAL, warmKeyOf } from "../../build/tasks.ts";
 import { outcomeOf } from "../../build/outcome.ts";
@@ -68,6 +68,8 @@ export type TipJudgement = { state: CarCiState; first: FirstFailure | null; why:
 
 /** Results of an ended check, job or run that pass: skipped and neutral pass too, also for a required check (a path-filtered job). */
 const PASSED = new Set(["success", "skipped", "neutral"]);
+/** Results of an ended check that failed (a cancelled one did not fail: it was stopped). */
+const FAILED_RESULTS = new Set(["failure", "timed_out", "startup_failure"]);
 const APPROVAL = "action_required";
 const awaitsApproval = (r: { status: string; conclusion: string | null }): boolean => r.status === APPROVAL || r.conclusion === APPROVAL;
 
@@ -482,7 +484,10 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       const stored = await loadPrHeadFailures(db, car.repo, car.tip);
       // A read made before the last rerun describes the jobs the rerun replaced.
       const current = !car.ciRerunAt || (stored !== null && stored.readAt >= car.ciRerunAt);
-      if (stored?.state === "read" && current) return failingOf(stored.keys);
+      // The read is made at the first failed job: a check that failed after it ends the read's turn, once.
+      const later = stored?.state === "read" && (await loadCarChecks(db, [car.id])).get(car.id)?.some((c) =>
+        c.role !== "optional" && FAILED_RESULTS.has(c.conclusion ?? "") && !(c.name in stored.keys) && c.completedAt !== null && Date.parse(c.completedAt) > Date.parse(stored.readAt));
+      if (stored?.state === "read" && current && !later) return failingOf(stored.keys);
       const r = await read(db, car.repo, car.tip);
       const stamp = at();
       if (r.kind === "failure") {
@@ -490,6 +495,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
         await savePrHeadFailures(db, { repo: car.repo, headSha: car.tip, state: "read", keys, reason: null, readAt: stamp });
         return failingOf(keys);
       }
+      if (stored?.state === "read" && current) return failingOf(stored.keys);
       // Only optional checks failed: nothing that counts. Any other skip (a status or a held run failed it) names no test to compare.
       if (r.kind === "skip") return /gate checks passed/.test(r.why) ? [] : [uncomparable(car.failedJob ?? "unknown")];
       const names = r.failure.checks.map((c) => c.name);

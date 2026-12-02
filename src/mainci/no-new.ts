@@ -113,17 +113,28 @@ export function checkLabel(name: string): string {
 /** Main's failures at its red head `sha`, read once and kept; `why` while a log cannot be read, `permanent` when GitHub no longer serves one. */
 async function mainFailures(db: Db, gh: Gh, repo: string, sha: string, optional: string[], at: string): Promise<{ keys: HeadFailures } | { why: string; permanent: boolean }> {
   const stored = await loadMainFailures(db, repo, sha);
-  if (stored?.state === "read") return { keys: stored.keys };
+  // A head turns red at its first failed gate check, while the rest still run: a check that failed after the read is read again.
+  const late = stored?.state === "read" ? (await failedNamesAt(db, repo, sha)).filter((n) => !optional.includes(n) && !(n in stored.keys)) : [];
+  if (stored?.state === "read" && !late.length) return { keys: stored.keys };
   if (stored?.state === "gone") return { why: `main's failure log: ${stored.reason ?? "gone"}`, permanent: true };
   const reading = await readFailure(gh, repo, sha, optional, compareRead(db, repo, sha));
+  if (reading.kind === "unread" && stored?.state === "read") return { keys: stored.keys };
   if (reading.kind === "unread") {
     const why = oneLine(reading.why);
     await saveMainFailures(db, { repo, headSha: sha, state: reading.permanent ? "gone" : "unread", keys: {}, reason: why, readAt: at });
     return { why: `main's failure log: ${why}`, permanent: reading.permanent };
   }
-  const keys = reading.kind === "failure" ? headFailures(reading.failure) : {};
+  const keys = reading.kind === "failure" ? headFailures(reading.failure) : { ...(stored?.state === "read" ? stored.keys : {}) };
+  // A failed check the read cannot compare stands by its name (it adds no test or location), so it is not read again.
+  for (const n of late) keys[n] ??= NO_RUN;
   await saveMainFailures(db, { repo, headSha: sha, state: "read", keys, reason: null, readAt: at });
   return { keys };
+}
+
+/** The checks the mirror saw failed at default-branch head `sha`. */
+async function failedNamesAt(db: Db, repo: string, sha: string): Promise<string[]> {
+  const head = (await loadMainCiAt(db, [{ repo, sha }])).get(`${repo}@${sha}`);
+  try { return head ? (JSON.parse(head.failing) as { name?: string }[]).flatMap((f) => (f.name ? [f.name] : [])) : []; } catch { return []; }
 }
 
 /** Stored failures of a head that stays unread this long count as new (design 4.3). */
