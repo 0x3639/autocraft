@@ -443,7 +443,7 @@ export const GATE_REFUSALS_MAX = 2;
 export type GateInput = {
   task: Task;
   repo: string;
-  /** The head the task started from (the lease) and the commit the session made on it. */
+  /** The head the task started from (the lease), or the default-branch commit an issue's session was seeded at, and the commit the session made on it. */
   base: string;
   commit: string;
   /**

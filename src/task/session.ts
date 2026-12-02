@@ -505,6 +505,13 @@ export class TaskStoppedError extends StoppedError {
  */
 export class HarnessFault extends Error {}
 
+/**
+ * The base the gate compares a session's commit with: the task's head, or for a session seeded at the default branch head (an
+ * issue's task) that seed. The task's head at start is the default branch head when the task was queued, so the diff against
+ * it would also hold every default-branch commit since.
+ */
+const gateBase = (task: Task, seed: Seed & { ref: string }): string => (seed.at === "default-head" ? seed.ref : task.headAtStart ?? seed.ref);
+
 /** The seed with its commit: the kind's, or the task's head, or the default branch head. */
 async function seedOf(db: Db, task: Task, kind: KindModule, d: InputDeps): Promise<Seed & { ref: string }> {
   const s = kind.seed(task);
@@ -1114,7 +1121,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     const data: GateStageData = {
       call: r.callId, turn: n, counts: { refusals, reportAsks, emptyAsks, unusableAsks, lintAsks }, report, ...(r.model !== undefined && { model: r.model }),
       input: {
-        repo: task.item.repo, base: task.headAtStart ?? c.seed.ref, ...(c.seed.parents && { parents: c.seed.parents }), commit: change.commit, diff: change.diff,
+        repo: task.item.repo, base: gateBase(task, c.seed), ...(c.seed.parents && { parents: c.seed.parents }), commit: change.commit, diff: change.diff,
         scopeSentence: scopeOf(kind, task), ...(c.quiet && { quiet: true }),
       },
     };
