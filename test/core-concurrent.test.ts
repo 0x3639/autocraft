@@ -135,12 +135,8 @@ test("a declared write runs again after a deadlock; a nested write under other d
     let both!: () => void;
     const met = new Promise<void>((r) => { both = r; });
     const tries = { a: 0, b: 0 };
-    // One of the two runs again, once under the writer lock shared; a serializable retry can also meet the other's commit.
-    const ranAgain = (n: number) => {
-      const times = takeWriteLockTimes();
-      if (SERIALIZABLE) assert.ok(n >= 3 && (times.serialRetries ?? 0) >= 1, `one of the two ran again (${n} tries)`);
-      else assert.ok(n === 3 && times.domainRetries === 1, `one of the two ran again, once (${n} tries)`);
-    };
+    // One of the two runs again, once, READ COMMITTED under its domain in both modes.
+    const ranAgain = (n: number) => assert.ok(n === 3 && takeWriteLockTimes().domainRetries === 1, `one of the two ran again, once (${n} tries)`);
     const crosswise = (db: Db, name: "a" | "b", first: number, second: number, locks: string[]) => db.write(async () => {
       tries[name]++;
       await db.prepare("UPDATE r SET v = v + 1 WHERE id = ?").run(first);
@@ -172,24 +168,59 @@ test("a declared write runs again after a deadlock; a nested write under other d
     ranAgain(tries2.a + tries2.b);
     assert.deepEqual((await a.prepare("SELECT v FROM r ORDER BY id").all()).map((r) => Number(r.v)), [4, 4], "both committed once, the caught deadlock's run again");
 
-    // Serializable writes hold no domains, so a nested write under other domains joins.
-    if (!SERIALIZABLE) await assert.rejects(a.write(() => a.write(async () => undefined, { locks: [B] }), { locks: [A] }), /inside a transaction under the domains/);
+    await assert.rejects(a.write(() => a.write(async () => undefined, { locks: [B] }), { locks: [A] }), /inside a transaction under the domains/);
     await a.write(async () => {
       await a.write(() => a.prepare("INSERT INTO t (v) VALUES ('same')").run(), { locks: [A] });
       await a.write(() => a.prepare("INSERT INTO t (v) VALUES ('undeclared')").run());
     }, { locks: [A] });
 
-    if (SERIALIZABLE) return;
+    // In serializable mode the second run is a serializable write, which holds no writer lock.
     const modes: string[][] = [];
     await a.write(async () => {
-      modes.push(await writerModes(b));
+      if (!SERIALIZABLE) modes.push(await writerModes(b));
       await a.prepare("INSERT INTO t (v) VALUES ('restarted')").run();
       // Caught on the way, it still restarts the transaction.
       try { a.requireWriter("a test's shared state"); } catch { /* caught */ }
     }, { locks: [A] });
-    assert.deepEqual(modes, [["ShareLock"], ["ExclusiveLock"]], "the second run holds the writer lock exclusive");
+    if (!SERIALIZABLE) assert.deepEqual(modes, [["ShareLock"], ["ExclusiveLock"]], "the second run holds the writer lock exclusive");
     assert.equal(Number((await a.prepare("SELECT count(*) AS n FROM t WHERE v = 'restarted'").get())!.n), 1, "the first run rolled back");
     assert.equal(takeWriteLockTimes().domainRestarts, 1);
+  } finally {
+    await t.close();
+  }
+});
+
+test("a serializable write that joins a declared write runs again with its domain taken first, so it reads that write's commit; its site's later writes take the domain up front", { skip: needsPg || (!SERIALIZABLE && "serializable mode only") }, async () => {
+  const t = await testDatabase(SCHEMA);
+  try {
+    const [a, b] = [await t.open(), await t.open()];
+    await a.prepare("INSERT INTO r (id, v) VALUES (1, 0)").run();
+    let release!: () => void;
+    let begun!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    const began = new Promise<void>((r) => (begun = r));
+    // The declared write adds 10 under the item's domain and holds it.
+    const declared = a.write(async () => {
+      await a.prepare("UPDATE r SET v = v + 10 WHERE id = 1").run();
+      begun();
+      await held;
+    }, { locks: [A] });
+    await began;
+    let tries = 0;
+    // Reads v, then joins a write under the same domain that records what it read in another table: nothing it writes
+    // conflicts with the declared write, so only the domain taken before its snapshot makes it read the commit.
+    const copy = () => b.write(async () => {
+      tries++;
+      const v = Number((await b.prepare("SELECT v FROM r WHERE id = 1").get())!.v);
+      release();
+      await b.write(() => b.prepare("INSERT INTO t (v) VALUES (?)").run(String(v)), { locks: [A] });
+    });
+    await Promise.all([declared, copy()]);
+    assert.equal(tries, 2, "it ran again once");
+    tries = 0;
+    await copy();
+    assert.equal(tries, 1, "the site's next write took the domain up front");
+    assert.deepEqual((await a.prepare("SELECT v FROM t ORDER BY v").all()).map((r) => r.v), ["10", "10"], "each read the declared write's commit");
   } finally {
     await t.close();
   }
