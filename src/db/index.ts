@@ -132,6 +132,8 @@ export interface DbStats {
 export interface ListenOptions {
   /** The subscription does not keep the process alive: a cache that drops entries on a notification, not a wait for one. */
   background?: boolean;
+  /** Called with the new value each time the subscription's `listening()` changes. */
+  onListening?: (on: boolean) => void;
 }
 
 /** One `Db.listen` registration. */
