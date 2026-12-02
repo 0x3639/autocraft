@@ -233,8 +233,8 @@ export function triageOf(raw: unknown, prs: readonly number[] | undefined): CarT
 
 /**
  * The end of a car triage session's report (`trigger.carFix`). `pushed` is the fix; `nothing-to-do` (or a reply) carries the verdict
- * for the train (TaskResult.carTriage) and pushes nothing. A decision asks nobody: it ends nothing-to-do as unclear, its question in
- * the summary. A failed try keeps a verdict it gave.
+ * for the train (TaskResult.carTriage), or none when the report has none, and pushes nothing. A decision asks nobody: it ends
+ * nothing-to-do as unclear, its question in the summary. A failed try keeps a verdict it gave.
  */
 export function carTriageEnd(task: Task, r: SessionReport): OutcomeEnd | FailedEnd {
   const said = triageOf(r.car, task.trigger.carFix?.prs);
@@ -245,11 +245,11 @@ export function carTriageEnd(task: Task, r: SessionReport): OutcomeEnd | FailedE
     const f = failedOf(r);
     return said && said.verdict !== "fix" ? { ...f, result: { summary: r.summary, ...f.result, carTriage: said } } : f;
   }
-  const unclear: CarTriage = { verdict: "unclear", culprits: [], why: said?.why ?? "", ran: said?.ran ?? null };
-  const verdict = r.outcome === "needs-decision" || !said || said.verdict === "fix" ? unclear : said;
   const asked = r.outcome === "needs-decision" ? line((r.question as { text?: unknown } | undefined)?.text ?? r.question, 600) : "";
+  // A question is an answer that the failure is not clear; a report with no verdict, or a fix it did not make, gives none.
+  const verdict: CarTriage | null = asked ? { verdict: "unclear", culprits: [], why: said?.why ?? "", ran: said?.ran ?? null } : said && said.verdict !== "fix" ? said : null;
   const summary = asked ? `${r.summary}\n\nIt asked: ${asked}` : r.summary;
-  return { end: "outcome", outcome: "nothing-to-do", result: { summary, carTriage: verdict } };
+  return { end: "outcome", outcome: "nothing-to-do", result: { summary, ...(verdict && { carTriage: verdict }) } };
 }
 
 /**
