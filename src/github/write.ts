@@ -142,7 +142,7 @@ async function laneQuery(w: Writer, g: Guarded | Grant, q: Querier, kind: WriteK
 // an unpaced write that names a secondary rate limit still pauses the key.
 export const PACE_PER_MINUTE = 60;
 /** Bulk writes (the label writes of the labels-apply step, the PR status comments) start only while the key has used less than a share of each limit, so they leave room for the writes that move PRs. */
-const BULK_ACTIONS = new Set(["labels-apply", "pr-status-comment", "pr-status-comment-edit", "merge-check-update", "ci-check-update", "car-branch-delete"]);
+const BULK_ACTIONS = new Set(["labels-apply", "pr-status-comment", "pr-status-comment-edit", "merge-check-update", "ci-check-update"]);
 const UNPACED_ACTIONS = new Set(["webhook-redeliver", "ci-run-approve", "ci-cancel", "ci-rerun", "car-branch-delete"]);
 /** The longest a write waits for the budget; past it the write is refused as paced and the caller retries later. */
 export const PACE_MAX_WAIT_MS = 15_000;
