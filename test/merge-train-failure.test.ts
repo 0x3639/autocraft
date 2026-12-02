@@ -10,6 +10,7 @@ import type { BatchGit } from "../src/merge/batch-git.ts";
 import type { MergeEvent } from "../src/merge/train/events.ts";
 import { applyVerdict, decideFailure, handleFailures, splitParts, type RedFacts, type StartInput } from "../src/merge/train/failure.ts";
 import type { Car, CarCi, CarCiReading, CarMember, Params, PassCtx, Waiting } from "../src/merge/train/types.ts";
+import { loadOwners } from "../src/owners.ts";
 import { testDatabase } from "./test-db.ts";
 
 const REPO = "app";
@@ -154,6 +155,36 @@ test("an ejection that did not remove the failure sends the PR back to the queue
     assert.ok(w.events.some((e) => e.kind === "left-car" && e.item.number === 2), "the ejected PR goes back to the queue");
     assert.deepEqual((await loadEjections(db, REPO)).map((r) => [r.number, r.outcome]), [[2, "wrong"]]);
     assert.ok(w.started.some((s) => s.splitOf === rebuilt!.id), "the rebuilt car is handled as having no culprit");
+  } finally {
+    await db.close();
+  }
+});
+
+test("a failure every car shares, whose job passed on the commit the cars are built on, is the cars' own and waits for no main CI", async () => {
+  const db = await migrated();
+  try {
+    const [low, high] = await openBurst(db, [
+      { repo: REPO, base: "main1", tip: "tipA", below: null, root: "main1", members: [member(1)], state: "open" },
+      { repo: REPO, base: "tipA", tip: "tipB", below: null, root: "main1", members: [member(2)], state: "open" },
+    ], AT, "test");
+    loadOwners(() => ({ rows: [{ name: REPO, owner: "acme" }], home: null }));
+    const w = worldOf(db, [waiting(1), waiting(2)]);
+    // The log names no test, and the default branch commit ran the job on two runner labels, one still going.
+    w.failing.set("tipA", [{ id: "check:gate / lint (ubuntu-24.04)", check: "gate / lint (ubuntu-24.04)" }]);
+    w.failing.set("tipB", [{ id: "check:gate / lint (ubuntu-24.04)", check: "gate / lint (ubuntu-24.04)" }]);
+    const rootChecks = [
+      { name: "gate / lint (ubuntu-24.04)", status: "completed", conclusion: "success" },
+      { name: "gate / lint (main-runners)", status: "in_progress", conclusion: null },
+    ];
+    w.ctx.deps.exec = async (_cmd: string, args: readonly string[]) => (args.some((a) => a.includes("acme/app/commits/main1/check-runs"))
+      ? { code: 0, stdout: rootChecks.map((c) => JSON.stringify(c)).join("\n"), stderr: "" }
+      : { code: 1, stdout: "", stderr: "" });
+    const readings = new Map([[low!.id, failed()], [high!.id, failed()]]);
+    const newFailuresOf = async (_ctx: PassCtx, _train: unknown, car: Car): Promise<FailingTest[]> => w.failing.get(car.tip) ?? [];
+    await handleFailures(w.ctx, await loadTrain(db, REPO), readings, { culprit: null, start: startInto(w), rebuild: REBUILD, newFailuresOf });
+    // The lowest car is handled as its own failure (a car of one reruns once), not sent to wait for the default branch's CI.
+    assert.equal(w.reran.length, 1);
+    assert.doesNotMatch((await loadTrain(db, REPO)).cars.find((c) => c.id === low!.id)?.summary ?? "", /outside the car/);
   } finally {
     await db.close();
   }
