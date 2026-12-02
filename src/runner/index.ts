@@ -226,6 +226,11 @@ async function toolHost(args: string[]): Promise<void> {
   const db = await openDb();
   const key = SETTINGS.workspaceToolHost.name;
   if (to === "job" && (await readConfig(db, [SETTINGS.runnerPark.name])).runnerPark) die("runner_park is on: jobs park only while the pool serves workspace tool calls; run `runner park off` and `runner unpark` first");
+  if (to === "job") {
+    const { loadScaleCounts } = await import("../data/jobs/index.ts");
+    const parked = (await loadScaleCounts(db)).parkedJobs;
+    if (parked > 0) die(`${parked} parked job${parked === 1 ? " waits" : "s wait"}: a job serving its own calls' tools cannot sleep through a lease; run \`runner park off\` and \`runner unpark\` first`);
+  }
   if (to !== undefined) await saveSettings(db, [{ key, value: to === "job" ? null : to }], "cli", { action: "runner-tool-host", target: key, details: { host: to } });
   console.log(`workspace_tool_host is ${(await readConfig(db, [key])).workspaceToolHost}`);
 }

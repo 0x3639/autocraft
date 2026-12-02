@@ -96,6 +96,7 @@ const ALLOWED: Record<string, string> = {
   "db/portable.ts:rowids": CACHE,
   "db/postgres.ts:settingsLogged": PROCESS,
   "db/postgres.ts:brokenConnection": KEYED,
+  "db/postgres.ts:shownBatches": KEYED,
   "db/role.ts:role": SETUP,
   "db/role.ts:redirect": TEST,
   "db/role.ts:seed": TEST,

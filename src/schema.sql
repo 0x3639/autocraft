@@ -1010,7 +1010,7 @@ CREATE TABLE IF NOT EXISTS remote_calls (
   pick_until INTEGER,                 -- the pick counts until then
   no_taker_since INTEGER,             -- while queued: since when no Task Runner may take it (src/remote/takers.ts); withdrawn after a while
   bundle_hash TEXT,                   -- the reuse key (src/remote/reuse-key.ts): a resumed job adopts its earlier run's call with the same key
-  consumed_at INTEGER,                -- when the caller read the done reply; a done call not yet read can still be adopted
+  consumed_at INTEGER,                -- when the caller read the end (a done reply or a failure); a done call not yet read can still be adopted
   base_stdin TEXT,                    -- the bundle's stdin as queued, once a lease rewrote it (a workspace session's resume note)
   refusals INTEGER NOT NULL DEFAULT 0, -- retries after a model's safety filter declined the call (submitCall): at most one, and none uses an attempt
   refused_token INTEGER               -- the runner token whose model declined the call, when it was queued again for another Task Runner: not offered it again
@@ -3724,6 +3724,20 @@ CREATE INDEX IF NOT EXISTS task_runs_task ON task_runs(task_id, id);
 CREATE INDEX IF NOT EXISTS task_runs_live ON task_runs(claimed_at) WHERE ended_at IS NULL;
 CREATE INDEX IF NOT EXISTS task_runs_call ON task_runs(call_id) WHERE call_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS task_runs_runner ON task_runs(runner_login, id) WHERE runner_login IS NOT NULL;
+
+-- A task run's journal (src/task/journal.ts): one row per stage the run began, so its next job (after a park or a restart)
+-- goes on from the stage instead of replaying the step. stage: `gate:<call id>`, the gate pass of the report that call
+-- returned. data: JSON of what the stage began with; result: JSON of how it ended, null while it is open. Deleted with the
+-- run's end.
+CREATE TABLE IF NOT EXISTS task_run_stages (
+  run_id INTEGER NOT NULL,
+  stage TEXT NOT NULL,
+  data TEXT NOT NULL,
+  result TEXT,
+  started_at TEXT NOT NULL,
+  ended_at TEXT,
+  PRIMARY KEY (run_id, stage)
+);
 
 -- An item session (design 3.1): one model session in a workspace pod, resumed across an item's pushing tasks. form: push |
 -- read-only (reviews and replies, in a workspace of their own). state: live | ended.

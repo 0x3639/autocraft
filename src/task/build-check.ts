@@ -8,10 +8,11 @@ import type { CannotBlock, GateInput, GateProblem, InfraLayer } from "./contract
 import type { TreeReader } from "./protected.ts";
 import { BuildError } from "../build/envs.ts";
 import { createTask, createTaskOnce, warmKeyOf } from "../build/tasks.ts";
-import { BUILD_CHECK_STEP, cancelTasks, type NewTask, loadLogTails, loadOpenTasks, loadTasks, TERMINAL, type TaskRecord } from "../data/build/index.ts";
+import { BUILD_CHECK_STEP, cancelTasks, markTaskRead, type NewTask, loadLogTails, loadOpenTasks, loadTasks, TERMINAL, type TaskRecord } from "../data/build/index.ts";
 import { onTaskEnded } from "../data/build/index.ts";
 import { PARK_LEASED_RECHECK_MS, PARK_LOOK_MS, parkBackoffMs, parkPoint, parkWith, wakeKey } from "../runner/park.ts";
 import { scoped } from "../runner/job-scope.ts";
+import { currentStage } from "./journal.ts";
 import { loadLatestMainHeads } from "../data/mirror/index.ts";
 import { InfraError } from "../effects/infra.ts";
 import { slugOf } from "../owners.ts";
@@ -35,7 +36,8 @@ const METADATA_SCRIPT = `cargo metadata --format-version 1 > /out/${METADATA_ART
 
 /**
  * This execution of the job's run (a process, or a worker's turn at the job; a resumed job is a new one): when it first asked for
- * a gate build task, and the tasks whose end its waits returned, whose results it has read.
+ * a gate build task, and the tasks whose end its waits returned, whose results it has read. The read is also kept on the task
+ * (build_tasks.read_by) when a task run's stage read it (src/task/journal.ts), so a later execution knows it too.
  */
 const execution = scoped(() => ({ began: new Date().toISOString(), read: new Set<number>() }));
 
@@ -44,9 +46,11 @@ const execution = scoped(() => ({ began: new Date().toISOString(), read: new Set
  * whose job parks (src/runner/park.ts) the wait parks on the task's end: at once while the task is queued (the build queue waits
  * for tens of minutes), after PARK_AFTER_MS once it runs, with a `wake_at` backstop that grows with the job's parks. A park from
  * a wait beside it (the gate's lint and build-test) waits for this task's end too. The end wakes the job, and its resumed run
- * asks for the same task (queue, createTaskOnce) and reads the result here.
+ * asks for the same task (queue, createTaskOnce) and reads the result here. Inside a task run's stage the task is then marked
+ * read by that stage; outside one only this execution knows it read it.
  */
 export async function awaitBuildTask(db: Db, id: number): Promise<void> {
+  const stage = currentStage();
   const key = wakeKey.build(id);
   const park = parkPoint([key]);
   const beside = parkWith([key]);
@@ -90,6 +94,7 @@ export async function awaitBuildTask(db: Db, id: number): Promise<void> {
     timer?.unref();
     check();
   });
+  if (stage !== null) await markTaskRead(db, id, stage);
 }
 
 /**
@@ -108,12 +113,12 @@ async function patchOf(tree: TreeReader, input: GateInput): Promise<string> {
 
 /**
  * A gate build task of input `t` (createTaskOnce): the job's own ended task only when this execution of its run had not asked
- * before it ended and has not read it, so a resumed run reads the result it waited for, while a run that read a result and asks
- * again for the same input (a flaky failure) gets a new task.
+ * before it ended and no one but the stage it runs in read it, so a resumed run reads the result it waited for, while a run that
+ * read a result and asks again for the same input (a flaky failure, a later gate pass) gets a new task, also after a restart.
  */
 export async function gateTaskOnce(db: Db, t: NewTask, passed: (id: number) => Promise<boolean>): Promise<number> {
   const e = execution();
-  return (await createTaskOnce(db, t, passed, { endedBefore: e.began, read: e.read })).id;
+  return (await createTaskOnce(db, t, passed, { endedBefore: e.began, read: e.read, stage: currentStage() })).id;
 }
 
 /**

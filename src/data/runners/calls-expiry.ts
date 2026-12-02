@@ -7,7 +7,7 @@ import { earlierRunCall } from "../jobs/fragments.ts";
 import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { noteDrops } from "./cooloffs.ts";
 import { deleteOrphanHelpers } from "./cross.ts";
-import { ALIVE_STALE_MS, CALLER_GONE_MS, DROP_COOLOFF_RESET_MS, DROP_WINDOW_MS, FAILURE_WINDOW_MS, KEEP_MS, LEASE_PREFIX, dropQueueCache, lostLeaseExpr, lostReasonExpr, queuedMsAfter, sha256hex } from "./calls-shared.ts";
+import { ALIVE_STALE_MS, CALLER_GONE_MS, DROP_COOLOFF_RESET_MS, DROP_WINDOW_MS, FAILURE_WINDOW_MS, KEEP_MS, LEASE_PREFIX, dropQueueCache, lostLeaseExpr, lostReasonExpr, queuedMsAfter, seenAfterRequeue, sha256hex } from "./calls-shared.ts";
 import { bury, finishCalls } from "./calls-unlease.ts";
 import type { ClaimFacts, ExpiryResult } from "./types.ts";
 
@@ -50,7 +50,7 @@ export async function expireLeases(db: Db, o: { now: number; ids?: number[]; fac
           state: w.case().when(fail).then("failed").else("queued").end(), attempt: w("attempt", "+", w.case().when(fail).then(0).else(1).end()),
           lease_secret_hash: null, token_id: null, claim_id: null, lease_timeout_ms: null, started_at: null,
           queued_since: w.case().when(fail).then(w.lit(null)).else(now).end(), ended_at: w.case().when(fail).then(now).else(w.lit(null)).end(),
-          error: lostReasonExpr(eb, now), progress: null, picked_by: null, picked_at: null, pick_until: null,
+          seen_at: w.case().when(fail).then(w.ref("seen_at")).else(seenAfterRequeue(db, eb, now)).end(), error: lostReasonExpr(eb, now), progress: null, picked_by: null, picked_at: null, pick_until: null,
         } as any;
       }).where(inList(db, "id", lost, "bigint")).where("state", "=", "leased").where((eb) => lostLeaseExpr(db, eb, now)).returning(["id", "run_id", "state", "error"]));
       const was = new Map(pre.map((r) => [Number(r.id), r]));

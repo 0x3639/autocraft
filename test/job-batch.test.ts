@@ -94,8 +94,8 @@ test("the job lifecycle's writes: one round trip each on Postgres, the same rows
     // The read, BEGIN, the row with its error, then the leases' release with the COMMIT.
     assert.equal(failedEnd, 4);
     assert.equal(wake, 1);
-    // BEGIN, the wait's two reads, then the park with its COMMIT.
-    assert.ok(park <= 4, `park took ${park} round trips`);
+    // BEGIN with the fence check, the look, the park and the release in one statement, and COMMIT.
+    assert.equal(park, 1);
 
     // Another copy took the lease (the epoch moved): the writes of this process are refused and change nothing.
     const d = await job("queued", 3);
