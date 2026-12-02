@@ -28,9 +28,9 @@ const { Runner } = await import("../src/runner/runner.ts");
 const { ParkedError, parkJob, parksIn, wakeDueJobs, withParking } = await import("../src/runner/park.ts");
 const { HEAD, REPORT, firstTurn, inputs, item, review, workspace } = await import("./park-steps.ts");
 const { testDatabase } = await import("./test-db.ts");
-const { createTaskOnce } = await import("../src/build/tasks.ts");
 const { failQueuedTasks, loadTasks } = await import("../src/data/build/index.ts");
-const { awaitBuildTask, LINT_STEP } = await import("../src/task/build-check.ts");
+const { awaitBuildTask, gateTaskOnce, LINT_STEP } = await import("../src/task/build-check.ts");
+const { JobScope } = await import("../src/runner/job-scope.ts");
 type TurnRequest = import("../src/task/session.ts").TurnRequest;
 type WorkspaceDeps = import("../src/task/workspace.ts").WorkspaceDeps;
 
@@ -230,13 +230,13 @@ test("a run waiting for a queued gate build task parks its job at once; the task
     jobId: s.jobId, step: LINT_STEP, repo: item.repo, number: item.number, headSha: HEAD, baseSha: main, requires: { os: "linux" as const, toolchains: ["rust-stable"] },
     plan: [{ name: "clippy", cmd: ["true"], network: "none" as const, timeoutSec: 60 }], patch: "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n",
   });
-  // The gate's wait, as a run makes it: ask for the task (a resumed run gets the one it waited for), wait, read it.
-  const gateWait = async (main: string) => {
-    const { id } = await createTaskOnce(s.db, lint(main), async () => false);
+  // The gate's wait, as one execution of the job makes it: ask for the task (a resumed run gets the one it waited for), wait, read it.
+  const gateWait = (main: string, waits: number) => new JobScope(s.jobId, () => {}).run(() => withParking({ db: s.db, jobId: s.jobId, waits }, async () => {
+    const id = await gateTaskOnce(s.db, lint(main), async () => false);
     await awaitBuildTask(s.db, id);
     return (await loadTasks(s.db, [id])).get(id)!;
-  };
-  const thrown = await withParking({ db: s.db, jobId: s.jobId, waits: 0 }, () => gateWait("b".repeat(40))).then(() => null, (e: unknown) => e);
+  }));
+  const thrown = await gateWait("b".repeat(40), 0).then(() => null, (e: unknown) => e);
   assert.ok(thrown instanceof ParkedError, "a queued build task parks the run without waiting in the process first");
   assert.equal(await parkJob(s.db, s.jobId, thrown.req), "waiting");
   const parked = await s.job();
@@ -249,7 +249,7 @@ test("a run waiting for a queued gate build task parks its job at once; the task
   assert.equal((await s.job()).state, "queued", "the build task's end woke the job");
 
   await s.db.run(s.db.k.updateTable("jobs").set({ state: "running", started_at: new Date().toISOString() }).where("id", "=", s.jobId));
-  const read = await withParking({ db: s.db, jobId: s.jobId, waits: 1 }, () => gateWait("c".repeat(40)));
+  const read = await gateWait("c".repeat(40), 1);
   assert.equal(read.id, task!.id, "the resumed run reads the task it waited for, not a new one");
   assert.equal(read.state, "failed");
   assert.equal((await s.db.all(s.db.k.selectFrom("build_tasks").select("id"))).length, 1, "nothing was queued again");

@@ -98,6 +98,19 @@ export function parkAlso(keys: readonly string[]): void {
 }
 
 /**
+ * Keys every park point of the job's run waits for while a wait beside them is open, until the returned function is called: a
+ * parallel wait that does not look first (the gate's lint and build-test tasks) is in the park that the first one writes, so the
+ * end of either wakes the job.
+ */
+export function parkWith(keys: readonly string[]): () => void {
+  const s = scopes.getStore();
+  if (!s) return () => {};
+  const added = keys.filter((k) => !s.also.includes(k));
+  s.also.push(...added);
+  return () => { s.also = s.also.filter((k) => !added.includes(k)); };
+}
+
+/**
  * The job's host is stopping the running job (a deploy's SIGTERM, the pool's stop of one job): every parkable wait of that job parks
  * at its next look. Called in the job's scope; other jobs of the process wait on.
  */

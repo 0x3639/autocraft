@@ -70,14 +70,14 @@ export async function loadInputTasks(db: Db, key: string, endedSince: string): P
 
 /**
  * Job `jobId`'s tasks of `step` at `headSha` in `repo` (on item `number`) that are open or ended (in any way) at or after `endedSince`, newest first:
- * id, whether it is open, its default-branch head and its input key. 1 statement.
+ * id, state, end, whether it is open, its default-branch head and its input key. 1 statement.
  */
-export async function loadJobStepTasks(db: Db, jobId: number, at: { repo: string; number?: number | null; step: string; headSha: string }, endedSince: string): Promise<{ id: number; open: boolean; baseSha: string | null; inputKey: string | null }[]> {
+export async function loadJobStepTasks(db: Db, jobId: number, at: { repo: string; number?: number | null; step: string; headSha: string }, endedSince: string): Promise<{ id: number; state: TaskState; endedAt: string | null; open: boolean; baseSha: string | null; inputKey: string | null }[]> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("build_tasks").select(["id", "state", "base_sha", "input_key"]).where("job_id", "=", jobId)
+  const rows = await q.all(q.k.selectFrom("build_tasks").select(["id", "state", "ended_at", "base_sha", "input_key"]).where("job_id", "=", jobId)
     .where("repo", "=", at.repo).$if(at.number != null, (b) => b.where("number", "=", at.number!)).where("step", "=", at.step).where("head_sha", "=", at.headSha)
     .where((eb) => eb.or([eb("state", "not in", [...TERMINAL]), eb("ended_at", ">=", endedSince)])).orderBy("id", "desc").limit(REUSE_CANDIDATES), { label: "build.loadJobStepTasks" });
-  return rows.map((r) => ({ id: r.id, open: !(TERMINAL as readonly string[]).includes(r.state), baseSha: r.base_sha, inputKey: r.input_key }));
+  return rows.map((r) => ({ id: r.id, state: r.state as TaskState, endedAt: r.ended_at, open: !(TERMINAL as readonly string[]).includes(r.state), baseSha: r.base_sha, inputKey: r.input_key }));
 }
 
 /** Makes open task `id` a task of job `jobId` (the run that now waits for it), with its row lock only. 1 statement. */

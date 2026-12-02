@@ -157,22 +157,25 @@ export function inputKeyOf(t: NewTask): string {
 
 /**
  * Queues a task unless one of the same input (inputKeyOf) is there to wait for, and returns that task's id instead:
- * - one the running job queued or took over, open or ended since (REUSE_ENDED_MS) in any way, whose input differs at most in
- *   the default-branch head (the environment's definition, which moves while the job waits): the job's run woke from its park
- *   on the task (src/runner/park.ts), or restarted, and reads the result it waited for, as the wait in its process would have;
+ * - one the running job queued or took over whose input differs at most in the default-branch head (the environment's
+ *   definition, which moves while the job waits): while it is open; and with `own`, after it ended (done, failed or lost, within
+ *   REUSE_ENDED_MS) before `own.endedBefore` and is not in `own.read`: the job's run resumed from its park on the task
+ *   (src/runner/park.ts), or from a restart, and reads the result it waited for, as the wait in its process would have;
  * - else one that is open, which becomes the running job's;
  * - else one that finished its steps within REUSE_ENDED_MS and that `passed` reads as a clear pass.
- * Another job's failed, lost or cancelled task is never reused. Finding a task takes only row locks; a full queue refuses (429)
- * only a new task.
+ * A cancelled task, a task whose result the run read, and another job's failed or lost task are never reused. Finding a task
+ * takes only row locks; a full queue refuses (429) only a new task.
  */
-export async function createTaskOnce(db: Db, t: NewTask, passed: (id: number) => Promise<boolean>): Promise<{ id: number; reused: boolean }> {
+export async function createTaskOnce(db: Db, t: NewTask, passed: (id: number) => Promise<boolean>, own?: { endedBefore: string; read: ReadonlySet<number> }): Promise<{ id: number; reused: boolean }> {
   const row = checked(t);
   const inputKey = inputKeyOf(row);
   const since = new Date(Date.now() - REUSE_ENDED_MS).toISOString();
   const jobId = row.jobId ?? null;
   if (jobId !== null) {
-    for (const e of await loadJobStepTasks(db, jobId, row, since))
-      if (e.inputKey !== null && (e.inputKey === inputKey || e.inputKey === inputKeyOf({ ...row, baseSha: e.baseSha }))) return { id: e.id, reused: true };
+    for (const e of await loadJobStepTasks(db, jobId, row, since)) {
+      if (e.inputKey === null || (e.inputKey !== inputKey && e.inputKey !== inputKeyOf({ ...row, baseSha: e.baseSha }))) continue;
+      if (e.open || (own && e.state !== "cancelled" && e.endedAt !== null && e.endedAt < own.endedBefore && !own.read.has(e.id))) return { id: e.id, reused: true };
+    }
   }
   const earlier = await loadInputTasks(db, inputKey, since);
   const open = earlier.find((e) => e.open);

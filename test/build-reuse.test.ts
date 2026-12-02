@@ -8,7 +8,8 @@ import { putRepos } from "./helpers/repos.ts";
 import { createTaskOnce } from "../src/build/tasks.ts";
 import { cancelTasks, loadTasks } from "../src/data/build/index.ts";
 import type { NewTask } from "../src/data/build/index.ts";
-import { BUILD_CHECK_STEP, LINT_STEP, readBuildTest } from "../src/task/build-check.ts";
+import { awaitBuildTask, BUILD_CHECK_STEP, gateTaskOnce, LINT_STEP, readBuildTest } from "../src/task/build-check.ts";
+import { JobScope } from "../src/runner/job-scope.ts";
 import { readLint } from "../src/task/lint/index.ts";
 
 const HEAD = "a".repeat(40);
@@ -53,5 +54,26 @@ test("a gate build task asked for again with the same input is the earlier task 
   const other = await once(`${PATCH}+d\n`);
   await cancelTasks(db, { ids: [other.id] }, "test");
   assert.notEqual((await once(`${PATCH}+d\n`)).id, other.id, "a cancelled task is not reused");
+  await db.close();
+});
+
+test("within one execution of a run, the job's own task is not read twice: a cancelled task and a failed one it read are queued again", async () => {
+  const db = await connectDb(":memory:");
+  await putRepos(db, { name: "open-app", visibility: "public" });
+  const end = async (id: number, state: "done" | "failed", exitCode: number) => await db.run(db.k.updateTable("build_tasks")
+    .set({ state, ended_at: new Date().toISOString(), results: JSON.stringify([{ step: "t", exitCode, timedOut: false, oomKilled: false }]) }).where("id", "=", id));
+  await new JobScope(3, () => {}).run(async () => {
+    const ask = async (patch: string) => await gateTaskOnce(db, input(BUILD_CHECK_STEP, patch, 3), async () => false);
+    // A Node lint's base task, cancelled once the changed tree passed; the next gate pass asks for it again.
+    const base = await ask(PATCH);
+    await cancelTasks(db, { ids: [base] }, "core");
+    assert.notEqual(await ask(PATCH), base, "the job's cancelled task is not reused");
+
+    // A build and test that failed (a flaky test) and that the gate read; the session's next push has the same tree.
+    const flaky = await ask(`${PATCH}+f\n`);
+    await end(flaky, "failed", 1);
+    await awaitBuildTask(db, flaky);
+    assert.notEqual(await ask(`${PATCH}+f\n`), flaky, "a failure the run read runs again");
+  });
   await db.close();
 });

@@ -8,9 +8,10 @@ import type { CannotBlock, GateInput, GateProblem, InfraLayer } from "./contract
 import type { TreeReader } from "./protected.ts";
 import { BuildError } from "../build/envs.ts";
 import { createTask, createTaskOnce, warmKeyOf } from "../build/tasks.ts";
-import { BUILD_CHECK_STEP, cancelTasks, loadLogTails, loadOpenTasks, loadTasks, TERMINAL, type TaskRecord } from "../data/build/index.ts";
+import { BUILD_CHECK_STEP, cancelTasks, type NewTask, loadLogTails, loadOpenTasks, loadTasks, TERMINAL, type TaskRecord } from "../data/build/index.ts";
 import { onTaskEnded } from "../data/build/index.ts";
-import { PARK_LEASED_RECHECK_MS, PARK_LOOK_MS, parkBackoffMs, parkPoint, wakeKey } from "../runner/park.ts";
+import { PARK_LEASED_RECHECK_MS, PARK_LOOK_MS, parkBackoffMs, parkPoint, parkWith, wakeKey } from "../runner/park.ts";
+import { scoped } from "../runner/job-scope.ts";
 import { loadLatestMainHeads } from "../data/mirror/index.ts";
 import { InfraError } from "../effects/infra.ts";
 import { slugOf } from "../owners.ts";
@@ -33,13 +34,22 @@ const METADATA_ERR_ARTIFACT = "metadata-err.txt";
 const METADATA_SCRIPT = `cargo metadata --format-version 1 > /out/${METADATA_ARTIFACT} 2> /out/${METADATA_ERR_ARTIFACT}`;
 
 /**
+ * This execution of the job's run (a process, or a worker's turn at the job; a resumed job is a new one): when it first asked for
+ * a gate build task, and the tasks whose end its waits returned, whose results it has read.
+ */
+const execution = scoped(() => ({ began: new Date().toISOString(), read: new Set<number>() }));
+
+/**
  * Resolves once build task `id` is in a terminal state or gone: each end signal (or any-task wake) reads it again. In a task run
  * whose job parks (src/runner/park.ts) the wait parks on the task's end: at once while the task is queued (the build queue waits
- * for tens of minutes), after PARK_AFTER_MS once it runs, with a `wake_at` backstop that grows with the job's parks. The end
- * wakes the job, and its resumed run asks for the same task (queue, createTaskOnce) and reads the result here.
+ * for tens of minutes), after PARK_AFTER_MS once it runs, with a `wake_at` backstop that grows with the job's parks. A park from
+ * a wait beside it (the gate's lint and build-test) waits for this task's end too. The end wakes the job, and its resumed run
+ * asks for the same task (queue, createTaskOnce) and reads the result here.
  */
 export async function awaitBuildTask(db: Db, id: number): Promise<void> {
-  const park = parkPoint([wakeKey.build(id)]);
+  const key = wakeKey.build(id);
+  const park = parkPoint([key]);
+  const beside = parkWith([key]);
   // Read here, in the run: the end signals call back outside it.
   const backstop = park ? parkBackoffMs(PARK_LEASED_RECHECK_MS) : 0;
   await new Promise<void>((resolve, reject) => {
@@ -48,9 +58,13 @@ export async function awaitBuildTask(db: Db, id: number): Promise<void> {
       if (done) return;
       done = true;
       off();
+      beside();
       if (timer) clearInterval(timer);
       if (e !== undefined) reject(e);
-      else resolve();
+      else {
+        execution().read.add(id);
+        resolve();
+      }
     };
     // Throws ParkedError when the wait parks now.
     const look = async (): Promise<void> => { await park?.(Date.now() + backstop, { long: queued }); };
@@ -93,21 +107,32 @@ async function patchOf(tree: TreeReader, input: GateInput): Promise<string> {
 }
 
 /**
+ * A gate build task of input `t` (createTaskOnce): the job's own ended task only when this execution of its run had not asked
+ * before it ended and has not read it, so a resumed run reads the result it waited for, while a run that read a result and asks
+ * again for the same input (a flaky failure) gets a new task.
+ */
+export async function gateTaskOnce(db: Db, t: NewTask, passed: (id: number) => Promise<boolean>): Promise<number> {
+  const e = execution();
+  return (await createTaskOnce(db, t, passed, { endedBefore: e.began, read: e.read })).id;
+}
+
+/**
  * Queues a gate build task on the change's tree (with `base`, on the pod's base alone), in the repo's CI environment as the default branch's latest head defines it
  * (the pod reads the CI gate at `baseSha`, never at the PR's own commits). A task of the same input that is open, or that finished
  * and `passed` (the step's own read) reads as a clear pass, is used instead (createTaskOnce): a run that starts again after a
- * restart waits for the task it queued before rather than queueing behind the whole build queue again. A full build queue is the
- * lint layer's failure, which passes.
+ * restart waits for the task it queued before rather than queueing behind the whole build queue again. So is the job's own task
+ * that ended before this execution first asked and that it has not read: the task a resumed run parked or was stopped on. A full
+ * build queue is the lint layer's failure, which passes.
  */
 async function queue(db: Db, input: GateInput, step: string, plan: BuildPlan, tree: TreeReader, toolchain: string, passed: (id: number) => Promise<boolean>, o: { base?: boolean } = {}): Promise<number> {
   const main = (await loadLatestMainHeads(db, [input.repo])).get(input.repo)?.head_sha ?? await remoteHead(tree, input.repo);
   // `base`: the pod's base as it is, without the change (what the change is compared with).
   const patch = o.base ? "" : await patchOf(tree, input);
   try {
-    return (await createTaskOnce(db, {
+    return await gateTaskOnce(db, {
       step, repo: input.repo, number: input.task.item.number, headSha: podBaseOf(input), baseSha: main, requires: { os: "linux", toolchains: [toolchain] },
       warm: { key: warmKeyOf(input.repo), role: "use" }, plan, ...(patch && { patch }),
-    }, passed)).id;
+    }, passed);
   } catch (e) {
     if (e instanceof BuildError && e.status === 429) throw new InfraError("lint", e.message, { cause: e });
     throw e;
