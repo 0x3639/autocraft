@@ -3,17 +3,23 @@
 //
 // - `lock` (the default): a write takes the one writer lock, exclusive, or shared with its domains' locks
 //   (src/db/domains.ts), and runs READ COMMITTED, so writes see each other's commits in order as on SQLite.
-// - `serializable`: a write runs SERIALIZABLE with no writer lock and no domain locks; Postgres fails one of two writes
-//   whose reads and writes would not fit one after the other (40001), or that deadlock (40P01), and the handle runs that
-//   write's whole function again (src/db/handle.ts), up to SERIAL_TRIES times in all. A write function therefore makes no
-//   effect outside the database before its commit: it queues it with Db.afterCommit.
+// - `serializable`: an undeclared write runs SERIALIZABLE with no writer lock; Postgres fails one of two writes whose reads
+//   and writes would not fit one after the other (40001), or that deadlock (40P01), and the handle runs that write's whole
+//   function again (src/db/handle.ts), up to SERIAL_TRIES times in all. A write function therefore makes no effect outside
+//   the database before its commit: it queues it with Db.afterCommit. A declared write (WriteOptions.locks) runs READ
+//   COMMITTED under its domains' locks alone, whatever classes `writer_lock_domains` enables: the checks that count shared
+//   state (workspace slots, the job queue, a login's picks, a repo's merge train, a GitHub write budget) queue on their
+//   domain instead of failing on each other. Postgres checks only serializable transactions against each other, so every
+//   write that changes what such a check reads is declared with its domain, or only makes the check more conservative; a
+//   serializable transaction that joins a declared write takes that write's domain locks. A declared write that reaches
+//   state outside its domains (Db.requireWriter) runs again as a serializable write.
 //
 // Writes that take only their row locks (WriteOptions.rows) or a named lock (WriteOptions.lock) run as before in both modes.
 // Truly global writes (WriteOptions.global: the leader takeover) run READ COMMITTED under the writer lock exclusive in both.
 //
 // The gate. Advisory locks are taken by SELECT statements, and a SERIALIZABLE transaction takes its snapshot at its first
 // one, before it waits: a write that waited behind a global one would read the state from before it. LOCK TABLE takes no
-// snapshot, so the modes meet at the empty table `write_gate`: a serializable write takes it ROW EXCLUSIVE first (a weak
+// snapshot, so the modes meet at the empty table `write_gate`: a serializable-mode write takes it ROW EXCLUSIVE first (a weak
 // lock, which never waits for another and takes Postgres's fast path), a lock-mode write SHARE (declared) or EXCLUSIVE
 // (undeclared), and a global write EXCLUSIVE. So writes of the two modes never run at once while processes switch, and a
 // serializable write that waited for a global write, the leader takeover included, sees its commit and its new epoch
@@ -55,7 +61,10 @@ export const serialBackoffMs = (attempt: number): number => {
  */
 export class SerializationGaveUp extends Error {
   readonly code = "55P03";
-  constructor(tries: number, cause: unknown) {
+  override readonly name = "SerializationGaveUp";
+  constructor(tries: number, cause: unknown, site?: string) {
     super(`db: a serializable write failed on a conflict ${tries} times: ${(cause as Error | null)?.message ?? String(cause)}`, { cause });
+    // Logged where it happens, so a job process's give-ups reach its log (the load test counts them) as well as the runner's mark.
+    console.warn(`db: serializable write gave up after ${tries} tries${site ? ` at ${site}` : ""}: ${(cause as Error | null)?.message ?? String(cause)}`);
   }
 }

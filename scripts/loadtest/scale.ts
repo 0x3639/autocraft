@@ -456,6 +456,9 @@ async function main(): Promise<number> {
   const logText = Object.fromEntries([...procs.keys()].map((n) => [n, (() => { try { return readFileSync(join(logs, `${n}.log`), "utf8"); } catch { return ""; } })()]));
   const workerRestarts = Object.entries(logText).flatMap(([n, t]) => (t.match(/.*worker \d+ \(pid \d+\) restarts.*/g) ?? []).map((l) => `${n}: ${l.slice(0, 200)}`));
   const timeouts = Object.entries(logText).flatMap(([n, t]) => (t.match(/.*(lock timeout|canceling statement due to (lock|statement) timeout|timeout exceeded when trying to connect|Connection terminated due to connection timeout|too many clients).*/gi) ?? []).map((l) => `${n}: ${l.slice(0, 200)}`));
+  // Serializable writes that gave up, in every process: each logs its own (src/db/write-mode.ts SerializationGaveUp).
+  const gaveUp = Object.values(logText).reduce((n, t) => n + (t.match(/serializable write gave up/g) ?? []).length, 0)
+    + (() => { try { return execFileSync("grep", ["-rhc", "serializable write gave up", join(dir, "jobs")], { encoding: "utf8" }).trim().split("\n").reduce((n, c) => n + Number(c || 0), 0); } catch { return 0; } })();
   const jobLogTimeouts = (() => { try { return execFileSync("grep", ["-rlE", "lock timeout|timeout exceeded when trying to connect|too many clients", join(dir, "jobs")], { encoding: "utf8" }).trim().split("\n").filter(Boolean).length; } catch { return 0; } })();
 
   const after = (ms: number) => samples.filter((s) => s.t >= ms);
@@ -513,7 +516,7 @@ async function main(): Promise<number> {
   console.log(`\nScale load test (${smoke ? "smoke" : "full"}), ${Math.round((Date.now() - t0) / 1000)} s wall, time scale ${S}; database latency ${cfg.dbLatencyMs > 0 ? `${cfg.dbLatencyMs} ms per round trip` : "none"}; logs in ${dir}`);
   console.log(`  writer waits (server, longest waiter per 1 s sample): p50 ${fmt(pct(waitsMs, 50))}, p99 ${fmt(pct(waitsMs, 99))}, max ${fmt(Math.max(0, ...waitsMs))}`);
   console.log(`  writer waits (runner process, scale marks): p50 ${fmt(pct(markWaitP50, 50))}, p99 of p99 ${fmt(pct(markWaitP99, 99))}, max ${fmt(Math.max(0, ...markWaitMax))}`);
-  console.log(`  write transactions (runner process, scale marks, every kind but row and named writes): ${txWrites}; wait p50 ${fmt(pct(txOf((t) => t.waitP50), 50))}, p99 of p99 ${fmt(pct(txOf((t) => t.waitP99), 99))}; hold p50 ${fmt(pct(txOf((t) => t.holdP50), 50))}, p99 of p99 ${fmt(pct(txOf((t) => t.holdP99), 99))}; serializable tries run again ${serialRetries} (${(serialRetries / Math.max(1, (Date.now() - t0) / 60_000)).toFixed(1)} per minute), gave up ${serialFailures}`);
+  console.log(`  write transactions (runner process, scale marks, every kind but row and named writes): ${txWrites}; wait p50 ${fmt(pct(txOf((t) => t.waitP50), 50))}, p99 of p99 ${fmt(pct(txOf((t) => t.waitP99), 99))}; hold p50 ${fmt(pct(txOf((t) => t.holdP50), 50))}, p99 of p99 ${fmt(pct(txOf((t) => t.holdP99), 99))}; serializable tries run again ${serialRetries} (${(serialRetries / Math.max(1, (Date.now() - t0) / 60_000)).toFixed(1)} per minute), gave up ${serialFailures}; give-ups logged by all processes ${gaveUp}`);
   console.log(`  waiters peak ${Math.max(0, ...samples.map((s) => s.waiters))}; connections peak ${peakConn} (${Object.entries(appPeak).sort((x, y) => y[1] - x[1]).map(([k, v]) => `${k} ${v}`).join(", ")})`);
   console.log(`  tasks ${n(final as never)}; run ends ${n(runEnds as never)}; parked jobs peak ${Math.max(0, ...samples.map((s) => s.parked))}`);
   if (runErrors.length) console.log(`  infra run ends: ${runErrors.map((r) => `${Number(r.n)}x ${r.error}`).join(" | ")}`);

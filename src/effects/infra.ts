@@ -21,7 +21,10 @@ export function infraLayerOf(error: unknown): InfraLayer | null {
   if (error instanceof Error && error.name === "WorkspaceInfraError") return "workspace";
   // A write GitHub's write budget held back (src/github/write.ts WritePacedError, named so this module loads no writer): the
   // github layer's, never a failed try of the work.
-  return error instanceof Error && error.name === "WritePacedError" ? "github" : null;
+  if (error instanceof Error && error.name === "WritePacedError") return "github";
+  // A serializable write that kept meeting other writes (src/db/write-mode.ts SerializationGaveUp): contention, which a later
+  // try outlives, never AutoCraft's own fault.
+  return error instanceof Error && error.name === "SerializationGaveUp" ? "database" : null;
 }
 
 /** A layer's health check: true when the layer works now. A throw, or no answer within PROBE_TIMEOUT_MS, counts as failing. */

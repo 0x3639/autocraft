@@ -495,7 +495,8 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
   // waits for a domain lock (a nested write under other domains throws or runs again under the writer lock exclusive), so no
   // cycle forms; every writer takes stream locks after the writer lock (Db.lockStreams). A serializable write
   // (`tx.serializable`, src/db/write-mode.ts) takes the gate ROW EXCLUSIVE and no writer or domain lock, then the fence and
-  // its stream locks. A write under the writer lock takes the gate SHARE (shared) or EXCLUSIVE (exclusive) before it. It is
+  // its stream locks; a declared write in that mode (`tx.noWriter`) takes its domains' locks, then the gate ROW EXCLUSIVE, and
+  // no writer lock. A write under the writer lock takes the gate SHARE (shared) or EXCLUSIVE (exclusive) before it. It is
   // all one round trip, whose statements the server runs in this order. A fenced process (src/db/fence.ts) checks its epoch
   // under its fence lock.
   const beginWrite = (tx: Tx | undefined, gate: boolean) => {
@@ -508,6 +509,7 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
     if (tx?.shared && tx.locks) {
       const locks = domainLocks(tx.locks);
       const domains = sql(locks.filter((l) => l.cls !== "stream"));
+      if (tx.noWriter) return `${head("READ COMMITTED")}${domains}${gated("ROW EXCLUSIVE")}${fence}${streamsOf(locks)}`;
       return `${head("READ COMMITTED")}${domains}${gated("SHARE")}; SELECT pg_advisory_xact_lock_shared(${WRITER_LOCK})${fence}${streamsOf(locks)}`;
     }
     const writer = [...(gate ? [gateSql("EXCLUSIVE")] : []), `SELECT pg_advisory_xact_lock(${WRITER_LOCK})`];
@@ -549,8 +551,12 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
   const shapeWrite = async (tx: Tx, read: (q: K.CompiledQuery) => Promise<K.QueryResult<unknown>>): Promise<boolean> => {
     if (tx.rows || tx.lock) return false;
     const s = await writeSettings(read);
-    tx.serializable = s.mode === "serializable" && !tx.global;
-    tx.shared = !tx.serializable && !tx.global && !!tx.locks?.length && tx.locks.every((k) => s.classes.has(classOf(k) as DomainClass));
+    const serializable = s.mode === "serializable" && !tx.global;
+    // Serializable mode: a declared write runs under its domains' locks alone, whatever classes the setting enables, and
+    // an undeclared one SERIALIZABLE.
+    tx.noWriter = serializable && !!tx.locks?.length;
+    tx.serializable = serializable && !tx.noWriter;
+    tx.shared = tx.noWriter || (!serializable && !tx.global && !!tx.locks?.length && tx.locks.every((k) => s.classes.has(classOf(k) as DomainClass)));
     return s.gate;
   };
   /** Connections between their BEGIN and its COMMIT or ROLLBACK. */
@@ -607,7 +613,7 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
           if (lone.serializable && isConflict(e) && !fromBrokenConnection(e)) {
             if (attempt >= SERIAL_TRIES) {
               noteSerialFailure();
-              throw new SerializationGaveUp(attempt, e);
+              throw new SerializationGaveUp(attempt, e, callSite(siteError()));
             }
             noteSerialRetry();
             await new Promise((r) => setTimeout(r, serialBackoffMs(attempt)));
