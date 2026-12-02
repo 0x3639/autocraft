@@ -113,6 +113,9 @@ export type NewCall = {
   workspaceId?: number;
 };
 
+/** The domain a call queued now for `promptId` is inserted under (its job's calls), for a caller that declares it with other domains. */
+export const enqueueDomain = (promptId: string): string => runners.jobCallsDomain(stepOf(promptId).jobId);
+
 /**
  * Queues a call for the current job and step; a follow-up is offered only to the helper of the parent's lease holder. In a
  * resumed job (src/runner/resuming.ts) it adopts an equal call of the job's earlier run instead: the reply a Task Runner

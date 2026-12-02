@@ -1,6 +1,7 @@
 // Lease expiry, liveness and lease state reads (package runners-a).
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import { inList, least, ref, schemaEb, type Eb } from "../../db/kx.ts";
 import { earlierRunCall } from "../jobs/fragments.ts";
 import { wakeJobs, wakeKey } from "../jobs/index.ts";
@@ -91,7 +92,9 @@ export async function loadLeaseState(db: Db, secret: string): Promise<{ id: numb
 export async function pruneRemote(db: Db, now: number): Promise<void> {
   const old = now - KEEP_MS;
   const q = queryDb(db);
-  await db.write(async () => {
+  // Rows that ended long ago, or that nothing refers to any more: a row write, since no other write needs them to stand still. An
+  // orphan check reads a snapshot in which a call and its items, inserted in one transaction, are both there or both absent.
+  await retryRows(db, () => atomically(db, 8, async () => {
     // Each condition is a range of the (state, ended_at) indexes; a row without ended_at goes by when it began.
     await q.run(q.k.deleteFrom("main.remote_calls").where("state", "in", ["done", "failed"]).where((eb) => eb.or([eb("ended_at", "<", old), eb.and([eb("ended_at", "is", null), eb("since", "<", old)])])));
     await q.run(q.k.deleteFrom("main.remote_call_items").where((eb) => eb.not(eb.exists(q.k.selectFrom("main.remote_calls as c").select(eb.lit(1).as("one")).where("c.id", "=", ref<number>("remote_call_items.call_id"))))));
@@ -103,7 +106,7 @@ export async function pruneRemote(db: Db, now: number): Promise<void> {
       eb.or([eb("failures", "=", 0), eb("failures_since", "<", now - FAILURE_WINDOW_MS)]),
       eb.or([eb("drop_cooloff_at", "is", null), eb("drop_cooloff_at", "<", now - DROP_COOLOFF_RESET_MS)])])));
     await deleteOrphanHelpers(db);
-  });
+  }));
 }
 
 /** Stamps `remote_liveness`; one statement usually, a transaction after a gap. */

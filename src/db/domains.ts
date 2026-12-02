@@ -1,6 +1,7 @@
 // Writer-lock domains (WriteOptions.locks): a write transaction that names the domains its reads and writes stay inside takes
-// the one writer lock shared plus each domain's lock exclusive, so it runs alongside every write of other domains and
-// waits only for transactions of the same domain and for undeclared ones, which still take the writer lock exclusive.
+// each domain's lock exclusive and then the one writer lock shared, so it runs alongside every write of other domains and
+// waits only for transactions of the same domain and for undeclared ones, which still take the writer lock exclusive. Its
+// wait for a domain comes first and holds no writer lock (src/db/postgres.ts beginWrite).
 // A domain class counts only while the setting `writer_lock_domains` names it; otherwise the transaction takes the writer
 // lock exclusive as an undeclared one does. Postgres only: SQLite runs every write alone and ignores domains.
 
@@ -44,6 +45,12 @@ export const JOBS_DOMAIN = "jobs:queue";
 
 /** The domain of every workspace slot: a claim that checks the session environment's free slots and takes one. */
 export const WORKSPACE_SLOTS = "workspace:slots";
+
+/** The domain of one workspace's bound calls (class workspace): a call queued for the workspace checks that no other holds it. */
+export const workspaceDomain = (id: number): string => `workspace:ws:${id}`;
+
+/** The domain of one item session's workspace request (class workspace): the new workspace row and the session's move to it. */
+export const sessionWorkspaceDomain = (sessionId: number): string => `workspace:session:${sessionId}`;
 
 /** The domain of one build environment's claims of queued build tasks (class workspace). */
 export const envDomain = (envId: string): string => `workspace:env:${envId}`;
