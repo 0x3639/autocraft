@@ -81,8 +81,8 @@ export interface WriteOptions {
 export type DbEvent =
   /** One round trip: a statement, a script, BEGIN or COMMIT. `bytes` is the size of the result rows as JSON. */
   | { kind: "query"; sql: string; rows: number; bytes: number; ms: number; site: string }
-  /** A write transaction ended; `holdMs` is how long it held the write lock. */
-  | { kind: "write-lock"; holdMs: number; site: string };
+  /** A write transaction ended; `holdMs` is how long it held the write lock, `waitMs` how long it waited for it. */
+  | { kind: "write-lock"; holdMs: number; waitMs: number; site: string };
 
 /** Options of `db.observe`. */
 export interface ObserveOpts {

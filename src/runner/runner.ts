@@ -35,6 +35,7 @@ import { JOB_DEADLINE_ENV, RUNNER_FAILING_MS, stepDeadlineMin, stepNoProgressMin
 import { envVar } from "../env.ts";
 import { REMOTE_WAIT_CAP_MS } from "../remote/calls.ts";
 import { CALLER_STALE_MS, jobRoom, roomState, type JobCalls, type RoomState } from "../remote/room.ts";
+import { readScale, SCALE_EVERY_MS, SCALE_MARK } from "./scale.ts";
 import { CAPACITY_EVERY_MS, capacityText, JOBS_OTHER, readJobCapacity, type JobCapacity } from "./capacity.ts";
 import { claimJob, failQueued, loadLiveJobs, loadRunnerTick, markDeadlineStops, saveLaneState, setPids, type LogCursor, type QueuedJob, type RunningState } from "../data/jobs/index.ts";
 import { loadSyncState, hasSyncRequests } from "../data/mirror/index.ts";
@@ -171,6 +172,9 @@ export class Runner {
   /** The job cap startJobs keeps (src/runner/capacity.ts), when it was read, and the text last stored in the mark. */
   private capacity: { at: number; c: JobCapacity } | null = null;
   private storedCapacity = "";
+  /** When the scale mark was last read, and since when too many sessions wait for the writer lock (src/runner/scale.ts). */
+  private scaleAt = 0;
+  private scaleHighSince: string | null = null;
   /** Planner passes that failed in a row (their detection, or queueing what it found), and when the planner runs again for it. */
   private planRetry: { times: number; at: number } | null = null;
   private readonly planThread: OffThread;
@@ -223,6 +227,10 @@ export class Runner {
     // Writes are awaited at the end of the pass, so each handles its own failure: a promise that rejects before that would end the process.
     const beside = [saveLaneState(this.db, [{ kind: "mark", step: HEARTBEAT_MARK, value: now() }, ...(failure !== this.storedFailure ? [{ kind: "mark" as const, step: TICK_FAILURE_MARK, value: failure }] : [])])
       .then(() => { this.storedFailure = failure; }, (e) => this.o.log(`runner: heartbeat not stored: ${(e as Error)?.message ?? String(e)}`))];
+    if (Date.now() - this.scaleAt >= SCALE_EVERY_MS) {
+      this.scaleAt = Date.now();
+      beside.push(this.storeScale());
+    }
     try {
       await this.pass(beside);
       this.passed("pass");
@@ -231,6 +239,18 @@ export class Runner {
       throw e;
     } finally {
       await Promise.all(beside);
+    }
+  }
+
+  /** Reads and stores the scale mark; a failure counts as the part's, and never fails the pass. */
+  private async storeScale(): Promise<void> {
+    try {
+      const m = await readScale(this.db, new Map([...this.running].map(([id, r]) => [id, r.child.pid])), this.scaleHighSince);
+      this.scaleHighSince = m.waitersHighSince;
+      await saveLaneState(this.db, [{ kind: "mark", step: SCALE_MARK, value: JSON.stringify(m) }]);
+      this.passed("scale reading");
+    } catch (e) {
+      this.fault("scale reading", e);
     }
   }
 
