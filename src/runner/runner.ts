@@ -571,7 +571,7 @@ export class Runner {
     if (this.updating || Date.now() - this.updateAt < 60_000) return;
     this.updateAt = Date.now();
     this.updating = true;
-    rootSection("worker-update", () => checkPendingUpdate(this.db, undefined, this.o.log))
+    void rootSection("worker-update", () => checkPendingUpdate(this.db, undefined, this.o.log))
       .catch((e) => this.o.log(`worker update: ${(e as Error).message}`))
       .finally(() => (this.updating = false));
   }
