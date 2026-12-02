@@ -21,7 +21,8 @@ import type { Generated } from "kysely";
 /** The test table, for Kysely. */
 type T = { t: { id: Generated<number>; v: string | null } };
 
-const SCHEMA = "CREATE TABLE t (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v TEXT, b BYTEA)";
+// With the write gate (src/db/write-mode.ts), as an app database has, so a serializable write waits for a global one.
+const SCHEMA = "CREATE TABLE t (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v TEXT, b BYTEA); CREATE TABLE write_gate (id INTEGER PRIMARY KEY)";
 const count = async (db: Db): Promise<number> => ((await db.prepare("SELECT count(*) AS c FROM t").get()) as { c: number }).c;
 
 test("a read is one snapshot that refuses writes", { skip: needsPg }, async () => {
@@ -48,6 +49,7 @@ test("writes take the one writer lock: a second writer waits for the commit, and
     const [a, b] = [await t.open(), await t.open()];
     let waiter: Promise<number> | undefined;
     let failure: unknown;
+    // Global: under the writer lock exclusive in either write mode, so b's writes wait for it in both.
     await a.write(async () => {
       await a.prepare("INSERT INTO t (v) VALUES ('a')").run();
       failure = await b.write(async () => undefined, { lockTimeoutMs: 100 }).catch((e: unknown) => e);
@@ -55,7 +57,7 @@ test("writes take the one writer lock: a second writer waits for the commit, and
       waiter = b.write(() => count(b));
       await new Promise((r) => setTimeout(r, 200));
       assert.equal(await count(b), 0, "readers are not blocked and do not see the open write");
-    });
+    }, { global: true });
     assert.ok(isLockTimeout(failure), String(failure));
     assert.equal(await waiter, 1);
     // The handle that timed out still works: its transaction was rolled back, not left open on a pooled connection.
@@ -77,7 +79,7 @@ test("a write under a named lock, and a lone write of a rowWrites handle, run wh
       await b.prepare("UPDATE t SET v = 'lone' WHERE v = 'first'").run();
       await b.write(() => b.prepare("INSERT INTO t (v) VALUES ('named')").run(), { lock: "k" });
       writer = await b.write(async () => undefined).catch((e: unknown) => e);
-    });
+    }, { global: true });
     assert.ok(isLockTimeout(writer), `a write under the writer lock still waits for it: ${String(writer)}`);
     assert.equal(await count(a), 3);
     // Writes under the same name run one at a time.
