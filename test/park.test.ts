@@ -1,5 +1,6 @@
-// Parking (src/runner/park.ts): a task run whose model call waits for a Task Runner parks its job (`waiting`, no process); the
-// call's lease wakes it in the lease's transaction, and the resumed run takes the call's reply without asking again. The runner
+// Parking (src/runner/park.ts): a task run whose model call waits for a Task Runner, or runs on one, parks its job (`waiting`, no
+// process); the call's end wakes it in the end's transaction (a lost lease's return to the queue too), and the resumed run takes
+// the call's reply without asking again. The runner
 // tick wakes a job whose `wake_at` came; a task's stop wakes its parked job, which then loses the run, and a cancel ends a parked
 // job at once. With `runner_park` off the same wait stays in the job's process. In the worker pool a job parks in its worker
 // beside other jobs. The time scale shortens the park's 60 s.
@@ -15,14 +16,14 @@ process.env.AUTOCRAFT_REMOTE_TIME_SCALE = "0.01";
 process.env.AUTOCRAFT_EXTRA_STEPS = fileURLToPath(new URL("./park-steps.ts", import.meta.url));
 const { insertRun, insertTask, loadRun, loadTask, moveTask } = await import("../src/data/task/index.ts");
 const { saveSettings, readSettingsSnapshot } = await import("../src/data/control/settings.ts");
-const { adoptCall } = await import("../src/data/runners/index.ts");
+const { adoptCall, expireLeases, CALLER_GONE_MS } = await import("../src/data/runners/index.ts");
 const { allocation } = await import("../src/agents/call.ts");
 const { awaitCall, claimCall, submitCall } = await import("../src/remote/calls.ts");
 const { PROTOCOL_VERSION } = await import("../src/remote/protocol.ts");
 const { createToken } = await import("../src/dash/mcp/tokens.ts");
 const { cancelJob } = await import("../src/runner/lifecycle.ts");
 const { taskStep } = await import("../src/runner/core-steps.ts");
-const { runTask } = await import("../src/task/session.ts");
+const { earlierCallOf, runTask } = await import("../src/task/session.ts");
 const { Runner } = await import("../src/runner/runner.ts");
 const { ParkedError, parkJob, parksIn, wakeDueJobs, withParking } = await import("../src/runner/park.ts");
 const { HEAD, REPORT, firstTurn, inputs, item, review, workspace } = await import("./park-steps.ts");
@@ -81,7 +82,7 @@ async function resumedRun(s: Awaited<ReturnType<typeof setup>>, asked: TurnReque
   } }, { taskId: s.task.id, job: { id: s.jobId, resumes: Number(resumes) } });
 }
 
-test("a task run waiting for a Task Runner parks its job; the lease wakes it and the resumed run takes the reply without asking again", async () => {
+test("a task run waiting for a Task Runner parks its job; it sleeps through the lease, the reply wakes it and the resumed run takes the reply without asking again", async () => {
   const s = await setup(true);
   const thrown = await firstRun(s).then(() => null, (e: unknown) => e);
   assert.ok(thrown instanceof ParkedError, `the run parked: ${String(thrown)}`);
@@ -95,11 +96,12 @@ test("a task run waiting for a Task Runner parks its job; the lease wakes it and
   assert.ok(Number(call!.seen_at) >= Date.parse(parked.wake_at!), "its call stays offered to Task Runners while nobody polls");
   assert.equal((await loadRun(s.db, s.run.id))!.endedAt, null, "the run stays open");
 
-  // A Task Runner takes the call: the lease's transaction wakes the job. The Task Runner answers before the job runs again.
+  // A Task Runner takes the call: the job sleeps on, and the reply's transaction wakes it.
   const lease = await s.lease();
   assert.equal(lease.id, call!.id);
-  assert.equal((await s.job()).state, "queued");
+  assert.equal((await s.job()).state, "waiting", "a running call needs nothing of its job");
   assert.deepEqual(await submitCall(s.db, lease.secret, { ok: true, text: JSON.stringify(REPORT), model: "claude-opus-4-5", usage: { inputTokens: 10, outputTokens: 2 } }), { accepted: true });
+  assert.equal((await s.job()).state, "queued");
 
   const asked: TurnRequest[] = [];
   await resumedRun(s, asked);
@@ -111,7 +113,7 @@ test("a task run waiting for a Task Runner parks its job; the lease wakes it and
   await s.t.close();
 });
 
-test("parallel waits park the job on every queued call, so a lease of any of them wakes it", async () => {
+test("parallel waits park the job on every open call, so the end of any of them wakes it", async () => {
   const s = await setup(true);
   const task = (await loadTask(s.db, s.task.id))!;
   const session = { db: s.db, task, run: s.run } as unknown as TurnRequest;
@@ -127,12 +129,96 @@ test("parallel waits park the job on every queued call, so a lease of any of the
   assert.equal(await parkJob(s.db, s.jobId, { ...thrown.req, on: thrown.req.on.filter((k) => k !== `call:${b!.id}`) }), "waiting");
   const parked = await s.job();
   assert.ok(parked.wake_key!.includes(`|call:${a!.id}|`) && parked.wake_key!.includes(`|call:${b!.id}|`), parked.wake_key!);
-  // A lease of the second call wakes the job.
+  // The second call's reply wakes the job; its lease does not.
   await s.db.run(s.db.k.updateTable("remote_calls").set({ state: "failed" }).where("id", "=", a!.id));
   const lease = await s.lease();
   assert.equal(lease.id, b!.id);
+  assert.equal((await s.job()).state, "waiting");
+  assert.deepEqual(await submitCall(s.db, lease.secret, { ok: true, text: JSON.stringify(REPORT), model: "claude-opus-4-5", usage: { inputTokens: 10, outputTokens: 2 } }), { accepted: true });
   assert.equal((await s.job()).state, "queued");
   await s.t.close();
+});
+
+test("a run whose call a Task Runner runs parks its job; the reply wakes it and the resumed run reads the reply once", async () => {
+  const s = await setup(true);
+  const first = firstRun(s).then(() => null, (e: unknown) => e);
+  // The Task Runner takes the call before the wait could park; the wait parks while the call runs.
+  let [call] = await s.calls();
+  while (!call) { await sleep(5); [call] = await s.calls(); }
+  const lease = await s.lease();
+  assert.equal(lease.id, call.id);
+  const thrown = await first;
+  assert.ok(thrown instanceof ParkedError, `the run parked: ${String(thrown)}`);
+  assert.equal(await parkJob(s.db, s.jobId, thrown.req), "waiting");
+  const parked = await s.job();
+  assert.ok(parked.wake_key!.includes(`|call:${call.id}|`), parked.wake_key!);
+  assert.equal((await s.calls())[0]!.state, "leased");
+  assert.ok(Number((await s.calls())[0]!.seen_at) >= Date.parse(parked.wake_at!), "the call counts as waited on while the job sleeps");
+
+  assert.deepEqual(await submitCall(s.db, lease.secret, { ok: true, text: JSON.stringify(REPORT), model: "claude-opus-4-5", usage: { inputTokens: 10, outputTokens: 2 } }), { accepted: true });
+  assert.equal((await s.job()).state, "queued", "the reply woke the job");
+  const asked: TurnRequest[] = [];
+  await resumedRun(s, asked);
+  assert.deepEqual(asked.map((o) => o.adopt), [String(call.id)], "the call was taken back, not asked again");
+  const after = await s.calls();
+  assert.equal(after.length, 1);
+  assert.notEqual(after[0]!.consumed_at, null, "the reply was read");
+  assert.equal(await earlierCallOf(s.db, String(call.id)), "read", "and is not handed out again");
+  assert.equal((await loadRun(s.db, s.run.id))!.end?.end, "outcome");
+  await s.t.close();
+});
+
+test("a lease lost while its job is parked puts the call back in the queue and wakes the job, and the call is not failed for want of a caller", async () => {
+  const s = await setup(true);
+  const first = firstRun(s).then(() => null, (e: unknown) => e);
+  let [call] = await s.calls();
+  while (!call) { await sleep(5); [call] = await s.calls(); }
+  await s.lease();
+  const thrown = await first;
+  assert.ok(thrown instanceof ParkedError);
+  assert.equal(await parkJob(s.db, s.jobId, thrown.req), "waiting");
+  // The Task Runner goes quiet: the next expiry finds the lease lost.
+  await s.db.run(s.db.k.updateTable("remote_calls").set({ heartbeat_at: 0, leased_at: 0 }).where("id", "=", call.id));
+  const now = Date.now();
+  const out = await expireLeases(s.db, { now });
+  assert.deepEqual(out.requeued, [call.id]);
+  assert.equal((await s.job()).state, "queued", "the loss woke the job");
+  // While the woken job waits for a start, later expiries leave the queued call alone.
+  const later = await expireLeases(s.db, { now: now + CALLER_GONE_MS });
+  assert.deepEqual([...later.failed, ...later.withdrawn], []);
+  const [again] = await s.calls();
+  assert.equal(again!.state, "queued");
+
+  // A Task Runner takes it again and answers; the resumed run reads that reply.
+  const lease = await s.lease();
+  assert.equal(lease.id, call.id);
+  assert.deepEqual(await submitCall(s.db, lease.secret, { ok: true, text: JSON.stringify(REPORT), model: "claude-opus-4-5", usage: { inputTokens: 10, outputTokens: 2 } }), { accepted: true });
+  const asked: TurnRequest[] = [];
+  await resumedRun(s, asked);
+  assert.deepEqual(asked.map((o) => o.adopt), [String(call.id)]);
+  assert.equal((await loadRun(s.db, s.run.id))!.end?.end, "outcome");
+  await s.t.close();
+});
+
+test("parked jobs count against no job ceiling: a queued job starts beside them", async () => {
+  const s = await setup(true);
+  await s.db.run(s.db.k.updateTable("jobs").set({ state: "waiting", pid: null, wake_key: "|call:999|", wake_at: new Date(Date.now() + 3_600_000).toISOString() }).where("id", "=", s.jobId));
+  const now = new Date().toISOString();
+  const other = Number((await s.db.get(s.db.k.insertInto("jobs").values({ step: "read", params: "{}", requested_by: "boss", requested_at: now, state: "queued" }).returning("id")))!.id);
+  const runner = new Runner({ db: s.db, dbTarget: s.t.target, logs: join(dir, "logs"), killAfterMs: 5000, maxJobs: 1, log: () => {}, detect: async () => ({ proposals: [], logs: [] }) });
+  mkdirSync(join(dir, "logs"), { recursive: true });
+  try {
+    const end = Date.now() + 30_000;
+    while ((await s.db.get(s.db.k.selectFrom("jobs").select("state").where("id", "=", other)))!.state === "queued") {
+      assert.ok(Date.now() < end, "the queued job did not start");
+      await runner.tick();
+      await sleep(50);
+    }
+    assert.equal((await s.job()).state, "waiting");
+  } finally {
+    await runner.stop();
+    await s.t.close();
+  }
 });
 
 test("the runner tick wakes a parked job whose time came, and only that one", async () => {
@@ -237,7 +323,7 @@ for (const how of ["park", "restart"] as const) {
   });
 }
 
-test("in the worker pool a parked job ends in its worker beside a sibling that runs on; the lease wakes it and its resumed run in a worker takes the call's reply", async () => {
+test("in the worker pool a parked job ends in its worker beside a sibling that runs on; the reply wakes it and its resumed run in a worker takes the call's reply", async () => {
   const s = await setup(true);
   await saveSettings(s.db, [{ key: "runner_pool_steps", value: "task,test-park-sibling" }], "test");
   // The run was claimed before this job (setup): a task job goes on with such a run only as a resumed job.
@@ -267,7 +353,7 @@ test("in the worker pool a parked job ends in its worker beside a sibling that r
     assert.equal((await stateOf(sibling)).state, "running", "the sibling runs on");
     assert.equal(pidOf(sibling), worker, "in the same worker");
 
-    // A Task Runner takes the call and answers; the lease woke the job, which resumes in a worker and takes the reply.
+    // A Task Runner takes the call and answers; the reply wakes the job, which resumes in a worker and takes it.
     const [call] = await s.calls();
     const lease = await s.lease();
     assert.equal(lease.id, call!.id);

@@ -40,6 +40,7 @@ import { readScale, SCALE_EVERY_MS, SCALE_MARK } from "./scale.ts";
 import { CAPACITY_EVERY_MS, capacityText, JOBS_OTHER, readJobCapacity, type JobCapacity } from "./capacity.ts";
 import { wakeDueJobs } from "./park.ts";
 import { jobsWithLeasedCalls } from "../data/runners/index.ts";
+import { toolHostMode } from "../build/workspace-host.ts";
 import { claimJob, failQueued, loadLiveJobs, loadRunnerTick, markDeadlineStops, saveLaneState, setPids, type LogCursor, type QueuedJob, type RunningState } from "../data/jobs/index.ts";
 import { loadSyncState, hasSyncRequests } from "../data/mirror/index.ts";
 import { exclusive } from "../async-seq.ts";
@@ -663,9 +664,11 @@ export class Runner {
   private async startJobs(read: TickReads): Promise<void> {
     const steps = await loadSteps();
     const { jobs: tick, live, on, draining, cap, room: state, limits, poolSteps } = read.stale || !read.wave ? await this.loadStart(Date.now()) : read.wave;
-    // A resumed task job whose call a Task Runner holds (woken from a park by the lease) serves that call's workspace tools once it
-    // runs: it starts first, past the job ceiling and the task share.
-    const leased = await jobsWithLeasedCalls(this.db, tick.queued.filter((q) => q.step === "task" && q.resumes > 0).map((q) => q.id));
+    // With workspace tool calls served by the jobs (`workspace_tool_host` job), a resumed task job whose call a Task Runner holds
+    // (a job woken by `runner unpark`) serves that call's tools once it runs: it starts first, past the job ceiling and the task
+    // share. With the pool's host such a job needs no head start: it only adopts its call and parks again.
+    const leased = (await toolHostMode(this.db)) === "job"
+      ? await jobsWithLeasedCalls(this.db, tick.queued.filter((q) => q.step === "task" && q.resumes > 0).map((q) => q.id)) : new Set<number>();
     const queued = tick.queued.sort((a, b) => Number(leased.has(b.id)) - Number(leased.has(a.id)) || (steps.get(b.step)?.priority ?? 0) - (steps.get(a.step)?.priority ?? 0) || a.id - b.id);
     this.jobsWaited = queued.length > 0;
     if (!queued.length) return;

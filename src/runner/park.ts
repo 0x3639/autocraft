@@ -1,8 +1,8 @@
-// Parking: a task run whose job only waits gives up its job process. The wait throws ParkedError from a park point after
+// Parking: a task run whose job only waits gives up its job process, for a model call queued or running on a Task Runner alike. The wait throws ParkedError from a park point after
 // PARK_AFTER_MS in memory (at its next look when the process is stopping); the job's host writes the park (parkJob): the job is
 // `waiting` with the wait's keys and the time its next check is due, holds no process and counts against no job ceiling. The
-// event the wait was for wakes it inside its own transaction (src/data/jobs/park.ts wakeJobs: a call taken, ended or given back,
-// a workspace that left its start, a task that stopped), and the runner tick wakes it at `wake_at`. A woken job is queued like a
+// event the wait was for wakes it inside its own transaction (src/data/jobs/park.ts wakeJobs: a call ended, given back or put back
+// in the queue, a workspace that left its start, a task that stopped), and the runner tick wakes it at `wake_at`. A woken job is queued like a
 // resumed one and its next run goes on through the restart-resume path: a task run adopts its open call (src/task/session.ts
 // cutOff) or finds its workspace (src/task/workspace.ts), with a fresh deadline. The park state is per job (AsyncLocalStorage
 // inside the job's scope, src/runner/job-scope.ts): in a pool worker (src/runner/pool.ts) one job's stop parks that job's waits
@@ -13,7 +13,7 @@ import type { Db } from "../db/index.ts";
 import { SETTINGS, type SettingsSnapshot } from "../data/control/index.ts";
 import { parkJob as writePark, wakeDue, wakeKey, wakeKeysOf } from "../data/jobs/index.ts";
 import { startingWorkspacesOf } from "../data/build/index.ts";
-import { jobHasLeasedCall, markCallersSeen, openCallsOfJob, queuedCallsOf } from "../data/runners/index.ts";
+import { callsEndedSince, markCallersSeen, openCallsOf, openCallsOfJob } from "../data/runners/index.ts";
 import { runningTasksOf } from "../data/task/index.ts";
 import { scaled } from "../remote/time-scale.ts";
 
@@ -23,17 +23,25 @@ export { wakeKey } from "../data/jobs/index.ts";
 export const PARK_AFTER_MS = scaled(60_000);
 /** The longest a parked call wait sleeps before the tick wakes it to look again (a Task Runner that went away is noticed in memory). */
 export const PARK_RECHECK_MS = scaled(10 * 60_000);
+/**
+ * The same for a call a Task Runner runs: nothing about it is noticed in memory (a lost lease is ended by any Task Runner's claim
+ * and wakes the job), so the tick looks only as a backstop, seldom enough that a long session stays within WAITS_MAX parks.
+ */
+export const PARK_LEASED_RECHECK_MS = scaled(30 * 60_000);
 /** A job parks at most this many times; past that its waits stay in its process. */
 export const WAITS_MAX = 40;
 /** A parked job's process exits with this code once its park is written; the runner's endJob finds the job no longer running. */
 export const PARKED_EXIT = 76;
-/** Least time between two looks of one park point for a leased call of its job, once it may park. */
+/** Least time between two looks of one park point, once it may park. */
 const LOOK_MS = scaled(15_000);
 /** The steps whose runs park: task runs only; every other wait stays in its process. */
 const PARKING_STEPS = new Set(["task"]);
 
-/** What a parked job waits for: its wake keys, and when the tick wakes it anyway (ms). */
-export type ParkRequest = { on: string[]; until: number };
+/**
+ * What a parked job waits for: its wake keys, and when the tick wakes it anyway (ms). `since`: when the job's run began (ms): a
+ * call of the job that ended after it, unread, may be one a parallel wait parked on, so the park does not sleep through it.
+ */
+export type ParkRequest = { on: string[]; until: number; since?: number };
 
 /** Thrown by a park point: the run unwinds without ending, and its job's host writes the park. */
 export class ParkedError extends Error {
@@ -44,15 +52,16 @@ export class ParkedError extends Error {
   }
 }
 
-type Scope = { db: Db; jobId: number; waits: number; stopping: boolean; also: string[] };
+/** `since`: when the job's run began (ms): a call of the job that ended after it may be one a parallel wait gave up on before its end. */
+type Scope = { db: Db; jobId: number; waits: number; stopping: boolean; also: string[]; since: number };
 const scopes = new AsyncLocalStorage<Scope>();
 /** The job's parking scopes now open, and whether its host is stopping it: a scope opened after the stop starts stopping. */
 const jobParking = scoped(() => ({ open: new Set<Scope>(), stopping: false }));
 
 /**
  * Whether parking is on under `settings`: `runner_park` on and workspace tool calls served by the pool-wide host
- * (`workspace_tool_host` pool, src/build/workspace-host.ts). A job that serves its own calls' tools must hold its process: a woken
- * job may wait behind the job ceiling while a Task Runner already runs its call.
+ * (`workspace_tool_host` pool, src/build/workspace-host.ts). A job that serves its own calls' tools must hold its process while a
+ * Task Runner runs one; with the pool's host nothing of a running call needs the job, so it parks then too.
  */
 export const parkingOn = (settings: SettingsSnapshot): boolean => SETTINGS.runnerPark.read(settings.get(SETTINGS.runnerPark.name) ?? undefined)
   && SETTINGS.workspaceToolHost.read(settings.get(SETTINGS.workspaceToolHost.name) ?? undefined) === "pool";
@@ -63,7 +72,7 @@ export const parksIn = (step: string, settings: SettingsSnapshot): boolean => PA
 /** Runs a job's step with its waits parkable. `waits`: the times the job parked before. */
 export async function withParking<T>(o: { db: Db; jobId: number; waits: number }, fn: () => Promise<T>): Promise<T> {
   const job = jobParking();
-  const s: Scope = { ...o, stopping: job.stopping, also: [] };
+  const s: Scope = { ...o, stopping: job.stopping, also: [], since: Date.now() };
   job.open.add(s);
   try {
     return await scopes.run(s, fn);
@@ -95,7 +104,8 @@ export type ParkCheck = (until: number) => Promise<void>;
 /**
  * A park point for a wait on the events `on`, or null when the run cannot park (no parking scope, or the job parked WAITS_MAX
  * times). The check parks once the wait ran PARK_AFTER_MS in memory and its `until` is at least that far off, or at once when the
- * job is stopping; never while a Task Runner holds one of the job's calls, whose workspace tools this process serves.
+ * job is stopping. A call wait asks it while the call is queued and, when the pool's host serves its workspace tools, while a Task
+ * Runner runs it (src/remote/calls.ts pollCall).
  */
 export function parkPoint(on: readonly string[]): ParkCheck | null {
   const s = scopes.getStore();
@@ -106,8 +116,7 @@ export function parkPoint(on: readonly string[]): ParkCheck | null {
     const now = Date.now();
     if (!s.stopping && (now - opened < PARK_AFTER_MS || until - now < PARK_AFTER_MS || now - lookedAt < LOOK_MS)) return;
     lookedAt = now;
-    if (await jobHasLeasedCall(s.db, s.jobId)) return;
-    throw new ParkedError({ on: [...new Set([...on, ...s.also])], until: Math.max(until, now) });
+    throw new ParkedError({ on: [...new Set([...on, ...s.also])], until: Math.max(until, now), since: s.since });
   };
 }
 
@@ -115,23 +124,25 @@ const idsOf = (keys: readonly string[], cls: string): number[] => keys.filter((k
 
 /**
  * Writes the park of running job `jobId` (src/data/jobs/park.ts parkJob): `waiting` on `req` and on every call of the job still
- * queued (parallel waits, such as a review's passes, each throw with their own call, and only the first reaches the host), or
- * `queued` at once when its wait ended meanwhile (a call no longer queued, a workspace no longer starting, a task no longer
- * running, or a call of the job leased); null when the job may not park now (it no longer runs, a cancel or deadline stop was
- * asked, WAITS_MAX reached).
+ * queued or running on a Task Runner (parallel waits, such as a review's passes, each throw with their own call, and only the
+ * first reaches the host), or `queued` at once when its wait ended meanwhile (a call no longer open, a workspace no longer
+ * starting, a task no longer running, or a call of the job that ended since its run began and whose end no wait took: one a
+ * parallel wait parked on); null when the job may not park now (it no longer runs, a cancel or deadline stop was asked,
+ * WAITS_MAX reached).
  */
 export async function parkJob(db: Db, jobId: number, req: ParkRequest): Promise<"waiting" | "queued" | null> {
+  const since = req.since;
   const named = idsOf(req.on, "call"), workspaces = idsOf(req.on, "workspace"), tasks = idsOf(req.on, "task");
   return await writePark(db, jobId, {
     wakeAt: req.until, maxWaits: WAITS_MAX,
     stampCalls: (ids, at) => markCallersSeen(db, ids, at),
     look: async () => {
-      const open = await openCallsOfJob(db, jobId);
-      const queued = open.filter((c) => c.state === "queued").map((c) => c.id);
-      const calls = [...new Set([...named, ...queued])];
-      const ready = open.some((c) => c.state === "leased") || (await queuedCallsOf(db, named)).length < named.length
+      const open = (await openCallsOfJob(db, jobId)).map((c) => c.id);
+      const calls = [...new Set([...named, ...open])];
+      const ready = (await openCallsOf(db, named)).length < named.length
+        || (since !== undefined && (await callsEndedSince(db, jobId, since)) > 0)
         || (await startingWorkspacesOf(db, workspaces)).length < workspaces.length || (await runningTasksOf(db, tasks)).length < tasks.length;
-      return { ready, calls, keys: [...new Set([...req.on, ...queued.map((id) => wakeKey.call(id))])] };
+      return { ready, calls, keys: [...new Set([...req.on, ...open.map((id) => wakeKey.call(id))])] };
     },
   });
 }

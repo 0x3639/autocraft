@@ -18,7 +18,7 @@ import {
   addGateRecord, bindTaskSession, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, liveTasksMany, loadPassRecord, loadTask, loginCutsOf, markStop, noteRun,
   runsOf, savePassRecord, sessionsOf, taskStops, updateSession,
 } from "../data/task/index.ts";
-import { PARK_RECHECK_MS, ParkedError, parkPoint, wakeKey } from "../runner/park.ts";
+import { PARK_LEASED_RECHECK_MS, PARK_RECHECK_MS, ParkedError, parkPoint, wakeKey } from "../runner/park.ts";
 import { adoptCall, ASK_PROMPT, loadCalls, withdrawCalls } from "../data/runners/index.ts";
 import { liveBoundCalls, loadWorkspaces } from "../data/build/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
@@ -1170,13 +1170,17 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
   // A turn whose runner can no longer take it goes back, so the task is bound again to a runner that can (core-route.ts). A
   // sibling pass waits for room on its runner however long the queue is: a busy runner is a wait, not a failure.
   const giveBack = giveBackCheck(db, login, o.task.item.repo, tier, lane);
-  // While the call waits for a Task Runner its job may park (src/runner/park.ts): the call's lease or end, or the task's stop, wakes
-  // it, and the resumed run adopts the call (cutOff, or a pass's record). Not while the bound runner may be giving the call back.
+  // While the call waits for a Task Runner, or one runs it, its job may park (src/runner/park.ts): the call's end, its return to the
+  // queue, or the task's stop wakes it, and the resumed run adopts the call (cutOff, or a pass's record). A queued call does not park
+  // while the bound runner may be giving it back.
   const wait = (callId: number) => {
     const check = parkPoint([wakeKey.call(callId), wakeKey.task(o.task.id)]);
     return {
       log: () => {}, ...(!o.sibling && { maxWaitMs: TURN_QUEUE_WAIT_MS }), giveBack,
-      ...(check && { park: async (due: number) => { if (!giveBack.unable()) await check(Math.min(due, Date.now() + PARK_RECHECK_MS)); } }),
+      ...(check && { park: async (due: number, leased?: boolean) => {
+        if (leased) await check(Date.now() + PARK_LEASED_RECHECK_MS);
+        else if (!giveBack.unable()) await check(Math.min(due, Date.now() + PARK_RECHECK_MS));
+      } }),
     };
   };
   try {
