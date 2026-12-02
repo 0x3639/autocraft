@@ -417,16 +417,16 @@ export class Runner {
 
   /**
    * Reads the items GitHub App webhooks named again from GitHub, then carries out the commands in comments (each drain reads its
-   * own rows and stops at once when none wait), off the tick, while no sync run holds its lock. The poll covers any that fail.
+   * own rows and stops at once when none wait), off the tick. It runs beside a sync run: both write an item under its item domain
+   * (writePage), so a webhook's item never waits for the poll. The poll covers any that fail.
    */
   private webhookTick(requests: boolean): void {
     this.webhooking = (async () => {
-      const { lockHeld, lockPath, fullLockPath, Client, SYNC_RESERVE } = await import("../mirror.ts");
-      if (lockHeld(lockPath()) || lockHeld(fullLockPath())) return;
+      const { Client, SYNC_RESERVE } = await import("../mirror.ts");
       const c = this.webhookClient = await this.seedRate(this.webhookClient ?? new Client(SYNC_RESERVE));
       if (requests) {
         const { drainSyncRequests } = await import("../github/webhooks.ts");
-        const n = await drainSyncRequests(this.db, c, { limit: 10, log: this.o.log });
+        const n = await drainSyncRequests(this.db, c, { limit: 25, log: this.o.log });
         if (n) this.o.log(`webhooks: read ${n} items again`);
       }
       // Commands in comments after the re-reads, so the item is read at its current head.

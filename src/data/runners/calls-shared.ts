@@ -104,10 +104,11 @@ export const DECLARED_CALLS_MAX = 64;
 
 /**
  * A write under the `calls` domains `locks`. Inside an open write transaction it joins as an undeclared write does: the outer
- * transaction's own lock decides what it waits for, and the calls' rows change by compare-and-set either way.
+ * transaction's own lock decides what it waits for, and the calls' rows change by compare-and-set either way; a serializable
+ * one takes the domains as it joins (WriteOptions.joinAny), for the counts read under them (a login's picks).
  */
 export async function callsWrite<T>(db: Db, locks: readonly string[], fn: () => Promise<T>): Promise<T> {
-  return db.inTransaction("write") || !locks.length ? await db.write(fn) : await db.write(fn, { locks });
+  return !locks.length ? await db.write(fn) : await db.write(fn, { locks, joinAny: true });
 }
 
 export const sha256hex = (s: string): string => createHash("sha256").update(s).digest("hex");

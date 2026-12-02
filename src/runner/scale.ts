@@ -124,7 +124,10 @@ export function scaleText(m: ScaleMark): string {
   } else if (m.lockError) parts.push(`writer lock not sampled: ${m.lockError}`);
   const t = m.times;
   const domains = t.domainRetries || t.domainRestarts ? `; domains ${t.domainRetries ?? 0} retried, ${t.domainRestarts ?? 0} run again under the writer lock` : "";
-  parts.push(`${t.role} since ${t.since.slice(11, 19)}: ${timesText("writer", t.writer)}${t.shared ? `; ${timesText("shared", t.shared)}` : ""}${t.named ? `; ${timesText("named", t.named)}` : ""}${t.rows ? `; ${timesText("rows", t.rows)}` : ""}${domains}`);
+  const serial = t.serialRetries || t.serialFailures || t.rejoins
+    ? `; serializable ${t.serialRetries ?? 0} tries run again, ${t.serialFailures ?? 0} gave up, ${t.rejoins ?? 0} run again to take joined domains first (${t.itemRejoins ?? 0} of one item, workspace, call or job)`
+    : "";
+  parts.push(`${t.role} since ${t.since.slice(11, 19)}: ${timesText("writer", t.writer)}${t.shared ? `; ${timesText("shared", t.shared)}` : ""}${t.serializable ? `; ${timesText("serializable", t.serializable)}` : ""}${t.named ? `; ${timesText("named", t.named)}` : ""}${t.rows ? `; ${timesText("rows", t.rows)}` : ""}${domains}${serial}`);
   if (s) parts.push(connectionsText(s));
   parts.push(`${m.taskRuns} task runs, ${m.queuedTasks} task jobs queued, ${m.runningJobs} jobs running${m.parkedJobs ? `, ${m.parkedJobs} parked` : ""}`);
   const top = m.rss.jobs[0];

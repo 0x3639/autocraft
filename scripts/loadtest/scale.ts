@@ -6,10 +6,11 @@
 // when a fail condition holds. No model call and no GitHub request is made.
 //
 //   pnpm loadtest:scale [--smoke] [--dir D] [--tasks N] [--repos N] [--runners N] [--slots N] [--runner-jobs N]
-//                       [--time-scale S] [--max-minutes M] [--no-faults] [--domains LIST] [--pool STEPS] [--tool-host job|pool] [--park] [--db-latency-ms N]
+//                       [--time-scale S] [--max-minutes M] [--no-faults] [--domains LIST] [--write-mode lock|serializable] [--pool STEPS] [--tool-host job|pool] [--park] [--db-latency-ms N]
 //                       [--tools-per-min N] [--tool-ms MIN-MAX] [--profile]
 //
 // --domains seeds the setting `writer_lock_domains` (a comma list of classes, src/db/domains.ts) before the processes start.
+// --write-mode seeds `pg_write_mode` (src/db/write-mode.ts): `serializable` runs writes SERIALIZABLE, run again on a conflict.
 // --pool seeds `runner_pool_steps` (none, core, task, all or step names, src/runner/pool-steps.ts): those steps' jobs run in the worker pool.
 // --tool-host seeds `workspace_tool_host` (src/build/workspace-host.ts): `pool` serves workspace tool calls from the serve lease holders.
 // --park seeds `runner_park` on (src/runner/park.ts; needs --tool-host pool): task runs that only wait park their jobs.
@@ -32,7 +33,7 @@ const { values: a } = parseArgs({
     smoke: { type: "boolean", default: false }, dir: { type: "string" },
     tasks: { type: "string" }, repos: { type: "string" }, runners: { type: "string" }, slots: { type: "string" },
     "runner-jobs": { type: "string" }, "time-scale": { type: "string" }, "max-minutes": { type: "string" }, "no-faults": { type: "boolean", default: false },
-    domains: { type: "string" }, pool: { type: "string" }, "tool-host": { type: "string" }, park: { type: "boolean", default: false },
+    domains: { type: "string" }, "write-mode": { type: "string" }, pool: { type: "string" }, "tool-host": { type: "string" }, park: { type: "boolean", default: false },
     "db-latency-ms": { type: "string" }, "tools-per-min": { type: "string" }, "tool-ms": { type: "string" }, profile: { type: "boolean", default: false },
   },
 });
@@ -47,6 +48,7 @@ const cfg = {
   runnerJobs: a["runner-jobs"],
   faults: !a["no-faults"],
   domains: a.domains ?? null,
+  writeMode: a["write-mode"] ?? null,
   pool: a.pool ?? null,
   toolHost: a["tool-host"] ?? null,
   park: a.park,
@@ -197,7 +199,7 @@ async function main(): Promise<number> {
   const { saveUserSettings } = await import("../../src/data/runners/user-settings.ts");
   const { saveRunnerMaxCalls } = await import("../../src/data/runners/helpers.ts");
   const now = () => new Date().toISOString();
-  await saveSettings(db, [{ key: "core_v2", value: "1" }, { key: "github_identity", value: "box" }, ...(cfg.domains ? [{ key: "writer_lock_domains", value: cfg.domains }] : []), ...(cfg.pool ? [{ key: "runner_pool_steps", value: cfg.pool }] : []), ...(cfg.toolHost ? [{ key: "workspace_tool_host", value: cfg.toolHost }] : []), ...(cfg.park ? [{ key: "runner_park", value: "1" }] : [])], "loadtest");
+  await saveSettings(db, [{ key: "core_v2", value: "1" }, { key: "github_identity", value: "box" }, ...(cfg.domains ? [{ key: "writer_lock_domains", value: cfg.domains }] : []), ...(cfg.writeMode ? [{ key: "pg_write_mode", value: cfg.writeMode }] : []), ...(cfg.pool ? [{ key: "runner_pool_steps", value: cfg.pool }] : []), ...(cfg.toolHost ? [{ key: "workspace_tool_host", value: cfg.toolHost }] : []), ...(cfg.park ? [{ key: "runner_park", value: "1" }] : [])], "loadtest");
   await q.run(q.k.insertInto("main.build_envs").values({ id: "lt-k8s", label: "load test cluster", kind: "kubernetes", enabled: 1, slots: cfg.tasks + 20, key_hash: "none", created_at: now(),
     settings: JSON.stringify({ image: "loadtest/autocraft:fake", toolchainImages: { "rust-stable": "loadtest/toolchain:fake" }, workspaceSlots: cfg.tasks + 20, workspaceCpuRequest: "100m", workspaceMemoryRequest: "256Mi", cpuRequest: "100m", memoryRequest: "256Mi" }) }));
   for (const repo of repos) {
@@ -480,12 +482,27 @@ async function main(): Promise<number> {
   })();
   const workerRestarts = Object.entries(logText).flatMap(([n, t]) => (t.match(/.*worker \d+ \(pid \d+\) restarts.*/g) ?? []).map((l) => `${n}: ${l.slice(0, 200)}`));
   const timeouts = Object.entries(logText).flatMap(([n, t]) => (t.match(/.*(lock timeout|canceling statement due to (lock|statement) timeout|timeout exceeded when trying to connect|Connection terminated due to connection timeout|too many clients).*/gi) ?? []).map((l) => `${n}: ${l.slice(0, 200)}`));
+  // Serializable tries that ran again and writes that gave up, in every process: each logs its own (src/db/lock-stats.ts
+  // noteSerialRetry, src/db/write-mode.ts SerializationGaveUp).
+  const logged = (text: string): number => Object.values(logText).reduce((n, t) => n + t.split(text).length - 1, 0)
+    + (() => { try { return execFileSync("grep", ["-rhc", text, join(dir, "jobs")], { encoding: "utf8" }).trim().split("\n").reduce((n, c) => n + Number(c || 0), 0); } catch { return 0; } })();
+  // Each process logs a site's first try run again, then every 100th with the count since its last line (src/db/lock-stats.ts).
+  const ranAgainIn = (text: string): number => [...text.matchAll(/serializable write ran again \((\d+) more/g)].reduce((n, m) => n + Number(m[1]), 0);
+  const gaveUp = logged("serializable write gave up");
+  const ranAgain = Object.values(logText).reduce((n, t) => n + ranAgainIn(t), 0)
+    + (() => { try { return ranAgainIn(execFileSync("grep", ["-rhoE", "serializable write ran again \\([0-9]+ more", join(dir, "jobs")], { encoding: "utf8" })); } catch { return 0; } })();
   const jobLogTimeouts = (() => { try { return execFileSync("grep", ["-rlE", "lock timeout|timeout exceeded when trying to connect|too many clients", join(dir, "jobs")], { encoding: "utf8" }).trim().split("\n").filter(Boolean).length; } catch { return 0; } })();
 
   const after = (ms: number) => samples.filter((s) => s.t >= ms);
   const waitsMs = samples.map((s) => s.oldestWaitMs ?? 0);
   const markList = [...marks.values()].filter((m): m is NonNullable<typeof m> => !!m);
   const markWaitP50 = markList.map((m) => m.times.writer?.waitP50 ?? 0), markWaitP99 = markList.map((m) => m.times.writer?.waitP99 ?? 0), markWaitMax = markList.map((m) => m.times.writer?.waitMax ?? 0);
+  // Every write transaction of the runner process, whatever it waited for (the writer lock, a domain or the write gate).
+  const kinds = ["writer", "shared", "serializable"] as const;
+  const txOf = (pick: (t: NonNullable<(typeof markList)[number]["times"]["writer"]>) => number) => markList.flatMap((m) => kinds.flatMap((k) => (m.times[k] ? [pick(m.times[k]!)] : [])));
+  const serialRetries = markList.reduce((n, m) => n + (m.times.serialRetries ?? 0), 0), serialFailures = markList.reduce((n, m) => n + (m.times.serialFailures ?? 0), 0);
+  const rejoins = markList.reduce((n, m) => n + (m.times.rejoins ?? 0), 0), itemRejoins = markList.reduce((n, m) => n + (m.times.itemRejoins ?? 0), 0);
+  const txWrites = markList.reduce((n, m) => n + kinds.reduce((w, k) => w + (m.times[k]?.writes ?? 0), 0), 0);
   const rssPerTask = markList.filter((m) => m.rss.jobs.length).map((m) => m.rss.jobsMb / m.rss.jobs.length);
   const runnerLagP99 = markList.flatMap((m) => (m.lag ? [m.lag.p99] : [])), runnerLagMax = markList.flatMap((m) => (m.lag ? [m.lag.max] : []));
   const toolsDone = Number((toolCalls.find((r) => r.state === "done") as { n: unknown } | undefined)?.n ?? 0);
@@ -538,6 +555,7 @@ async function main(): Promise<number> {
   console.log(`\nScale load test (${smoke ? "smoke" : "full"}), ${Math.round((Date.now() - t0) / 1000)} s wall, time scale ${S}; database latency ${cfg.dbLatencyMs > 0 ? `${cfg.dbLatencyMs} ms per round trip` : "none"}; logs in ${dir}`);
   console.log(`  writer waits (server, longest waiter per 1 s sample): p50 ${fmt(pct(waitsMs, 50))}, p99 ${fmt(pct(waitsMs, 99))}, max ${fmt(Math.max(0, ...waitsMs))}`);
   console.log(`  writer waits (runner process, scale marks): p50 ${fmt(pct(markWaitP50, 50))}, p99 of p99 ${fmt(pct(markWaitP99, 99))}, max ${fmt(Math.max(0, ...markWaitMax))}`);
+  console.log(`  write transactions (runner process, scale marks, every kind but row and named writes): ${txWrites}; wait p50 ${fmt(pct(txOf((t) => t.waitP50), 50))}, p99 of p99 ${fmt(pct(txOf((t) => t.waitP99), 99))}; hold p50 ${fmt(pct(txOf((t) => t.holdP50), 50))}, p99 of p99 ${fmt(pct(txOf((t) => t.holdP99), 99))}; serializable tries run again ${serialRetries} (${(serialRetries / Math.max(1, (Date.now() - t0) / 60_000)).toFixed(1)} per minute), gave up ${serialFailures}, run again to take joined domains first ${rejoins} (${itemRejoins} of one item, workspace, call or job); logged by all processes: tries run again at least ${ranAgain} (${(ranAgain / Math.max(1, (Date.now() - t0) / 60_000)).toFixed(1)} per minute), give-ups ${gaveUp}`);
   console.log(`  waiters peak ${Math.max(0, ...samples.map((s) => s.waiters))}; connections peak ${peakConn} (${Object.entries(appPeak).sort((x, y) => y[1] - x[1]).map(([k, v]) => `${k} ${v}`).join(", ")})`);
   console.log(`  tasks ${n(final as never)}; run ends ${n(runEnds as never)}; parked jobs peak ${Math.max(0, ...samples.map((s) => s.parked))}`);
   if (runErrors.length) console.log(`  infra run ends: ${runErrors.map((r) => `${Number(r.n)}x ${r.error}`).join(" | ")}`);

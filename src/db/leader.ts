@@ -6,7 +6,7 @@
 //
 // Fencing. Taking the lease moves the role's epoch in a write transaction, and the winner fences its writes to that
 // epoch (src/db/fence.ts). Each fenced write checks the epoch under the role's fence lock held shared, and the takeover
-// holds it exclusive (and the writer lock) while it moves the epoch, so a write of the old leader either committed before
+// holds it exclusive (and the writer lock and the write gate) while it moves the epoch, so a write of the old leader either committed before
 // the new epoch or fails.
 //
 // The lease connection. The leader renews in a worker thread on a connection of its own (src/db/lease-thread.ts),
@@ -167,8 +167,9 @@ async function leaseClient(pg: typeof Pg.default, db: QueryDb, url: string, role
 
 /**
  * Takes the lease of `role` for `holder` when it has expired (or there is none) and returns the new epoch, else
- * undefined. The transaction holds the writer lock and the role's fence lock exclusive, so every fenced write of the
- * earlier holder has ended before the epoch moves.
+ * undefined. A global write (WriteOptions.global): it holds the writer lock, the write gate and the role's fence lock
+ * exclusive, so every fenced write of the earlier holder has ended before the epoch moves, and a serializable write that
+ * waited for it reads the new epoch (src/db/write-mode.ts).
  */
 export async function takeLease(handle: Db, role: LeaderRole, holder: string, leaseMs: number) {
   const db = queryDb(handle);
@@ -180,7 +181,7 @@ export async function takeLease(handle: Db, role: LeaderRole, holder: string, le
       .onConflict((oc) => oc.column("role").doUpdateSet((eb) => ({ holder, epoch: sql<number>`GREATEST(${eb.ref(`${leases}.epoch`)} + 1, ${serverMs()})`, expires_ms: serverMs(leaseMs) }))
         .where(`${leases}.expires_ms`, "<", serverMs()))
       .returning("epoch"));
-  });
+  }, { global: true });
 }
 
 /**
