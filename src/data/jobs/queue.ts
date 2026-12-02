@@ -211,3 +211,23 @@ export async function claimCliJob(db: Db, o: { step: string; params: Record<stri
     return { id, logPath };
   });
 }
+
+/**
+ * For queued `task` jobs (`jobs`: id with the item its params name), whether the item is a person's work (started or approved by
+ * someone other than the automatic merge rule, `person`) and its weight; jobs whose item has no row are left out.
+ */
+export async function taskJobItems(db: Db, jobs: readonly { id: number; repo: string; number: number }[], autoRule: string): Promise<Map<number, { person: boolean; weight: number }>> {
+  const out = new Map<number, { person: boolean; weight: number }>();
+  if (!jobs.length) return out;
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.item_state as s").select(["s.repo", "s.number", "s.started_by", "s.approved_by", "s.weight"])
+    .where(kx.refIn(db, "s", jobs.map((j) => [j.repo, j.number] as const))), { label: "jobs.taskJobItems" });
+  const byItem = new Map(rows.map((r) => [`${r.repo}#${Number(r.number)}`, r]));
+  for (const j of jobs) {
+    const r = byItem.get(`${j.repo}#${j.number}`);
+    if (!r) continue;
+    const person = [r.started_by, r.approved_by].some((b) => !!b && b !== autoRule);
+    out.set(j.id, { person, weight: Number(r.weight ?? 0) });
+  }
+  return out;
+}

@@ -41,7 +41,8 @@ import { CAPACITY_EVERY_MS, capacityText, JOBS_OTHER, readJobCapacity, type JobC
 import { wakeDueJobs } from "./park.ts";
 import { jobsWithLeasedCalls } from "../data/runners/index.ts";
 import { toolHostMode } from "../build/workspace-host.ts";
-import { claimJob, failQueued, loadLiveJobs, loadRunnerTick, markDeadlineStops, saveLaneState, setPids, type LogCursor, type QueuedJob, type RunningState } from "../data/jobs/index.ts";
+import { claimJob, failQueued, loadLiveJobs, loadRunnerTick, markDeadlineStops, saveLaneState, setPids, taskJobItems, type LogCursor, type QueuedJob, type RunningState } from "../data/jobs/index.ts";
+import { AUTO_RULE } from "../item/contract.ts";
 import { loadSyncState, hasSyncRequests } from "../data/mirror/index.ts";
 import { exclusive } from "../async-seq.ts";
 import { refreshReadIdentity } from "../github/read.ts";
@@ -653,7 +654,7 @@ export class Runner {
   }
 
   /**
-   * Starts queued jobs: security first (priority 2), then by id; `task` jobs only while JOBS_OTHER processes stay free. A job whose step calls Claude starts only while a Task Runner
+   * Starts queued jobs: security first (priority 2), then by id (`task` jobs in claim order); `task` jobs only while JOBS_OTHER processes stay free. A job whose step calls Claude starts only while a Task Runner
    * user who would take its calls (its repo, its step's task and, for a lane job, its item; the people whose started work it is
    * first) has a slot left after the queued calls that user would take (src/remote/room.ts jobRoom), so processes do not sit
    * waiting for slots, unless no job of its step runs. Calls no free runner takes hold nobody's room. A job without a repo param
@@ -669,7 +670,21 @@ export class Runner {
     // share. With the pool's host such a job needs no head start: it only adopts its call and parks again.
     const leased = (await toolHostMode(this.db)) === "job"
       ? await jobsWithLeasedCalls(this.db, tick.queued.filter((q) => q.step === "task" && q.resumes > 0).map((q) => q.id)) : new Set<number>();
-    const queued = tick.queued.sort((a, b) => Number(leased.has(b.id)) - Number(leased.has(a.id)) || (steps.get(b.step)?.priority ?? 0) - (steps.get(a.step)?.priority ?? 0) || a.id - b.id);
+    // Task jobs start in the routing's claim order (src/runner/core-route.ts): a run already under way, then people's work before
+    // automatic work, each heaviest item first. Their ids only tell when the schedule queued them.
+    const items = await taskJobItems(this.db, tick.queued.flatMap((q) => {
+      if (q.step !== "task" || !q.repo) return [];
+      try {
+        const n = (JSON.parse(q.params) as { number?: unknown }).number;
+        return typeof n === "number" ? [{ id: q.id, repo: q.repo, number: n }] : [];
+      } catch { return []; }
+    }), AUTO_RULE);
+    const claim = (a: QueuedJob, b: QueuedJob): number => {
+      if (a.step !== "task" || b.step !== "task") return 0;
+      const x = items.get(a.id), y = items.get(b.id);
+      return Number(b.resumes > 0) - Number(a.resumes > 0) || Number(y?.person ?? false) - Number(x?.person ?? false) || (y?.weight ?? 0) - (x?.weight ?? 0);
+    };
+    const queued = tick.queued.sort((a, b) => Number(leased.has(b.id)) - Number(leased.has(a.id)) || (steps.get(b.step)?.priority ?? 0) - (steps.get(a.step)?.priority ?? 0) || claim(a, b) || a.id - b.id);
     this.jobsWaited = queued.length > 0;
     if (!queued.length) return;
     const running = live.filter((j) => j.state === "running");
