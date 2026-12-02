@@ -426,6 +426,9 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["item_workflows", "version", "INTEGER NOT NULL DEFAULT 0"],
   ["item_workflows", "accepted_head", "TEXT"],
   // Why a merge leg ended, as a code with what it names (src/core/codes.ts StopCode).
+  // How many drop cool-offs a Task Runner credential had in a row, and when the last one started: the next one lasts twice as long within a day.
+  ["remote_runner_cooloffs", "drop_cooloffs", "INTEGER NOT NULL DEFAULT 0"],
+  ["remote_runner_cooloffs", "drop_cooloff_at", "INTEGER"],
   ["preapprovals", "reason_code", "TEXT"],
   ["preapprovals", "reason_params", "TEXT"],
   // A review a person asked for of a PR that merges without one, and when the question an answer is for was asked.
