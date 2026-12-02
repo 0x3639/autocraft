@@ -196,8 +196,11 @@ type EnvCtx = {
   cluster: boolean;
   /** What this pass's claim read: the sizings of the queued tasks' repos and the other environments. */
   inputs: ClaimInputs | null;
-  /** Under cluster capacity, the head of the queue that did not fit this pass (its request) and how many default-size build pods would fit. */
-  headWait?: EnvHeadWait;
+  /**
+   * Under cluster capacity, the head of the queue that did not fit this pass (its request) and how many default-size build pods
+   * would fit within the slots, with the pending line that says so: the health carries it only while that line is the one shown.
+   */
+  headWait?: EnvHeadWait & { line: string };
 };
 
 async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, firstRuns: Run[]): Promise<void> {
@@ -256,6 +259,7 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
     state.access.set(env.id, access);
   }
 
+  notePendingPods(env.id, started, ctx.pods, now());
   for (const run of await runs()) await advance(ctx, run);
 
   const back = state.backoff.get(env.id);
@@ -330,8 +334,9 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
     else if (v) {
       const w = waiting as Res | null;
       if (w) {
-        ctx.pending.push(`New tasks wait for build pod capacity: the next needs ${cpuText(w.cpu)} CPU and ${gib(w.mem)} of memory`);
-        ctx.headWait = { cpuM: w.cpu, memBytes: w.mem, fits: v.cap.countFit(toRes(taskRequest(s))) };
+        const line = `New tasks wait for build pod capacity: the next needs ${cpuText(w.cpu)} CPU and ${gib(w.mem)} of memory`;
+        ctx.pending.push(line);
+        ctx.headWait = { cpuM: w.cpu, memBytes: w.mem, fits: Math.min(v.cap.countFit(toRes(taskRequest(s))), Math.max(0, env.slots - active)), line };
       }
       slots = Math.min(env.slots, active + v.cap.countFit(w ?? toRes(taskRequest(s))));
     }
@@ -350,7 +355,7 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
     : !image ? { state: "fail", text: "No AutoCraft image is known for build pods: set AUTOCRAFT_IMAGE on the runner or the environment's image" }
     : backNow && backNow.until > now() && backNow.capacity ? { state: "warn", text: "New tasks wait for build pod capacity: the namespace's quota has no room" }
     : backNow && backNow.until > now() ? { state: "fail", text: `A build pod could not be created: ${backNow.why}`.slice(0, 300) }
-    : ctx.pending.length ? { state: "warn", text: ctx.pending[0]!, ...(ctx.headWait && { headWait: ctx.headWait }) }
+    : ctx.pending.length ? { state: "warn", text: ctx.pending[0]!, ...(ctx.headWait?.line === ctx.pending[0] && { headWait: { cpuM: ctx.headWait.cpuM, memBytes: ctx.headWait.memBytes, fits: ctx.headWait.fits } }) }
     : !Object.keys(s.toolchainImages).length ? { state: "warn", text: "No toolchain image is set, so tasks that name a toolchain (every pipeline build) are not taken" }
     : null;
   await report(health, true);
@@ -1079,6 +1084,30 @@ async function finish(c: EnvCtx, run: Run, failed: string | null): Promise<void>
 
 /** Runs build-task and workspace passes until `signal` aborts. Started by the runner; a pass with no kubernetes environment reads one table. */
 /** `guard` runs before every Kubernetes call that changes something, and stops it by throwing (src/build/kube-api.ts guardedApi). */
+/** Per environment, when its last pass ran and the ages (ms) of its build pods none of whose containers had started then. */
+const pendingPods = new Map<string, { at: number; ages: number[] }>();
+
+/** Records the pass's build pods that are Pending with no container (init or main) started yet: read in-process, never stored. */
+function notePendingPods(envId: string, runs: readonly Run[], pods: readonly KPod[], nowMs: number): void {
+  const byName = new Map(pods.map((p) => [p.metadata.name, p]));
+  const ages = runs.flatMap((r) => {
+    const p = r.pod ? byName.get(r.pod) : undefined;
+    if (!p || p.status?.phase !== "Pending") return [];
+    const began = [...(p.status.initContainerStatuses ?? []), ...(p.status.containerStatuses ?? [])].some((c) => c.state?.running || c.state?.terminated);
+    return began ? [] : [nowMs - Date.parse(r.pod_created_at ?? r.started_at)];
+  });
+  pendingPods.set(envId, { at: nowMs, ages });
+}
+
+/**
+ * The ages (ms) of the build pods this process's launcher last saw Pending with no container started, over its passes within
+ * `freshMs` (the held-but-idle check, src/sched/idle.ts); null when no pass ran in that time, as in a process that does not launch.
+ */
+export function pendingPodAges(nowMs: number, freshMs = 60_000): number[] | null {
+  const fresh = [...pendingPods.values()].filter((e) => nowMs - e.at <= freshMs);
+  return fresh.length ? fresh.flatMap((e) => e.ages) : null;
+}
+
 export function startPodLauncher(db: Db, signal: AbortSignal, log: (line: string) => void, guard?: () => Promise<void>): void {
   const api = inClusterApi();
   const placement = api && {

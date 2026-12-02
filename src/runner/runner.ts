@@ -43,6 +43,10 @@ import { CAPACITY_EVERY_MS, capacityText, readJobCapacity, type JobCapacity } fr
 import { admission, admissionIdle, admit, admitted, roomGated, stalledTaskJobs, startRooms, taskCounts, type AdmissionMode } from "./admission.ts";
 import { readIdle, type AdmissionIdle } from "../sched/idle-read.ts";
 import type { IdleReading } from "../sched/idle.ts";
+import { pendingPodAges } from "../build/launcher.ts";
+
+/** A scale mark carries the last idle-while-waiting reading only while it is at most this old. */
+const IDLE_KEEP_MS = 2 * SCALE_EVERY_MS;
 import { wakeDueJobs } from "./park.ts";
 import { jobsWithLeasedCalls } from "../data/runners/index.ts";
 import { toolHostMode } from "../build/workspace-host.ts";
@@ -201,9 +205,14 @@ export class Runner {
   /** Task admission as the last start read read it, and the task runs in flight the last start pass found stalled (src/runner/admission.ts). */
   private admitCfg: { mode: AdmissionMode; limit: number } | null = null;
   private stalled = 0;
-  /** Task admission's part of the idle-while-waiting check, from the last start pass, and the check's last reading (src/sched/idle.ts). */
+  /**
+   * The idle-while-waiting check (src/sched/idle.ts): task admission's part from the last start pass, the last reading (null after
+   * a failed one, so no `since` carries across it), and the reading in flight. It runs beside the passes and never holds one up;
+   * each scale mark stores the last reading.
+   */
   private admissionIdle: AdmissionIdle | null = null;
-  private idlePrev: IdleReading | null = null;
+  private idleLast: IdleReading | null = null;
+  private idleRun: Promise<void> | null = null;
   /** Planner passes that failed in a row (their detection, or queueing what it found), and when the planner runs again for it. */
   private planRetry: { times: number; at: number } | null = null;
   private readonly planThread: OffThread;
@@ -278,16 +287,18 @@ export class Runner {
       const c = this.admitCfg;
       const a = c && admission(c.mode, c.limit, this.capacity?.c.max ?? this.o.maxJobs, this.o.maxJobs, { inFlight: 0, all: 0 });
       const nowMs = Date.now();
-      const [m, idle] = await Promise.all([
-        readScale(this.db, new Map([...this.running].map(([id, r]) => [id, r.proc.pid])), this.scaleHighSince, nowMs,
-          a ? { mode: a.mode, limit: a.limit, activeCap: a.activeCap, stalled: this.stalled } : undefined),
-        readIdle(this.db, { nowMs, prev: this.idlePrev, admission: this.admissionIdle }).catch((e: unknown) => {
-          this.fault("idle-while-waiting reading", e);
-          return null;
-        }),
-      ]);
+      this.idleRun ??= readIdle(this.db, { nowMs, prev: this.idleLast, admission: this.admissionIdle, pendingPods: pendingPodAges(nowMs) }).then((r) => {
+        this.idleLast = r;
+        this.passed("idle-while-waiting reading");
+      }, (e: unknown) => {
+        this.idleLast = null;
+        this.fault("idle-while-waiting reading", e);
+      }).finally(() => { this.idleRun = null; });
+      const m = await readScale(this.db, new Map([...this.running].map(([id, r]) => [id, r.proc.pid])), this.scaleHighSince, nowMs,
+        a ? { mode: a.mode, limit: a.limit, activeCap: a.activeCap, stalled: this.stalled } : undefined);
       this.scaleHighSince = m.waitersHighSince;
-      if (idle) this.idlePrev = idle;
+      // The last reading, while it is recent: one still in flight leaves the one before it.
+      const idle = this.idleLast && nowMs - Date.parse(this.idleLast.at) <= IDLE_KEEP_MS ? this.idleLast : null;
       await saveLaneState(this.db, [{ kind: "mark", step: SCALE_MARK, value: JSON.stringify(idle ? { ...m, idle } : m) }]);
       this.passed("scale reading");
     } catch (e) {
@@ -694,6 +705,7 @@ export class Runner {
    * Claude job still preparing its call, holds a slot of one user who would take it.
    */
   private async startJobs(read: TickReads): Promise<void> {
+    this.admissionIdle = null;
     const steps = await loadSteps();
     const { jobs: tick, live, on, draining, cap, room: state, limits, poolSteps, admit: admitCfg } = read.stale || !read.wave ? await this.loadStart(Date.now()) : read.wave;
     // With workspace tool calls served by the jobs (`workspace_tool_host` job), a resumed task job whose call a Task Runner holds
@@ -723,10 +735,7 @@ export class Runner {
     };
     const queued = tick.queued.sort((a, b) => Number(leased.has(b.id)) - Number(leased.has(a.id)) || (steps.get(b.step)?.priority ?? 0) - (steps.get(a.step)?.priority ?? 0) || claim(a, b) || a.id - b.id);
     this.jobsWaited = queued.length > 0;
-    if (!queued.length) {
-      this.admissionIdle = null;
-      return;
-    }
+    if (!queued.length) return;
     const running = live.filter((j) => j.state === "running");
     // Automatic jobs wait while the pipeline is off; they are cancelled when it is switched off. While it drains, nothing new starts.
     const st = state ?? await roomState(this.db);
@@ -798,9 +807,10 @@ export class Runner {
         }
       }
     } finally {
-      this.admissionIdle = admissionIdle(adm, this.running.size, held, new Map(live.map((j) => [j.id, j.requested_at])), Date.now());
       await Promise.all(pids);
       await failQueued(this.db, failed);
+      // In the finally: a pass that ends with the job processes full returns from inside the loop.
+      this.admissionIdle = admissionIdle(adm, this.running.size, held, new Map(live.map((j) => [j.id, j.requested_at])), Date.now());
     }
   }
 

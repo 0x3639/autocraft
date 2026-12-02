@@ -1,10 +1,12 @@
 // Idle-while-waiting and held-but-idle, per resource (scheduler plan, section 6): measurement only, no dispatcher reads it.
 //
 // Idle-while-waiting: a resource has free units while a request has waited over IDLE_WAIT_MS whose only unmet need is that
-// resource. Each such request carries the rule that kept it from the free unit, in words; a request that also waits on something
-// else (a CI gate read, a person, another resource) is not counted. Held-but-idle: units taken but not used: a workspace ready with
-// no call past the wait-park grace, a build pod with no container started HELD_POD_MS after its create, a call bound to one
-// person's Task Runner and not leased for HELD_ROUTE_MS.
+// resource and that the resource's own dispatch rules would serve now. Each such request carries, in words, what kept it from the
+// free unit; a request that also waits on something else (a CI gate read, a person, another resource) is not counted. A request a
+// dispatch rule keeps from the free units (no free Task Runner takes the repo, the job processes' cap) is kept apart (`kept`): the
+// rule works as set, and no health check warns on it. Held-but-idle: units taken but not used: a workspace ready with no call past
+// the wait-park grace, a build pod none of whose containers has started HELD_POD_MS after its create, a call bound to one person's
+// Task Runner and not leased for HELD_ROUTE_MS.
 //
 // The runner leader reads it with the `scale` mark (src/runner/scale.ts, src/sched/idle-read.ts); the `scale-idle` health check
 // warns when a resource has had idle-while-waiting at every reading for IDLE_WARN_MS. Pure: the reads are idle-read.ts's.
@@ -41,7 +43,11 @@ export type IdleEntry = {
 export type HeldEntry = { n: number; oldestMs: number | null; what: string };
 
 export type IdleReading = {
+  /** When it was read (ISO). */
+  at: string;
   idle: Partial<Record<Resource, IdleEntry>>;
+  /** Requests waiting over IDLE_WAIT_MS while free units exist that a dispatch rule keeps from them; `since` stays null. Only resources with some. */
+  kept?: Partial<Record<Resource, IdleEntry>>;
   /** Only the resources with units held idle. */
   held: Partial<Record<Resource, HeldEntry>>;
   /**
@@ -55,7 +61,7 @@ export type IdleReading = {
 
 const RULES_KEPT = 3;
 
-/** The entry of `free` units and `requests` (since left null: withSince sets it). */
+/** The entry of `free` units and `requests` (since left null: withSince sets it on idle entries). */
 export function entryOf(free: number, requests: readonly IdleRequest[]): IdleEntry {
   const out: IdleEntry = { free: Math.max(0, free), waiting: 0, oldestMs: null, rules: [], since: null };
   if (out.free <= 0) return out;
@@ -102,14 +108,16 @@ export function entryText(k: Resource, e: IdleEntry): string {
   return `${NAMES[k]}: ${e.free} free, ${e.waiting} waiting${e.oldestMs !== null ? ` (longest ${ago(e.oldestMs)})` : ""}${rules ? `: ${rules}` : ""}`;
 }
 
-/** The reading in one line for operators: the resources idle while work waits, then the units held idle. */
+/** The reading in one line for operators: the resources idle while work waits, the work rules keep from free units, then the units held idle. */
 export function idleText(r: IdleReading): string {
   const idle = RESOURCES.flatMap((k) => (r.idle[k]?.waiting ? [entryText(k, r.idle[k]!)] : []));
+  const kept = RESOURCES.flatMap((k) => (r.kept?.[k]?.waiting ? [entryText(k, r.kept[k]!)] : []));
   const held = RESOURCES.flatMap((k) => {
     const h = r.held[k];
     return h ? [`${NAMES[k]}: ${h.n} ${h.what}${h.oldestMs !== null ? ` (longest ${ago(h.oldestMs)})` : ""}`] : [];
   });
   const parts = [idle.length ? `idle while work waits: ${idle.join("; ")}` : "no free capacity idle while work waits"];
+  if (kept.length) parts.push(`kept from free units by a rule: ${kept.join("; ")}`);
   if (r.order) parts.push(`${r.order.waiting} ${r.order.rule} (longest ${ago(r.order.oldestMs)})`);
   if (held.length) parts.push(`held idle: ${held.join("; ")}`);
   const errors = Object.entries(r.errors ?? {});
@@ -135,10 +143,10 @@ export type WorkspaceEnv = { id: string; enabled: boolean; slots: number; health
 export function workspaceEntry(o: {
   nowMs: number; envs: readonly WorkspaceEnv[]; rows: readonly IdleWorkspace[]; session: string | null;
   claims: readonly { since: string }[]; claimActive?: number | null;
-}): IdleEntry {
+}): { idle: IdleEntry; kept: IdleEntry } {
   const live = (envId: string, states: readonly string[]): number => o.rows.filter((w) => w.envId === envId && states.includes(w.state)).length;
   let free = 0;
-  const requests: IdleRequest[] = [];
+  const requests: IdleRequest[] = [], kept: IdleRequest[] = [];
   for (const env of o.envs) {
     if (!env.enabled || env.slots <= 0) continue;
     const room = env.slots - live(env.id, POD_STATES);
@@ -151,11 +159,13 @@ export function workspaceEntry(o: {
   }
   const session = o.envs.find((e) => e.id === o.session && e.enabled);
   if (session && session.slots - live(session.id, CLAIM_STATES) > 0) {
+    // Runs claimed without a workspace yet hold a slot by the claim's rule; past them, the claim missed a slot that freed.
     const counted = o.claimActive !== undefined && o.claimActive !== null && o.claimActive >= session.slots;
-    const why = counted ? "the claim counts runs claimed without a workspace yet as holding slots" : "the claim found no slot and was not re-checked when one freed";
-    for (const c of o.claims) requests.push({ waitedMs: o.nowMs - Date.parse(c.since), rule: why });
+    for (const c of o.claims) {
+      (counted ? kept : requests).push({ waitedMs: o.nowMs - Date.parse(c.since), rule: counted ? "the claim counts runs claimed without a workspace yet as holding slots" : "the claim found no slot and was not re-checked when one freed" });
+    }
   }
-  return entryOf(free, requests);
+  return { idle: entryOf(free, requests), kept: entryOf(free, kept) };
 }
 
 /** Ready workspaces whose session has made no call for `graceMs` and whose bound call (if any) no Task Runner holds. */

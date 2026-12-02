@@ -1077,21 +1077,20 @@ The setting `task_admission` decides when a queued `task` job starts (`src/runne
 
 ### Idle capacity
 
-With each `scale` reading the runner leader checks every resource for capacity left idle while work waits for it (`src/sched/idle.ts`). It reads what the dispatchers read: the Task Runners and the model queue, the build environments, the build queue, the workspaces, the items waiting for a workspace slot and the effects the GitHub write budget held back.
+Beside each `scale` reading the runner leader checks every resource for capacity left idle while work waits for it (`src/sched/idle.ts`). It reads what the dispatchers read: the Task Runners and the model queue, the build environments and, while build tasks wait, the build claim's own inputs and choice, the workspaces, the items waiting for a workspace slot and the effects the GitHub write budget held back. The reading runs in the background and never holds up a runner pass; each `scale` mark stores the last one.
 
-**Idle while work waits.** A resource has free units, and a request has waited over 60 seconds whose only unmet need is that resource. A request that also waits on something else (a CI gate read, a person, another resource) does not count. The reading keeps the count, the longest wait and the rules that kept the requests from the free units.
+**Idle while work waits.** A resource has free units, and a request has waited over 60 seconds whose only unmet need is that resource and that the resource's own dispatch rules would serve now. A request that also waits on something else (a CI gate read, a person, another resource) does not count. The reading keeps the count, the longest wait and what kept the requests from the free units.
 
-| Resource | Free units | Requests | Rules |
-|---|---|---|---|
-| Task Runner slots | free slots of active, fresh, ready Task Runners | queued model calls whose caller still waits, but a conversation's own slot and the interactive lane | no Task Runner (or no free one) takes the step's calls on the repo; bound to one person's Task Runner, which has no free slot; a free Task Runner takes it and has not claimed it |
-| Workspace pool | each environment's workspace slots less its starting, seeding and ready workspaces | requested workspaces (not one still reading its CI gate), and claims that found no slot | the launcher has not started it, or its pod launcher fails; the claim counts runs without a workspace as holding slots; the claim was not re-checked when a slot freed |
-| Build pods | each environment's slots (under `cluster` capacity, the ones that fit) less its claimed and running tasks; where the head of the queue did not fit, the default-size pods that would | queued build tasks (the first 200 in claim order) | no environment (or no free one) meets its requirements; the head of the queue does not fit while smaller pods would; the launcher has not claimed it |
-| Task admission | under `inflight`, the in-flight places left | new task jobs the start pass left queued because the job processes were at their cap | the job processes' cap |
-| GitHub write budget | the writes each held key may start now | effects a budget held back, from their retry time | due and not sent while the budget has room |
+| Resource | Free units | Idle requests |
+|---|---|---|
+| Task Runner slots | free slots of active, fresh, ready Task Runners | queued model calls a Task Runner with a free slot would take and has not claimed (whose caller still waits; not a conversation's own slot or the interactive lane) |
+| Workspace pool | each environment's workspace slots less its starting, seeding and ready workspaces | requested workspaces the launcher has not started (not one still reading its CI gate); claims that found no slot and were not re-checked when one freed |
+| Build pods | each environment's slots (under `cluster` capacity, the ones that fit) less its claimed and running tasks; where the head of the queue did not fit, the default-size pods that would within the slots | tasks the claim's own choice (`chooseTasks`) would take now and the launcher has not; behind a head that does not fit, the tasks after it. The warm producer's environments are left out |
+| GitHub write budget | the writes each held key may start now | effects a budget held back, past their retry time |
 
-Claims that wait for a workspace slot while Task Runner slots are free are shown apart: the pool is full, and the task takes the workspace before the call.
+**Kept by a rule.** Requests that wait while free units exist that a dispatch rule keeps from them are shown apart, and the health check does not warn on them: calls no free Task Runner takes (by repo, task, Manual only, or a call bound to one person's busy Task Runner); claims refused because runs claimed without a workspace hold slots; new task jobs held by the job processes' cap while in-flight places are free (`task_admission` `inflight`). Claims that wait for a workspace slot while Task Runner slots are free are shown apart too: the pool is full, and the task takes the workspace before the call.
 
-**Held idle.** Units taken but not used, shown beside it: a workspace ready with no call past `workspace_wait_park_grace_sec` while no Task Runner holds its call; a build pod with no container started 5 minutes after its create; a call bound to one person's Task Runner and not leased for 2 minutes.
+**Held idle.** Units taken but not used, shown beside it: a workspace ready with no call past `workspace_wait_park_grace_sec` while no Task Runner holds its call; a build pod the launcher last saw Pending with no container started 5 minutes after its create; a call bound to one person's Task Runner and not leased for 2 minutes.
 
 **Seeing it.** The `scale` mark stores the reading as `idle`. `pipeline status` and the MCP stats tool print it as the `capacity` line. The `scale-idle` health check warns when a resource has had idle-while-waiting at every reading for 5 minutes. The scale load test prints, per resource, the most requests waiting at one reading and the longest stretch with any.
 
