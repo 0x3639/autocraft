@@ -112,7 +112,12 @@ export type StepDef = {
   available?: () => string | null;
   /** Checks a request beyond the schema (null = fine), at request time and again before the run. */
   check?: (db: Db, params: Params) => Promise<Promise<string | null> | string | null>;
-  /** Runs the step in the job's child process and returns a one-line summary. */
+  /**
+   * Runs in a process of its own also while `runner_pool_steps` pools it (src/runner/pool.ts): for a step that holds process-wide
+   * state no job scope covers, or whose memory or synchronous work would hold up the other jobs of a worker.
+   */
+  isolate?: boolean;
+  /** Runs the step (in a worker process of the runner's pool, or a process of its own) and returns a one-line summary. */
   run: (ctx: StepContext) => Promise<string>;
 };
 
@@ -172,6 +177,8 @@ export const STEPS: StepDef[] = [
     stage: runStage("embed"),
     requires: "operator",
     exclusive: "embed",
+    // The model and its threads hold gigabytes for the whole run.
+    isolate: true,
     params: [
       { name: "all", label: "Every item", kind: "enum", options: ["no", "yes"], default: "no", help: "yes embeds all items again, not only new and changed ones" },
       { name: "threads", label: "Threads", kind: "int", min: 1, max: 8, default: 4 },

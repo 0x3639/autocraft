@@ -2,8 +2,11 @@
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
+import { JOBS_DOMAIN } from "../../db/domains.ts";
+import { domainWrite } from "../../db/domain-write.ts";
 import { lastLeaseOf, remoteQueuedOf } from "../runners/fragments.ts";
-import { resumingJobs } from "./fragments.ts";
+import { LIVE_JOB_STATES } from "./fragments.ts";
 import { hasFilter, nowIso, numberOf, octets, perItemOf, repoVisible } from "./sql.ts";
 import type { CliJob, HiddenRepos, JobRow, JobState, LiveJob, LogCursor, NewJob, QueuedJob, RunningState } from "./types.ts";
 
@@ -11,12 +14,18 @@ import type { CliJob, HiddenRepos, JobRow, JobState, LiveJob, LogCursor, NewJob,
 const CALLER_STALE_MS = 75_000;
 
 /**
- * One `INSERT ... SELECT ... WHERE NOT EXISTS` (a queued job with the same step and params) `RETURNING id`; maps input index to job id, refused indexes are duplicates. Validation stays in feature code.
- * A repeat of the same step and params within `jobs` is refused too: the first one is queued.
+ * A write under the job queue's domain (JOBS_DOMAIN). Inside an open write it joins; the job rows lie outside another class's
+ * domains, so a transaction holding the writer lock shared under them runs again under it exclusive (domainWrite).
+ */
+export const jobsWrite = <T>(db: Db, fn: () => Promise<T>): Promise<T> => domainWrite(db, [JOBS_DOMAIN], "the job queue", fn);
+
+/**
+ * One `INSERT ... SELECT ... WHERE NOT EXISTS` (a queued or parked job with the same step and params) `RETURNING id`; maps input index to job id, refused indexes are duplicates. Validation stays in feature code.
+ * A repeat of the same step and params within `jobs` is refused too: the first one is queued. Under the job queue's domain, so
+ * two enqueues of the same job cannot both find none queued.
  */
 export async function enqueueJobs(db: Db, jobs: NewJob[]): Promise<{ queued: Map<number, number>; refused: number[] }> {
-  const queued = new Map<number, number>();
-  if (!jobs.length) return { queued, refused: [] };
+  if (!jobs.length) return { queued: new Map(), refused: [] };
   const q = queryDb(db);
   const at = nowIso();
   const keyOf = (step: string, params: string): string => `${step}\0${params}`;
@@ -28,11 +37,11 @@ export async function enqueueJobs(db: Db, jobs: NewJob[]): Promise<{ queued: Map
     first.set(key, idx);
     rows.push({ idx, step: j.step, params, repo: j.repo, by: j.by, at });
   });
-  const insert = async (chunk: typeof rows): Promise<void> => {
+  const insert = async (chunk: typeof rows, queued: Map<number, number>): Promise<void> => {
     const v = kx.valuesTable(db, chunk, { idx: "bigint", step: "text", params: "text", repo: "text", by: "text", at: "text" }, "v");
     const out = await q.all(q.k.insertInto("jobs").columns(["step", "params", "repo", "requested_by", "requested_at", "state"])
       .expression((eb) => eb.selectFrom(v).select(["v.step", "v.params", "v.repo", "v.by", "v.at", kx.literal("queued").as("state")])
-        .where((e) => e.not(e.exists(e.selectFrom("jobs as dup").select(e.lit(1).as("one")).where("dup.state", "=", "queued").whereRef("dup.step", "=", "v.step").whereRef("dup.params", "=", "v.params"))))
+        .where((e) => e.not(e.exists(e.selectFrom("jobs as dup").select(e.lit(1).as("one")).where("dup.state", "in", ["queued", "waiting"]).whereRef("dup.step", "=", "v.step").whereRef("dup.params", "=", "v.params"))))
         .orderBy("v.idx"))
       .returning(["id", "step", "params"]));
     for (const r of out) {
@@ -41,8 +50,12 @@ export async function enqueueJobs(db: Db, jobs: NewJob[]): Promise<{ queued: Map
     }
   };
   const parts = kx.chunks(rows);
-  if (parts.length === 1) await insert(parts[0]!);
-  else await db.write(async () => { for (const p of parts) await insert(p); });
+  // A fresh map per try: the write runs again after a deadlock.
+  const queued = await jobsWrite(db, async () => {
+    const out = new Map<number, number>();
+    for (const p of parts) await insert(p, out);
+    return out;
+  });
   return { queued, refused: jobs.map((_, i) => i).filter((i) => !queued.has(i)) };
 }
 
@@ -74,11 +87,11 @@ export async function listJobs(db: Db, filter: { step?: string; state?: string; 
 
 const liveJobs = (db: Db) => {
   const q = queryDb(db);
-  return q.k.selectFrom("jobs").select(["id", "step", "state", "repo", numberOf(db).as("number"), "params", "items", "requested_by", "requested_at", "resumes", "cancel_requested_at", "started_at", "pid"])
-    .$narrowType<{ state: JobState }>().where("state", "in", ["queued", "running"]).orderBy("id");
+  return q.k.selectFrom("jobs").select(["id", "step", "state", "repo", numberOf(db).as("number"), "params", "items", "requested_by", "requested_at", "resumes", "cancel_requested_at", "started_at", "pid", "wake_key", "wake_at"])
+    .$narrowType<{ state: JobState }>().where("state", "in", LIVE_JOB_STATES).orderBy("id");
 };
 
-/** Queued and running jobs. */
+/** Queued, running and parked (`waiting`) jobs. */
 export async function loadLiveJobs(db: Db): Promise<LiveJob[]> {
   return (await queryDb(db).all(liveJobs(db))).map((r) => ({ ...r, number: r.number === null ? null : Number(r.number) }));
 }
@@ -94,7 +107,7 @@ export async function loadRunnerTick(db: Db, nowMs: number, callerStaleMs: numbe
       remoteQueuedOf(eb, "jobs.id", nowMs, callerStaleMs).as("remote_queued"), lastLeaseOf(eb, "jobs.id").as("last_lease")]).where("jobs.state", "=", "running").orderBy("jobs.id")),
     q.all(q.k.selectFrom("jobs").select(["id", "step", "repo", "params", "requested_by", "resumes"]).where("state", "=", "queued").orderBy("id")),
     q.all(q.k.selectFrom("job_log_chunks").select(["job_id", "seq", "next_start", octets(db, "chunk").as("bytes")])
-      .where("job_id", "in", resumingJobs(db)).orderBy("job_id").orderBy("seq")),
+      .where("job_id", "in", q.k.selectFrom("jobs as rj").select("rj.id").where("rj.state", "=", "queued").where("rj.resumes", ">", 0)).orderBy("job_id").orderBy("seq")),
   ]));
   const logCursors = new Map<number, LogCursor>();
   for (const c of chunks) {
@@ -124,12 +137,13 @@ function limitOf(params: string): number | null {
  * (the same work running, the step already working `cap` repos, a running job of a mutex step) are the SQL twin of
  * `jobBlock` with `states: ["running"]`. `lane`: the job's lane param; a per-item job (`approved` or `item`) is one per PR
  * `number`, outside the repo count, and an `item` job also clashes with a job of its repo without a lane. A core `task` job is
- * one per `task`.
+ * one per `task`. Under the job queue's domain: under READ COMMITTED two claims whose rules clash would each find the other's
+ * job still queued.
  */
 export async function claimJob(db: Db, c: { id: number; step: string; repo: string | null; number: number | null; task?: number | null; lane?: string | null; cap: number | null; mutexSteps: string[]; logPath: string }): Promise<boolean> {
   const q = queryDb(db);
   const running = (eb: kx.AnyEb, alias: string): any => (kx.schemaEb(eb) as any).selectFrom(`jobs as ${alias}`).where(`${alias}.state`, "=", "running");
-  const res = await q.run(q.k.updateTable("jobs").set({ state: "running", started_at: nowIso(), log_path: c.logPath })
+  const res = await jobsWrite(db, () => q.run(q.k.updateTable("jobs").set({ state: "running", started_at: nowIso(), log_path: c.logPath })
     .where("id", "=", c.id).where("state", "=", "queued")
     .where((eb) => {
       const same = running(eb, "s").where("s.step", "=", c.step).select(eb.lit(1).as("one"));
@@ -156,13 +170,16 @@ export async function claimJob(db: Db, c: { id: number; step: string; repo: stri
       }
       if (c.mutexSteps.length) conds.push(eb.not(eb.exists(running(eb, "m").where("m.step", "in", c.mutexSteps).select(eb.lit(1).as("one")))));
       return eb.and(conds);
-    }));
+    })));
   return res.changes > 0;
 }
 
-/** One `updateFrom`. */
+/**
+ * One `updateFrom`, taking only row locks: each row sets the pid of a job the caller has just started, which nothing else
+ * writes. Callers set one job at a time; several rows are tried again after a deadlock.
+ */
 export async function setPids(db: Db, rows: { id: number; pid: number }[]): Promise<number> {
-  return await kx.updateFrom(db, "jobs", ["id"], rows);
+  return await retryRows(db, () => atomically(db, kx.chunks(rows).length, () => kx.updateFrom(db, "jobs", ["id"], rows)));
 }
 
 /** Fails queued jobs that cannot run (unknown step, no Task Runner); a job that left the queue meanwhile is untouched. */
@@ -170,25 +187,47 @@ export async function failQueued(db: Db, rows: { id: number; error: string }[]):
   if (!rows.length) return 0;
   const q = queryDb(db);
   const at = nowIso();
-  let n = 0;
-  for (const part of kx.batches(rows)) {
-    n += (await q.run(q.k.updateTable("jobs").set({ state: "failed", ended_at: at, error: kx.caseOf("id", part.map((r) => [r.id, r.error] as const)) })
-      .where(kx.inList(q, "id", part.map((r) => r.id), "bigint")).where("state", "=", "queued"))).changes;
-  }
-  return n;
+  return await jobsWrite(db, async () => {
+    let n = 0;
+    for (const part of kx.batches(rows)) {
+      n += (await q.run(q.k.updateTable("jobs").set({ state: "failed", ended_at: at, error: kx.caseOf("id", part.map((r) => [r.id, r.error] as const)) })
+        .where(kx.inList(q, "id", part.map((r) => r.id), "bigint")).where("state", "=", "queued"))).changes;
+    }
+    return n;
+  });
 }
 
 /**
  * A command-line run: inserts the `running` row and sets its log file `<logDir>/job-<id>.log` (the id names it). The
- * caller opens the gate and this insert in one `db.write`; the pid follows through `setPids`.
+ * caller opens the gate and this insert in one `db.write` under the job queue's domain (JOBS_DOMAIN); the pid follows through `setPids`.
  */
 export async function claimCliJob(db: Db, o: { step: string; params: Record<string, unknown>; repo: string | null; logDir: string }): Promise<CliJob> {
   const q = queryDb(db);
   const t = nowIso();
-  return await db.write(async () => {
+  return await jobsWrite(db, async () => {
     const id = Number((await q.get(q.k.insertInto("jobs").values({ step: o.step, params: JSON.stringify(o.params), repo: o.repo, requested_by: "cli", requested_at: t, state: "running", started_at: t }).returning("id")))!.id);
     const logPath = `${o.logDir}/job-${id}.log`;
     await q.run(q.k.updateTable("jobs").set({ log_path: logPath }).where("id", "=", id));
     return { id, logPath };
   });
+}
+
+/**
+ * For queued `task` jobs (`jobs`: id with the item its params name), whether the item is a person's work (started or approved by
+ * someone other than the automatic merge rule, `person`) and its weight; jobs whose item has no row are left out.
+ */
+export async function taskJobItems(db: Db, jobs: readonly { id: number; repo: string; number: number }[], autoRule: string): Promise<Map<number, { person: boolean; weight: number }>> {
+  const out = new Map<number, { person: boolean; weight: number }>();
+  if (!jobs.length) return out;
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.item_state as s").select(["s.repo", "s.number", "s.started_by", "s.approved_by", "s.weight"])
+    .where(kx.refIn(db, "s", jobs.map((j) => [j.repo, j.number] as const))), { label: "jobs.taskJobItems" });
+  const byItem = new Map(rows.map((r) => [`${r.repo}#${Number(r.number)}`, r]));
+  for (const j of jobs) {
+    const r = byItem.get(`${j.repo}#${j.number}`);
+    if (!r) continue;
+    const person = [r.started_by, r.approved_by].some((b) => !!b && b !== autoRule);
+    out.set(j.id, { person, weight: Number(r.weight ?? 0) });
+  }
+  return out;
 }

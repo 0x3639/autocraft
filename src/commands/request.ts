@@ -532,9 +532,10 @@ async function proposalLine(db: Db, s: RequestStore, x: Target, p: NonNullable<E
   const open = f.question?.state === "open" ? f.question : null;
   if (open && !proposalOf(open)) return null;
   const linked = (f.links?.waitsOn ?? []).map((l) => ({ item: l.item, head: l.head }));
-  if (!applicable(f.row, p.commands, linked, branchesOf(f)).ok) return null;
+  const offDefault = f.links?.offDefault ?? [];
+  if (!applicable(f.row, p.commands, linked, branchesOf(f), offDefault).ok) return null;
   const head = f.kind === "pr" ? f.github.head : null;
-  const dry = applyCommands(f.row, p.commands, by, { question: null, head, seenHead: head, live: f.live, author: f.github.author, linked, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(f) });
+  const dry = applyCommands(f.row, p.commands, by, { question: null, head, seenHead: head, live: f.live, author: f.github.author, linked, offDefault, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(f) });
   return dry.line ? `${p.reply} ${t("On yes: {line}", { line: dry.line })}` : p.reply;
 }
 
@@ -609,7 +610,8 @@ async function applyReading(db: Db, req: Request, by: By, s: RequestStore, o: Re
       if (!route?.ready && route?.why !== "busy") { results.push({ item: key, ok: false, code: "no-runner", line: noRunnerLine(form, route?.why) }); continue; }
     }
     const linked = (facts.links?.waitsOn ?? []).map((l) => ({ item: l.item, head: l.head }));
-    const ok = applicable(row, runs, linked, branchesOf(facts));
+    const offDefault = facts.links?.offDefault ?? [];
+    const ok = applicable(row, runs, linked, branchesOf(facts), offDefault);
     if (!ok.ok) { results.push({ item: key, ok: false, code: "not-applicable", line: ok.line }); continue; }
     const question = facts.question?.state === "open" ? facts.question : null;
     const head = facts.kind === "pr" ? facts.github.head : null;
@@ -617,7 +619,7 @@ async function applyReading(db: Db, req: Request, by: By, s: RequestStore, o: Re
     // accepts the head in the facts and records none.
     const seen = facts.kind === "pr" ? req.head ?? null : null;
     const applied = applyCommands(row, reading.commands, by, {
-      question, head, seenHead: seen, live: facts.live, author: facts.github.author, linked, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(facts), asker: facts.asker ?? null,
+      question, head, seenHead: seen, live: facts.live, author: facts.github.author, linked, offDefault, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(facts), asker: facts.asker ?? null,
       ...(req.replyTo ? { replyRef: req.replyTo } : {}),
     });
     const base = { item: key, at: now, key: said, ...(seen ? { head: seen } : {}), by, text: req.text, commands: reading.commands, read: readOf(reading) };

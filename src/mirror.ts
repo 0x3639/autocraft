@@ -47,7 +47,7 @@ export const REPOS_QUERY = `
 query($login: String!, $after: String) {
   rateLimit { cost remaining resetAt }
   repositoryOwner(login: $login) {
-    repositories(first: 100, after: $after, isArchived: false) {
+    repositories(first: 25, after: $after, isArchived: false) {
       pageInfo { hasNextPage endCursor }
       nodes {
         name visibility defaultBranchRef { name }
@@ -1096,9 +1096,11 @@ async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, trac
       if (reached > (orgHigh as string)) closing.push(async () => void await advanceOrgHighWater(db, reached));
       const last = plan.state.search_catchup_at;
       if (!last || now.getTime() - new Date(last).getTime() >= CATCHUP_EVERY_MS) {
+        // Recorded before it runs: a catch-up the process limit (deploy/periodic.sh) cuts short is not started again by every
+        // following run, which would keep each of them from reaching the chores after the poll.
+        await saveSyncState(db, { search_catchup_at: started });
         const c = await syncBySearch(db, client, tracked, iso(new Date(new Date(high).getTime() - CATCHUP_SPAN_MS)), iso(new Date(high)), closing);
         items += c.count;
-        state.search_catchup_at = started;
       }
       // One org-wide search covers every tracked repo, so each counts as synced now.
       // The search read every home-org repo, so errors of earlier runs other than not-found are stale; a failure of this run (at >= started) stays.
@@ -1119,7 +1121,14 @@ async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, trac
       if (!at || now.getTime() - new Date(at).getTime() >= META_REFRESH_MS) {
         // First: a repo the listing finds gone was synced until now.
         await close();
-        await refreshRepoList(db, client, tracked, plan.failing);
+        // The search already read every repo's items: a listing GitHub does not answer is tried again by the next run, and this
+        // run goes on to the chores after the poll.
+        try {
+          await refreshRepoList(db, client, tracked, plan.failing);
+        } catch (e) {
+          if (isFenced(e)) throw e;
+          console.warn(`repo list: not refreshed: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+        }
       }
     } else {
       syncFailures = 0;

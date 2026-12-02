@@ -6,6 +6,7 @@ import { openBurst, saveMainMark, updateCars } from "../../data/merge/index.ts";
 import { branchOf } from "../../github/fork.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import { ownerOf } from "../../owners.ts";
+import { queueAuthors } from "./authors.ts";
 import { buildCar } from "./build.ts";
 import { resolutionEvents, resolutionLookup } from "./resolve.ts";
 import type { Car, CarMember, MainMark, NewCar, PassCtx, Train } from "./types.ts";
@@ -101,7 +102,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
       ctx.log(`  ${c.branch}: could not close its PR: ${String((e as Error).message ?? e).slice(0, 160)}; the sweep closes it`);
     }
   }
-  await updateCars(ctx.db, old.map((c) => ({ id: c.id, at, set: { state: "superseded", summary: reason.slice(0, 400) }, onlyIf: ACTIVE_BATCH })));
+  await updateCars(ctx.db, ctx.repo, old.map((c) => ({ id: c.id, at, set: { state: "superseded", summary: reason.slice(0, 400) }, onlyIf: ACTIVE_BATCH })));
 
   const queued = new Map(ctx.queue.map((w) => [w.item.number, w]));
   const layers: { parent: Car; members: CarMember[] }[] = [];
@@ -118,12 +119,13 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
   const build = o.build ?? buildCar;
   const who = o.who ?? await pipelineActor(ctx.db, repo, ctx.deps.exec, ctx.deps.bot);
   const resolution = resolutionLookup(ctx.db, repo, ctx.git);
+  const authors = await queueAuthors(ctx.db, ctx.queue);
   const below = kept.length ? kept[kept.length - 1]! : null;
   const root = kept.length ? kept[0]!.root : base;
   const cars: NewCar[] = [];
   let tip = base;
   for (const l of layers) {
-    const built = await build(ctx.git, { repo, base: tip, prs: l.members.map((m) => ({ number: m.number, head: m.head })), who, resolution });
+    const built = await build(ctx.git, { repo, base: tip, prs: l.members.map((m) => ({ number: m.number, head: m.head })), who, authors, resolution });
     for (const e of resolutionEvents(repo, built)) await ctx.emit(e);
     // A PR the builder put off (it conflicts with a resolved PR ahead of it, or its head is not in the cache) leaves the car and
     // waits in the queue for the next one.
@@ -156,12 +158,12 @@ async function startCars(ctx: PassCtx, cars: readonly Car[]): Promise<Car[]> {
     const at = ctx.now.toISOString();
     const r = await ctx.ci.start(c);
     if (r.ok) {
-      await updateCars(ctx.db, [{ id: c.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at, summary: null }, onlyIf: ACTIVE_BATCH }]);
+      await updateCars(ctx.db, ctx.repo, [{ id: c.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at, summary: null }, onlyIf: ACTIVE_BATCH }]);
       out.push({ ...c, state: "open", pr: r.pr, fork: r.fork, prAt: r.at, summary: null });
     } else {
       const summary = `CI not started: ${r.error}`.slice(0, 400);
       ctx.log(`  ${c.branch}: ${summary}`);
-      await updateCars(ctx.db, [{ id: c.id, at, set: { summary }, onlyIf: ACTIVE_BATCH }]);
+      await updateCars(ctx.db, ctx.repo, [{ id: c.id, at, set: { summary }, onlyIf: ACTIVE_BATCH }]);
       out.push({ ...c, summary });
     }
   }

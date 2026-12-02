@@ -18,6 +18,7 @@ import {
   addGateRecord, bindTaskSession, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, liveTasksMany, loadPassRecord, loadTask, loginCutsOf, markStop, noteRun,
   runsOf, savePassRecord, sessionsOf, taskStops, updateSession,
 } from "../data/task/index.ts";
+import { PARK_LEASED_RECHECK_MS, PARK_RECHECK_MS, ParkedError, parkPoint, wakeKey } from "../runner/park.ts";
 import { adoptCall, ASK_PROMPT, loadCalls, withdrawCalls } from "../data/runners/index.ts";
 import { liveBoundCalls, loadLastCallOf, loadWorkspaces } from "../data/build/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
@@ -548,7 +549,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
   };
   const d: InputDeps = { ...inputDeps, ...deps.inputs };
   const form: SessionForm = task.pushes ? "push" : "read-only";
-  let session: ItemSession | null = null, ws: WorkspaceRef | null = null, ended: RunEnd | null = null;
+  let session: ItemSession | null = null, ws: WorkspaceRef | null = null, ended: RunEnd | null = null, parked = false;
   const go = async (ctx: TurnsCtx): Promise<RunEnd> => (ended = await turns(db, ctx));
   // The kind's prompt renders its active revision and the repo's guidance from the revisions as they are now.
   const withNotes = (text: string, at: WorkspaceRef): string => [text, dependencyNote(at.dependencies), upstreamNote(at.upstreams)].filter((x) => x !== null).join("\n\n");
@@ -737,7 +738,10 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     const seed = await seedOf(db, task, kind, d);
     session = cut?.session ?? await sessionFor(db, task.item, form, now(), { fresh: run.try > 1, workspace: w });
     await bindTaskSession(db, task.id, session.id);
-    ws = await w.workspaceFor(db, session, seed, stopIfEnded);
+    // A run its job left before its first call goes on in the workspace it requested; a new request is noted on the run at once.
+    ws = await w.workspaceFor(db, session, seed, stopIfEnded, {
+      ...(run.callId === null && run.requestedWorkspaceId != null && { own: run.requestedWorkspaceId }), requested: async (id) => await noteRun(db, run.id, { requestedWorkspaceId: id }),
+    });
     await noteRun(db, run.id, { workspaceId: ws.id });
     const { input, files } = await sessionInput(db, task, session, { run, inputs: deps.inputs, kind, ...(ws.upstreams && { upstreams: ws.upstreams }) });
     await w.placeInputs(db, ws, input, files);
@@ -752,6 +756,11 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     return await loop(plan, pc, { task, run, kind, session, ws, seed, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs }, prompt, (p) => p);
   } catch (e) {
     if (e instanceof StoppedError || e instanceof HarnessFault) throw e;
+    // A parked run does not end: its job goes on from here when woken.
+    if (e instanceof ParkedError) {
+      parked = true;
+      throw e;
+    }
     // A stop withdraws the run's calls and ends a read-only workspace, which the layers raise as their failure: it is the stop.
     const layer = infraLayerOf(e);
     if (layer) {
@@ -765,7 +774,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
   } finally {
     // A read-only session stays while the task's next run goes on from it: after a stop the retry rule lets go on, or an
     // infra end while a stop is pending (the reducer keeps the task's session for that run).
-    if (session && form === "read-only" && !(await goesOn(db, task.id, run.id, ended).catch(() => false))) {
+    if (session && form === "read-only" && !parked && !(await goesOn(db, task.id, run.id, ended).catch(() => false))) {
       await endSession(db, ws ? { ...session, workspaceId: ws.id } : session, now(), w).catch(() => {});
     }
   }
@@ -905,9 +914,9 @@ type First = { adopt: string } | { ask: string };
 
 /**
  * A run that bound a session (one it noted its workspace in, or one started since its claim) was begun by an executor that is
- * gone: its job resumed after a restart (owner rule: deploys restart without a drain, and jobs resume, reusing the calls already
- * leased or submitted). The try goes on in that session, which a later try's fresh session or a read-only form would otherwise
- * leave live. Its last call (noted on the run when queued) still open: the try takes that call's reply, in the workspace as its
+ * gone: its job resumed after a restart, or the task's next job found the run's call still open (owner rule: deploys restart
+ * without a drain, and jobs resume, reusing the calls already leased or submitted). The try goes on in that session, which a later
+ * try's fresh session or a read-only form would otherwise leave live. Its last call (noted on the run when queued) still open: the try takes that call's reply, in the workspace as its
  * tree is. Read, its reply lost before the try used it: the same harness session is asked for the report again. With no call, a
  * call that ended, or the workspace lost (an open call is then withdrawn), the try starts again in that session (`go` null).
  * A run with a passes record (`record`, the plan a kind's passes kept) goes on in the workspace as its tree is whatever its last
@@ -932,8 +941,10 @@ async function cutOff(db: Db, task: Task, run: TaskRun, deps: SessionDeps, w: Wo
   return { session, record, go: { ws, first: call === "open" ? { adopt: run.callId! } : call === "read" ? { ask: run.callId! } : null } };
 }
 
-async function earlierCallOf(db: Db, callId: string): Promise<EarlierCall> {
-  const c = (await loadCalls(db, [Number(callId)])).get(Number(callId));
+/** What became of a run's call: `open` (queued, leased, or answered and unread), `read`, or `ended` (failed or gone). */
+export async function earlierCallOf(db: Db, callId: string): Promise<EarlierCall> {
+  const id = Number(callId);
+  const c = Number.isSafeInteger(id) ? (await loadCalls(db, [id])).get(id) : undefined;
   if (!c || c.state === "failed") return "ended";
   return c.state === "done" && c.consumedAt !== null ? "read" : "open";
 }
@@ -1189,19 +1200,32 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
   let id: number, out: CallOutcome;
   // A turn whose runner can no longer take it goes back, so the task is bound again to a runner that can (core-route.ts). A
   // sibling pass waits for room on its runner however long the queue is: a busy runner is a wait, not a failure.
-  const wait = { log: () => {}, ...(!o.sibling && { maxWaitMs: TURN_QUEUE_WAIT_MS }), giveBack: giveBackCheck(db, login, o.task.item.repo, tier, lane) };
+  const giveBack = giveBackCheck(db, login, o.task.item.repo, tier, lane);
+  // While the call waits for a Task Runner, or one runs it, its job may park (src/runner/park.ts): the call's end, its return to the
+  // queue, or the task's stop wakes it, and the resumed run adopts the call (cutOff, or a pass's record). A queued call does not park
+  // while the bound runner may be giving it back.
+  const wait = (callId: number) => {
+    const check = parkPoint([wakeKey.call(callId), wakeKey.task(o.task.id)]);
+    return {
+      log: () => {}, ...(!o.sibling && { maxWaitMs: TURN_QUEUE_WAIT_MS }), giveBack,
+      ...(check && { park: async (due: number, leased?: boolean) => {
+        if (leased) await check(Date.now() + PARK_LEASED_RECHECK_MS);
+        else if (!giveBack.unable()) await check(Math.min(due, Date.now() + PARK_RECHECK_MS));
+      } }),
+    };
+  };
   try {
     if (o.adopt !== undefined) {
       id = Number(o.adopt);
       // Ended between the run's read of it and now: the try is retried after the infra backoff.
       if (!await adoptCall(db, id)) throw new InfraError("runner", `call ${id}, which the try had queued before the restart, ended before it was taken again`);
-      out = await awaitCall(db, id, wait);
+      out = await awaitCall(db, id, wait(id));
     } else {
       id = await queued(o.resume);
-      out = await awaitCall(db, id, wait);
+      out = await awaitCall(db, id, wait(id));
       if (out.state === "unclaimed" && o.resume !== null) {
         id = await queued(null, o.fresh);
-        out = await awaitCall(db, id, wait);
+        out = await awaitCall(db, id, wait(id));
       }
     }
   } catch (e) {

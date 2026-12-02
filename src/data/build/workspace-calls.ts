@@ -6,8 +6,10 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { callSince, leasedRunOf, leasedRunsOf, runOfCall } from "../runners/fragments.ts";
 import { runsOfCall } from "../inference/fragments.ts";
-import { atomically, patchRows } from "./row-patch.ts";
+import { streamDomain } from "../../db/domains.ts";
+import { patchRows } from "./row-patch.ts";
 import type { CallAccounting, NewWorkspaceCall, ToolCallQuery, WorkspaceCallRow } from "./types.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 
 /** Tools whose results carry images. */
 export const IMAGE_TOOLS = ["screenshot", "read"];
@@ -45,12 +47,16 @@ export async function loadLastCallOf(db: Db, workspaceId: number, callId: number
   return r ? { tool: r.tool, state: r.state, createdAt: r.created_at, startedAt: r.started_at, finishedAt: r.finished_at } : null;
 }
 
-/** Batched insert returning ids, in row order; one batch is one statement on its own (atomically). */
+/**
+ * Batched insert returning ids, in row order: one statement per batch, after the insert locks of the workspaces' call streams,
+ * so a workspace's calls commit in id order and the dashboard's live refresh (loadWorkspaceCalls `after`) skips none.
+ */
 export async function addWorkspaceCalls(db: Db, rows: NewWorkspaceCall[]): Promise<number[]> {
   if (!rows.length) return [];
   const q = queryDb(db);
   const parts = kx.batches(rows);
-  return await atomically(db, parts.length, async () => {
+  return await atomically(db, parts.length + 1, async () => {
+    await db.lockStreams([...new Set(rows.map((r) => streamDomain("workspace_calls", r.workspace_id)))]);
     const ids: number[] = [];
     for (const part of parts) ids.push(...(await q.all(q.k.insertInto("main.workspace_calls").values(part).returning("id"))).map((r) => Number(r.id)));
     return ids;
@@ -62,14 +68,19 @@ export async function markCalls(db: Db, rows: { id: number; where?: string[]; se
   return await patchRows(db, "workspace_calls", rows.map((r) => ({ id: r.id, from: r.where, set: r.set })), NUMERIC);
 }
 
+/** True while no workspace tool host holds the workspace's serve lease (src/build/workspace-host.ts): its holder serves every call. */
+const unhosted = (db: Db, workspaceId: number) => (eb: any) => eb.not(eb.exists(queryDb(db).k.selectFrom("main.workspaces").select(eb.lit(1).as("one"))
+  .where("id", "=", workspaceId).where("served_by", "is not", null).where("served_until", ">=", new Date().toISOString())));
+
 /**
  * Starts the queued calls of the workspace that belong to the live lease of `callId`: one `UPDATE ... RETURNING`. The arguments
- * returned are the stored ones in full; the caller cuts the row's copy to its record size with `markCalls`.
+ * returned are the stored ones in full; the caller cuts the row's copy to its record size with `markCalls`. None while a
+ * workspace tool host holds the workspace.
  */
-export async function claimQueuedCalls(db: Db, workspaceId: number, callId: number): Promise<{ id: number; tool: string; args: string; runId: number | null }[]> {
+export async function claimQueuedCalls(db: Db, workspaceId: number, callId: number, holder: string): Promise<{ id: number; tool: string; args: string; runId: number | null }[]> {
   const q = queryDb(db);
-  const rows = await db.write(async () => await q.all(q.k.updateTable("main.workspace_calls").set({ state: "running", started_at: new Date().toISOString() })
-    .where("workspace_id", "=", workspaceId).where("state", "=", "queued").where("run_id", "=", leasedRunOf(db, callId)).returning(["id", "tool", "args", "run_id"])));
+  const rows = await atomically(db, 1, async () => await q.all(q.k.updateTable("main.workspace_calls").set({ state: "running", started_at: new Date().toISOString(), held_by: holder })
+    .where("workspace_id", "=", workspaceId).where("state", "=", "queued").where("run_id", "=", leasedRunOf(db, callId)).where(unhosted(db, workspaceId)).returning(["id", "tool", "args", "run_id"])));
   return rows.map((r) => ({ id: Number(r.id), tool: r.tool, args: r.args, runId: r.run_id === null ? null : Number(r.run_id) })).sort((a, b) => a.id - b.id);
 }
 
@@ -99,16 +110,16 @@ export async function loadQueuedWorkspaces(db: Db, pairs: { workspaceId: number;
 /** Refuses the queued calls of the workspace under the last run of `callId` (no live lease needed) with `result`; returns their ids. */
 export async function refuseQueuedCalls(db: Db, workspaceId: number, callId: number, result: string): Promise<number[]> {
   const q = queryDb(db);
-  const rows = await db.write(async () => await q.all(q.k.updateTable("main.workspace_calls").set({ state: "failed", result, finished_at: new Date().toISOString() })
-    .where("workspace_id", "=", workspaceId).where("state", "=", "queued").where("run_id", "=", runOfCall(db, callId)).returning("id")));
+  const rows = await retryRows(db, () => atomically(db, 1, async () => await q.all(q.k.updateTable("main.workspace_calls").set({ state: "failed", result, finished_at: new Date().toISOString() })
+    .where("workspace_id", "=", workspaceId).where("state", "=", "queued").where("run_id", "=", runOfCall(db, callId)).returning("id"))));
   return rows.map((r) => Number(r.id)).sort((a, b) => a - b);
 }
 
-/** Calls of the live lease of `callId` still marked running (a dead process left them), for takeover; oldest first. */
+/** Calls of the live lease of `callId` still marked running (a dead process left them), for takeover; oldest first. None while a workspace tool host holds the workspace. */
 export async function loadRunningCalls(db: Db, workspaceId: number, callId: number): Promise<WorkspaceCallRow[]> {
   const q = queryDb(db);
   return await q.all(q.k.selectFrom("main.workspace_calls").selectAll().where("workspace_id", "=", workspaceId).where("state", "=", "running")
-    .where("run_id", "=", leasedRunOf(db, callId)).orderBy("id"));
+    .where("run_id", "=", leasedRunOf(db, callId)).where(unhosted(db, workspaceId)).orderBy("id"));
 }
 
 /** Fails calls running past their deadline: the process that ran them died. Rows without a deadline are the relay's own. Returns the rows failed. */
@@ -216,10 +227,10 @@ export async function pruneWorkspaceImageBatch(db: Db, nowMs: number, after: num
 }
 
 /** The `seed` calls of the workspaces still marked running, oldest first. 1 statement. */
-export async function loadRunningSeeds(db: Db, workspaceIds: number[]): Promise<{ id: number; workspace_id: number; args: string; deadline_at: string | null }[]> {
+export async function loadRunningSeeds(db: Db, workspaceIds: number[]): Promise<{ id: number; workspace_id: number; args: string; deadline_at: string | null; held_by: string | null }[]> {
   if (!workspaceIds.length) return [];
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.workspace_calls").select(["id", "workspace_id", "args", "deadline_at"])
+  const rows = await q.all(q.k.selectFrom("main.workspace_calls").select(["id", "workspace_id", "args", "deadline_at", "held_by"])
     .where(kx.inList(db, "workspace_id", workspaceIds, "bigint")).where("tool", "=", "seed").where("state", "=", "running").orderBy("id"));
-  return rows.map((r) => ({ id: Number(r.id), workspace_id: Number(r.workspace_id), args: r.args, deadline_at: r.deadline_at }));
+  return rows.map((r) => ({ id: Number(r.id), workspace_id: Number(r.workspace_id), args: r.args, deadline_at: r.deadline_at, held_by: r.held_by }));
 }

@@ -23,14 +23,16 @@ import { sweep } from "../item/sweep.ts";
 import { infraLayerOf } from "../effects/infra.ts";
 import { StoppedError } from "../agents/call.ts";
 import { withdrawCall } from "../remote/calls.ts";
-import { HarnessFault } from "../task/session.ts";
+import { takeReplies } from "../data/runners/index.ts";
+import { earlierCallOf, HarnessFault } from "../task/session.ts";
+import { ParkedError, parkAlso, wakeKey } from "./park.ts";
 import { codeVersion, loadCoreHealth, released, releaseFaults, storeLayerHealth } from "./core-health.ts";
 import { emitAutoEligible } from "../item/auto-rule.ts";
 import { probedLayers, probeLayers } from "../effects/infra.ts";
 import { infraWaitLayers, itemsInStates, loadItemRows, mergeQueueRepos, waitsDue } from "../data/item/index.ts";
 import { overdueNotices } from "../item/notices.ts";
 import { dueEffects, insertEffects } from "../data/effects/index.ts";
-import { endedRunsOfRunningTasks, endRun, insertRun, liveRuns, loadTask, moveTask, queuedTasks } from "../data/task/index.ts";
+import { endedRunsOfRunningTasks, endRun, insertRun, liveRuns, loadTask, moveTask, takeOverRun } from "../data/task/index.ts";
 import { freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { activeBatchRepos } from "../data/merge/index.ts";
 import { loadLaneState, loadLiveJobs, saveLaneState, saveSweepMark } from "../data/jobs/index.ts";
@@ -39,6 +41,7 @@ import { keepAhead, loadRouteView, primeAhead, queuedCands, routeRunnable } from
 import { Client, type Querier } from "../mirror.ts";
 import { ciReadWork, readCi } from "../item/ci-poll.ts";
 import { clearPassFaults, loadPassFaults, recordPassFault, type PassKind } from "./core-pass-faults.ts";
+import { itemDomain, WORKSPACE_SLOTS } from "../db/domains.ts";
 
 export type StepReport = { did: number; note?: string };
 
@@ -150,6 +153,14 @@ export async function itemWork(db: Db, now: string): Promise<boolean> {
 /** Runs this process executes now: the task step neither claims nor reaps them. */
 const executing = new Set<number>();
 
+/** How many jobs of a task may end with its run open, each leaving the run to the next job; the next job after that loses it. */
+export const RUN_TAKEOVERS_MAX = 3;
+
+/** For the simulator's restart: the runs the stopped process executed are no longer this process's. */
+export function forgetExecutingForTests(): void {
+  executing.clear();
+}
+
 /** How long this process reuses a task's answer to "does it wait for a runner": the schedule's passes and task jobs read it again within seconds. */
 const RUNNABLE_KEEP_MS = 10_000;
 const runnableKept = new Map<number, { at: number; yes: boolean }>();
@@ -230,13 +241,16 @@ async function claimable(db: Db, now: string, only?: number): Promise<{ task: Ta
  *
  * With `o.taskId` (a task job) only that task: claimed when it may be; its harness run run; or its open run ended as lost
  * when a job before this one left it (a runner-claimed run, or a harness run when this job resumed: `o.job.resumes > 0`).
- * A task's jobs never overlap (src/runner/core-schedule.ts), so the Task Runner run a resumed job finds is the one this job
- * began before the runner restarted: it goes on from its last model call (src/task/session.ts cutOff) instead of being lost.
- * The job's resume limits (src/runner/resuming.ts) bound how often; past them the job fails, its calls are withdrawn with
- * it, and the next job of the task loses the run.
+ * A task's jobs never overlap (src/runner/core-schedule.ts), so the Task Runner run a job finds open was begun by a job whose
+ * process is gone: this job itself before the runner restarted, or an earlier job of the task that ended. It goes on from its
+ * last model call (src/task/session.ts cutOff) instead of being lost: always in a resumed job, and in any other job when that
+ * call is still open (a Task Runner works on it, or its reply waits unread), at most RUN_TAKEOVERS_MAX times per run. A stop
+ * the job may not resume from leaves such a call (openRunCall), so a restart never fails the work a Task Runner does meanwhile;
+ * a cancel or the job's own end withdraws it, and the next job loses the run.
  */
 export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
   if (!(await coreOn(db))) return OFF;
+  if (o.taskId !== undefined) parkAlso([wakeKey.task(o.taskId)]);
   const clock = deps?.now ?? wall;
   const log = o.log ?? (() => {});
   const work: { task: Task; run: TaskRun }[] = [];
@@ -257,7 +271,8 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
     if (!task) continue;
     const resumed = o.taskId !== undefined && (o.job?.resumes ?? 0) > 0;
     const harness = run.runner === null && HARNESS_KINDS.includes(task.kind) && (o.job?.resumes ?? 0) === 0;
-    const goesOn = resumed && run.runner !== null && !HARNESS_KINDS.includes(task.kind);
+    const goesOn = run.runner !== null && !HARNESS_KINDS.includes(task.kind) && task.state === "running" && (resumed
+      || (run.callId !== null && await (deps?.session?.earlierCall ?? earlierCallOf)(db, run.callId) === "open" && await takeOverRun(db, run.id, RUN_TAKEOVERS_MAX)));
     if ((harness || goesOn) && task.state === "running") work.push({ task, run });
     else if (await lose(db, task, run, clock(), "the job that ran it ended")) lost++;
   }
@@ -274,24 +289,31 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
     }
   }
 
+  // A run that parked (src/runner/park.ts) stays open: the job parks once every run here settled, and goes on from it when woken.
+  let parked: ParkedError | null = null;
   await Promise.all(work.map(async ({ task, run }) => {
     try {
       await execute(db, task, run, deps, clock, log);
     } catch (e) {
-      log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: ${e instanceof Error ? e.message : String(e)}`);
+      if (e instanceof ParkedError) parked ??= e;
+      else log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: ${e instanceof Error ? e.message : String(e)}`);
     }
   }));
+  if (parked) throw parked;
   return { did: work.length + lost };
 }
 
 /**
  * Binds a queued task to a runner in one transaction with the claim's event: the task is running, its run claimed and the
  * item working, or none of it (I2). The workspace slot is checked inside that transaction, as claimable() read it before
- * other task jobs claimed: with none free the task stays queued, and the item is reduced again into its pod wait.
+ * other task jobs claimed: with none free the task stays queued, and the item is reduced again into its pod wait. The
+ * transaction holds the item's domain and the workspace slots, which every claim of a slot takes, so claims of other items
+ * wait only for each other's slot check and take.
  */
-async function claim(db: Db, task: Task, login: string, at: string): Promise<{ task: Task; run: TaskRun } | null> {
+export async function claim(db: Db, task: Task, login: string, at: string): Promise<{ task: Task; run: TaskRun } | null> {
   let full = false;
   const run = await db.write(async () => {
+    full = false;
     if (!(await workspaceSlotFree(db, task.item, Date.parse(at), task.pushes))) {
       full = true;
       return null;
@@ -300,7 +322,7 @@ async function claim(db: Db, task: Task, login: string, at: string): Promise<{ t
     const r = await insertRun(db, { taskId: task.id, try: task.tries + 1, runner: { login, helper: null }, callId: null, workspaceId: null, claimedAt: at });
     await reduceItem(db, { item: task.item, at, kind: "run-claimed", taskId: task.id, runId: r.id, runner: login });
     return r;
-  });
+  }, { locks: [itemDomain(task.item), WORKSPACE_SLOTS] });
   if (full) await recheckItem(db, task.item, at, "recheck");
   if (!run) return null;
   return { task: { ...task, state: "running" }, run };
@@ -316,6 +338,7 @@ async function execute(db: Db, task: Task, run: TaskRun, deps: Partial<CoreDeps>
     const kind = deps?.kinds?.[task.kind] ?? KINDS[task.kind];
     end = kind.run ? await kind.run(db, task, run, { session, gate: g }) : await runTask(db, task, run, kind, session);
   } catch (e) {
+    if (e instanceof ParkedError) throw e;
     // runTask ends every failure itself, except a stop of its job (StoppedError), AutoCraft's own fault (HarnessFault) and a
     // fault before it ran. An own fault (FaultEnd) holds `harness` on health, and the task waits for a deploy of new code
     // (src/runner/core-health.ts releaseFaults), with no backoff and no try.
@@ -334,11 +357,15 @@ async function execute(db: Db, task: Task, run: TaskRun, deps: Partial<CoreDeps>
 
 /**
  * A run whose executor is gone ends as infra on the runner layer; false when it had ended meanwhile. Its last model call is
- * withdrawn when still open, so it holds no Task Runner slot and no workspace the next try needs, and the gate build tasks it
- * left are cancelled: its next try runs the gate again on build tasks of its own.
+ * withdrawn when still open, so it holds no Task Runner slot and no workspace the next try needs, and its unread reply is
+ * cleared; the gate build tasks it left are cancelled: its next try runs the gate again on build tasks of its own.
  */
 async function lose(db: Db, task: Task, run: TaskRun, at: string, why: string): Promise<boolean> {
-  if (run.callId !== null) await withdrawCall(db, Number(run.callId), `its task's run ended: ${why}`).catch(() => false);
+  const callId = run.callId === null ? NaN : Number(run.callId);
+  if (Number.isSafeInteger(callId)) {
+    await withdrawCall(db, callId, `its task's run ended: ${why}`).catch(() => false);
+    await takeReplies(db, [callId], Date.parse(at)).catch(() => undefined);
+  }
   await cancelGateBuildTasks(db, task).catch((e: unknown) => console.error(`core: gate build tasks of task ${task.id} not cancelled: ${e instanceof Error ? e.message : String(e)}`));
   return await finish(db, task, run.id, { end: "infra", layer: "runner", error: why }, at);
 }
@@ -356,7 +383,7 @@ async function finish(db: Db, task: Task, runId: number, end: RunEnd, at: string
       if (!(await endRun(db, runId, end, { at }))) return false;
       await reduceItem(db, event);
       return true;
-    });
+    }, { locks: [itemDomain(task.item)] });
   } catch (e) {
     console.error(`core: event ${event.kind} on ${itemId(task.item)} not applied with its run's end: ${e instanceof Error ? e.message : String(e)}`);
     if (!(await endRun(db, runId, end, { at }))) return false;

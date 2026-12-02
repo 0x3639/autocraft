@@ -11,20 +11,63 @@ import type { DB, DbRole, Row } from "./index.ts";
 import { bindParams, parseParams, rewriteForPostgres, rewriteScriptForPostgres, type ParsedParams } from "./params.ts";
 import { plainSchema, SCOPED_SCHEMA } from "./scoped.ts";
 import { fenceSql } from "./fence.ts";
-import { AnswerTimeout, ConnectionLost, isConnectionLost, lostAfterWaiting, neverSent } from "./errors.ts";
+import { CHANNEL, listensViaParent, parentListener } from "./ipc-listener.ts";
+import { DOMAINS_SETTING, DOMAINS_TTL_MS, classOf, domainLockSql, domainLocks, domainSettingGeneration, parseDomainClasses, type DomainClass } from "./domains.ts";
+import { AnswerTimeout, ConnectionLost, isConflict, isConnectionLost, lostAfterWaiting, neverSent } from "./errors.ts";
 import { COLUMNS } from "./types.ts";
 
 /**
- * Connections per process role: the database allows 100 direct connections, shared by every process of the instance, and each
- * process that listens holds one more outside its pool. Up to 32 job processes run at once (DEFAULT_MAX_JOBS): 32 x (1 pool + 1 listener) = 64,
- * the dashboard 8 + 4 + 2 listeners, runner 4 + 1, planner 2, periodic 2 + 1 come to about 88, leaving room for CLI sessions; a job pool of 2 would reach about 120.
+ * Connections per process role. Each process that listens holds one more outside its pool, except the runner's worker and job
+ * processes, which listen through the runner (src/db/ipc-listener.ts). Jobs run in the runner's worker pool (src/runner/pool.ts)
+ * hold no connection of their own: W workers x 8 pool, plus up to EXCLUSIVE_AT_ONCE lock connections each, within the runner's
+ * worker budget (src/runner/pool.ts poolSize, AUTOCRAFT_DB_CONNECTIONS_RUNNER), flat in the number of jobs. A job in a process of its own (`runner_pool_steps` leaves its step out) holds 1. The
+ * dashboard 8 + 4 + 2 listeners, runner 4 + 1, planner 2 and periodic 2 + 1 come to about 24 per replica.
  */
-export const POOL_MAX: Record<DbRole, number> = { dashboard: 8, "dashboard-remote": 4, runner: 4, job: 1, planner: 2, periodic: 2, cli: 1 };
+export const POOL_MAX: Record<DbRole, number> = { dashboard: 8, "dashboard-remote": 4, runner: 4, worker: 8, job: 1, planner: 2, periodic: 2, cli: 1 };
+/** Db.exclusive lock connections a worker process holds at once (each lock takes a connection of its own): later ones wait their turn. */
+export const EXCLUSIVE_AT_ONCE = 2;
+
+/** Up to `n` holders at once: `take` waits up to `ms` for a turn and returns what gives it back (once). */
+class Turns {
+  #free: number;
+  readonly #waiting: (() => void)[] = [];
+  constructor(n: number) {
+    this.#free = n;
+  }
+
+  async take(ms: number): Promise<() => void> {
+    if (this.#free > 0) this.#free--;
+    else {
+      await new Promise<void>((resolve, reject) => {
+        const go = (): void => { clearTimeout(timer); resolve(); };
+        const timer = setTimeout(() => {
+          const i = this.#waiting.indexOf(go);
+          if (i >= 0) this.#waiting.splice(i, 1);
+          reject(new Error(`no lock connection free within ${Math.round(ms)} ms`));
+        }, Math.max(1, ms));
+        this.#waiting.push(go);
+      });
+    }
+    let given = false;
+    return () => {
+      if (given) return;
+      given = true;
+      const next = this.#waiting.shift();
+      if (next) next();
+      else this.#free++;
+    };
+  }
+}
+
+/** This process's turns for Db.exclusive lock connections (a worker process's alone are capped). */
+const lockTurns = new Turns(EXCLUSIVE_AT_ONCE);
 
 /** Key of the one writer lock every write takes (a write transaction, or a write statement outside one), so writes run one at a time as on SQLite. */
-const WRITER_LOCK = 0x61637772; // "acwr"
+export const WRITER_LOCK = 0x61637772; // "acwr"
 /** First key of the named locks (WriteOptions.lock), taken as two 32-bit keys: a space apart from the single-key writer and migration locks. */
 const NAMED_LOCKS = 0x61636e6c; // "acnl"
+/** Takes the writer lock while the setting `row_writes` is "off": the switch back of the writes that skip it. */
+const ROWS_GATE = `DO $rows$BEGIN IF EXISTS (SELECT 1 FROM settings WHERE key = 'row_writes' AND value = 'off') THEN PERFORM pg_advisory_xact_lock(${WRITER_LOCK}); END IF; END$rows$`;
 /** First key of the session locks of Db.exclusive, taken on a connection of their own. */
 const EXCLUSIVE_LOCKS = 0x61636578; // "acex"
 
@@ -327,12 +370,41 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
     lockWrites(conn);
     await setSession((text) => conn.executeQuery(raw(text)), sessionSettings, "pool connections", (l) => console.warn(l));
   };
-  // A fenced process (src/db/fence.ts) checks its epoch after the writer lock: the check sees every write committed before
-  // it. So it takes the writer lock under a named lock too, first, as every holder of both takes them.
+  // Locks are taken in one order: writer, named, fence, domains. A write takes the writer lock exclusive unless it names a
+  // lock or writes rows only (WriteOptions.rows); those take it only while `row_writes` is "off" (a named one only in a
+  // fenced process, where it took it before the fence lock existed). A write with domains (WriteOptions.locks) whose classes
+  // are all enabled (`tx.shared`) takes it shared, and its domains' locks after the fence, in their one order
+  // (src/db/domains.ts). A fenced process (src/db/fence.ts) checks its epoch under its fence lock.
   const beginWrite = (tx: Tx | undefined) => {
     const fence = fenceSql();
-    const locks = [...(!tx?.lock || fence ? [`SELECT pg_advisory_xact_lock(${WRITER_LOCK})`] : []), ...(tx?.lock ? [`SELECT pg_advisory_xact_lock(${NAMED_LOCKS}, hashtext(${quoteLiteral(tx.lock)}))`] : [])];
-    return `BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = ${lockTimeout(tx)}; ${locks.join("; ")}${fence}`;
+    if (tx?.shared && tx.locks) {
+      const domains = domainLockSql(domainLocks(tx.locks)).map((l) => `; ${l}`).join("");
+      return `BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = ${lockTimeout(tx)}; SELECT pg_advisory_xact_lock_shared(${WRITER_LOCK})${fence}${domains}`;
+    }
+    const writer = `SELECT pg_advisory_xact_lock(${WRITER_LOCK})`;
+    const locks = [
+      ...(!tx?.lock && !tx?.rows ? [writer] : tx?.rows || fence ? [ROWS_GATE] : []),
+      ...(tx?.lock ? [`SELECT pg_advisory_xact_lock(${NAMED_LOCKS}, hashtext(${quoteLiteral(tx.lock)}))`] : []),
+    ];
+    return `BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = ${lockTimeout(tx)}${locks.map((l) => `; ${l}`).join("")}${fence}`;
+  };
+  /**
+   * The domain classes `writer_lock_domains` enables, as this process last read it: read again on the transaction's own
+   * connection, before its BEGIN, once DOMAINS_TTL_MS passed (or forgetDomainSetting was called). A failed read counts
+   * as none enabled (the writer lock exclusive) and is tried again at the next declared write.
+   */
+  let domainSetting: { at: number; generation: number; classes: ReadonlySet<DomainClass> } | undefined;
+  const enabledClasses = async (conn: K.DatabaseConnection): Promise<ReadonlySet<DomainClass>> => {
+    const now = performance.now();
+    const generation = domainSettingGeneration();
+    if (domainSetting && domainSetting.generation === generation && now - domainSetting.at < DOMAINS_TTL_MS) return domainSetting.classes;
+    try {
+      const r = await conn.executeQuery<{ value: string | null }>(raw(`SELECT value FROM settings WHERE key = ${quoteLiteral(DOMAINS_SETTING)}`));
+      domainSetting = { at: now, generation, classes: parseDomainClasses(r.rows[0]?.value) };
+      return domainSetting.classes;
+    } catch {
+      return new Set();
+    }
   };
   /** Connections between their BEGIN and its COMMIT or ROLLBACK. */
   const inTransaction = new WeakSet<K.DatabaseConnection>();
@@ -362,6 +434,7 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
         } catch (e) {
           // Kysely refuses a discarded connection itself, before the client sees the statement.
           markBroken(e);
+          if (inTx && isConflict(e)) { const tx = ctx.tx(); if (tx && tx.conflict === undefined) tx.conflict = e; }
           // A lone write in autocommit may have committed before the connection broke. Transaction control is never run
           // again: Kysely's ROLLBACK after a failed COMMIT comes once the connection has left `inTransaction`, and running its
           // transaction again would run the callback twice.
@@ -401,10 +474,16 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
     override async beginTransaction(conn: K.DatabaseConnection, settings: K.TransactionSettings): Promise<void> {
       const tx = ctx.tx();
       if (tx) tx.conn = conn;
+      if (tx?.mode === "write" && tx.locks?.length && settings.accessMode !== "read only") {
+        const enabled = await enabledClasses(conn);
+        tx.shared = tx.locks.every((k) => enabled.has(classOf(k) as DomainClass));
+      }
       inTransaction.add(conn);
       const text = settings.accessMode === "read only" ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : beginWrite(tx);
       try {
+        const sent = performance.now();
         await conn.executeQuery(raw(text));
+        if (tx?.mode === "write") tx.lockWaitMs = performance.now() - sent;
       } catch (e) {
         // Kysely rolls back only a transaction that began; a failed lock wait leaves this one open on the connection.
         await super.rollbackTransaction(conn as Parameters<K.PostgresDriver["rollbackTransaction"]>[0]).catch(() => undefined);
@@ -456,11 +535,16 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
   const engine: Engine = {
     dialect: "postgres",
     kysely,
-    listener: () => pgListener(pg, url),
+    // A job process the runner started listens through the runner (src/db/ipc-listener.ts).
+    listener: () => (listensViaParent() ? parentListener(() => pgListener(pg, url)) : pgListener(pg, url)),
+    loneRowWrite: () => !!opts.rowWrites && !fenceSql(),
     exclusiveLock: async (name: string, waitMs: number) => {
       // A connection of its own, outside the pool (a job's pool has one connection), closed with the lock: closing the
-      // session releases it, and so does the server when this process dies (SERVER_KEEPALIVE).
-      const wait = Math.max(1, Math.floor(waitMs));
+      // session releases it, and so does the server when this process dies (SERVER_KEEPALIVE). A worker process runs many
+      // jobs, so its lock connections are capped (EXCLUSIVE_AT_ONCE); the wait for a turn counts toward `waitMs`.
+      const t0 = Date.now();
+      const turn = opts.role === "worker" ? await lockTurns.take(waitMs) : () => {};
+      const wait = Math.max(1, Math.floor(waitMs - (Date.now() - t0)));
       const c = new pg.Client({ connectionString: pgConnectionString(url), application_name: "autocraft-lock", keepAlive: true, keepAliveInitialDelayMillis: CLIENT_KEEPALIVE_MS, connectionTimeoutMillis: 10_000, query_timeout: wait + 5_000 });
       let held = false;
       c.on("error", () => (held = false));
@@ -477,9 +561,10 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
         held = true;
       } catch (e) {
         await end();
+        turn();
         throw e;
       }
-      return { release: end, held: () => held };
+      return { release: async () => { await end(); turn(); }, held: () => held };
     },
     exec: async (op: Op, text: string, args: Args, tx: Tx | undefined) => {
       const { text: q, values } = bindParams(parse(text), args, (i) => `$${i + 1}`);
@@ -565,8 +650,6 @@ export function hoistShared(nodes: readonly K.OperationNode[]): { shared: K.With
   return { shared: hoisted.size ? ({ kind: "WithNode", expressions: [...hoisted.values()] } as K.WithNode) : undefined, reads };
 }
 
-/** Channel names a handle may listen on: plain lower-case identifiers, so LISTEN needs no quoting. */
-const CHANNEL = /^[a-z][a-z0-9_]{0,62}$/;
 const RECONNECT_MS = [1_000, 2_000, 5_000, 10_000, 30_000];
 const LISTEN_CONNECT_MS = 5_000;
 
@@ -579,8 +662,15 @@ const LISTEN_CONNECT_MS = 5_000;
  */
 export function pgListener(pg: typeof Pg.default, url: string): Listener {
   const fns = new Map<string, Set<(payload: string | null) => void>>();
+  /** ListenOptions.onListening of the subscriptions, per channel. */
+  const watchers = new Map<string, Set<(on: boolean) => void>>();
   /** Channels whose LISTEN went through on `client`. */
   const active = new Set<string>();
+  const changed = (channel: string, on: boolean): void => {
+    for (const w of watchers.get(channel) ?? []) {
+      try { w(on); } catch (e) { console.warn(`db: listening watcher of ${channel} failed: ${(e as Error).message}`); }
+    }
+  };
   let client: Pg.Client | null = null;
   let connecting: Promise<Pg.Client | null> | null = null;
   let closed = false, failures = 0, warned = false;
@@ -603,7 +693,9 @@ export function pgListener(pg: typeof Pg.default, url: string): Listener {
   const lost = (c: Pg.Client, why: string): void => {
     if (client !== c) return;
     client = null;
+    const was = [...active];
     active.clear();
+    for (const ch of was) changed(ch, false);
     c.removeAllListeners("notification");
     void c.end().catch(() => undefined);
     if (!warned) console.warn(`db: listening connection lost (${why}); reconnecting`);
@@ -621,7 +713,10 @@ export function pgListener(pg: typeof Pg.default, url: string): Listener {
       if (active.has(ch)) continue;
       try {
         await c.query(`LISTEN ${ch}`);
-        if (client === c && fns.has(ch)) active.add(ch);
+        if (client === c && fns.has(ch) && !active.has(ch)) {
+          active.add(ch);
+          changed(ch, true);
+        }
       } catch (e) {
         lost(c, (e as Error).message);
         return;
@@ -668,6 +763,12 @@ export function pgListener(pg: typeof Pg.default, url: string): Listener {
       let set = fns.get(channel);
       if (!set) fns.set(channel, set = new Set());
       set.add(fn);
+      const watch = o?.onListening;
+      if (watch) {
+        let ws = watchers.get(channel);
+        if (!ws) watchers.set(channel, ws = new Set());
+        ws.add(watch);
+      }
       const waiting = !o?.background;
       if (waiting) waits++;
       hold();
@@ -677,10 +778,12 @@ export function pgListener(pg: typeof Pg.default, url: string): Listener {
         listening: () => client !== null && active.has(channel),
         off: () => {
           if (!set.delete(fn)) return;
+          if (watch) watchers.get(channel)?.delete(watch);
           if (waiting) waits--;
           hold();
           if (set.size || fns.get(channel) !== set) return;
           fns.delete(channel);
+          watchers.delete(channel);
           active.delete(channel);
           if (client) void client.query(`UNLISTEN ${channel}`).catch(() => undefined);
         },
@@ -690,6 +793,7 @@ export function pgListener(pg: typeof Pg.default, url: string): Listener {
       closed = true;
       clearTimeout(retry);
       fns.clear();
+      watchers.clear();
       active.clear();
       const c = client ?? await connecting;
       client = null;

@@ -34,6 +34,7 @@ import { scaled, scaledS } from "./time-scale.ts";
 import { CALLER_STALE_MS, SEEN_EVERY_MS } from "./room.ts";
 import { loadQueuedWorkspaces } from "../data/build/index.ts";
 import { WorkspaceServer, type ToolSession } from "../build/workspace-relay.ts";
+import { toolHostMode } from "../build/workspace-host.ts";
 import { resumePrompt } from "../build/workspace-call.ts";
 import { WORKSPACE_SERVER } from "../build/workspace-tools.ts";
 import { NO_TAKER_SKIP, skipItem } from "../runner/leases.ts";
@@ -46,6 +47,7 @@ import { fastLaneFits, judges, roleFits, runnerTakes, sameLogin } from "./rules.
 import { itemFilterIn, LOGIN_CUT_MIN_MS, LOGIN_ROOM_SLACK_MS, settingsOf, type RemoteView } from "./view.ts";
 import { runnerChanged } from "./core-events.ts";
 import type { Db } from "../db/index.ts";
+import { outsideJob } from "../runner/job-scope.ts";
 
 export { judges, roleFits, runnerTakes };
 export type { Cand };
@@ -98,7 +100,7 @@ export type NewCall = {
   /** Only this user's own Task Runners take the call (a maintainer's conversation turn); a follow-up keeps its parent's. */
   forLogin?: string;
   /**
-   * With forLogin: the call runs in one of that user's Task Runner slots and counts toward their Max calls at once, never in
+   * With forLogin: the call runs in one of that user's Task Runner slots and counts toward that runner's own Max calls at once, never in
    * the own lane (Claim.ownLane), which is for short turns; a follow-up keeps its parent's.
    */
   boundSlot?: boolean;
@@ -238,12 +240,6 @@ function titleOf(promptId: string, refs: ItemRef[]): string {
   return `${promptId} on ${refs[0]!.repo}#${refs[0]!.number}${refs.length > 1 ? ` (+${refs.length - 1})` : ""}`;
 }
 
-/**
- * The calls the login's helpers hold leases on, all helpers together, that count toward its Max calls at once (a call its own
- * lane runs does not), as the runner snapshot counts them: at most 2 s old, and fresh after a lease of this process.
- */
-export const leasedIn = (s: RunnerSnapshot, login: string): number => s.leasedByLogin.get(login.toLowerCase())?.leased ?? 0;
-export const leasedBy = async (db: Db, login: string): Promise<number> => leasedIn(await runners.loadRunnerSnapshot(db, Date.now()), login);
 
 /**
  * The login's leases as one value that changes whenever one of its helpers takes or ends a call: their count and the newest
@@ -327,7 +323,7 @@ function claimOrderAll(q: ReturnType<typeof orderedOf>, reads: OrderReads, calle
   const startedWork = (r: Cand): boolean => r.forLogin === null && started.owners(r.refs, r.fallbackLogin).size > 0;
   // Started work comes next, in queue order (started.ts): on a shared runner every person's, ahead of automatic work; the caller's
   // own also when they picked it or no shared runner has room for it, by no repo, task, item choice or Manual only, in a slot that
-  // counts toward their Max calls at once. Another user's pick that counts keeps the call with its picker.
+  // counts toward that runner's own Max calls at once. Another user's pick that counts keeps the call with its picker.
   const startedHere = q.ordered.filter((r) => startedWork(r) && !fallbacks.has(r.id) && live(r) && !released(r) && tiers.has(r.tier) && fast(r)
     && !(picker(r) !== null && !(picker(r) === login && startedBy(started, r, login)))
     && (shares(r) || (startedBy(started, r, login) && (picker(r) === login || !room(r)))));
@@ -383,7 +379,7 @@ export async function claimableCalls(db: Db, caller: Caller, opts: { tiers?: rea
   const x = await claimReads(db, caller, nowMs);
   const set = x.facts.settings;
   if (x.facts.cooled !== null) return 0;
-  if (x.facts.leased >= set.maxCalls) return 0;
+  if (x.facts.leased >= x.facts.maxCalls) return 0;
   // A tier counts when the model the helper would use for it is of an accepted family; without a model, when the tier accepts any.
   const tiers = new Set((opts.tiers ?? TIERS).filter((t) => x.accepted[t].length > 0 && (opts.models?.[t] === undefined || familyOf(opts.models[t]!, x.accepted[t]) !== null)));
   const w = claimView(x, nowMs);
@@ -411,7 +407,7 @@ const claimReplies = new Map<string, { at: number; reply: Promise<ClaimReply>; t
 /**
  * Gives the caller the first queued call it may take (claimOrder), filtered by eligibility. `canWrite` reads the caller's live
  * write permission on a repo. The reply carries the user's reserve either way. A claim repeated with the same request id
- * gets the first one's reply. While the login's leases are at the user's "Max calls at once" (max-calls.ts), only a follow-up
+ * gets the first one's reply. While the runner's leases are at its "Max calls at once" (max-calls.ts), only a follow-up
  * of its own sessions is leased, one past the limit at most, so a session can finish; otherwise the reply says why.
  * With `hold`, a protocol 4 claim that finds nothing and has no reason to give waits for a call up to its `wait` (claim-wait.ts).
  */
@@ -452,7 +448,7 @@ async function claimNew(db: Db, caller: Caller, claim: Claim, canWrite: (repo: s
   const c = await prepareClaim(db, caller, claim, canWrite, nowMs);
   if ("reply" in c) return c.reply;
   const live = hold ? () => !hold.ticket.gone && !hold.waits.closed : () => true;
-  // Every reply carries the user's Max calls at once as the latest try read it: the helper runs up to that many calls. Set on the
+  // Every reply carries the runner's Max calls at once as the latest try read it: the helper runs up to that many calls. Set on the
   // reply itself, which keeps how long it was held (claim-wait.ts heldMsOf).
   const answer = async (r: ClaimReply): Promise<ClaimReply> => Object.assign(r, { maxCalls: await c.maxCalls(nowMs) }, claim.interactiveLane ? { interactiveSlots: c.slots() } : {});
   const first = await c.attempt(nowMs, { quick: false, live });
@@ -511,7 +507,7 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
     pending = null;
     const f = x.facts, set = f.settings;
     const slots = lane ? slotsOf(set, caller.role) : 0;
-    last = { at: now, reserve: set.reserve, slots, maxCalls: set.maxCalls };
+    last = { at: now, reserve: set.reserve, slots, maxCalls: f.maxCalls };
     // A held claim outlives the route's credential check: a credential removed, expired or demoted meanwhile ends the hold untaken.
     if (f.role !== caller.role) return { lease: null, retryAfter: CLAIM_RETRY_S, reason: "this Task Runner credential was removed or its user's role changed", reserve: set.reserve };
     accepted = x.accepted;
@@ -533,7 +529,7 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
     if (!tiers.size) throw new HttpError(400, `no tier of the claim has an accepted model at the minimum effort; accepted: ${(Object.keys(x.accepted) as Tier[]).map((t) => `${t} ${x.accepted[t].join("/")}${x.floors[t] ? ` at effort ${x.floors[t]} or higher` : ""}`).join(", ")}`);
     const can = memoWrite(canWrite);
     repos = claimReposOf(set.repos, claim.repos);
-    const max = set.maxCalls;
+    const max = f.maxCalls;
     // An interactive-lane claim is bounded by the user's Interactive slots alone; Max calls at once and the pipeline slots do not apply to it.
     if (lane && !slots) return { lease: null, retryAfter: CLAIM_RETRY_S, reason: "your Interactive slots are 0 (Connect page, My settings)", reserve: set.reserve };
     const full = !lane && f.leased >= max;
@@ -559,7 +555,7 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
         const cut = room !== null && r.timeoutMs > room;
         if (cut && room < LOGIN_CUT_MIN_MS) { tooLong++; continue; }
         const got = await leaseOne(db, caller, claim, r, cut ? Math.floor(room / 1000) * 1000 : null, {
-          perLogin: lane || own ? null : r.parent_id !== null ? max + 1 : max, interactive: lane ? slots : null,
+          perRunner: lane || own ? null : r.parent_id !== null ? max + 1 : max, interactive: lane ? slots : null,
         }, started, started || took ? tierTokens(w.view, r.tier) : null, !fast && !own && !lane && f.idle, live);
         // The client left, or shutdown answered the claim: nothing is leased to nobody.
         if (got === "gone") return null;
@@ -578,7 +574,7 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
     if (got !== undefined) return got;
     if (cooled) return coolReply(cooled);
     if (limited && lane) return { lease: null, retryAfter: CLAIM_RETRY_S, reason: `your helpers hold ${slots} interactive calls, your Interactive slots (Connect page, My settings)`, reserve: set.reserve };
-    if (limited) return { lease: null, retryAfter: CLAIM_RETRY_S, reason: `your helpers run ${max} calls, your limit of calls at once (Connect page, My settings)`, reserve: set.reserve };
+    if (limited) return { lease: null, retryAfter: CLAIM_RETRY_S, reason: `this Task Runner runs ${max} calls, its Max calls at once (Connect page)`, reserve: set.reserve };
     return null;
   };
   return {
@@ -593,7 +589,7 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
       ...(!tooLong && oldHelper && { reason: `${oldHelper} queued workspace call${oldHelper === 1 ? "" : "s"} need a helper of ${WORKSPACE_HELPER} or newer, this one is ${claim.helperVersion}: update the Task Runner` }),
       ...(tooLong && { reason: `${tooLong} queued call${tooLong === 1 ? " needs" : "s need"} more time than the ${Math.max(0, Math.floor((claim.maxTimeoutSeconds! * 1000 - (now - nowMs)) / 60_000))} min this Task Runner's harness login has before its refresh` }) }),
     slots: () => last?.slots ?? 0,
-    maxCalls: async (now) => last?.maxCalls ?? settingsOf(await runners.loadRunnerSnapshot(db, now), login).maxCalls,
+    maxCalls: async (now) => last?.maxCalls ?? (await runners.loadClaimFacts(db, caller, { now })).maxCalls,
   };
 }
 
@@ -626,7 +622,7 @@ const RENEWAL_SAME_MS = 60_000;
  * the caller started, approved or took (started.ts); `tiered`: for that work or a call bound to another person, the credentials that
  * serve its tier (started.ts tierTokens); null for other work.
  */
-async function leaseOne(db: Db, caller: Caller, claim: Claim, r: Cand, timeoutMs: number | null, caps: { perLogin: number | null; interactive: number | null }, started: boolean, tiered: readonly number[] | null, clearIdle: boolean, live: () => boolean): Promise<Extract<ClaimReply, { lease: object }>["lease"] | "limit" | "gone" | "old" | null> {
+async function leaseOne(db: Db, caller: Caller, claim: Claim, r: Cand, timeoutMs: number | null, caps: { perRunner: number | null; interactive: number | null }, started: boolean, tiered: readonly number[] | null, clearIdle: boolean, live: () => boolean): Promise<Extract<ClaimReply, { lease: object }>["lease"] | "limit" | "gone" | "old" | null> {
   const source = await runners.loadLeaseSource(db, r.id);
   if (!source) return null;
   const bundle = JSON.parse(source.bundle) as Omit<TaskBundle, "callId">;
@@ -975,7 +971,8 @@ class CallPoller {
 
   #schedule(): void {
     if (this.#timer || this.#running || !this.#waiting.size) return;
-    this.#timer = setTimeout(() => void this.#tick(), Math.max(0, this.#last + allocation.pollMs - Date.now()));
+    // The process's poller serves every job's calls: its ticks run as no job's (src/runner/job-scope.ts).
+    this.#timer = outsideJob(() => setTimeout(() => void this.#tick(), Math.max(0, this.#last + allocation.pollMs - Date.now())));
   }
 
   async #tick(): Promise<void> {
@@ -1062,10 +1059,11 @@ const pollerOf = (db: Db): CallPoller => {
  * because of its item (runners.ITEM_WITHDRAWN_PREFIX: merged or closed, its work ended, or taken over by a person's workflow) throws an
  * ItemWithdrawnError: the item is skipped without a failure, and nothing plans it again on that account. While the
  * call is leased, each poll runs the tool calls of the workspace bound to the call (src/build/workspace-relay.ts), which also run as soon as their wake
- * arrives. The helper's progress lines go to `onProgress`, each once. `workspace` gives the session they run on (default: the process's session on the workspace, jobSession).
+ * arrives; with the setting workspace_tool_host `pool` the workspace's tool host serves them instead (src/build/workspace-host.ts), and the wait
+ * only reads the call. The helper's progress lines go to `onProgress`, each once. `workspace` gives the session they run on (default: the process's session on the workspace, jobSession).
  */
 export async function awaitCall(db: Db, id: number, opts: AwaitOptions = {}): Promise<Outcome> {
-  const ws = await WorkspaceServer.open(db, id, opts.workspace);
+  const ws = (await toolHostMode(db)) === "pool" ? null : await WorkspaceServer.open(db, id, opts.workspace);
   const poller = pollerOf(db);
   poller.hold(id, { workspaceId: ws?.workspaceId ?? null });
   try {
@@ -1080,6 +1078,12 @@ type AwaitOptions = {
   onProgress?: (line: string) => void; maxWaitMs?: number; log?: (line: string) => void; workspace?: (db: Db, workspaceId: number) => ToolSession;
   /** Asked on each poll while the call is queued: a reason withdraws it and throws a GivenBackError (its bound runner can no longer take it). */
   giveBack?: (nowMs: number) => Promise<string | null>;
+  /**
+   * Asked on each poll while the call is queued, after the checks above, with the time the next of them that a wait alone can make
+   * due falls due (the follow-up's stick, `maxWaitMs`; Infinity for none), and with `leased` on each poll while a Task Runner runs
+   * the call and the pool's host serves its workspace tools (Infinity): it may throw to park the caller's job (src/runner/park.ts).
+   */
+  park?: (due: number, leased?: boolean) => Promise<void>;
 };
 
 const parseJson = (v: string | null): unknown => {
@@ -1158,9 +1162,15 @@ async function pollCall(db: Db, id: number, opts: AwaitOptions, ws: WorkspaceSer
           continue;
         }
         // Only time in the queue counts; a helper running the call is not waiting.
-        if (opts.maxWaitMs !== undefined && queued.queuedMs + (queued.queuedSince === null ? 0 : nowMs - queued.queuedSince) >= opts.maxWaitMs) {
+        const inQueue = queued.queuedMs + (queued.queuedSince === null ? 0 : nowMs - queued.queuedSince);
+        if (opts.maxWaitMs !== undefined && inQueue >= opts.maxWaitMs) {
           if (await withdrawCall(db, id, "no helper took the call in time", ["queued"])) throw new WaitLimitError(CALL_WAIT_LIMIT);
           continue;
+        }
+        if (opts.park) {
+          const since = queued.queuedSince ?? queued.since;
+          await opts.park(Math.min(opts.maxWaitMs === undefined ? Infinity : nowMs + opts.maxWaitMs - inQueue,
+            queued.parentId === null ? Infinity : since + (poll.parentLive ? STICKY_CAP_MS : STICKY_MS)));
         }
         if (nowMs - lastLog >= allocation.logEveryMs) {
           lastLog = nowMs;
@@ -1169,6 +1179,8 @@ async function pollCall(db: Db, id: number, opts: AwaitOptions, ws: WorkspaceSer
       }
     }
     if (r.state === "leased" && ws && poll.tools) await ws.serve();
+    // A running call needs nothing of this process when the pool's host serves its tools: its end, or its lease's loss, wakes the job.
+    if (r.state === "leased" && !ws && opts.park) await opts.park(Infinity, true);
     if (r.progress !== null && r.progress !== lastProgress) {
       lastProgress = r.progress;
       try { opts.onProgress?.(r.progress); } catch { /* progress is best effort */ }

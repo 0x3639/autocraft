@@ -1,9 +1,10 @@
 // Ending a lease without a reply: back to the queue, or failed (not exported by index.ts). Each joins the caller's transaction or opens its own.
+import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { finishRuns } from "../inference/index.ts";
 import type { RunEnd } from "../inference/types.ts";
-import { dropQueueCache } from "./calls-shared.ts";
+import { callDomain, callsWrite, dropQueueCache } from "./calls-shared.ts";
 
 /** Keeps the secret hash of a lease that ended or went back to the queue, so its routes answer 410. */
 export async function bury(db: Db, rows: { id: number; hash: string | null }[], now: number): Promise<void> {
@@ -18,7 +19,7 @@ export type ReleasedBy = { login: string; tokenId: number | null; waitMs: number
 
 /** Puts a leased call back in the queue without using an attempt; true when this call changed (the lease was still the one named). */
 export async function unlease(db: Db, r: { id: number; runId: number | null; hash: string | null }, why: string, now: number, releasedBy: ReleasedBy | null = null): Promise<boolean> {
-  return await db.write(async () => {
+  return await callsWrite(db, [callDomain(r.id)], async () => {
     const q = queryDb(db);
     const up = await q.run(q.k.updateTable("main.remote_calls").set((eb) => ({
       state: "queued", lease_secret_hash: null, token_id: null, claim_id: null, lease_timeout_ms: null, started_at: null, queued_since: now, error: why, progress: null, picked_by: null, picked_at: null, pick_until: null,
@@ -27,6 +28,7 @@ export async function unlease(db: Db, r: { id: number; runId: number | null; has
     if (Number(up.changes) !== 1) return false;
     await bury(db, [{ id: r.id, hash: r.hash }], now);
     if (r.runId !== null) await finishRuns(db, [{ id: r.runId, state: "failed", error: why, summary: "returned to the queue" }]);
+    await wakeJobs(db, [wakeKey.call(r.id)]);
     dropQueueCache(db);
     return true;
   });
