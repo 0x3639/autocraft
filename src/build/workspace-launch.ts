@@ -5,8 +5,11 @@
 //   seeding    → ready     `git archive <base_sha>` from AutoCraft's clone streamed into `ws untar`, which commits it
 //   ready      → parked    no call for IDLE_PARK_MS, or at once for a pushing item session whose item has no queued or
 //                          running task; no bound remote call queued or leased and no background command running:
-//                          checkpoint, pod deleted, volume kept (PARKED_VOLUME_MS, then deleted)
-//   parked     → requested its bound remote call is queued or leased, or a session asks for it (resumeWorkspace). The new
+//                          checkpoint, pod deleted, volume kept (PARKED_VOLUME_MS, then deleted). With workspace_wait_park, also
+//                          an item session's workspace whose run waits on something that does not use it (waitParks).
+//   parked     → requested its bound remote call is queued or leased, or a session asks for it (resumeWorkspace). With
+//                          workspace_wait_park, an item session's workspace whose call is only queued waits while the pool has
+//                          requests waiting (waitHolds), and comes back when the call is leased. The new
 //                          pod uses the kept volume, which seeding only checks (never seeds again); without one, seeding
 //                          fills a new volume from the base and applies the checkpoint. A resume onto a volume whose node
 //                          is gone drops the volume and rebuilds, unless the last checkpoint failed.
@@ -53,7 +56,10 @@ import { CARGO_MARK_FILE, changedFrom, parseLsTree, type CopyMark } from "../wor
 import { describeHeader, endWorkspace, execInWorkspace, execWs, getCheckpoint, getWorkspace, itemSessionOf, limitsOf, LIVE_STATES, moveWorkspace, POD_STATES, RESUME_TRIES, resumeWorkspace, type WorkspaceRow, type WorkspaceStateName, type WsCallResult } from "./workspaces.ts";
 import { effect } from "../db/effects.ts";
 import { liveSessions, liveTasks, liveTasksMany } from "../data/task/index.ts";
-import type { ItemKey } from "../item/contract.ts";
+import { loadOpenTasks, workspaceInUse } from "../data/build/index.ts";
+import { readConfig, SETTINGS } from "../data/control/index.ts";
+import { workspaceSlotWaiters } from "../data/item/index.ts";
+import { itemId, type ItemKey } from "../item/contract.ts";
 import { workspaceFreed, workspaceReady } from "./core-events.ts";
 
 export const SEED_LIMIT_MS = 10 * 60_000;
@@ -136,7 +142,13 @@ export async function sweepStuckCalls(db: Db, now: number): Promise<number> {
 type EnvRow = { id: string; enabled: boolean };
 /** `ended`: the item session the workspace belongs to has ended; `idle`: it is a pushing session whose `item` has no live task. */
 type Release = { kind: "ended" } | { kind: "idle"; item: ItemKey };
-type Ctx = { d: LauncherDeps; state: WorkspaceState; api: KubeApi; env: EnvRow; s: KubeSettings; now: () => number; pass: WorkspacePass; release: Map<number, Release> };
+/**
+ * What a pass reads to park an item session's workspace while its run waits (workspace_wait_park): the grace and the condition,
+ * whether the pool has requests waiting (`requested` rows, or items waiting for a workspace slot), and per item whose session
+ * holds an idle ready workspace its open gate build tasks: when the first was queued, and whether one is still queued.
+ */
+type WaitPark = { graceMs: number; when: "pool" | "pool-or-long"; pressure: boolean; items: Map<number, ItemKey>; gate: Map<string, { since: number; queued: boolean }> };
+type Ctx = { d: LauncherDeps; state: WorkspaceState; api: KubeApi; env: EnvRow; s: KubeSettings; now: () => number; pass: WorkspacePass; release: Map<number, Release>; waitPark: WaitPark | null };
 
 const clean = (s: string | undefined): string => (s ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 300);
 const errText = (e: unknown): string => clean(e instanceof Error ? e.message : String(e));
@@ -161,7 +173,7 @@ export async function workspacePass(d: LauncherDeps, state: WorkspaceState): Pro
     const s = envSettings(env);
     if (s.warmWriter) continue;
     try {
-      await envPass({ d, state, api, env, s, now: d.now ?? Date.now, pass: { rows: [], calls: new Map(), bound: new Map() }, release: new Map() });
+      await envPass({ d, state, api, env, s, now: d.now ?? Date.now, pass: { rows: [], calls: new Map(), bound: new Map(), queuedSince: new Map() }, release: new Map(), waitPark: null });
     } catch (e) {
       d.log(`workspace launcher: ${env.id}: ${(e as Error).stack ?? e}`);
     }
@@ -182,13 +194,16 @@ async function envPass(c: Ctx): Promise<void> {
   const [pods, pvcs] = await Promise.all([api.listPods(ns, workspaceEnvSelector(c.env.id)), api.listPvcs(ns, workspaceEnvSelector(c.env.id))]);
   c.pass = await loadWorkspacePass(c.d.db, c.env.id, c.now());
   c.release = await sessionRelease(c);
+  c.waitPark = await waitParkOf(c);
   for (const w of c.pass.rows) if (!c.state.busy.has(w.id)) await advance(c, w, pods);
 
   const back = c.state.backoff.get(c.env.id);
   if (c.env.enabled && !(back && back > c.now())) {
     const rows = await liveRows(c);
     let active = rows.filter((w) => POD_STATES.includes(w.state as WorkspaceStateName)).length;
-    for (const w of rows) {
+    // With workspace_wait_park, a workspace whose call a Task Runner already leased starts first: its session waits for it.
+    const order = c.waitPark ? [...rows].sort((a, b) => Number(boundCall(c, b) === "leased") - Number(boundCall(c, a) === "leased")) : rows;
+    for (const w of order) {
       if (w.state !== "requested" || c.state.busy.has(w.id)) continue;
       if (active >= s.workspaceSlots) break;
       if (w.layout === LAYOUT_CI && w.prepared === null) {
@@ -243,6 +258,75 @@ async function sessionRelease(c: Ctx): Promise<Map<number, Release>> {
   }
   return out;
 }
+
+/** The gate's build steps on a build pod (src/task/build-check.ts), loaded here: that module reaches this one through its imports. */
+const gateSteps = async (): Promise<Set<string>> => {
+  const g = await import("../task/build-check.ts");
+  return new Set([g.LINT_STEP, g.LICENCES_STEP, g.BUILD_CHECK_STEP]);
+};
+
+/** The pass's WaitPark, or null while workspace_wait_park is off. */
+async function waitParkOf(c: Ctx): Promise<WaitPark | null> {
+  const db = c.d.db;
+  const cfg = await readConfig(db, [SETTINGS.workspaceWaitPark.name, SETTINGS.workspaceWaitParkGraceSec.name, SETTINGS.workspaceWaitParkWhen.name]);
+  if (!cfg.workspaceWaitPark) return null;
+  const graceMs = cfg.workspaceWaitParkGraceSec * 1000;
+  const pressure = c.pass.rows.some((w) => w.state === "requested") || await workspaceSlotWaiters(db) > 0;
+  const now = c.now();
+  // Only an idle ready workspace with no bound call can be in a gate wait; a parked one is held only by its queued call.
+  const idle = c.pass.rows.filter((w) => w.state === "ready" && itemSessionOf(w) !== null && !c.pass.bound.has(w.id) && now - lastCallOf(w) >= graceMs);
+  const items = new Map<number, ItemKey>();
+  const gate = new Map<string, { since: number; queued: boolean }>();
+  if (idle.length) {
+    const sessions = new Map((await liveSessions(db)).map((s) => [s.id, s.item]));
+    for (const w of idle) {
+      const item = sessions.get(itemSessionOf(w)!);
+      if (item) items.set(w.id, item);
+    }
+    if (items.size) {
+      const steps = await gateSteps();
+      for (const [key, tasks] of await loadOpenTasks(db, [...items.values()])) {
+        const open = tasks.filter((t) => steps.has(t.step));
+        if (open.length) gate.set(key, { since: Math.min(...open.map((t) => Date.parse(t.queuedAt))), queued: open.some((t) => t.state === "queued") });
+      }
+    }
+  }
+  return { graceMs, when: cfg.workspaceWaitParkWhen, pressure, items, gate };
+}
+
+/** When the workspace was last used: its last call, or its arrival at ready. */
+const lastCallOf = (w: WorkspaceRow): number => Math.max(Date.parse(w.state_at), w.last_call_at ? Date.parse(w.last_call_at) : 0);
+
+/**
+ * Why a ready item session's workspace parks now while its task run waits on something that does not use it, or null. The wait is
+ * a gate build task on a build pod (open since `grace` or longer), or the session's model call queued for `grace` or longer with no
+ * Task Runner taking it. It parks while the pool has requests waiting, or, with `pool-or-long`, when the wait is known to be long (a
+ * gate build task still queued). Never while a bound call is leased (its session's tool calls run here), a call runs in the pod, a
+ * background command may still run, or within `grace` of the workspace's last call.
+ */
+function waitParks(c: Ctx, w: WorkspaceRow, now: number, bound: "queued" | "leased" | null): string | null {
+  const wp = c.waitPark;
+  if (!wp || itemSessionOf(w) === null || bound === "leased" || now - lastCallOf(w) < wp.graceMs) return null;
+  if (callRunning(c, w.id, now) || backgroundRunning(c, w, now)) return null;
+  const pool = "the workspace pool has requests waiting";
+  if (bound === "queued") {
+    const since = c.pass.queuedSince.get(w.id);
+    if (since === undefined || !Number.isFinite(since) || now - since < wp.graceMs || !wp.pressure) return null;
+    return `its model call has waited ${Math.round((now - since) / 1000)} s for a Task Runner and ${pool}`;
+  }
+  const item = wp.items.get(w.id);
+  const gate = item ? wp.gate.get(itemId(item)) : undefined;
+  if (!gate || now - gate.since < wp.graceMs) return null;
+  if (wp.pressure) return `its run waits for a gate build task and ${pool}`;
+  if (wp.when === "pool-or-long" && gate.queued) return "its run waits for a gate build task that is still queued";
+  return null;
+}
+
+/**
+ * Whether a parked workspace stays parked though its bound call is queued: an item session's, while the pool has requests waiting
+ * (workspace_wait_park). It comes back once a Task Runner leases the call (here, or the call's first tool call), or a session asks.
+ */
+const waitHolds = (c: Ctx, w: WorkspaceRow): boolean => !!c.waitPark?.pressure && itemSessionOf(w) !== null;
 
 /** The re-check for a workspace that left its slot; nothing for one that held none (requested, parked). */
 async function freed(c: Ctx, from: string): Promise<void> {
@@ -510,6 +594,7 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[]): Promise<void> {
   }
   if (w.state === "parked") {
     const bound = resumesFor(c, w);
+    if (bound === "queued" && waitHolds(c, w)) return;
     if (bound) {
       if (await resumeWorkspace(c.d.db, w.id, now)) c.d.log(`workspace launcher: workspace ${w.id} resuming for call ${w.remote_call_id} (${bound})${w.pvc ? " on its volume" : "; rebuilding from base and checkpoint"}`);
       return;
@@ -594,8 +679,15 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[]): Promise<void> {
     return;
   }
   // ready
-  const lastCall = Math.max(Date.parse(w.state_at), w.last_call_at ? Date.parse(w.last_call_at) : 0);
+  const lastCall = lastCallOf(w);
   const bound = boundCall(c, w);
+  const waiting = waitParks(c, w, now, bound);
+  if (waiting) {
+    // Parked only if nothing started using it while the checkpoint ran: no call, no lease, no tool call since this look.
+    const seen = w.last_call_at;
+    return background(c, w.id, () => park(c, w.id, waiting, async () =>
+      !await workspaceInUse(c.d.db, w.id, c.now()) && (await getWorkspace(c.d.db, w.id))?.last_call_at === seen));
+  }
   if (bound === "leased" && now - lastCall > LEASE_TOUCH_MS) {
     const at = new Date(now).toISOString();
     await patchWorkspaces(c.d.db, [{ id: w.id, whereState: ["ready"], set: { last_call_at: at, updated_at: at } }]);
