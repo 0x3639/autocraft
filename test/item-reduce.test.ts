@@ -267,6 +267,20 @@ test("a goal set on an idle row is stored, and the automatic rule needs an opted
     assert.equal(applyCommands(low, [{ word: "merge", fullReview: false }], person, o).row.weight, 2, "a weight a person gave is kept");
     assert.ok(!applyCommands(row!, [{ word: "merge", fullReview: false }], person, o).row.weightGiven, "the person default a command without a weight leaves is not a given weight");
 
+    // The person default a command without a weight word leaves is still lowered when the rule starts the item again.
+    const plain: ItemEvent = { item: key(3), at: at(3), key: "comment:p3", kind: "command", by: person, commands: [{ word: "merge", fullReview: false }], text: "merge" };
+    await reduceItem(db, plain, realDeps({ optedIn: true, runs }));
+    const lifted = await loadItemRow(db, key(3));
+    assert.equal(lifted?.weight, 5, "the person's command lifted the automatic weight to the person default");
+    assert.equal(lifted?.weightGiven, false);
+    await reduceItem(db, { item: key(3), at: at(3), key: "reopen:3", kind: "reopened" }, realDeps({ optedIn: true, runs }));
+    assert.equal((await loadItemRow(db, key(3)))?.goal, null, "the item is idle again");
+    await reduceItem(db, { item: key(3), at: at(4), key: "auto:2", kind: "auto-eligible" }, realDeps({ optedIn: true, runs }));
+    const again = await loadItemRow(db, key(3));
+    assert.equal(again?.goal, "merge", "the rule started the item again");
+    assert.ok(again!.weight < 5, "a default weight no person gave is lowered again");
+    assert.equal(again?.weightAuto, true);
+
     // A weight a person gave that equals the person default is kept when the rule starts the item, too.
     const personDefault = (await loadItemRow(db, key(1)))!.weight;
     const given: ItemEvent = { item: key(4), at: at(1), key: "comment:w4", kind: "command", by: { login: "mira", at: at(1), via: "github" }, commands: [{ word: "weight", weight: personDefault }], text: `weight ${personDefault}` };
