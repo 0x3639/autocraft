@@ -9,7 +9,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Db } from "./helpers/raw-db.ts";
 import { isLockTimeout } from "../src/db/errors.ts";
-import { forgetDomainSetting, itemDomain, JOBS_DOMAIN } from "../src/db/domains.ts";
+import { forgetDomainSetting, itemDomain, JOBS_DOMAIN, mergeDomain } from "../src/db/domains.ts";
+import { openBurst, recordCarLanded, releaseEjection } from "../src/data/merge/train.ts";
 import { claimCliJob, claimJob, enqueueJobs, loadJobs, type NewJob } from "../src/data/jobs/index.ts";
 import { takeWriteLockTimes } from "../src/db/lock-stats.ts";
 import { tripStage, resumeTrips } from "../src/data/control/trips.ts";
@@ -506,6 +507,104 @@ test("calls domains: a submit and a withdrawal of one leased call end it once, a
       assert.equal(state, s.accepted ? "done" : "failed", `round ${round}: the stored end is the one its writer was told`);
     }
   } finally {
+    await t.close();
+  }
+});
+
+// ---- the merge domain: one repo's train writes ----------------------------------------------------------------------------
+
+const TRAIN_A = "org/a", TRAIN_B = "org/b";
+const TRAIN_AT = "2026-12-01T12:00:00.000Z";
+const carOf = (repo: string, numbers: number[]) => ({ repo, base: "m0", tip: "t0", below: null, root: "m0", members: numbers.map((n) => ({ number: n, head: `h${n}`, resolved: false })) });
+
+/** A write under `locks` that stays open until `release`: a merge pass's transaction still running. */
+function holdOpenWrite(db: Db, locks: string[], fn: () => Promise<unknown> = async () => undefined): { release: () => void; done: Promise<unknown> } {
+  let release!: () => void;
+  const held = new Promise<void>((r) => { release = r; setTimeout(r, 30_000).unref(); });
+  return { release, done: db.write(async () => { await fn(); await held; }, { locks }) };
+}
+
+/** Whether `p` settled within `ms`. */
+const settlesWithin = async (p: Promise<unknown>, ms: number): Promise<boolean> =>
+  await Promise.race([p.then(() => true, () => true), sleep(ms).then(() => false)]);
+
+test("merge domain: one repo's car openings and landings run one at a time (distinct branches, one landing); other repos and other items run alongside", { skip: needsPg, timeout: 60_000 }, async () => {
+  const t = await testDatabase();
+  const holds: { release: () => void }[] = [];
+  const holdOpen = (db: Db, locks: string[], fn?: () => Promise<unknown>) => { const h = holdOpenWrite(db, locks, fn); holds.push(h); return h; };
+  try {
+    const [a, b] = [await t.open({ app: true }), await t.open({ app: true })];
+    await setDomains(a, "item,merge");
+
+    // A car opening whose transaction is still open: another opening of the repo counts its branches only after it commits.
+    const first = holdOpen(a, [mergeDomain(TRAIN_A)], () => openBurst(a, [carOf(TRAIN_A, [1])], TRAIN_AT, "r1"));
+    await sleep(100);
+    const second = openBurst(b, [carOf(TRAIN_A, [2])], TRAIN_AT, "r2");
+    const other = openBurst(b, [carOf(TRAIN_B, [3])], TRAIN_AT, "r3");
+    assert.ok(await settlesWithin(other, 2_000), "another repo's opening runs while the repo's is open");
+    assert.equal(await settlesWithin(second, 200), false, "the same repo's opening waits");
+    first.release();
+    await Promise.all([first.done, second]);
+    const branches = (await a.prepare("SELECT branch FROM merge_batches WHERE repo = ?").all(TRAIN_A) as { branch: string }[]).map((r) => r.branch);
+    assert.equal(new Set(branches).size, 2, `each car of the repo has its own branch: ${branches.join(", ")}`);
+
+    // Two landings of one car: the second sees the first's record and writes none.
+    const car = Number((await a.prepare("SELECT id FROM merge_batches WHERE repo = ? ORDER BY id LIMIT 1").get(TRAIN_A))!.id);
+    const landing = { repo: TRAIN_A, car, at: TRAIN_AT, mainSha: "m1", runId: "r4", by: "pipeline", members: [{ number: 1, head: "h1", path: "maintainer" as const }] };
+    const locks = [itemDomain({ repo: TRAIN_A, number: 1 }), mergeDomain(TRAIN_A)];
+    const land1 = holdOpen(a, locks, () => recordCarLanded(a, landing));
+    await sleep(100);
+    const land2 = recordCarLanded(b, landing);
+    assert.equal(await settlesWithin(land2, 200), false, "the second landing waits for the first");
+    land1.release();
+    await land1.done;
+    assert.equal((await land2).was, "merged", "the second landing found the car landed");
+    const merges = Number((await a.prepare("SELECT count(*) AS n FROM merges WHERE repo = ? AND number = 1").get(TRAIN_A))!.n);
+    assert.equal(merges, 1, "one merges row for the one landing");
+
+    // A landing names its members' item domains: it waits for a member's item write and not for another item's.
+    const [car2] = await openBurst(a, [carOf(TRAIN_A, [5])], TRAIN_AT, "r5");
+    const otherItem = holdOpen(a, [itemDomain({ repo: TRAIN_A, number: 99 })]);
+    await sleep(100);
+    assert.ok(await settlesWithin(recordCarLanded(b, { ...landing, car: car2!.id, members: [{ number: 5, head: "h5", path: "rule" }] }), 2_000), "another item's write does not hold the landing");
+    otherItem.release();
+    await otherItem.done;
+    const [car3] = await openBurst(a, [carOf(TRAIN_A, [6])], TRAIN_AT, "r6");
+    const member = holdOpen(a, [itemDomain({ repo: TRAIN_A, number: 6 })]);
+    await sleep(100);
+    const land3 = recordCarLanded(b, { ...landing, car: car3!.id, members: [{ number: 6, head: "h6", path: "rule" }] });
+    assert.equal(await settlesWithin(land3, 200), false, "a member's item write holds the landing");
+    member.release();
+    await Promise.all([member.done, land3]);
+  } finally {
+    for (const h of holds) h.release();
+    await t.close();
+  }
+});
+
+test("merge domain: an item step that releases an ejection runs again under the writer lock exclusive, after the repo's open train write", { skip: needsPg, timeout: 60_000 }, async () => {
+  const t = await testDatabase();
+  let pass: { release: () => void; done: Promise<unknown> } | undefined;
+  try {
+    const [a, b, c] = [await t.open({ app: true }), await t.open({ app: true }), await t.open({ app: true })];
+    await setDomains(a, "item,merge");
+    takeWriteLockTimes();
+    pass = holdOpenWrite(a, [mergeDomain(TRAIN_A)]);
+    await sleep(100);
+    const modes: string[][] = [];
+    const item = { repo: TRAIN_A, number: 1 };
+    const step = b.write(async () => {
+      modes.push(await writerModes(c));
+      await releaseEjection(b, "mira", { ...item, head: "h1" }, 7, "a test");
+    }, { locks: [itemDomain(item)] });
+    assert.equal(await settlesWithin(step, 300), false, "under the writer lock exclusive it waits for the open train write");
+    pass.release();
+    await Promise.all([pass.done, step]);
+    assert.deepEqual(modes, [["ShareLock", "ShareLock"], ["ExclusiveLock"]], "first beside the train write, then alone");
+    assert.equal(takeWriteLockTimes().domainRestarts, 1);
+    assert.equal(Number((await a.prepare("SELECT count(*) AS n FROM audit WHERE action = 'batch-again'").get())!.n), 1, "one release recorded");
+  } finally {
+    pass?.release();
     await t.close();
   }
 });

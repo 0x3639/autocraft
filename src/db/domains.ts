@@ -32,6 +32,9 @@ export const classOf = (key: string): string => {
 /** The domain of one item's core rows (row, events, tasks, runs, questions, effects). */
 export const itemDomain = (item: { repo: string; number: number }): string => `item:${item.repo}#${item.number}`;
 
+/** The domain of one repo's merge train rows (cars, their members, runs, checks and ejections, the main mark). */
+export const mergeDomain = (repo: string): string => `merge:${repo}`;
+
 /**
  * The domain of the job queue: the `jobs` rows' states (queued, running, ended) with their work leases and lane state. One key
  * for every job: a claim's block rules reach across steps, repos and lanes (src/data/jobs/queue.ts claimJob), so claims,

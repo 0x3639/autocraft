@@ -135,7 +135,7 @@ test("the line a car waits on follows its checks: the first check that reports r
   const tips: Record<string, Tip> = { [tip]: {} };
   const { db, deps } = await setup(tips);
   const [car] = await openBurst(db, [{ repo: "app", base: sha("0"), tip, below: null, root: sha("0"), members: [{ number: 5, head: sha("5"), resolved: false }], state: "open" }], NOW, "t");
-  await updateCars(db, [{ id: car!.id, at: NOW, set: { pr: { number: 9, url: "https://github.com/o/app/pull/9" }, prAt: "2026-12-01T10:05:00.000Z", summary: `${SILENT_NOTE} yet; the 30-minute bound ends at 10:35 UTC` } }]);
+  await updateCars(db, "app", [{ id: car!.id, at: NOW, set: { pr: { number: 9, url: "https://github.com/o/app/pull/9" }, prAt: "2026-12-01T10:05:00.000Z", summary: `${SILENT_NOTE} yet; the 30-minute bound ends at 10:35 UTC` } }]);
   const ci = githubCarCi(db, deps);
   const wait = async () => (await carLines(db, await loadTrain(db, "app"), new Date(NOW)))[0]!;
   await ci.read((await loadCars(db, [car!.id])).get(car!.id)!);
