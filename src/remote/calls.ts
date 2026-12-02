@@ -98,7 +98,7 @@ export type NewCall = {
   /** Only this user's own Task Runners take the call (a maintainer's conversation turn); a follow-up keeps its parent's. */
   forLogin?: string;
   /**
-   * With forLogin: the call runs in one of that user's Task Runner slots and counts toward their Max calls at once, never in
+   * With forLogin: the call runs in one of that user's Task Runner slots and counts toward that runner's own Max calls at once, never in
    * the own lane (Claim.ownLane), which is for short turns; a follow-up keeps its parent's.
    */
   boundSlot?: boolean;
@@ -321,7 +321,7 @@ function claimOrderAll(q: ReturnType<typeof orderedOf>, reads: OrderReads, calle
   const startedWork = (r: Cand): boolean => r.forLogin === null && started.owners(r.refs, r.fallbackLogin).size > 0;
   // Started work comes next, in queue order (started.ts): on a shared runner every person's, ahead of automatic work; the caller's
   // own also when they picked it or no shared runner has room for it, by no repo, task, item choice or Manual only, in a slot that
-  // counts toward their Max calls at once. Another user's pick that counts keeps the call with its picker.
+  // counts toward that runner's own Max calls at once. Another user's pick that counts keeps the call with its picker.
   const startedHere = q.ordered.filter((r) => startedWork(r) && !fallbacks.has(r.id) && live(r) && !released(r) && tiers.has(r.tier) && fast(r)
     && !(picker(r) !== null && !(picker(r) === login && startedBy(started, r, login)))
     && (shares(r) || (startedBy(started, r, login) && (picker(r) === login || !room(r)))));

@@ -3,6 +3,7 @@
 import type { Expression, SqlBool } from "kysely";
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { atomically } from "../../db/rows.ts";
 import { ciEq, indexedBy, literal, ref, schemaEb, type Eb, type Ex } from "../../db/kx.ts";
 import { setRunProgress } from "../inference/index.ts";
 import { NOT_STARTED_STATES } from "../control/index.ts";
@@ -126,16 +127,20 @@ export async function loadLeaseBundle(db: Db, secret: string, now: number): Prom
   return f ? { lease: f.lease, bundle: f.bundle!, harness: f.harness, harnessVersion: f.harnessVersion, referenceRepo: f.referenceRepo } : null;
 }
 
-/** Fast path of a heartbeat: one compare-and-set update guarded by the lease, the lost test and a valid credential. */
+/**
+ * Fast path of a heartbeat: one compare-and-set update guarded by the lease, the lost test and a valid credential. It
+ * takes only row locks: it writes the leased call's own heartbeat, progress and start time, and its guard reads rows whose
+ * change it races with anyway (a lease that ends a moment later is found by the next heartbeat).
+ */
 export async function heartbeatLease(db: Db, secret: string, h: { progress: string | null; phase: string | null }, now: number): Promise<{ runId: number | null } | null> {
   if (!validSecret(secret)) return null;
   const q = queryDb(db);
-  const r = await q.get(q.k.updateTable("main.remote_calls").set((eb) => ({
+  const r = await atomically(db, 1, () => q.get(q.k.updateTable("main.remote_calls").set((eb) => ({
     heartbeat_at: now, ...(h.progress !== null && { progress: h.progress }),
     ...(h.phase === "running" && { started_at: eb.case().when("started_at", "is", null).then(now).else(eb.ref("started_at")).end() }),
   })).where("lease_secret_hash", "=", sha256hex(secret)).where("state", "=", "leased")
     .where((eb) => eb.not(lostLeaseExpr(db, eb, now))).where((eb) => credentialLive(eb, "remote_calls.token_id", new Date(now).toISOString()))
-    .returning(["id", "run_id"]));
+    .returning(["id", "run_id"])));
   if (!r) {
     // No row: the lease is lost, ended or its credential gone; the slow path ends it as needed and the route answers 410.
     await findLease(db, secret, now);

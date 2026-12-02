@@ -62,6 +62,12 @@ export type Said = { line: string; head: string };
 
 const said = (line: string, head: string): Said => ({ line, head });
 
+/** A merge car as people name it: "car <place>" (1 lands first) and its integration PR once open; the car's own id is not shown. */
+function carName(d: Extract<Wait, { kind: "ci" }>["detail"], capital = false): string {
+  const name = d.car ? `car ${d.car.index}${d.car.pr ? ` (#${d.car.pr.number})` : ""}` : "the merge car";
+  return capital ? name[0]!.toUpperCase() + name.slice(1) : name;
+}
+
 /** Free text inside a headline: up to its first `;`, without parenthesised asides. */
 const plain = (s: string): string => s.split(";")[0]!.replace(/\s*\([^()]*\)/g, "");
 
@@ -160,19 +166,18 @@ function waitSaid(wait: Wait): Said {
       }
       if (d.batch !== undefined && d.held && d.until) {
         const until = when(d.until);
-        return said(t("Merge car {batch} did not land ({reason}); it is tried again at {until}.", { batch: d.batch, reason: oneLine(d.held, 160), until }), t("Merge car {batch} is tried again at {until}", { batch: d.batch, until }));
+        return said(t("{car} did not land ({reason}); it is tried again at {until}.", { car: carName(d, true), reason: oneLine(d.held, 160), until }), t("{car} is tried again at {until}", { car: carName(d, true), until }));
       }
       if (d.batch !== undefined && d.reruns && !wait.ref.startsWith("queue:")) {
-        return said(t("Rerunning merge car {batch}'s failed CI; ends when the rerun finishes.", { batch: d.batch }), t("Rerunning merge car {batch}'s failed CI", { batch: d.batch }));
+        return said(t("Rerunning the failed CI of {car}; ends when the rerun finishes.", { car: carName(d) }), t("Rerunning the failed CI of {car}", { car: carName(d) }));
       }
       const head = short(d.head);
-      const car = d.car ? t("car {index} of {of}", { index: d.car.index, of: d.car.of }) : null;
       const subject = wait.ref.startsWith("queue:")
         ? queueSaid(d.close)
         : d.batch !== undefined
           ? d.total === 0
-            ? said(t("Waiting for CI on merge car {batch}{place} to report; ends when the checks settle.", { batch: d.batch, place: car ? ` (${car})` : "" }), t("Waiting for CI on merge car {batch} to report", { batch: d.batch }))
-            : said(t("Waiting for CI on merge car {batch} ({place}{running} of {total} checks running); ends when the checks settle.", { batch: d.batch, place: car ? `${car}, ` : "", running: d.running, total: d.total }), t("Waiting for CI on merge car {batch}", { batch: d.batch }))
+            ? said(t("Waiting for CI on {car} to report; ends when the checks settle.", { car: carName(d) }), t("Waiting for CI on {car} to report", { car: carName(d) }))
+            : said(t("Waiting for CI on {car} ({running} of {total} checks running); ends when the checks settle.", { car: carName(d), running: d.running, total: d.total }), t("Waiting for CI on {car}", { car: carName(d) }))
           : d.build
             ? said(t("Waiting for AutoCraft's build and test of {head} (the repo has no CI); ends when it finishes or the head changes.", { head }), t("Waiting for AutoCraft's build and test of {head}", { head }))
             : d.total === 0 && d.restart
@@ -187,18 +192,35 @@ function waitSaid(wait: Wait): Said {
       const login = d.login ?? (wait.ref.startsWith("login:") ? refTail(wait.ref) : null);
       const ends = t("ends when a runner claims the {task} task.", { task: d.task });
       const theirs = login ? t("Waiting for {login}'s Task Runner", { login }) : "";
-      if (d.shared && login) return said(t("Waiting for a shared Task Runner (all slots busy) or {login}'s Task Runner; {ends}", { login, ends }), t("Waiting for a shared Task Runner"));
+      const repo = wait.ref.startsWith("repo:") ? refTail(wait.ref) : null;
+      // No why: a runner that may take the task has room, and the task waits for its claim.
+      if (d.why === undefined) {
+        if (login && d.shared) {
+          const held = d.sharedAtLimit ? t("Queued for {login}'s Task Runner, as the shared Task Runners are at their Max calls at once; {ends}", { login, ends }) : t("Queued for {login}'s Task Runner, as the shared Task Runners have no free slot; {ends}", { login, ends });
+          return said(held, t("Queued for {login}'s Task Runner", { login }));
+        }
+        if (login) return said(t("Queued for {login}'s Task Runner; {ends}", { login, ends }), t("Queued for {login}'s Task Runner", { login }));
+        return repo
+          ? said(t("Queued for a Task Runner opted in for {repo}; {ends}", { repo, ends }), t("Queued for a Task Runner opted in for {repo}", { repo }))
+          : said(t("Queued for a Task Runner that has opted in; {ends}", { ends }), t("Queued for a Task Runner that has opted in"));
+      }
+      if (d.shared && login) {
+        return said(d.sharedAtLimit
+          ? t("Waiting for a shared Task Runner (Max calls at once reached) or {login}'s Task Runner; {ends}", { login, ends })
+          : t("Waiting for a shared Task Runner (all slots busy) or {login}'s Task Runner; {ends}", { login, ends }), t("Waiting for a shared Task Runner"));
+      }
       if (d.why === "offline" && login)
         return said(t("Waiting for {login}'s Task Runner (offline{since}); {ends}", { login, since: d.offlineSince ? t(" since {at}", { at: when(d.offlineSince) }) : "", ends }), theirs);
       if (d.why === "quota-held" && login) return said(t("Waiting for {login}'s Task Runner (holding back for its usage reserve); {ends}", { login, ends }), theirs);
       if (d.why === "login-refresh" && login) return said(t("Waiting for {login}'s Task Runner (waiting for its login to refresh); {ends}", { login, ends }), theirs);
       if (d.why === "not-ready" && login) return said(t("Waiting for {login}'s Task Runner (not ready to take work); {ends}", { login, ends }), theirs);
       if (d.why === "busy" && login) return said(t("Waiting for {login}'s Task Runner (all slots busy); {ends}", { login, ends }), theirs);
+      if (d.why === "at-limit" && login) return said(t("Waiting for {login}'s Task Runner (Max calls at once reached); {ends}", { login, ends }), theirs);
       if (d.why === "no-model" && login) return said(t("Waiting for {login}'s Task Runner (it offers no model this task needs); {ends}", { login, ends }), theirs);
       if (d.why === "manual-only" && login) return said(t("Waiting for {login}'s Task Runner (set to manual only); it ends when they allow this task or another runner claims it.", { login }), theirs);
       if (d.why === "not-opted-in" || !login) {
-        const repo = wait.ref.startsWith("repo:") ? refTail(wait.ref) : null;
         if (d.why === "busy" && repo) return said(t("Waiting for a Task Runner opted in for {repo} (all slots busy); {ends}", { repo, ends }), t("Waiting for a Task Runner opted in for {repo}", { repo }));
+        if (d.why === "at-limit" && repo) return said(t("Waiting for a Task Runner opted in for {repo} (Max calls at once reached); {ends}", { repo, ends }), t("Waiting for a Task Runner opted in for {repo}", { repo }));
         return repo
           ? said(t("Waiting for a Task Runner opted in for {repo}; {ends}", { repo, ends }), t("Waiting for a Task Runner opted in for {repo}", { repo }))
           : said(t("Waiting for a Task Runner that has opted in; {ends}", { ends }), t("Waiting for a Task Runner that has opted in"));
@@ -240,6 +262,18 @@ function waitSaid(wait: Wait): Said {
         }
         case "mirror": return said(t("Waiting for the mirror to catch up with GitHub; ends when the next sync arrives."), t("Waiting for the mirror to catch up with GitHub"));
         case "deps": return said(t("Waiting for the mirror to read the dependency pins of the head from GitHub; ends when they are read, or after {n} failed reads, when it goes on without them.", { n: DEPS_GIVE_UP_FAILS }), t("Waiting for the mirror to read the dependency pins of the head from GitHub"));
+        case "dep-default": {
+          const commit = d.pin?.commit.slice(0, 7) ?? "";
+          if (d.hidden || !d.pin) return said(t("Waiting for the pinned commit {commit} to reach the default branch of a private repository; ends when it does (checked each time that branch moves).", { commit }), t("Waiting for {commit} to reach the default branch of a private repository", { commit }));
+          const repo = d.pin.repo;
+          if (d.unchecked) return said(t("Waiting for the pinned commit {commit} to reach the default branch of {repo}: GitHub could not say whether it is there, so it is held as not there; ends when a later check finds it there, or with ignore {repo}@{commit}.", { commit, repo }), t("Waiting for {commit} to reach the default branch of {repo} (could not be checked)", { commit, repo }));
+          return said(t("Waiting for the pinned commit {commit} to reach the default branch of {repo}; ends when it does (checked each time that branch moves), or with ignore {repo}@{commit}.", { commit, repo }), t("Waiting for {commit} to reach the default branch of {repo}", { commit, repo }));
+        }
+        case "dep-check": {
+          const commit = d.pin?.commit.slice(0, 7) ?? "";
+          const repo = d.hidden || !d.pin ? t("a private repository") : d.pin.repo;
+          return said(t("Checking whether the pinned commit {commit} is on the default branch of {repo}; ends when GitHub answers, or after {n} failed tries, when it waits as if the commit were not there.", { commit, repo, n: DEPS_GIVE_UP_FAILS }), t("Checking whether {commit} is on {repo}'s default branch", { commit, repo }));
+        }
         case "upstream": {
           const other = d.item ? itemName(d.item) : refTail(wait.ref);
           const reason = d.reason ? ` (${oneLine(d.reason, 120)})` : "";

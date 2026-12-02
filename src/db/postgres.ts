@@ -11,7 +11,8 @@ import type { DB, DbRole, Row } from "./index.ts";
 import { bindParams, parseParams, rewriteForPostgres, rewriteScriptForPostgres, type ParsedParams } from "./params.ts";
 import { plainSchema, SCOPED_SCHEMA } from "./scoped.ts";
 import { fenceSql } from "./fence.ts";
-import { AnswerTimeout, ConnectionLost, isConnectionLost, lostAfterWaiting, neverSent } from "./errors.ts";
+import { DOMAINS_SETTING, DOMAINS_TTL_MS, classOf, domainLockSql, domainLocks, domainSettingGeneration, parseDomainClasses, type DomainClass } from "./domains.ts";
+import { AnswerTimeout, ConnectionLost, isConflict, isConnectionLost, lostAfterWaiting, neverSent } from "./errors.ts";
 import { COLUMNS } from "./types.ts";
 
 /**
@@ -22,9 +23,11 @@ import { COLUMNS } from "./types.ts";
 export const POOL_MAX: Record<DbRole, number> = { dashboard: 8, "dashboard-remote": 4, runner: 4, job: 1, planner: 2, periodic: 2, cli: 1 };
 
 /** Key of the one writer lock every write takes (a write transaction, or a write statement outside one), so writes run one at a time as on SQLite. */
-const WRITER_LOCK = 0x61637772; // "acwr"
+export const WRITER_LOCK = 0x61637772; // "acwr"
 /** First key of the named locks (WriteOptions.lock), taken as two 32-bit keys: a space apart from the single-key writer and migration locks. */
 const NAMED_LOCKS = 0x61636e6c; // "acnl"
+/** Takes the writer lock while the setting `row_writes` is "off": the switch back of the writes that skip it. */
+const ROWS_GATE = `DO $rows$BEGIN IF EXISTS (SELECT 1 FROM settings WHERE key = 'row_writes' AND value = 'off') THEN PERFORM pg_advisory_xact_lock(${WRITER_LOCK}); END IF; END$rows$`;
 /** First key of the session locks of Db.exclusive, taken on a connection of their own. */
 const EXCLUSIVE_LOCKS = 0x61636578; // "acex"
 
@@ -327,12 +330,41 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
     lockWrites(conn);
     await setSession((text) => conn.executeQuery(raw(text)), sessionSettings, "pool connections", (l) => console.warn(l));
   };
-  // A fenced process (src/db/fence.ts) checks its epoch after the writer lock: the check sees every write committed before
-  // it. So it takes the writer lock under a named lock too, first, as every holder of both takes them.
+  // Locks are taken in one order: writer, named, fence, domains. A write takes the writer lock exclusive unless it names a
+  // lock or writes rows only (WriteOptions.rows); those take it only while `row_writes` is "off" (a named one only in a
+  // fenced process, where it took it before the fence lock existed). A write with domains (WriteOptions.locks) whose classes
+  // are all enabled (`tx.shared`) takes it shared, and its domains' locks after the fence, in their one order
+  // (src/db/domains.ts). A fenced process (src/db/fence.ts) checks its epoch under its fence lock.
   const beginWrite = (tx: Tx | undefined) => {
     const fence = fenceSql();
-    const locks = [...(!tx?.lock || fence ? [`SELECT pg_advisory_xact_lock(${WRITER_LOCK})`] : []), ...(tx?.lock ? [`SELECT pg_advisory_xact_lock(${NAMED_LOCKS}, hashtext(${quoteLiteral(tx.lock)}))`] : [])];
-    return `BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = ${lockTimeout(tx)}; ${locks.join("; ")}${fence}`;
+    if (tx?.shared && tx.locks) {
+      const domains = domainLockSql(domainLocks(tx.locks)).map((l) => `; ${l}`).join("");
+      return `BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = ${lockTimeout(tx)}; SELECT pg_advisory_xact_lock_shared(${WRITER_LOCK})${fence}${domains}`;
+    }
+    const writer = `SELECT pg_advisory_xact_lock(${WRITER_LOCK})`;
+    const locks = [
+      ...(!tx?.lock && !tx?.rows ? [writer] : tx?.rows || fence ? [ROWS_GATE] : []),
+      ...(tx?.lock ? [`SELECT pg_advisory_xact_lock(${NAMED_LOCKS}, hashtext(${quoteLiteral(tx.lock)}))`] : []),
+    ];
+    return `BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = ${lockTimeout(tx)}${locks.map((l) => `; ${l}`).join("")}${fence}`;
+  };
+  /**
+   * The domain classes `writer_lock_domains` enables, as this process last read it: read again on the transaction's own
+   * connection, before its BEGIN, once DOMAINS_TTL_MS passed (or forgetDomainSetting was called). A failed read counts
+   * as none enabled (the writer lock exclusive) and is tried again at the next declared write.
+   */
+  let domainSetting: { at: number; generation: number; classes: ReadonlySet<DomainClass> } | undefined;
+  const enabledClasses = async (conn: K.DatabaseConnection): Promise<ReadonlySet<DomainClass>> => {
+    const now = performance.now();
+    const generation = domainSettingGeneration();
+    if (domainSetting && domainSetting.generation === generation && now - domainSetting.at < DOMAINS_TTL_MS) return domainSetting.classes;
+    try {
+      const r = await conn.executeQuery<{ value: string | null }>(raw(`SELECT value FROM settings WHERE key = ${quoteLiteral(DOMAINS_SETTING)}`));
+      domainSetting = { at: now, generation, classes: parseDomainClasses(r.rows[0]?.value) };
+      return domainSetting.classes;
+    } catch {
+      return new Set();
+    }
   };
   /** Connections between their BEGIN and its COMMIT or ROLLBACK. */
   const inTransaction = new WeakSet<K.DatabaseConnection>();
@@ -362,6 +394,7 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
         } catch (e) {
           // Kysely refuses a discarded connection itself, before the client sees the statement.
           markBroken(e);
+          if (inTx && isConflict(e)) { const tx = ctx.tx(); if (tx && tx.conflict === undefined) tx.conflict = e; }
           // A lone write in autocommit may have committed before the connection broke. Transaction control is never run
           // again: Kysely's ROLLBACK after a failed COMMIT comes once the connection has left `inTransaction`, and running its
           // transaction again would run the callback twice.
@@ -401,10 +434,16 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
     override async beginTransaction(conn: K.DatabaseConnection, settings: K.TransactionSettings): Promise<void> {
       const tx = ctx.tx();
       if (tx) tx.conn = conn;
+      if (tx?.mode === "write" && tx.locks?.length && settings.accessMode !== "read only") {
+        const enabled = await enabledClasses(conn);
+        tx.shared = tx.locks.every((k) => enabled.has(classOf(k) as DomainClass));
+      }
       inTransaction.add(conn);
       const text = settings.accessMode === "read only" ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : beginWrite(tx);
       try {
+        const sent = performance.now();
         await conn.executeQuery(raw(text));
+        if (tx?.mode === "write") tx.lockWaitMs = performance.now() - sent;
       } catch (e) {
         // Kysely rolls back only a transaction that began; a failed lock wait leaves this one open on the connection.
         await super.rollbackTransaction(conn as Parameters<K.PostgresDriver["rollbackTransaction"]>[0]).catch(() => undefined);
@@ -457,6 +496,7 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
     dialect: "postgres",
     kysely,
     listener: () => pgListener(pg, url),
+    loneRowWrite: () => !!opts.rowWrites && !fenceSql(),
     exclusiveLock: async (name: string, waitMs: number) => {
       // A connection of its own, outside the pool (a job's pool has one connection), closed with the lock: closing the
       // session releases it, and so does the server when this process dies (SERVER_KEEPALIVE).

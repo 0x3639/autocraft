@@ -28,7 +28,7 @@ const rows: ItemsRow[] = [
     { priority: "P2", comments: 4, reactions: 7, discord: 1, labels: ["bug", "export", "color", "needs-repro"], updatedAt: "2026-11-29T09:58:00Z" }),
   row("photocraft", 12025, "pr", "Rework layer blending", "jo", { state: "parked" as never, label: "Waiting", delayed: true, line: "Waiting for mira's Task Runner (offline since 11-23 14:02)", task: task(4, "review", "mira") },
     { waitsForRunner: true, priority: "P2", size: "L", ci: "green", comments: 12, reactions: 1, labels: ["rendering"], team: true, updatedAt: "2026-11-29T09:40:00Z" }),
-  row("craft-libs", 902, "pr", "Bump the image decoder to 0.25 and drop the vendored copy", "david", { state: "merging" as never, label: "Working", line: "In the merge queue, place 2 of 5: CI is running on batch 41", queue: { place: 2, of: 5, batch: 41 } },
+  row("craft-libs", 902, "pr", "Bump the image decoder to 0.25 and drop the vendored copy", "david", { state: "merging" as never, label: "Working", line: "Waiting for CI on car 2 (#131) (3 of 5 checks running); ends when the checks settle.", queue: { place: 2, of: 5, batch: 41, car: { index: 2, of: 3, minutesLeft: 10, pr: { number: 131, url: "https://github.com/storytold/craft-libs/pull/131" } } } },
     { priority: "P1", size: "M", ci: "pending", comments: 2, linked: 897, labels: ["dependencies"], team: true, updatedAt: "2026-11-29T09:31:00Z" }),
   row("texturecraft", 861, "pr", "Normal map baking leaves seams on mirrored UVs", "rin", { state: "author" as never, label: "Waiting for author", line: "Waiting for rin: the review asks for a test scene that shows the seam." },
     { priority: "P2", size: "M", ci: "red", comments: 5, labels: ["bug", "baking"], updatedAt: "2026-11-29T09:12:00Z" }),

@@ -6,7 +6,7 @@
 // at once when they are shared runners for it themselves, when they picked it, or when no shared runner would take it now
 // (poolHasRoom: one that would claim it and has room); otherwise they pass it over. A busy pool never delays the work; room a shared
 // runner reports but does not use counts for POOL_ROOM_WAIT_MS at most (src/stages/registry.ts). In their own runners started work
-// takes a slot that counts toward their Max calls at once, and a call made for them runs in the own lane where the runner has one,
+// takes a slot that counts toward that runner's own Max calls at once, and a call made for them runs in the own lane where the runner has one,
 // whatever their My repos, tasks, items or Manual only. For the taker rule (takers.ts) an owner's
 // runner counts ready or not while it holds the work (holdsWork: it reported within OWNER_GONE_MS, or its usage limit or cool-off
 // has a known end): the work waits for it rather than being reported as having no taker. An owner's runner silent for longer

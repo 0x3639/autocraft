@@ -12,6 +12,7 @@ import { exec, fixupDir, Git } from "../../github/git.ts";
 import { t } from "../../i18n/index.ts";
 import { ownerOf, slugOf } from "../../owners.ts";
 import { gh } from "../review/diff.ts";
+import { firstHolding } from "../../deps/history.ts";
 import { repinSteps, trackedDep, type PrRef, type RepinTarget } from "./repin-manifest.ts";
 
 export { repinTarget, type RepinTarget } from "./repin-manifest.ts";
@@ -50,30 +51,6 @@ const MERGE_QUERY = `query($owner: String!, $name: String!, $n: Int!) {
   }
 }`;
 type MergeJson = { data?: { repository?: { defaultBranchRef?: { name: string } | null; pullRequest?: { state: string; baseRefName: string; headRefName?: string; isCrossRepository?: boolean; mergedAt?: string | null; mergeCommit?: { oid: string } | null } | null } | null } };
-
-/**
- * The oldest commit of `tip`'s first-parent history that holds `sha` (an ancestor of `tip`): `sha` itself when that history
- * passes through it, else the merge that brought it in. Once a commit of that history holds it every later one does, so the
- * history is searched by halves.
- */
-async function firstHolding(git: Git, sha: string, tip: string): Promise<string> {
-  const chain = (await git.must(["rev-list", "--first-parent", tip, `^${sha}`])).split("\n").map((x) => x.trim()).filter(Boolean);
-  if (!chain.length) return sha;
-  const holds = async (c: string): Promise<boolean> => {
-    const r = await git.git(["merge-base", "--is-ancestor", sha, c]);
-    if (r.code !== 0 && r.code !== 1) throw new Error(`git merge-base failed: ${r.stderr.trim()}`);
-    return r.code === 0;
-  };
-  let lo = 0, hi = chain.length - 1;
-  while (lo < hi) {
-    const mid = Math.ceil((lo + hi) / 2);
-    if (await holds(chain[mid]!)) lo = mid;
-    else hi = mid - 1;
-  }
-  const first = chain[lo]!;
-  const parent = (await git.git(["rev-parse", "--verify", "--quiet", `${first}^1`])).stdout.trim();
-  return parent === sha ? sha : first;
-}
 
 export const repinDeps: RepinDeps = {
   tracked: async (db) => [...(await loadTrackedRepos(db)).keys()],

@@ -65,14 +65,16 @@ export const isActive = (r: RunnerRow, now: number): boolean =>
 /**
  * A runner's slots that are free now: its slots less the fast lane (with two or more slots), at most its Max calls at once, less
  * its leases outside the own lane. `past`: for a person's core task, less only the leases that are not background calls
- * (RunnerRow.yielding): the task's bound call takes the next slot that frees, ahead of the background queue.
+ * (RunnerRow.yielding): the task's bound call takes the next slot that frees, ahead of the background queue. `max: false`: its slots
+ * alone, without its Max calls at once.
  */
-export const freeSlotsOf = (r: RunnerRow, o: { past?: boolean } = {}): number => Math.max(0, slotsLimitOf(r) - r.leased + (o.past ? r.yielding : 0));
+export const freeSlotsOf = (r: RunnerRow, o: { past?: boolean; max?: boolean } = {}): number =>
+  Math.max(0, slotsLimitOf(r, o.max ?? true) - r.leased + (o.past ? r.yielding : 0));
 
-/** The calls a runner runs at once in its slots: the slots it reported (the fast lane not counted) up to its Max calls at once. */
-export const slotsLimitOf = (r: Pick<RunnerRow, "slots" | "maxCalls">): number => {
-  const all = r.slots ?? 1;
-  return Math.min(all - (all >= 2 ? 1 : 0), r.maxCalls);
+/** The calls a runner runs at once in its slots: the slots it reported (the fast lane not counted) up to its Max calls at once (`max`). */
+export const slotsLimitOf = (r: Pick<RunnerRow, "slots" | "maxCalls">, max = true): number => {
+  const all = r.slots ?? 1, slots = all - (all >= 2 ? 1 : 0);
+  return max ? Math.min(slots, r.maxCalls) : slots;
 };
 
 /**

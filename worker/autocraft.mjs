@@ -1412,6 +1412,11 @@ const MAC_MAX_SLOTS = MAX_CALLS_MAX + 6;
 const MAC_SYSTEM = ["/usr/lib", "/usr/share", "/usr/libexec", "/usr/bin", "/usr/sbin", "/bin", "/sbin", "/System/Library", "/System/Cryptexes", "/System/Volumes/Preboot/Cryptexes", "/System/iOSSupport", "/Library/Apple", "/Library/Preferences", "/Library/Filesystems/NetFSPlugins", "/private/etc", "/private/var/db"];
 /** Software installed for all users (Homebrew, MacPorts, Nix): a Node-based harness and the libraries it links. Not Homebrew's etc or var, which may hold user data. */
 const MAC_SOFTWARE = [...["/opt/homebrew", "/usr/local"].flatMap((p) => ["Cellar", "Caskroom", "opt", "lib", "libexec", "bin"].map((d) => `${p}/${d}`)), "/opt/local/lib", "/opt/local/libexec", "/opt/local/bin", "/nix/store"];
+/**
+ * Homebrew OpenSSL's configuration and CA bundle, read-only: a Homebrew-built Node opens openssl.cnf at start and exits
+ * when it can't. The rest of etc, and openssl@N/private where keys go, stay closed.
+ */
+const MAC_OPENSSL = ["/opt/homebrew", "/usr/local"].map((p) => `(regex #"^${p}/etc/(openssl@[0-9.]+/((openssl|ct_log_list)\\.cnf$|cert\\.pem$|certs/)|ca-certificates/)")`);
 /** Code the loader maps. */
 const MAC_EXEC = ["/usr/lib", "/System/Library", "/System/Cryptexes", "/System/Volumes/Preboot/Cryptexes", "/System/iOSSupport", "/Library/Apple"];
 /** Mach services: directory and user lookups, logging, power, TLS trust, network configuration and DNS. */
@@ -1472,7 +1477,7 @@ export function macProfile(p) {
     '(allow file-read* file-test-existence (literal "/"))',
     '(allow file-read-metadata file-test-existence (literal "/etc") (literal "/tmp") (literal "/var") (literal "/private") (literal "/System") (literal "/System/Volumes") (literal "/System/Volumes/Data") (literal "/Users") (subpath "/private/var"))',
     "; system files and software installed for all users",
-    ...list("allow file-read* file-test-existence", [...MAC_SYSTEM, ...MAC_SOFTWARE].map((d) => `(subpath ${sbStr(d)})`)),
+    ...list("allow file-read* file-test-existence", [...[...MAC_SYSTEM, ...MAC_SOFTWARE].map((d) => `(subpath ${sbStr(d)})`), ...MAC_OPENSSL]),
     ...list("allow file-map-executable", [...MAC_EXEC, ...MAC_SOFTWARE].map((d) => `(subpath ${sbStr(d)})`)),
     "; network: outbound only, DNS through mDNSResponder",
     '(allow network-outbound (remote ip "*:*"))',
@@ -5719,7 +5724,7 @@ export function queueSummary(text) {
   for (const [repo, { prs, cars }] of byRepo) {
     out.push(repo, "  queued PRs:");
     if (!prs.length) out.push("    none");
-    for (const p of prs) out.push(`    ${p.item}  place ${p.place ?? "-"}  weight ${p.weight ?? "-"}  ${[p.state, p.line].filter(Boolean).join(": ")}${p.car ? `  (car ${p.car})` : ""}`);
+    for (const p of prs) out.push(`    ${p.item}  place ${p.place ?? "-"}  weight ${p.weight ?? "-"}  ${[p.state, p.line].filter(Boolean).join(": ")}${p.car ? `  (car ${p.car}${p.carPr ? ` (#${p.carPr})` : ""})` : ""}`);
     out.push("  cars, bottom first:");
     if (!cars.length) out.push("    none");
     for (const c of cars) {

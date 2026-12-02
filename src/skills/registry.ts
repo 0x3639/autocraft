@@ -206,10 +206,10 @@ export const SKILLS: readonly SkillDef[] = [
   {
     kind: "skill", id: "weight", name: "weight", usage: "urgent | high | low | weight <1-10>", aliases: ["urgent", "high", "low"], entry: null,
     summary: tk("Set the item's weight: heavier items go first."),
-    does: tk("Sets the weight that orders tasks and the merge queue: urgent is 10, high 8, low 2, and weight <1-10> an exact value; normal is 5. Alone it re-weights a started item; beside a command it weights the work the command starts."),
+    does: tk("Sets the weight that orders tasks and the merge queue: urgent is 10, high 8, low 2, and weight <1-10> an exact value; a person's start is 5 and work the automatic merge rule starts is 2, until a person starts or commands it. Alone it re-weights a started item; beside a command it weights the work the command starts."),
     back: tk("As the plan said before."),
     example: "urgent",
-    routerHint: "Sets the item's priority: urgent (10), high (8), low (2) or an exact weight from 1 to 10; normal is 5. People say: urgent, this is high priority, low priority, weight 7, do this first. It starts no work by itself.",
+    routerHint: "Sets the item's priority: urgent (10), high (8), low (2) or an exact weight from 1 to 10; a person's start is 5 and automatic work is 2. People say: urgent, this is high priority, low priority, weight 7, do this first. It starts no work by itself.",
     applies: { kinds: ANY }, takes: ["weight"], steps: [], approvesMerge: false, risk: "low", who: STAFF, available: true,
   },
   {
@@ -249,12 +249,12 @@ export const SKILLS: readonly SkillDef[] = [
     applies: { kinds: PR }, takes: ["item"], steps: [{ task: "repin" }], approvesMerge: false, risk: "medium", who: STAFF, available: true,
   },
   {
-    kind: "skill", id: "ignore", word: "ignore", name: "ignore", usage: "ignore <pull request>", aliases: [], entry: null, more: true,
-    summary: tk("Go on without waiting for a pull request the description names."),
-    does: tk("This pull request stops waiting for the named pull request of another repository: for good when its description says it depends on it, and while the head stays as it is when Cargo.toml pins it. A new push that still pins it waits again."),
+    kind: "skill", id: "ignore", word: "ignore", name: "ignore", usage: "ignore <pull request> | [owner/]<repo>@<commit>", aliases: [], entry: null, more: true,
+    summary: tk("Go on without waiting for a pull request the description names, or for a pinned commit to reach its default branch."),
+    does: tk("This pull request stops waiting for the named pull request of another repository: for good when its description says it depends on it, and while the head stays as it is when Cargo.toml pins it. With <repo>@<commit>, it stops waiting for that pinned commit to reach the repository's default branch, while the head stays as it is. A new push that still pins it waits again."),
     back: tk("As the plan said before."),
     example: "ignore lib#212",
-    routerHint: "Lets this pull request go on without waiting for a named pull request of another repository that it depends on. People say: ignore lib#212, don't wait for lib#212, go on without it. Only for a pull request this one waits on.",
+    routerHint: "Lets this pull request go on without waiting for a named pull request of another repository that it depends on, or for a commit it pins to reach that repository's default branch. People say: ignore lib#212, don't wait for lib#212, go on without it, ignore lib@1a2b3c4, keep the branch pin. Only for a pull request or pin this one waits on.",
     applies: { kinds: PR }, takes: ["item"], steps: [], approvesMerge: false, risk: "medium", who: STAFF, available: true,
   },
 ];
@@ -359,7 +359,7 @@ export const YES_TRAILERS: readonly string[] = ["please", "thanks", "thank you",
 export const WEIGHT_HELP: readonly { word: string; weight: string }[] = [
   { word: "urgent", weight: tk("10, first in every queue") },
   { word: "high", weight: "8" },
-  { word: tk("(none)"), weight: tk("5, normal") },
+  { word: tk("(none)"), weight: tk("5, a person's start; automatic work starts at 2") },
   { word: "low", weight: "2" },
   { word: "weight <1-10>", weight: tk("an exact value") },
 ];

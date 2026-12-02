@@ -189,11 +189,11 @@ function what(event: ItemEvent): string {
         case "refused": return `Merge refused: ${m.reason}`;
         case "merge-started": return `Merge started at ${short(m.head)}`;
         case "dry-run": return `Dry run: ${m.would}`;
-        case "joined-car": return `Joined merge car ${m.car} (car ${m.place.index} of ${m.place.of})`;
-        case "left-car": return `Left merge car ${m.car}: ${m.reason}`;
-        case "ejected": return `Ejected from merge car ${m.car}: ${m.reason}`;
+        case "joined-car": return `Joined car ${m.place.index} of the merge train`;
+        case "left-car": return `Left its merge car: ${m.reason}`;
+        case "ejected": return `Ejected from its merge car: ${m.reason}`;
         case "needs-resolution": return `Does not merge onto ${short(m.base)} in the merge train: its conflict is resolved there`;
-        case "car-place": return m.place.in === "car" ? `Car ${m.place.index} of ${m.place.of} in the merge train` : `In the merge queue: the next car waits for ${closeWords(m.place.wait.kind)}`;
+        case "car-place": return m.place.in === "car" ? `Car ${m.place.index} in the merge train` : `In the merge queue: the next car waits for ${closeWords(m.place.wait.kind)}`;
       }
     }
   }

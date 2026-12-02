@@ -81,14 +81,15 @@ async function deltaOf(db: Db, task: Task, deps: ReviewContextDeps): Promise<Del
 }
 
 /**
- * Before a review's seed, with no pod: the diff it judges (the PR's at the head, or what a merge landed) is read, and one that
+ * Before a review's seed, with no pod: the diff a pull request's review judges (the PR's at the head, or what a merge landed) is read, and one that
  * neither GitHub nor git gives ends the run as UnreadEnd (the item's named wait, then a `cannot` question). For a delta review,
  * commits that leave the PR's own diff as it was (a merge of the base branch, a rebase) are accepted with no model call (owner,
  * 11-26). Every other review runs, whatever the size of its change.
  */
 export async function reviewBeforeRun(db: Db, task: Task, deps: ReviewContextDeps = reviewContextDeps): Promise<{ task: Task } | { end: RunEnd }> {
   const head = task.headAtStart;
-  if (head) {
+  // An issue review judges the issue against the default branch at `head`: there is no pull request diff to read.
+  if (head && task.scope !== "issue") {
     const r = task.scope === "post-merge" ? await deps.merged(task.item.repo, task.item.number) : await deps.prDiff(db, task);
     if (r && !r.ok) return { end: { end: "unread", head, error: r.error } };
   }

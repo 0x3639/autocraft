@@ -6,6 +6,7 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { callSince, leasedRunOf, leasedRunsOf, runOfCall } from "../runners/fragments.ts";
 import { runsOfCall } from "../inference/fragments.ts";
+import { atomically } from "../../db/rows.ts";
 import { patchRows } from "./row-patch.ts";
 import type { CallAccounting, NewWorkspaceCall, ToolCallQuery, WorkspaceCallRow } from "./types.ts";
 
@@ -37,13 +38,14 @@ export async function loadWorkspaceCallSince(db: Db, workspaceId: number, callId
   return { firstWorkAt: first?.created_at ?? null, stats };
 }
 
-/** Batched insert returning ids, in row order. */
+/** Batched insert returning ids, in row order; one batch is one statement on its own (atomically). */
 export async function addWorkspaceCalls(db: Db, rows: NewWorkspaceCall[]): Promise<number[]> {
   if (!rows.length) return [];
   const q = queryDb(db);
-  return await db.write(async () => {
+  const parts = kx.batches(rows);
+  return await atomically(db, parts.length, async () => {
     const ids: number[] = [];
-    for (const part of kx.batches(rows)) ids.push(...(await q.all(q.k.insertInto("main.workspace_calls").values(part).returning("id"))).map((r) => Number(r.id)));
+    for (const part of parts) ids.push(...(await q.all(q.k.insertInto("main.workspace_calls").values(part).returning("id"))).map((r) => Number(r.id)));
     return ids;
   });
 }
@@ -174,9 +176,10 @@ export function stubbedImages(stored: string, note: string): string | null {
 export async function stubImages(db: Db, rows: { id: number; stored: string; stubbed: string }[]): Promise<number> {
   if (!rows.length) return 0;
   const q = queryDb(db);
-  return await db.write(async () => {
+  const parts = kx.chunks(rows);
+  return await atomically(db, parts.length, async () => {
     let n = 0;
-    for (const part of kx.chunks(rows)) {
+    for (const part of parts) {
       const v = kx.valuesTable(db, part, { id: "bigint", stored: "text", stubbed: "text" }, "v");
       n += Number((await q.run(q.k.updateTable("main.workspace_calls").from(v).set((eb) => ({ result: eb.ref("v.stubbed") }))
         .whereRef("main.workspace_calls.id", "=", "v.id").whereRef("main.workspace_calls.result", "=", "v.stored"))).changes);
