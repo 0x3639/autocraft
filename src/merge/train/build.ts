@@ -18,8 +18,11 @@ export type BuildInput = {
   prs: readonly BuildPr[];
   /** The committer of the merge commits, and the author of those of PRs with no entry in `authors`. */
   who: { name: string; email: string };
-  /** By PR number: who put it in the merge queue (queueAuthors), the author of its merge commit, with `who` as its co-author. */
-  authors?: ReadonlyMap<number, { name: string; email: string }>;
+  /**
+   * By PR number: who put it in the merge queue at `head` (queueAuthors), the author of its merge commit, with `who` as its co-author.
+   * A PR built at another head was not queued by them there, and its merge commit is `who`'s alone.
+   */
+  authors?: ReadonlyMap<number, { head: string; name: string; email: string }>;
   resolution: ResolutionLookup;
 };
 
@@ -63,7 +66,8 @@ export async function buildBurst(git: BatchGit, input: BurstInput): Promise<Buil
   let cur = input.base;
 
   const take = async (into: BurstCar["merged"], pr: BuildPr, tree: string, via: string | null): Promise<void> => {
-    const author = input.authors?.get(pr.number);
+    const queued = input.authors?.get(pr.number);
+    const author = queued?.head === pr.head ? { name: queued.name, email: queued.email } : undefined;
     const coAuthor = author && author.email !== input.who.email ? `\nCo-authored-by: ${input.who.name} <${input.who.email}>\n` : "";
     const message = `Merge pull request #${pr.number}\n${via ? `\nWith AutoCraft's conflict resolution ${short(via)}.\n` : ""}${coAuthor}`;
     const parents = [cur, pr.head];
