@@ -14,9 +14,22 @@ const AUDIT = "main.audit";
 /** The pacing budget of GitHub writes per identity and owner key (a user token is limited per account): GitHub's own limits on content-creating requests. */
 const PACE_PER_MINUTE = 80;
 const PACE_PER_HOUR = 500;
-/** Bulk actions (labels, status comments) may use this share of the budget. */
+/** Bulk actions (the PR status comments) may use this share of the budget. */
 const BULK_SHARE = 0.5;
-const BULK_ACTIONS = new Set(["labels-apply", "pr-status-comment", "pr-status-comment-edit", "merge-check-update", "ci-check-update"]);
+/**
+ * The audit actions that create new content on GitHub (a comment, review, issue, pull request, label or transferred issue), the
+ * only writes the budget paces and counts. Edits, assignments, label changes, closes, merges, check runs, pushes, branch deletes
+ * and CI run controls are neither held back nor counted.
+ */
+export const CONTENT_ACTIONS: ReadonlySet<string> = new Set([
+  "act-comment", "fixup-comment", "fixissue-comment", "conflict-comment", "cifix-comment", "implement-comment", "eval-comment",
+  "pr-status-comment", "pr-status-ping", "fixissue-claim", "core-comment", "core-reply", "core-close-comment", "core-ask-author",
+  "github-command-reply", "review-post",
+  "core-followup", "eval-issue", "postmerge-file", "act-open-issue", "premerge-followup", "discord-issue-open", "discord-issue-bot",
+  "batch-pr", "fixissue-pr", "implement-pr", "carry-pr", "red-main-pr",
+  "label-create", "act-transfer",
+]);
+export const BULK_ACTIONS: ReadonlySet<string> = new Set(["pr-status-comment"]);
 /** How long a key pauses after GitHub answered a write with its secondary rate limit. */
 export const SECONDARY_PAUSE_MS = 60_000;
 /** GitHub's answer when a write hit its secondary rate limit: it says nothing about the write, which may be made again after the pause. */
