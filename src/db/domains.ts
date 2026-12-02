@@ -48,6 +48,9 @@ export const WORKSPACE_SLOTS = "workspace:slots";
 /** The domain of one workspace's bound calls (class workspace): a call queued for the workspace checks that no other holds it. */
 export const workspaceDomain = (id: number): string => `workspace:ws:${id}`;
 
+/** The domain of one item session's workspace request (class workspace): the new workspace row and the session's move to it. */
+export const sessionWorkspaceDomain = (sessionId: number): string => `workspace:session:${sessionId}`;
+
 /** The domain of one build environment's claims of queued build tasks (class workspace). */
 export const envDomain = (envId: string): string => `workspace:env:${envId}`;
 
