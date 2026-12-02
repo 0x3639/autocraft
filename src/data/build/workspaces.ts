@@ -117,6 +117,8 @@ export async function requestWorkspaces(db: Db, rows: WorkspaceRequest[], now: s
   }));
   const ids: number[] = [];
   await db.write(async () => {
+    // A write may run again (src/db/write-mode.ts): nothing of a try that rolled back is kept.
+    ids.length = 0;
     for (const part of kx.batches(values)) ids.push(...(await q.all(k.insertInto("main.workspaces").values(part).returning("id"))).map((r) => Number(r.id)));
   });
   return ids;

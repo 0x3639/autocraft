@@ -93,6 +93,9 @@ export function domainLocks(keys: readonly string[]): DomainLock[] {
 /** The statements that take `locks`, for the BEGIN round trip. */
 export const domainLockSql = (locks: readonly DomainLock[]): string[] => locks.map((l) => `SELECT pg_advisory_xact_lock(${l.k1}, ${l.k2})`);
 
+/** The same locks taken at session level, held past the transaction until pg_advisory_unlock_all (src/db/write-mode.ts, joins). */
+export const domainSessionLockSql = (locks: readonly DomainLock[]): string[] => locks.map((l) => `SELECT pg_advisory_lock(${l.k1}, ${l.k2})`);
+
 /** The enabled classes of a stored setting value: known class names in a comma list; `none`, empty or absent is none. */
 export function parseDomainClasses(raw: string | null | undefined): ReadonlySet<DomainClass> {
   const names = (raw ?? "").split(",").map((s) => s.trim().toLowerCase());

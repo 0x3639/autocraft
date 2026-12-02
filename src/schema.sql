@@ -137,6 +137,10 @@ CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 -- since 1970) lies ahead and renews it every few seconds; a standby takes an expired lease and moves `epoch`, which fences
 -- the writes of every earlier holder (src/db/fence.ts). Unused on SQLite.
 CREATE TABLE IF NOT EXISTS leader_leases (role TEXT PRIMARY KEY, holder TEXT NOT NULL, epoch INTEGER NOT NULL, expires_ms INTEGER NOT NULL);
+-- Never holds a row: on Postgres every write transaction of `pg_write_mode` serializable takes it ROW EXCLUSIVE before its
+-- snapshot, and lock-mode and truly global writes take it SHARE or EXCLUSIVE, so the two kinds never run at once and a
+-- serializable write that waited for a global one reads what it committed (src/db/write-mode.ts). Unused on SQLite.
+CREATE TABLE IF NOT EXISTS write_gate (id INTEGER PRIMARY KEY);
 -- whitelist rule defaults; editable with `autocraft-server whitelist rule`
 INSERT OR IGNORE INTO settings VALUES ('whitelist_min_merged', '5');
 INSERT OR IGNORE INTO settings VALUES ('whitelist_min_merge_rate', '0.6');
