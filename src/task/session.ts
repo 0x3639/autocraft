@@ -596,10 +596,10 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
         const call = (await loadCalls(db, [id])).get(id);
         if (!call) return `its call ${id} is gone`;
         const now = Date.now(), on = noted.login ? `${noted.login}'s Task Runner` : "its Task Runner";
-        if (call.state === "queued") return `its call ${id} waited ${minutesOf(now - call.since)} in the queue for ${on}`;
+        if (call.state === "queued") return `its call ${id} waited ${minutesOf(now - (call.queuedSince ?? call.since))} in the queue for ${on}`;
         if (call.state !== "leased") return `its call ${id} had ended (${call.state}${call.error ? `: ${call.error.slice(0, 120)}` : ""}) but its turn had not returned`;
         const last = await loadLastCallOf(db, Number(at.id), id);
-        if (!last) return `its call ${id} on ${on} made no workspace tool call in ${minutesOf(now - call.since)}`;
+        if (!last) return `its call ${id} on ${on} made no workspace tool call in ${minutesOf(now - (call.leasedAt ?? call.since))}`;
         const from = (iso: string | null): number => (iso ? Date.parse(iso) : now);
         if (last.state === "queued" || last.state === "running") return `its last workspace tool call (${last.tool}) was ${last.state} for ${minutesOf(now - from(last.startedAt ?? last.createdAt))}`;
         return `its call ${id} on ${on} made no workspace tool call for ${minutesOf(now - from(last.finishedAt))} after its last one (${last.tool}, ${last.state})`;

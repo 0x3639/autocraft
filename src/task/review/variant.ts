@@ -542,6 +542,9 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule, bou
       // The passes run against the time bound (PASSES_WAIT_MS, PASS_STRAGGLER_MS); one still running then is cut, named by what
       // it was waiting on, and its call withdrawn, so a stuck pass cannot hold the review until its lease runs out.
       type Ended = { n: number; d: PassDone & { failure?: InfraError } } | { n: number; e: unknown };
+      // Passes taken back from a try a restart cut off end at once without running: only those that end in this run count toward
+      // the more-than-half rule, so a pass that runs again keeps its whole bound.
+      const takenBack = new Set(specs.map((_, n) => n).filter((n) => state.done[n]));
       const runs = specs.map((_, n): Promise<Ended> => kept(n).then((d) => ({ n, d }), (e: unknown) => ({ n, e })));
       const ended = new Map<number, Ended>();
       const started = Date.now();
@@ -554,7 +557,7 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule, bou
           clearTimeout(timer);
           if (r === null) break;
           ended.set(r.n, r);
-          if (ended.size * 2 > runs.length) deadline = Math.min(deadline, Date.now() + bounds.stragglerMs);
+          if ([...ended.keys()].filter((n) => !takenBack.has(n)).length * 2 > runs.length) deadline = Math.min(deadline, Date.now() + bounds.stragglerMs);
         }
       } finally {
         clearTimeout(timer);
@@ -584,10 +587,12 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule, bou
     // A pass that returned no report (its call failed, it was stopped, or it gave none) failed: the review goes on with the others
     // unless most of the passes that ended failed, and the files of an area none of whose passes reported stay uncovered. A pass
     // cut at the time bound does not count either way; with none reporting at all, the review fails naming every pass.
-    if (!done.some((d) => d.got)) {
+    if (done.length && !done.some((d) => d.got)) {
       const reasons = done.map((d, n) => `pass ${n + 1}${d.call.lens ? ` (${d.call.lens}${d.call.area !== undefined ? `, area ${d.call.area}` : ""})` : ""}: ${d.call.stopped ? `stopped (${d.call.stopped})` : d.call.error ?? "no report"}`);
       const lateOnes = done.filter((d) => d.late).length;
-      if (lateOnes) throw new InfraError("call", `none of the ${done.length} specialist passes returned a report (${lateOnes} cut at the time limit): ${reasons.join("; ")}`.slice(0, NO_PASS_WHY_MAX));
+      // A pass that ended on its own keeps its failure layer (the infrastructure wait reads it); a cut pass has none.
+      const layer = done.find((d) => d.failure)?.failure?.layer ?? "call";
+      throw new InfraError(layer, `none of the ${done.length} specialist passes returned a report${lateOnes ? ` (${lateOnes} cut at the time limit)` : ""}: ${reasons.join("; ")}`.slice(0, NO_PASS_WHY_MAX));
     }
     const finished = done.filter((d) => !d.late);
     const unreported = finished.filter((d) => !d.got);
@@ -609,7 +614,7 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule, bou
     : [{ files: input.diff !== null ? diffIndex(input.diff).map((e) => e.path) : [] }];
   const cover: AreaCover[] = areas.map((a) => ({ files: a.files, unread: unread.filter((u) => u.area === a.n).map((u) => u.files) }));
   const ownPass = conf.integrator.ownPass;
-  const section = specs.length ? candidatesSection(listed, total - listed.length, specs.length, ownPass, run.plan?.areas ?? [], calls.filter((x) => x.late)) : "## Your review\n\nNo specialist passes ran: review the change yourself.";
+  const section = specs.length ? candidatesSection(listed, total - listed.length, specs.length - calls.filter((x) => x.late).length, ownPass, run.plan?.areas ?? [], calls.filter((x) => x.late)) : "## Your review\n\nNo specialist passes ran: review the change yourself.";
   const as: TurnAs = { promptId: "task.review.integrate", model: conf.integrator.model, effort: conf.effort, maxTurns: integratorTurns(listed.length) };
   let verdicts = { rejected: 0, unsure: 0 };
   let unjudged: Merged[] = [];

@@ -390,7 +390,8 @@ export async function seedFetchWait(db: Db, workspaceId: number, o: { pollMs?: n
   if (f) {
     const waited = !f.settled;
     const left = f.startedMs + SEED_FETCH_LIMIT_MS - now();
-    if (waited && left <= 0 && f.overdue) return null;
+    // Past the deadline a read-only sibling call runs as the workspace is; the workspace's own call is told once (below).
+    if (waited && left <= 0 && (f.overdue || o.noWait)) return null;
     if (waited && o.noWait) return stillFetching(now() - f.startedMs);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const r = await Promise.race([f.done, new Promise<null>((res) => { timer = setTimeout(() => res(null), Math.max(0, left)); timer.unref?.(); })]);
