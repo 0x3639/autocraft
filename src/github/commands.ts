@@ -12,7 +12,7 @@
 // most one "link your account" answer a week, and only when GitHub reports write access on the repo, so a stranger cannot make the
 // app write. Answers go through write.ts.
 import { actorOf, type AccessRow } from "../data/access/index.ts";
-import { loadItems, loadOpenPrLinks, requestReadsAfter } from "../data/mirror/index.ts";
+import { hasSyncRequests, loadItems, loadOpenPrLinks, requestReadsAfter } from "../data/mirror/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { setting, SETTINGS } from "../data/control/index.ts";
 import { sendRequest } from "./commands-request.ts";
@@ -439,9 +439,10 @@ export async function drainCommands(db: Db, deps: CommandDeps): Promise<number> 
       if (!coreOn) continue;
       if (now.getTime() - Date.parse(r.requested_at) >= EXPIRE_MS) await expire(db, d, r, now);
       // No GitHub call while the PR waits for a read since the comment (see waitsForRead); a command that pins no head does not
-      // wait, unless its item is not in the mirror yet (an issue opened a moment ago): then it waits for the read its delivery
-      // queued, which this pass makes before it carries commands out, rather than reach request() before the item is known.
-      else if ((pinned(r) || !await inMirror(db, r)) && await waitsForRead(db, r, now)) continue;
+      // wait, unless its item is not in the mirror yet (an issue opened a moment ago): then it waits only while a read of the item
+      // is still queued, which this pass makes before it carries commands out, rather than reach request() before the item is known.
+      // Once that read is done or dropped and the item is still missing (moved, other owner), the command runs and request() refuses it.
+      else if (pinned(r) ? await waitsForRead(db, r, now) : !await inMirror(db, r) && await hasSyncRequests(db, { repo: r.repo, number: r.number })) continue;
       else {
         calls++;
         const out = await carryOutAnswer(db, d, r, deps, now);
