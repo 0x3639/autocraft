@@ -410,7 +410,7 @@ test("stream inserts commit in id order: a reader paging one workspace's calls, 
     const runId = Number(run.id);
     await follow(async (db) => {
       await appendLiveChunk(db, { runId, callId: 7, lines: ["{}"], omitted: 0, atMs: Date.now() }, 1 << 30);
-      return Number((await db.prepare("SELECT max(id) AS id FROM live_transcript_chunks WHERE run_id = ?").get(runId) as { id: number }).id);
+      return Number((await db.prepare("SELECT currval(pg_get_serial_sequence('live_transcript_chunks', 'id')) AS id").get() as { id: number }).id);
     }, async (after) => (await loadLiveChunks(reader, runId, after)).map((c) => c.id));
 
     // One stream's insert waits for an open insert into it; another workspace's insert and another item's write do not, and a
