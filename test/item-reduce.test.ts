@@ -17,7 +17,13 @@ import { loadItemRow, openQuestion, questionsOf, writeItemRow } from "../src/dat
 import { endRun, insertRun, insertTask, loadRun, moveTask, runsOf, stopsOfRuns, tasksOf, triesAt } from "../src/data/task/index.ts";
 import { loadCoreHealth, releaseFaults } from "../src/runner/core-health.ts";
 import { ask } from "../src/item/questions.ts";
-import { testDb } from "./test-db.ts";
+import { testDatabase, testDb } from "./test-db.ts";
+
+/** A database with the app schema, for tests that write real task rows. */
+async function migratedDb() {
+  const t = await testDatabase();
+  return Object.assign(await t.open({ app: true }), { close: () => t.close() });
+}
 import { connectDb } from "./helpers/raw-db.ts";
 
 const T0 = "2026-11-29T10:00:00.000Z";
@@ -490,7 +496,7 @@ test("a do decision asked in plain text is a question, and structured options ar
 });
 
 test("work asked after an update starts only on a head that holds its merge, and is dropped with a reply when it will not", async () => {
-  const db = await testDb();
+  const db = await migratedDb();
   try {
     const by = { login: "mira", at: at(1), via: "github" as const };
     const fresh = (n: number) => {
@@ -574,7 +580,7 @@ test("work asked after an update starts only on a head that holds its merge, and
 });
 
 test("an approved PR does not merge without the work a person asked for: it asks, and a merge or the work sent again ends the hold", async () => {
-  const db = await testDb();
+  const db = await migratedDb();
   try {
     const by = { login: "mira", at: at(1), via: "github" as const };
     const applied = applyCommands(rowOf(1), [{ word: "merge", fullReview: false }, { word: "update" }, { word: "do", instructions: "rework the parser", form: "push" }], by, { question: null, head: "h1", live: { pushing: null, readOnly: [] } });
