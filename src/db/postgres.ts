@@ -398,6 +398,14 @@ function dropWhenLost(client: Pg.PoolClient): void {
   };
 }
 
+/** The text the client answers itself with the client (clientOf): Kysely keeps the pool client of its connection private. */
+const CLIENT_OF = "/* client */";
+function answerClientOf(client: Pg.PoolClient): void {
+  const query = client.query.bind(client) as (...a: unknown[]) => unknown;
+  (client as { query: unknown }).query = (...a: unknown[]): unknown =>
+    a[0] === CLIENT_OF ? Promise.resolve({ command: "SELECT", rowCount: 1, rows: [{ client }] }) : query(...a);
+}
+
 /** Counts every round trip on `client` in the current meter, and emits a query event for it while someone observes. */
 function observeClient(client: Pg.PoolClient, ctx: EngineContext): void {
   const query = client.query.bind(client) as (...a: unknown[]) => unknown;
@@ -470,19 +478,34 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
     answerWithin(client, answerMs);
     observeClient(client, ctx);
     dropWhenLost(client);
-    // Outermost, so the meter and observers see a batch's own results.
+    // Outside the others, so the meter and observers see a batch's own results.
     batchResults(client);
+    answerClientOf(client);
     // The pool listens only while a connection is idle. One the server ends while it is checked out (an idle transaction
     // past its limit, a terminated backend) must not crash the process: its next statement fails, and the pool drops it.
     client.on("error", () => {});
   });
   const raw = (text: string, values?: unknown[]) => k.CompiledQuery.raw(text, values);
+  /** The pool client of each connection (CLIENT_OF), so a connection can be ended from this side (endConnection). */
+  const clients = new WeakMap<K.DatabaseConnection, Pg.PoolClient>();
+  /** Connections ended by endConnection: the server ended their transaction with the session, so no ROLLBACK follows. */
+  const ended = new WeakSet<K.DatabaseConnection>();
+  /**
+   * Ends `conn`'s session from the client side, with no answer to wait for: the server releases its locks, session locks
+   * included, and the pool drops the client at its release (an ending client is never handed out again).
+   */
+  const endConnection = (conn: K.DatabaseConnection): void => {
+    ended.add(conn);
+    void clients.get(conn)?.end().catch(() => undefined);
+  };
   const sessionSettings = { ...SERVER_KEEPALIVE, ...NO_JIT, idle_in_transaction_session_timeout: opts.idleInTransactionMs ?? DEFAULT_IDLE_IN_TRANSACTION_MS };
   /**
    * The driver awaits this once per new pool client before the client's first statement (pg's own `connect` event cannot
    * wait), so every statement runs with the session settings in effect.
    */
   const prepareConnection = async (conn: K.DatabaseConnection): Promise<void> => {
+    const client = ((await conn.executeQuery(raw(CLIENT_OF))).rows[0] as { client?: Pg.PoolClient } | undefined)?.client;
+    if (client) clients.set(conn, client);
     lockWrites(conn);
     await setSession((text) => conn.executeQuery(raw(text)), sessionSettings, "pool connections", (l) => console.warn(l));
   };
@@ -657,16 +680,16 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
   /**
    * Releases a connection's session locks; a pooled connection holds none but a transaction's (Tx.sessionLocks). Past the
    * transaction's own guard (lockWrites), which refuses statements after a batch's COMMIT. A connection whose release
-   * fails may still hold them, so its session is ended (the server releases them with it) and the pool drops it
-   * (dropWhenLost); one already broken holds none past its end.
+   * fails may still hold them (an aborted transaction refuses the release as it would any statement), so it is ended
+   * (endConnection). The release's own failure is not thrown: the caller keeps the error that ended the transaction.
    */
   const releaseSession = async (conn: K.DatabaseConnection): Promise<void> => {
     const run = rawRuns.get(conn) ?? conn.executeQuery.bind(conn);
     try {
       await run(raw(UNLOCK));
     } catch (e) {
-      if (markBroken(e)) return;
-      await run(raw("SELECT pg_terminate_backend(pg_backend_pid())")).catch(markBroken);
+      markBroken(e);
+      endConnection(conn);
     }
   };
   /** Releases the session locks a transaction took before its BEGIN, if it still holds them. */
@@ -732,6 +755,8 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
     override async rollbackTransaction(conn: K.DatabaseConnection): Promise<void> {
       const tx = ctx.tx();
       try {
+        // A failed COMMIT whose release ended the connection: a ROLLBACK there would only fail, in place of the COMMIT's error.
+        if (ended.has(conn)) return;
         if (tx?.committed) await unlockSession(conn, tx);
         else if (tx && holding.has(tx)) await endUnlocking(conn, tx, "ROLLBACK");
         else await super.rollbackTransaction(conn as Parameters<K.PostgresDriver["rollbackTransaction"]>[0]);
