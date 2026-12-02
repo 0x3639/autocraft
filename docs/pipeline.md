@@ -255,6 +255,8 @@ One gate guards every push. A refusal names every problem and goes back to the s
 5. **Push check.** One read-only model call judges the diff against the task's scope sentence ("fixes parts 1 and 2 and nothing else").
 6. **Push.** With the lease, through `src/github/write.ts`, recorded in `own_pushes`.
 
+The build pod steps (dependencies, lint, and the build and test in a repo with no CI) each run as one build task. A task asked for again with the same input (step, item, the pod's base commit, the default branch head, toolchain, plan and patch; `build_tasks.input_key`, a sha256 of them) is the earlier one: while it is queued or running (the waiting job then owns it), and for 24 hours after it finished when the gate's own read of that step finds a clear pass (no lint finding or format change, every lint script passing, a build and test that passed, a licence list that reads). A run that starts again after a runner restart therefore waits for the task it queued before instead of queuing at the back of the build queue. A failed, cancelled or lost task is never reused: a failure can be the pod's (an eviction) or a flaky test, so it runs again. A new head, patch or default branch head is a new task. A lost run keeps its build tasks for its task's next try; when the task ends, cancelled or done, its open gate build tasks are cancelled.
+
 There is no file allowlist per task kind and no line limit. A push that passed the gate needs no further review: green CI then merges it.
 
 ### Outcomes and retries

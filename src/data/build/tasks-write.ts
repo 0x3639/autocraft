@@ -13,6 +13,8 @@ import { ARTIFACT_KEEP_MS, KEEP_MS, LOST_AFTER_MS, MAX_ATTEMPTS, MAX_LOG_BYTES, 
 import type { CancelOutcome, NewTask, PodRun, SandboxEnv, TaskRecord, TaskResult, TaskState } from "./types.ts";
 
 const OPEN = ["claimed", "running"];
+/** Tasks of one input loadInputTasks reads: an open one and a few that finished. */
+const REUSE_CANDIDATES = 5;
 
 /**
  * One multi-row insert returning the ids in order, after the queue cap check: the whole set is refused (`QueueFullError`) when
@@ -32,12 +34,38 @@ export async function createTasks(db: Db, rows: NewTask[]): Promise<number[]> {
         job_id: t.jobId ?? null, step: t.step, repo: t.repo, number: t.number ?? null, head_sha: t.headSha, base_sha: t.baseSha ?? null,
         requires: JSON.stringify(t.requires ?? {}), priority: t.priority ?? 0, plan: JSON.stringify(t.plan), state: "queued", queued_at: at,
         patch: t.patch ?? null, warm_key: t.warm?.key ?? null, warm_role: t.warm?.role ?? null, warm_image: t.warmImage ?? null,
-        warm_version: t.warmVersion ?? null, warm_rev: t.warmRev ?? null,
+        warm_version: t.warmVersion ?? null, warm_rev: t.warmRev ?? null, input_key: t.inputKey ?? null,
       }))).returning("id"));
       ids.push(...out.map((r) => r.id));
     }
     return ids;
   });
+}
+
+/**
+ * The open task of `row.inputKey`, now a task of `row.jobId` (the run that waits for it), else a new task (createTasks, so a
+ * full queue refuses it). The lookup and the insert share one write under the writer lock, so two callers with one key get one
+ * task; the unique index build_tasks_input_open holds one open task per key as well. 2 statements when a task is found, 3 when
+ * one is queued.
+ */
+export async function createTaskOnce(db: Db, row: NewTask & { inputKey: string }): Promise<{ id: number; reused: boolean }> {
+  const q = queryDb(db);
+  return await db.write(async () => {
+    const open = await q.get(q.k.selectFrom("build_tasks").select(["id", "job_id"]).where("input_key", "=", row.inputKey).where("state", "in", ["queued", ...OPEN]).limit(1));
+    if (open) {
+      if (row.jobId != null && open.job_id !== row.jobId) await q.run(q.k.updateTable("build_tasks").set({ job_id: row.jobId }).where("id", "=", open.id));
+      return { id: open.id, reused: true };
+    }
+    return { id: (await createTasks(db, [row]))[0]!, reused: false };
+  });
+}
+
+/** The tasks of input `key` that are open or finished their steps (`done`) at or after `endedSince`, newest first: id and whether it is open. 1 statement. */
+export async function loadInputTasks(db: Db, key: string, endedSince: string): Promise<{ id: number; open: boolean }[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("build_tasks").select(["id", "state"]).where("input_key", "=", key)
+    .where((eb) => eb.or([eb("state", "in", ["queued", ...OPEN]), eb.and([eb("state", "=", "done"), eb("ended_at", ">=", endedSince)])])).orderBy("id", "desc").limit(REUSE_CANDIDATES), { label: "build.loadInputTasks" });
+  return rows.map((r) => ({ id: r.id, open: r.state !== "done" }));
 }
 
 /** Queues a copy of each task (same step, commits, requirements, plan, patch and warm role) as a task of job `jobId`; returns the new id per source id. 3 statements. */

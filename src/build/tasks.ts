@@ -1,10 +1,11 @@
 // Build tasks: created by pipeline steps, claimed by workers that pull, run
 // on the worker, and reported back. Everything a worker sends is stored as
 // data; nothing here executes it, renders it or puts it in a prompt.
+import { createHash } from "node:crypto";
 import { currentJobId } from "../agents/call.ts";
 import type { BuildSummary, BuildTask, BuildTaskDetail, Capabilities, Requires, SandboxEnv, TaskFilter, TaskPage, TaskResult, TaskStep } from "../../web/src/api/types.ts";
 import {
-  appendTaskLogs, cancelTasks, claimTasks, cloneTasks as cloneTaskRows, createTasks, failQueuedTasks, finishTask as saveFinish, loadCancelIds, loadClaimInputs, loadConfidentialReadyAt, loadEnvs, loadLogTails, loadMemorySummary, loadTaskDetail, loadTaskPage,
+  appendTaskLogs, cancelTasks, claimTasks, cloneTasks as cloneTaskRows, createTaskOnce as createTaskRowOnce, createTasks, loadInputTasks, failQueuedTasks, finishTask as saveFinish, loadCancelIds, loadClaimInputs, loadConfidentialReadyAt, loadEnvs, loadLogTails, loadMemorySummary, loadTaskDetail, loadTaskPage,
   loadTaskStates, loadTasks, loadWorkerTask, pruneTaskBatch, QueueFullError, reapStaleTasks, startTasks, StatusError, TaskAccessError, touchTasks, loseTasks,
   LOG_TAIL_BYTES, LOST_AFTER_MS, loadTaskSummary, MAX_CHUNK_BYTES, warmKeyOfRepo,
 } from "../data/build/index.ts";
@@ -137,6 +138,36 @@ export async function createTaskSet(db: Db, ts: NewTask[]): Promise<number[]> {
 /** Queues a task. Used by pipeline steps and the CLI. */
 export async function createTask(db: Db, t: NewTask): Promise<number> {
   return (await createTaskSet(db, [t]))[0]!;
+}
+
+/**
+ * A finished task stays reusable this long after its end (createTaskOnce): long enough for a restarted run to come back to it,
+ * well inside ARTIFACT_KEEP_MS, so its artifacts and logs are still there to read.
+ */
+export const REUSE_ENDED_MS = 24 * 3600_000;
+
+/**
+ * A task's whole input, hashed: step, repo, item, head and base commits, requirements, plan, warm role and the patch. Two tasks
+ * with one key run the same steps on the same tree. Of a checked task (checked), so equal inputs written differently match.
+ */
+export function inputKeyOf(t: NewTask): string {
+  const h = createHash("sha256").update(JSON.stringify([t.step, t.repo, t.number ?? null, t.headSha, t.baseSha ?? null, t.requires ?? {}, t.plan, t.warm ?? null]));
+  return h.update("\0").update(t.patch ?? "").digest("hex");
+}
+
+/**
+ * Queues a task unless one of the same input (inputKeyOf) is open, which the running job then waits for, or finished its steps
+ * within REUSE_ENDED_MS and `passed` reads it as a clear pass: then that task's id, so a run that starts again after a restart
+ * waits for the task it queued before. A failed, lost or cancelled task is never reused. A full queue refuses (429) only a new task.
+ */
+export async function createTaskOnce(db: Db, t: NewTask, passed: (id: number) => Promise<boolean>): Promise<{ id: number; reused: boolean }> {
+  const row = checked(t);
+  const inputKey = inputKeyOf(row);
+  const earlier = await loadInputTasks(db, inputKey, new Date(Date.now() - REUSE_ENDED_MS).toISOString());
+  if (!earlier.some((e) => e.open)) {
+    for (const e of earlier) if (await passed(e.id)) return { id: e.id, reused: true };
+  }
+  return await createTaskRowOnce(db, { ...row, inputKey }).catch(mapped);
 }
 
 /** Queues a copy of each task under the running job; the whole set is refused (429) when the queue is full. Returns the new id per source id. */
