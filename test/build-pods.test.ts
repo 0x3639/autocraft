@@ -12,7 +12,7 @@ import { decodeManifest, encodeManifest, makeHeader } from "../src/warm/manifest
 import { authenticate, createEnv, kubeReport } from "../src/build/envs.ts";
 import type { CapacityApi, ExecResult, KNode, KPod, KResourceQuota, KubeApi } from "../src/build/kube-api.ts";
 import { launcherPass, LauncherState } from "../src/build/launcher.ts";
-import { DEFAULT_SETTINGS, groupsOf, kubeCapabilities, parseSettings, quantity, stepPod, type Prepared } from "../src/build/pods.ts";
+import { DEFAULT_SETTINGS, groupsOf, PREFER_WORKERS, preferWorkers, kubeCapabilities, parseSettings, quantity, stepPod, type Prepared } from "../src/build/pods.ts";
 import { claim, createTask, getTask } from "../src/build/tasks.ts";
 import { queueWarm, WARM_PRODUCER_REV } from "../src/build/warm-queue.ts";
 import { createWorkspace } from "../src/build/workspaces.ts";
@@ -303,6 +303,7 @@ test("under cluster capacity, claims stop at the first task that does not fit an
   assert.equal((await queued(b)).state, "queued", "the node has no room left for a second step pod");
   const first = kube.only(a);
   assert.deepEqual(first.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].values, ["node-a"]);
+  assert.deepEqual(first.spec.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution, [PREFER_WORKERS], "a chosen node keeps its required term and still carries the worker preference");
   const slots = async () => (await db.get(db.k.selectFrom("build_envs").select("reported_slots").where("id", "=", "pods")))!.reported_slots;
   assert.equal(await slots(), 1);
 
@@ -646,4 +647,15 @@ test("every pod of a task uses the AutoCraft image its first pod had, though a d
   await run();
   assert.deepEqual(appImages(k.only(next)), ["autocraft@sha256:new"], "a task started after the deploy takes the new image");
   await d.close();
+});
+
+test("the worker preference joins a pod's anti-affinity and required node terms instead of replacing them", () => {
+  const anti = { podAntiAffinity: { preferredDuringSchedulingIgnoredDuringExecution: [{ weight: 50 }] } };
+  const a = preferWorkers(anti) as any;
+  assert.deepEqual(a.podAntiAffinity, anti.podAntiAffinity);
+  assert.deepEqual(a.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution, [PREFER_WORKERS]);
+  const req = { nodeAffinity: { requiredDuringSchedulingIgnoredDuringExecution: { nodeSelectorTerms: [] } } };
+  const b = preferWorkers(req) as any;
+  assert.equal(b.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution, req.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution);
+  assert.equal(PREFER_WORKERS.preference.matchExpressions[0].operator, "DoesNotExist");
 });
