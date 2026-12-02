@@ -69,9 +69,9 @@ const unhosted = (db: Db, workspaceId: number) => (eb: any) => eb.not(eb.exists(
  * returned are the stored ones in full; the caller cuts the row's copy to its record size with `markCalls`. None while a
  * workspace tool host holds the workspace.
  */
-export async function claimQueuedCalls(db: Db, workspaceId: number, callId: number): Promise<{ id: number; tool: string; args: string; runId: number | null }[]> {
+export async function claimQueuedCalls(db: Db, workspaceId: number, callId: number, holder: string): Promise<{ id: number; tool: string; args: string; runId: number | null }[]> {
   const q = queryDb(db);
-  const rows = await db.write(async () => await q.all(q.k.updateTable("main.workspace_calls").set({ state: "running", started_at: new Date().toISOString() })
+  const rows = await db.write(async () => await q.all(q.k.updateTable("main.workspace_calls").set({ state: "running", started_at: new Date().toISOString(), held_by: holder })
     .where("workspace_id", "=", workspaceId).where("state", "=", "queued").where("run_id", "=", leasedRunOf(db, callId)).where(unhosted(db, workspaceId)).returning(["id", "tool", "args", "run_id"])));
   return rows.map((r) => ({ id: Number(r.id), tool: r.tool, args: r.args, runId: r.run_id === null ? null : Number(r.run_id) })).sort((a, b) => a.id - b.id);
 }
@@ -219,10 +219,10 @@ export async function pruneWorkspaceImageBatch(db: Db, nowMs: number, after: num
 }
 
 /** The `seed` calls of the workspaces still marked running, oldest first. 1 statement. */
-export async function loadRunningSeeds(db: Db, workspaceIds: number[]): Promise<{ id: number; workspace_id: number; args: string; deadline_at: string | null }[]> {
+export async function loadRunningSeeds(db: Db, workspaceIds: number[]): Promise<{ id: number; workspace_id: number; args: string; deadline_at: string | null; held_by: string | null }[]> {
   if (!workspaceIds.length) return [];
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.workspace_calls").select(["id", "workspace_id", "args", "deadline_at"])
+  const rows = await q.all(q.k.selectFrom("main.workspace_calls").select(["id", "workspace_id", "args", "deadline_at", "held_by"])
     .where(kx.inList(db, "workspace_id", workspaceIds, "bigint")).where("tool", "=", "seed").where("state", "=", "running").orderBy("id"));
-  return rows.map((r) => ({ id: Number(r.id), workspace_id: Number(r.workspace_id), args: r.args, deadline_at: r.deadline_at }));
+  return rows.map((r) => ({ id: Number(r.id), workspace_id: Number(r.workspace_id), args: r.args, deadline_at: r.deadline_at, held_by: r.held_by }));
 }

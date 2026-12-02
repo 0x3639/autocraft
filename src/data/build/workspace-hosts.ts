@@ -71,7 +71,7 @@ export async function loadHostWork(db: Db, holder: string): Promise<ServeLease[]
  */
 export async function claimHostedCalls(db: Db, workspaceId: number, holder: string): Promise<{ id: number; tool: string; args: string; runId: number | null }[]> {
   const q = queryDb(db);
-  const rows = await db.write(async () => await q.all(q.k.updateTable("main.workspace_calls").set({ state: "running", started_at: new Date().toISOString() })
+  const rows = await db.write(async () => await q.all(q.k.updateTable("main.workspace_calls").set({ state: "running", started_at: new Date().toISOString(), held_by: holder })
     .where("workspace_id", "=", workspaceId).where("state", "=", "queued").where("run_id", "in", leasedRuns(db))
     .where((eb) => eb.exists(q.k.selectFrom("main.workspaces").select(eb.lit(1).as("one")).where("id", "=", workspaceId).where("served_by", "=", holder)))
     .returning(["id", "tool", "args", "run_id"])));

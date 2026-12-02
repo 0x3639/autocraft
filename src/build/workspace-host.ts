@@ -7,16 +7,16 @@
 // and fails its other running calls, as a job's restart does. A holder renews every RENEW_MS and gives a lease up once no model
 // call bound to the workspace is queued or leased and nothing runs for IDLE_RELEASE_MS. With the setting `job` no host takes a
 // new lease; leases held go on until idle, and a job's own WorkspaceServer serves nothing of a workspace a host holds.
-import { hostname } from "node:os";
 import { allocation } from "../agents/call.ts";
 import { freshConfig, SETTINGS } from "../data/control/index.ts";
 import {
-  claimHostedCalls, loadHostedCalls, loadHostWork, loadRunningHosted, loadServeLease, releaseServeLeases, renewServeLeases, takeServeLease, type ServeLease,
+  claimHostedCalls, loadHostedCalls, loadHostWork, loadRunningHosted, loadServeLease, releaseServeLeases, renewServeLeases, takeServeLease, type ServeLease, type WorkspaceCallRow,
 } from "../data/build/index.ts";
 import type { Db } from "../db/index.ts";
 import { assertFence } from "../db/fence.ts";
 import { scaled } from "../remote/time-scale.ts";
 import { outsideJob } from "../runner/job-scope.ts";
+import { holderGone, holderId, mayTakeOver } from "./holder.ts";
 import { guardedApi, inClusterApi } from "./kube-api.ts";
 import { CALL_CHANNEL, WorkspaceRows, type ToolSession } from "./workspace-relay.ts";
 import { WorkspaceSession, type WorkspaceToolResult } from "./workspace-tools.ts";
@@ -34,22 +34,7 @@ const MODE_TTL_MS = 2000;
 const iso = (ms: number): string => new Date(ms).toISOString();
 const refusal = (why: string): WorkspaceToolResult => ({ text: `refused: ${why}`, isError: true });
 
-/** This process as a serve lease holder: its machine and pid. */
-export const holderId = (pid: number = process.pid): string => `${hostname()}:${pid}`;
-
-/** Whether `holder` is a process on this machine that has exited (another machine's holder is waited out instead). */
-export function holderGone(holder: string): boolean {
-  const i = holder.lastIndexOf(":");
-  if (i < 0 || holder.slice(0, i) !== hostname()) return false;
-  const pid = Number(holder.slice(i + 1));
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return false;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === "ESRCH";
-  }
-}
+export { holderGone, holderId } from "./holder.ts";
 
 const modes = new WeakMap<Db, { at: number; value: Promise<"job" | "pool"> }>();
 
@@ -64,7 +49,8 @@ export function toolHostMode(db: Db): Promise<"job" | "pool"> {
   return value;
 }
 
-type Hosted = { rows: WorkspaceRows; calls: Set<number>; idleSince: number | null; passing: Promise<void> | null; again: boolean };
+/** `left`: rows running under a live process when the lease was taken (a job that served the workspace itself), by holder. */
+type Hosted = { rows: WorkspaceRows; calls: Set<number>; idleSince: number | null; passing: Promise<void> | null; again: boolean; left: Map<number, string> };
 
 export type HostOptions = {
   /** This process as a holder (default holderId()). */
@@ -170,12 +156,17 @@ export class WorkspaceHost {
       if (!taken) return;
     }
     this.#elsewhere.delete(id);
-    const h: Hosted = { rows: new WorkspaceRows(this.db, id, this.#session(id)), calls: new Set(), idleSince: null, passing: null, again: false };
+    const h: Hosted = { rows: new WorkspaceRows(this.db, id, this.#session(id), this.holder), calls: new Set(), idleSince: null, passing: null, again: false, left: new Map() };
+    // The lease's earlier holder lost it (ran out, or its process exited): the rows it ran are taken over. Rows a live process
+    // runs (a job serving the workspace when the setting moved to `pool`) settle there, and are taken over once it exits.
+    const lost = from ?? (w.servedBy !== null && w.servedBy !== this.holder ? w.servedBy : undefined);
     this.#o.log?.(`workspace host: serves workspace ${id}${w.servedBy && w.servedBy !== this.holder ? ` (taken over from ${w.servedBy})` : ""}`);
     // Held only once the takeover has read the rows left running, so no pass claims a call the takeover would then fail.
     // A takeover that failed gives the lease up, so the next pass takes it over again.
     try {
-      await h.rows.takeOver(await loadRunningHosted(this.db, id));
+      const running = await loadRunningHosted(this.db, id);
+      for (const r of running) if (!mayTakeOver(r.held_by, { self: this.holder, gone: lost })) h.left.set(r.id, r.held_by!);
+      await h.rows.takeOver(running.filter((r) => !h.left.has(r.id)));
     } catch (e) {
       await releaseServeLeases(this.db, [id], this.holder).catch(() => { /* it runs out */ });
       throw e;
@@ -200,9 +191,10 @@ export class WorkspaceHost {
       await h.rows.endCall(c);
     }
     for (const c of calls.keys()) if (open(c)) h.calls.add(c);
+    await this.#adoptLeft(id, h);
     const callOfRun = new Map([...calls].flatMap(([c, v]) => (v.runId === null ? [] : [[v.runId, c] as const])));
     await h.rows.serve(async () => await claimHostedCalls(this.db, id, this.holder), (run) => callOfRun.get(run));
-    if (h.calls.size || h.rows.running) {
+    if (h.calls.size || h.rows.running || h.left.size) {
       h.idleSince = null;
       return;
     }
@@ -211,6 +203,23 @@ export class WorkspaceHost {
     this.#held.delete(id);
     await releaseServeLeases(this.db, [id], this.holder);
     this.#o.log?.(`workspace host: gave workspace ${id} up (idle)`);
+  }
+
+  /** Takes over the rows left to a live process (Hosted.left) once that process has exited; rows that settled meanwhile are dropped. */
+  async #adoptLeft(id: number, h: Hosted): Promise<void> {
+    // Read on each pass while any are left: only after a switch to `pool`, until the jobs that served the workspace end.
+    if (!h.left.size) return;
+    const running = new Map((await loadRunningHosted(this.db, id)).map((r) => [r.id, r]));
+    const take: WorkspaceCallRow[] = [];
+    for (const [rowId, holder] of [...h.left]) {
+      const r = running.get(rowId);
+      if (!r || r.held_by !== holder) h.left.delete(rowId);
+      else if (holderGone(holder)) {
+        h.left.delete(rowId);
+        take.push(r);
+      }
+    }
+    if (take.length) await h.rows.takeOver(take);
   }
 
   async #renew(nowMs: number): Promise<void> {

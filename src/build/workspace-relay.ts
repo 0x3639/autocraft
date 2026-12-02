@@ -4,6 +4,7 @@
 // and runs them on its WorkspaceSession, which settles each row (state and result). The rows are the record a resume reads; the wake only
 // shortens the waits. On Postgres both sides wake on NOTIFY and poll slowly behind it; on SQLite both poll at the model
 // queue's interval. workspace_calls is in no change topic, so the relay's writes never wake the planner.
+import { holderId, mayTakeOver } from "./holder.ts";
 import { allocation } from "../agents/call.ts";
 import type { Db } from "../db/index.ts";
 import {
@@ -233,6 +234,8 @@ export class WorkspaceRows {
   readonly db: Db;
   readonly workspaceId: number;
   readonly session: ToolSession;
+  /** The holder its re-attached rows record (src/build/holder.ts). */
+  readonly holder: string;
   /** Rows this process handed to the session and that have not settled. */
   readonly #running = new Set<number>();
   /** The model run (lease) whose calls ran last, by model call. */
@@ -240,10 +243,11 @@ export class WorkspaceRows {
   /** The kill of earlier runs' shells, which later runs' calls wait for. */
   #stopping: Promise<void> | null = null;
 
-  constructor(db: Db, workspaceId: number, session: ToolSession) {
+  constructor(db: Db, workspaceId: number, session: ToolSession, holder: string = holderId()) {
     this.db = db;
     this.workspaceId = workspaceId;
     this.session = session;
+    this.holder = holder;
   }
 
   /** Calls still running on the session. */
@@ -255,11 +259,13 @@ export class WorkspaceRows {
    * Takes over rows an earlier process left running: a shell command the session started is handed back to it, which
    * re-attaches instead of running it again; any other such call is failed, since its outcome is unknown and its stored
    * arguments are cut. The workspace's seed fetch it left running is fetched again on its row (WorkspaceSession.adoptSeedFetch).
+   * The caller passes only rows whose holder has exited (src/build/holder.ts mayTakeOver); a re-attached row is held by this process.
    */
   async takeOver(left: readonly WorkspaceCallRow[]): Promise<void> {
     for (const r of left) {
       if (this.#running.has(r.id)) continue;
-      if (r.n !== null) this.#run(r.id, r.tool, parseArgs(r.args));
+      if (r.n !== null && (await markCalls(this.db, [{ id: r.id, where: ["running"], set: { held_by: this.holder } }])).has(r.id)) this.#run(r.id, r.tool, parseArgs(r.args));
+      else if (r.n !== null) continue;
       else if (await this.#settle(r.id, "failed", { text: "failed: the runner restarted while this call ran, so its outcome is unknown; check the workspace and call it again", isError: true })) await this.db.notify(REPLY_CHANNEL, String(r.id));
     }
     // The seed's dependency fetch an earlier process left running is fetched again before any call waits for it. When that
@@ -368,7 +374,7 @@ export class WorkspaceServer {
     const ws = await boundWorkspace(db, callId);
     if (!ws) return null;
     const s = new WorkspaceServer(db, callId, ws.id, sessionOf(db, ws.id));
-    await s.#rows.takeOver(await loadRunningCalls(db, ws.id, callId));
+    await s.#rows.takeOver((await loadRunningCalls(db, ws.id, callId)).filter((r) => mayTakeOver(r.held_by)));
     s.#sub = db.listen(CALL_CHANNEL, (p) => { if (p === null || p === String(ws.id)) void s.serve().catch(() => { /* the next poll serves */ }); });
     return s;
   }
@@ -379,7 +385,7 @@ export class WorkspaceServer {
   }
 
   async serve(): Promise<void> {
-    await this.#rows.serve(async () => await claimQueuedCalls(this.db, this.workspaceId, this.callId), () => this.callId);
+    await this.#rows.serve(async () => await claimQueuedCalls(this.db, this.workspaceId, this.callId, holderId()), () => this.callId);
   }
 
   /** The call has ended: stops listening and answers what is still queued (WorkspaceRows.endCall). */

@@ -642,6 +642,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // The workspace a task run requested (src/task/session.ts), noted at the request so the run's next job (after a park or a
   // restart) goes on in it while it starts; workspace_id stays the workspace the run works in once it is ready.
   ["task_runs", "requested_workspace_id", "TEXT"],
+  // The process running a workspace call (src/build/holder.ts, `<machine>:<pid>`): a takeover takes only rows whose holder exited.
+  ["workspace_calls", "held_by", "TEXT"],
 ];
 
 const STATE_INDEXES = [

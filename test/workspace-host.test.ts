@@ -10,6 +10,7 @@ import { after, before, describe, test } from "node:test";
 import { allocation } from "../src/agents/call.ts";
 import { addLogin } from "../src/access.ts";
 import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
+import { adoptSeedFetches } from "../src/build/workspace-fetch.ts";
 import { IDLE_RELEASE_MS, startWorkspaceHost, WorkspaceHost } from "../src/build/workspace-host.ts";
 import { relayWorkspaceCall, type ToolSession } from "../src/build/workspace-relay.ts";
 import { saveSettings } from "../src/data/control/index.ts";
@@ -163,5 +164,40 @@ describe("workspace tool host", async () => {
     assert.equal((await next).text, "read ran by c");
     await c.close();
     assert.equal((await lease(s2.ws)).served_by, null, "a closed host gives its leases up");
+  });
+  test("rows a live process runs (the job serving the workspace when the setting moved to pool) are left to it, and taken over once it exits", { timeout: 30_000 }, async () => {
+    const s = await session();
+    const ran: { row: number; tool: string; by: string }[] = [];
+    const job = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+    const holder = `${hostname()}:${job.pid}`;
+    const now = new Date().toISOString();
+    const shell = Number((await db.get(db.k.insertInto("workspace_calls")
+      .values({ workspace_id: s.ws, n: 1, run_id: s.runId, tool: "shell", args: "{}", state: "running", created_at: now, started_at: now, held_by: holder }).returning("id")))!.id);
+    const seed = Number((await db.get(db.k.insertInto("workspace_calls")
+      .values({ workspace_id: s.ws, n: null, run_id: null, tool: "seed", args: JSON.stringify({ fetch: "/work/src" }), state: "running", created_at: now, started_at: now, deadline_at: now, held_by: holder }).returning("id")))!.id);
+    // A new tool call of the session brings the workspace to the host.
+    const glob = Number((await db.get(db.k.insertInto("workspace_calls")
+      .values({ workspace_id: s.ws, n: null, run_id: s.runId, tool: "glob", args: "{}", state: "queued", created_at: now }).returning("id")))!.id);
+    const e = new WorkspaceHost(db, { holder: `${hostname()}:${process.pid}-e`, sessionOf: () => recording(ran, "e"), accepting: () => true });
+    const rowsRan = () => ran.map((r) => r.row);
+    try {
+      await e.tick();
+      assert.deepEqual(e.held, [s.ws]);
+      for (let i = 0; i < 200 && !ran.length; i++) await new Promise((r) => setTimeout(r, 10));
+      await adoptSeedFetches(db, {} as never, s.ws);
+      const rows = async () => await db.all(db.k.selectFrom("workspace_calls").select(["id", "state", "held_by", "deadline_at"]).where("id", "in", [shell, seed]).orderBy("id"));
+      assert.deepEqual(await rows(), [{ id: shell, state: "running", held_by: holder, deadline_at: null }, { id: seed, state: "running", held_by: holder, deadline_at: now }], "the live job's rows are not touched");
+      assert.deepEqual(rowsRan(), [glob], "the new call runs");
+      job.kill("SIGKILL");
+      await new Promise((r) => job.once("exit", r));
+      for (let i = 0; i < 200 && ran.length < 2; i++) {
+        await e.tick();
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.deepEqual(rowsRan(), [glob, shell], "the exited job's shell re-attaches to the host");
+    } finally {
+      job.kill("SIGKILL");
+      await e.close();
+    }
   });
 });
