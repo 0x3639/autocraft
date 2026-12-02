@@ -28,6 +28,9 @@ const { Runner } = await import("../src/runner/runner.ts");
 const { ParkedError, parkJob, parksIn, wakeDueJobs, withParking } = await import("../src/runner/park.ts");
 const { HEAD, REPORT, firstTurn, inputs, item, review, workspace } = await import("./park-steps.ts");
 const { testDatabase } = await import("./test-db.ts");
+const { failQueuedTasks, loadTasks } = await import("../src/data/build/index.ts");
+const { awaitBuildTask, gateTaskOnce, LINT_STEP } = await import("../src/task/build-check.ts");
+const { JobScope } = await import("../src/runner/job-scope.ts");
 type TurnRequest = import("../src/task/session.ts").TurnRequest;
 type WorkspaceDeps = import("../src/task/workspace.ts").WorkspaceDeps;
 
@@ -219,6 +222,38 @@ test("parked jobs count against no job ceiling: a queued job starts beside them"
     await runner.stop();
     await s.t.close();
   }
+});
+
+test("a run waiting for a queued gate build task parks its job at once; the task's end wakes it, and the resumed run reads that task though the default branch moved", async () => {
+  const s = await setup(true);
+  const lint = (main: string) => ({
+    jobId: s.jobId, step: LINT_STEP, repo: item.repo, number: item.number, headSha: HEAD, baseSha: main, requires: { os: "linux" as const, toolchains: ["rust-stable"] },
+    plan: [{ name: "clippy", cmd: ["true"], network: "none" as const, timeoutSec: 60 }], patch: "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n",
+  });
+  // The gate's wait, as one execution of the job makes it: ask for the task (a resumed run gets the one it waited for), wait, read it.
+  const gateWait = (main: string, waits: number) => new JobScope(s.jobId, () => {}).run(() => withParking({ db: s.db, jobId: s.jobId, waits }, async () => {
+    const id = await gateTaskOnce(s.db, lint(main), async () => false);
+    await awaitBuildTask(s.db, id);
+    return (await loadTasks(s.db, [id])).get(id)!;
+  }));
+  const thrown = await gateWait("b".repeat(40), 0).then(() => null, (e: unknown) => e);
+  assert.ok(thrown instanceof ParkedError, "a queued build task parks the run without waiting in the process first");
+  assert.equal(await parkJob(s.db, s.jobId, thrown.req), "waiting");
+  const parked = await s.job();
+  assert.equal(parked.pid, null, "the parked job holds no process");
+  const [task] = await s.db.all(s.db.k.selectFrom("build_tasks").select("id"));
+  assert.ok(parked.wake_key?.includes(`|build:${task!.id}|`));
+
+  // The task ends (here: no environment can run it); its end wakes the job.
+  await failQueuedTasks(s.db, [{ id: task!.id, summary: "no environment runs it" }], new Date().toISOString());
+  assert.equal((await s.job()).state, "queued", "the build task's end woke the job");
+
+  await s.db.run(s.db.k.updateTable("jobs").set({ state: "running", started_at: new Date().toISOString() }).where("id", "=", s.jobId));
+  const read = await gateWait("c".repeat(40), 1);
+  assert.equal(read.id, task!.id, "the resumed run reads the task it waited for, not a new one");
+  assert.equal(read.state, "failed");
+  assert.equal((await s.db.all(s.db.k.selectFrom("build_tasks").select("id"))).length, 1, "nothing was queued again");
+  await s.t.close();
 });
 
 test("the runner tick wakes a parked job whose time came, and only that one", async () => {
