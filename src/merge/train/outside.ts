@@ -102,7 +102,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
       ctx.log(`  ${c.branch}: could not close its PR: ${String((e as Error).message ?? e).slice(0, 160)}; the sweep closes it`);
     }
   }
-  await updateCars(ctx.db, old.map((c) => ({ id: c.id, at, set: { state: "superseded", summary: reason.slice(0, 400) }, onlyIf: ACTIVE_BATCH })));
+  await updateCars(ctx.db, ctx.repo, old.map((c) => ({ id: c.id, at, set: { state: "superseded", summary: reason.slice(0, 400) }, onlyIf: ACTIVE_BATCH })));
 
   const queued = new Map(ctx.queue.map((w) => [w.item.number, w]));
   const layers: { parent: Car; members: CarMember[] }[] = [];
@@ -158,12 +158,12 @@ async function startCars(ctx: PassCtx, cars: readonly Car[]): Promise<Car[]> {
     const at = ctx.now.toISOString();
     const r = await ctx.ci.start(c);
     if (r.ok) {
-      await updateCars(ctx.db, [{ id: c.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at, summary: null }, onlyIf: ACTIVE_BATCH }]);
+      await updateCars(ctx.db, ctx.repo, [{ id: c.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at, summary: null }, onlyIf: ACTIVE_BATCH }]);
       out.push({ ...c, state: "open", pr: r.pr, fork: r.fork, prAt: r.at, summary: null });
     } else {
       const summary = `CI not started: ${r.error}`.slice(0, 400);
       ctx.log(`  ${c.branch}: ${summary}`);
-      await updateCars(ctx.db, [{ id: c.id, at, set: { summary }, onlyIf: ACTIVE_BATCH }]);
+      await updateCars(ctx.db, ctx.repo, [{ id: c.id, at, set: { summary }, onlyIf: ACTIVE_BATCH }]);
       out.push({ ...c, summary });
     }
   }

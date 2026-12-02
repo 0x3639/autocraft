@@ -32,6 +32,9 @@ export const classOf = (key: string): string => {
 /** The domain of one item's core rows (row, events, tasks, runs, questions, effects). */
 export const itemDomain = (item: { repo: string; number: number }): string => `item:${item.repo}#${item.number}`;
 
+/** The domain of one repo's merge train rows (cars, their members, runs, checks and ejections, the main mark). */
+export const mergeDomain = (repo: string): string => `merge:${repo}`;
+
 /** FNV-1a over the key's UTF-8 bytes, as a signed 32-bit integer (advisory lock keys are int4). */
 function hash32(s: string): number {
   let h = 0x811c9dc5;
