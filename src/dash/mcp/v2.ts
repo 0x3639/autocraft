@@ -140,7 +140,7 @@ export async function skillsV2(db: Db, item: ItemKey, now = new Date().toISOStri
   const ref = refOf(item);
   const fits = skillsFor(f);
   const asked = f.question?.state === "open"
-    ? [t("{ref} waits for an answer: a skill sent now answers its open question, unless it only sets the weight, holds or backlogs the item, takes it over or asks about it. get_item shows the recommendation.", { ref })]
+    ? [t("{ref} waits for an answer: a skill sent now answers its open question, unless it only sets the weight, holds or backlogs the item, takes it over, updates it or asks about it. get_item shows the recommendation.", { ref })]
     : [];
   return [
     `${ref}: ${v?.line ?? f.row.state}`,

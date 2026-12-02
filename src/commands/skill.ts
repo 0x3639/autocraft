@@ -153,10 +153,13 @@ export function skillsFor(f: Facts): SkillFit[] {
   return out;
 }
 
-/** One example of an entry's arguments: the sample, with the registry example's words when it has them and they are valid. */
+/**
+ * One example of an entry's arguments: the sample, with the registry example's words when it has them and they are valid. An entry
+ * that takes an item or a close reason gets no registry words: they name an item (#12, photocraft#812) that is unrelated to this one.
+ */
 function exampleOf(e: RegistryEntry, sample: SkillArgs, open: readonly number[], repo: string): SkillArgs {
   const withParts: SkillArgs = e.takes.includes("parts") && open.length && !sample.parts ? { ...sample, parts: [open[0]!] } : sample;
-  if (!e.takes.some((k) => k !== "parts") || e.name === "ignore") return withParts;
+  if (!e.takes.some((k) => k !== "parts") || e.takes.includes("item") || e.takes.includes("reason")) return withParts;
   const ex = e.example.trim();
   const rest = ex.toLowerCase().startsWith(e.name) ? ex.slice(e.name.length).replace(/^[:\s]+/, "") : "";
   if (!rest || /^and\b/i.test(rest)) return withParts;
