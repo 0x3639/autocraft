@@ -107,6 +107,12 @@ export class JobScope {
 /** The running job's scope, or null outside a job. */
 export const currentScope = (): JobScope | null => als.getStore() ?? null;
 
+/**
+ * Runs `fn` as no job's: for work one job starts that others share (a process-wide cache's read, an in-flight build others
+ * await), so the end of the job that happened to start it neither refuses its database access nor stops its child processes.
+ */
+export const outsideJob = <T>(fn: () => T): T => als.exit(fn);
+
 /** Throws JobEndedError when the code calling it belongs to a job that has ended. */
 export function refuseEnded(): void {
   const s = als.getStore();

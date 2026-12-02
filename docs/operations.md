@@ -615,16 +615,19 @@ Codex's own sandbox does not keep its shell tool away from its login on Linux, s
 
 ## Pipeline runner
 
-`autocraft-server runner serve` is the only process that runs pipeline steps (how the parts fit together: [docs/pipeline.md](docs/pipeline.md#architecture)). It polls the `jobs` table every 2 seconds, runs each job in a child process (`autocraft-server runner exec <id>`) with its output in a log file, stops jobs whose cancel was requested, and, while the pipeline is On, queues the jobs the stages need (see [docs/pipeline.md](docs/pipeline.md#on-and-off)). On start it puts jobs that an earlier runner left running back in the queue to resume (see [Restarts and resumed jobs](#restarts-and-resumed-jobs)). A lock file keeps a second runner on the same host from starting; on Postgres, a second copy elsewhere waits as a standby (see [Two replicas](#two-replicas)).
+`autocraft-server runner serve` is the only process that runs pipeline steps (how the parts fit together: [docs/pipeline.md](docs/pipeline.md#architecture)). It polls the `jobs` table every 2 seconds, runs each job in a worker process of its pool or in a process of its own (`autocraft-server runner exec <id>`, see [Worker pool](#worker-pool)) with its output in a log file, stops jobs whose cancel was requested, and, while the pipeline is On, queues the jobs the stages need (see [docs/pipeline.md](docs/pipeline.md#on-and-off)). On start it puts jobs that an earlier runner left running back in the queue to resume (see [Restarts and resumed jobs](#restarts-and-resumed-jobs)). A lock file keeps a second runner on the same host from starting; on Postgres, a second copy elsewhere waits as a standby (see [Two replicas](#two-replicas)).
 
 It reads the same variables as the CLI (`AUTOCRAFT_DB` and the rest), plus:
 
 | Variable | Meaning |
 |---|---|
 | `AUTOCRAFT_RUNNER_LOGS` | Directory of the per-job log files. Default `~/.cache/autocraft-logs/jobs`. The runner also copies the last 256 KiB of each job's log into the database (`job_log_chunks`, scrubbed, every 5 seconds while the job runs and once at its end) and keeps those copies 90 days. The dashboard reads a job's log from the path recorded in its row when it can, and otherwise from the database, so a dashboard on another disk shows logs up to 5 seconds behind. |
-| `AUTOCRAFT_RUNNER_JOBS` | The ceiling of jobs running at once. Default 32, the database connection budget (one pool connection per job process on Postgres). Below it the runner keeps as many jobs as the capacity serves: the slots of the ready Task Runners, plus the slots of the online build environments and their workspace slots, plus 6 for other work, at least 8; `pipeline status` and the `runner` health check show the number and its parts. A job whose step calls Claude also waits for room in the model-call queue before it starts. Jobs of one step run together only for different repos, within the `step_parallel` setting (`autocraft-server pipeline parallel [N|none]`, default `none`); the item core queues one `task` job per task a Task Runner may take now, outside that setting (one live task per item and step). `task` jobs leave the 6 kept for other work free, so readings, commands and other short jobs never wait behind task runs. |
+| `AUTOCRAFT_RUNNER_JOBS` | The ceiling of jobs running at once. Default 32, the database connection budget of jobs in processes of their own (one pool connection each on Postgres; jobs in the worker pool hold none). Below it the runner keeps as many jobs as the capacity serves: the slots of the ready Task Runners, plus the slots of the online build environments and their workspace slots, plus 6 for other work, at least 8; `pipeline status` and the `runner` health check show the number and its parts. A job whose step calls Claude also waits for room in the model-call queue before it starts. Jobs of one step run together only for different repos, within the `step_parallel` setting (`autocraft-server pipeline parallel [N|none]`, default `none`); the item core queues one `task` job per task a Task Runner may take now, outside that setting (one live task per item and step). `task` jobs leave the 6 kept for other work free, so readings, commands and other short jobs never wait behind task runs. |
 | `AUTOCRAFT_LISTEN_VIA` | On Postgres each job process listens through the runner: the runner's one listening connection (`autocraft-listen`) serves the `LISTEN`s of all its job processes over each child's IPC channel, so a job process holds its pool connection and no listening connection. After the runner's listening connection opens again, the job processes get the same resync as after their own reconnect; a job process whose runner is gone opens a listening connection of its own. `self` in the runner's environment gives every job process its own listening connection again. Command-line runs, dashboards and the periodic process always listen on their own connection. |
 | `AUTOCRAFT_RUNNER_POLL_MS` | Poll interval. Default 2000. |
+| `AUTOCRAFT_RUNNER_WORKERS` | Worker processes of the pool. Default one per CPU but one, from 2 to 8; 2 on SQLite. |
+| `AUTOCRAFT_RUNNER_WORKER_JOBS` | Jobs one worker runs at once. Default 24. |
+| `AUTOCRAFT_RUNNER_WORKER_MB` | A worker whose resident memory is above this takes no new job. Default 3072. |
 | `AUTOCRAFT_LOCK_DIR` | Directory of the lock file, shared with `sync`. Default `~/.cache/autocraft-logs`. |
 | `AUTOCRAFT_EXTRA_STEPS` | A module exporting `steps: StepDef[]` that is added to the step list, for tests and development (`test/runner-steps.ts` has fake steps). Set it for the dashboard and the runner alike, or not at all. |
 
@@ -633,6 +636,27 @@ The classify steps call `jev`, so the runner's `PATH` must reach it. Where `jev`
 To run it as a systemd user service, fill in the placeholders of `deploy/craft-runner.service`, copy it to `~/.config/systemd/user/`, and run `systemctl --user daemon-reload && systemctl --user enable --now craft-runner`. Stopping the service stops running jobs; they resume when the runner starts again.
 
 From a shell: `autocraft-server pipeline on [--if-draining]|off|drain|status` flips the switch and `pipeline limit <step> --per-day N|none` sets a stage's daily limit (both recorded as `cli`). `autocraft-server runner steps` lists steps and their params, `runner enqueue <step> [--<param> <value> ...]` queues a job by hand for debugging (recorded as `cli`), `runner jobs [--state S]` lists jobs, `runner cancel <id>` cancels one.
+
+### Worker pool
+
+Jobs of the steps the setting `runner_pool_steps` names run side by side in a few long-lived worker processes (`autocraft-server runner worker <n>`), so a job costs its own memory and no process, database pool or listening connection of its own. Other jobs run in a process of their own, as before.
+
+| Value | Steps in the pool |
+|---|---|
+| `none` (default) | none: every job has a process of its own |
+| `core` | the item core's short steps: `item`, `effects`, `sweep`, `read` |
+| `task` | `core` and `task` |
+| `all` | every step but those flagged `isolate` (`embed`) |
+
+`autocraft-server runner pool [none|core|task|all|<step>,...]` shows or sets it (recorded as `cli`). The runner reads it at each job start, so `none` is the rollback: the next jobs start in processes of their own, and running jobs finish where they are.
+
+- Each job keeps its own abort signal, log file, model-call context, GitHub write gate, lease counts and child processes (`src/runner/job-scope.ts`). Module state a job reaches is either kept per job or listed with the reason sharing it is safe in `test/job-globals.test.ts`, which fails on any new unlisted state.
+- Deadlines, the no-progress stop and cancels stay the runner's. A stopped job finishes its GitHub writes in flight and stores what it did, as a job process did on SIGTERM. Once its end is stored, its leftover work cannot reach the database or GitHub, and its child processes are stopped.
+- A job that does not end within the kill time after its stop restarts its worker. The worker's other jobs stop and resume, as after a runner stop. A worker that exits by itself also takes its jobs with it, and they resume. A job that was in 2 worker crashes runs in a process of its own from then on (kept until the runner restarts).
+- A worker that sends no beat for 60 seconds, because a job blocks its event loop, is restarted the same way. A worker that reports an ended job's work still running after 30 seconds takes no new job and is replaced once its jobs have ended.
+- A worker takes no new job while its memory is above `AUTOCRAFT_RUNNER_WORKER_MB` or its event-loop delay (p99 over 2 seconds) is above 500 ms. The `runner` health check and `pipeline status` show the workers, their memory and delay with the job capacity.
+- Database connections on Postgres: each worker has a pool of 8 (role `worker`, `autocraft-worker`) and up to 2 more for `Db.exclusive` locks, and listens through the runner. With 8 workers that is at most 80, whatever the number of jobs.
+- Each worker logs what its jobs print outside their own logs to `worker-<n>.log` in the job log directory.
 
 ### Item core
 

@@ -29,6 +29,7 @@ import { canWriteOf, freeSlotsOf, freshReady, isActive, settingsOf, takesCalls, 
 import { fixRedMainCovers } from "../remote/fix-red-main.ts";
 import { skipsIn, taskChoiceOf } from "../remote/my-tasks.ts";
 import { questionSlotsOf } from "../remote/interactive-slots.ts";
+import { outsideJob } from "./job-scope.ts";
 
 const lower = (s: string) => s.toLowerCase();
 const person = (login: string | undefined | null): login is string => !!login && login !== AUTO_RULE;
@@ -267,10 +268,11 @@ export function talkFor(db: Db, login: string, items: ItemKey | readonly ItemKey
   const hit = talkKept.get(key);
   if (hit && now - hit.at < TALK_KEEP_MS) return hit.talk;
   for (const [k, v] of talkKept) if (now - v.at >= TALK_KEEP_MS) talkKept.delete(k);
-  const talk = (async () => {
+  // Kept for every job of the process: read as no job's (src/runner/job-scope.ts).
+  const talk = outsideJob(async () => {
     const [v, ahead, quiet, row] = await Promise.all([loadRouteView(db, now), countQueuedInteractive(db), loadQuiet(db, ids), loadItemRow(db, list[0]!)]);
     return talkOf(v, login, list[0]!.repo, { quiet: quiet.size > 0, ahead, row });
-  })();
+  });
   talkKept.set(key, { at: now, talk });
   void talk.catch(() => talkKept.delete(key));
   return talk;

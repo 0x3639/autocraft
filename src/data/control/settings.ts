@@ -17,6 +17,7 @@ import { SESSION_LIMIT_DEFAULTS } from "../../task/contract.ts";
 import { parseExtCheckouts, parseGateWorkflow, type ExtCheckout } from "../../worker/ext-checkouts.ts";
 import { parseExtraScripts, type ExtraScript } from "../../worker/node.ts";
 import type { Config, ControlSnapshot, LiveConfig, RepoConfig, SettingDef, SettingKey, SettingPatch, SettingRow, SettingType } from "./types.ts";
+import { outsideJob } from "../../runner/job-scope.ts";
 
 // ---- the registry ------------------------------------------------------------------------------------------------------
 
@@ -441,7 +442,8 @@ export function loadLiveConfig(db: Db): Promise<LiveConfig> {
   const hit = liveCache.get(db);
   if (hit && Date.now() - hit.at < LIVE_TTL_MS) return hit.value;
   const q = queryDb(db);
-  const value = q.all(q.k.selectFrom("main.settings").select(["key", "value"]).where(kx.inList(db, "key", LIVE_KEYS))).then((rows) => {
+  // Shared by every job of the process for 2 s: read as no job's (src/runner/job-scope.ts).
+  const value = outsideJob(() => q.all(q.k.selectFrom("main.settings").select(["key", "value"]).where(kx.inList(db, "key", LIVE_KEYS)))).then((rows) => {
     const m = new Map(rows.map((r) => [r.key, r.value] as const));
     const c = makeConfig((k) => m.get(k) ?? undefined);
     return { pipelineEnabled: c.pipelineEnabled, drain: c.pipelineDraining, changedBy: c.pipelineChangedBy, changedAt: c.pipelineChangedAt, jevParallel: c.jevParallel, stepParallel: c.stepParallel };
