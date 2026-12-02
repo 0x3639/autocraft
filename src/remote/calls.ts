@@ -1080,9 +1080,10 @@ type AwaitOptions = {
   giveBack?: (nowMs: number) => Promise<string | null>;
   /**
    * Asked on each poll while the call is queued, after the checks above, with the time the next of them that a wait alone can make
-   * due falls due (the follow-up's stick, `maxWaitMs`; Infinity for none): it may throw to park the caller's job (src/runner/park.ts).
+   * due falls due (the follow-up's stick, `maxWaitMs`; Infinity for none), and with `leased` on each poll while a Task Runner runs
+   * the call and the pool's host serves its workspace tools (Infinity): it may throw to park the caller's job (src/runner/park.ts).
    */
-  park?: (due: number) => Promise<void>;
+  park?: (due: number, leased?: boolean) => Promise<void>;
 };
 
 const parseJson = (v: string | null): unknown => {
@@ -1178,6 +1179,8 @@ async function pollCall(db: Db, id: number, opts: AwaitOptions, ws: WorkspaceSer
       }
     }
     if (r.state === "leased" && ws && poll.tools) await ws.serve();
+    // A running call needs nothing of this process when the pool's host serves its tools: its end, or its lease's loss, wakes the job.
+    if (r.state === "leased" && !ws && opts.park) await opts.park(Infinity, true);
     if (r.progress !== null && r.progress !== lastProgress) {
       lastProgress = r.progress;
       try { opts.onProgress?.(r.progress); } catch { /* progress is best effort */ }

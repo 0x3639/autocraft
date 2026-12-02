@@ -16,6 +16,7 @@ import { guardedApi, inClusterApi } from "./kube-api.ts";
 import type { WorkspaceCallRow } from "../data/build/types.ts";
 import { OWN_CALLS, WorkspaceSession, type ToolImage, type WorkspaceToolResult } from "./workspace-tools.ts";
 import { capJson, isWorkspaceInfra, LIVE_STATES } from "./workspaces.ts";
+import { atomically, retryRows } from "../db/rows.ts";
 
 /** Dashboard to job: a tool call was queued. Payload: the workspace id. */
 export const CALL_CHANNEL = "workspace_call";
@@ -279,13 +280,14 @@ export class WorkspaceRows {
    */
   async serve(claim: () => Promise<{ id: number; tool: string; args: string; runId: number | null }[]>, callOf: (runId: number) => number | undefined): Promise<void> {
     const { db } = this;
-    const parsed = await db.write(async () => {
+    // Row writes only (the claim's compare-and-set and the rows' arguments): serving a tool call never waits for the writer lock.
+    const parsed = await retryRows(db, () => atomically(db, 2, async () => {
       const rows = (await claim()).filter((r) => !this.#running.has(r.id));
       // The session gets the whole arguments; the row keeps them cut to its record size.
       const parsed = rows.map((r) => ({ ...r, parsed: parseArgs(r.args) }));
       if (parsed.length) await markCalls(db, parsed.map((r) => ({ id: r.id, set: { args: JSON.stringify(capJson(r.parsed ?? {})) } })));
       return parsed;
-    });
+    }));
     // The kills exec in the pod, so they run after the claim's transaction.
     for (const runId of new Set(parsed.flatMap((r) => (r.runId === null ? [] : [r.runId])))) {
       const call = callOf(runId);

@@ -6,10 +6,10 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { callSince, leasedRunOf, leasedRunsOf, runOfCall } from "../runners/fragments.ts";
 import { runsOfCall } from "../inference/fragments.ts";
-import { atomically } from "../../db/rows.ts";
 import { streamDomain } from "../../db/domains.ts";
 import { patchRows } from "./row-patch.ts";
 import type { CallAccounting, NewWorkspaceCall, ToolCallQuery, WorkspaceCallRow } from "./types.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 
 /** Tools whose results carry images. */
 export const IMAGE_TOOLS = ["screenshot", "read"];
@@ -71,7 +71,7 @@ const unhosted = (db: Db, workspaceId: number) => (eb: any) => eb.not(eb.exists(
  */
 export async function claimQueuedCalls(db: Db, workspaceId: number, callId: number, holder: string): Promise<{ id: number; tool: string; args: string; runId: number | null }[]> {
   const q = queryDb(db);
-  const rows = await db.write(async () => await q.all(q.k.updateTable("main.workspace_calls").set({ state: "running", started_at: new Date().toISOString(), held_by: holder })
+  const rows = await atomically(db, 1, async () => await q.all(q.k.updateTable("main.workspace_calls").set({ state: "running", started_at: new Date().toISOString(), held_by: holder })
     .where("workspace_id", "=", workspaceId).where("state", "=", "queued").where("run_id", "=", leasedRunOf(db, callId)).where(unhosted(db, workspaceId)).returning(["id", "tool", "args", "run_id"])));
   return rows.map((r) => ({ id: Number(r.id), tool: r.tool, args: r.args, runId: r.run_id === null ? null : Number(r.run_id) })).sort((a, b) => a.id - b.id);
 }
@@ -102,8 +102,8 @@ export async function loadQueuedWorkspaces(db: Db, pairs: { workspaceId: number;
 /** Refuses the queued calls of the workspace under the last run of `callId` (no live lease needed) with `result`; returns their ids. */
 export async function refuseQueuedCalls(db: Db, workspaceId: number, callId: number, result: string): Promise<number[]> {
   const q = queryDb(db);
-  const rows = await db.write(async () => await q.all(q.k.updateTable("main.workspace_calls").set({ state: "failed", result, finished_at: new Date().toISOString() })
-    .where("workspace_id", "=", workspaceId).where("state", "=", "queued").where("run_id", "=", runOfCall(db, callId)).returning("id")));
+  const rows = await retryRows(db, () => atomically(db, 1, async () => await q.all(q.k.updateTable("main.workspace_calls").set({ state: "failed", result, finished_at: new Date().toISOString() })
+    .where("workspace_id", "=", workspaceId).where("state", "=", "queued").where("run_id", "=", runOfCall(db, callId)).returning("id"))));
   return rows.map((r) => Number(r.id)).sort((a, b) => a - b);
 }
 

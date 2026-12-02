@@ -281,17 +281,24 @@ export async function setCallLevels(db: Db, rows: { ref: string; level: number }
   return Number(r.changes);
 }
 
-/** Stamps `seen_at` on the calls a process awaits. */
 /**
- * Of calls `ids`, those still queued; inside a write on Postgres their rows are locked for share, so a write that takes or ends
- * one waits for the caller's transaction (a park, src/data/jobs/park.ts).
+ * Of calls `ids`, those still open (queued, or leased to a Task Runner); inside a write on Postgres their rows are locked for share,
+ * so a write that ends or requeues one waits for the caller's transaction (a park, src/data/jobs/park.ts).
  */
-export async function queuedCallsOf(db: Db, ids: number[]): Promise<number[]> {
+export async function openCallsOf(db: Db, ids: number[]): Promise<number[]> {
   if (!ids.length) return [];
   const q = queryDb(db);
   const sel = q.k.selectFrom("main.remote_calls").select(["id", "state"]).where(inList(db, "id", ids, "bigint")).orderBy("id");
   const rows = await q.all(db.dialect === "postgres" && db.inTransaction("write") ? sel.forShare() : sel);
-  return rows.filter((r) => r.state === "queued").map((r) => Number(r.id));
+  return rows.filter((r) => r.state === "queued" || r.state === "leased").map((r) => Number(r.id));
+}
+
+/** How many calls of job `jobId` ended at or after `sinceMs` and were not read: failed, or done with the reply unread. */
+export async function callsEndedSince(db: Db, jobId: number, sinceMs: number): Promise<number> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("main.remote_calls").select((eb) => eb.fn.countAll<number>().as("n")).where("job_id", "=", jobId).where("ended_at", ">=", sinceMs)
+    .where((eb) => eb.or([eb("state", "=", "failed"), eb.and([eb("state", "=", "done"), eb("consumed_at", "is", null)])])));
+  return Number(r?.n ?? 0);
 }
 
 /** Job `jobId`'s calls still queued or leased (Postgres: locked for share inside a write), for its park. */
@@ -309,15 +316,10 @@ export async function jobsWithLeasedCalls(db: Db, ids: number[]): Promise<Set<nu
   return new Set(rows.map((r) => Number(r.job_id)));
 }
 
-/** Whether job `jobId` has a call a Task Runner holds: its process serves that call's workspace tools, so it does not park. */
-export async function jobHasLeasedCall(db: Db, jobId: number): Promise<boolean> {
-  const q = queryDb(db);
-  return (await q.get(q.k.selectFrom("main.remote_calls").select((eb) => eb.lit(1).as("one")).where("job_id", "=", jobId).where("state", "=", "leased").limit(1))) !== undefined;
-}
-
-/** Wakes the parked jobs that wait for calls `ids` (taken, ended or given back); inside the transaction that moved them. */
+/** Wakes the parked jobs that wait for calls `ids` (ended, given back or requeued); inside the transaction that moved them. */
 export const wakeCallJobs = (db: Db, ids: readonly number[]): Promise<number> => wakeJobs(db, ids.map((id) => wakeKey.call(id)));
 
+/** Stamps `seen_at` on the calls a process awaits (a parked job's: the time its next check is due). */
 export async function markCallersSeen(db: Db, ids: number[], now: number): Promise<void> {
   if (!ids.length) return;
   const q = queryDb(db);

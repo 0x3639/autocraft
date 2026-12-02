@@ -71,9 +71,12 @@ export async function loadHostWork(db: Db, holder: string): Promise<ServeLease[]
  */
 export async function claimHostedCalls(db: Db, workspaceId: number, holder: string): Promise<{ id: number; tool: string; args: string; runId: number | null }[]> {
   const q = queryDb(db);
-  const rows = await db.write(async () => await q.all(q.k.updateTable("main.workspace_calls").set({ state: "running", started_at: new Date().toISOString(), held_by: holder })
+  // A row write: the claim locks the workspace row for share, so a takeover of the serve lease (which updates that row) waits for
+  // it, and a claim after a takeover sees the new holder and takes nothing.
+  const lease = q.k.selectFrom("main.workspaces").select((eb) => eb.lit(1).as("one")).where("id", "=", workspaceId).where("served_by", "=", holder);
+  const rows = await atomically(db, 1, async () => await q.all(q.k.updateTable("main.workspace_calls").set({ state: "running", started_at: new Date().toISOString(), held_by: holder })
     .where("workspace_id", "=", workspaceId).where("state", "=", "queued").where("run_id", "in", leasedRuns(db))
-    .where((eb) => eb.exists(q.k.selectFrom("main.workspaces").select(eb.lit(1).as("one")).where("id", "=", workspaceId).where("served_by", "=", holder)))
+    .where((eb) => eb.exists(db.dialect === "postgres" ? lease.forShare() : lease))
     .returning(["id", "tool", "args", "run_id"])));
   return rows.map((r) => ({ id: Number(r.id), tool: r.tool, args: r.args, runId: r.run_id === null ? null : Number(r.run_id) })).sort((a, b) => a.id - b.id);
 }

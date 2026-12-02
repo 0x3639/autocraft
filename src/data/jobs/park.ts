@@ -12,7 +12,7 @@ const KEY = /^[a-z]+:\d+$/;
 
 /** The wake keys of the events parked jobs wait for. */
 export const wakeKey = {
-  /** A model call taken by a Task Runner, ended or given back. */
+  /** A model call that ended, was given back or went back to the queue (not its lease: a running call needs nothing of its job). */
   call: (id: number | string): string => `call:${id}`,
   /** A workspace that left its start: ready, parked, ended or failed. */
   workspace: (id: number | string): string => `workspace:${id}`,
@@ -34,11 +34,12 @@ const WOKEN = { state: "queued", wake_key: null, wake_at: null } as const;
 /**
  * Parks running job `id`: `waiting` with its wake keys and `wakeAt`, one more wait and one more resume (its next run is a resumed
  * run: it adopts the calls this run left, src/runner/resuming.ts), its process and work leases given up. `look` runs first in the
- * same transaction and reads (Postgres: locks for share) the rows the wait is on, giving the wake keys, the queued calls and
+ * same transaction and reads (Postgres: locks for share) the rows the wait is on, giving the wake keys, the open calls and
  * whether the wait already ended (an event came before the park could see it): then the job goes straight back to `queued`. An
  * event's wake updates the same row before it wakes (wakeJobs in its transaction), so it either waits for this transaction and
- * then finds the job `waiting`, or ends before it and `look` sees it. The queued calls' caller stamp moves to `wakeAt` so Task
- * Runners keep taking them while nobody polls. Null, and nothing written, when the job no longer runs, a cancel or a stop at its
+ * then finds the job `waiting`, or ends before it and `look` sees it. The open calls' caller stamp moves to `wakeAt`, so Task
+ * Runners keep taking them while nobody polls, and a call put back in the queue while the job sleeps stays offered until the
+ * woken job polls it again. Null, and nothing written, when the job no longer runs, a cancel or a stop at its
  * deadline was asked, or it parked `maxWaits` times already.
  */
 export async function parkJob(db: Db, id: number, o: { wakeAt: number; maxWaits: number; look: () => Promise<{ ready: boolean; keys: readonly string[]; calls: number[] }>; stampCalls?: (ids: number[], atMs: number) => Promise<void> }): Promise<"waiting" | "queued" | null> {
@@ -60,7 +61,7 @@ export async function parkJob(db: Db, id: number, o: { wakeAt: number; maxWaits:
 
 /**
  * Wakes the parked jobs that wait for any of `keys`: back to `queued`, where the runner starts them as resumed jobs. Called inside
- * the transaction that made the event (a call taken or ended, a workspace ready, a task stopped), after its write to the row the
+ * the transaction that made the event (a call ended or requeued, a workspace ready, a task stopped), after its write to the row the
  * key names. Only row locks: a wake moves no job to running, and a parked job already counts as live for every enqueue rule.
  */
 export async function wakeJobs(db: Db, keys: readonly string[]): Promise<number> {

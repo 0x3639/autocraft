@@ -288,9 +288,11 @@ async function main(): Promise<number> {
   const marks = new Map<string, ReturnType<typeof scaleOf>>();
   const heldSince = new Map<number, number>();
   let longestHeld = 0;
+  /** The worst event-loop delay a pool worker reported (ms, p99 over one beat). */
+  let workerLagMs = 0;
   const sample = async () => {
     const t = Date.now();
-    const [lock, counts, held, mark] = await Promise.all([
+    const [lock, counts, held, mark, capacity] = await Promise.all([
       sampleLocks(db).catch(() => null),
       raw<{ running: unknown; queued: unknown; done: unknown; slots: unknown; jobs: unknown; taskjobs: unknown; parked: unknown }>(`SELECT
         (SELECT count(*) FROM task_runs WHERE ended_at IS NULL) AS running,
@@ -300,11 +302,14 @@ async function main(): Promise<number> {
         (SELECT count(*) FROM jobs WHERE state = 'running') AS jobs,
         (SELECT count(*) FROM jobs WHERE state = 'running' AND step = 'task') AS taskjobs,
         (SELECT count(*) FROM jobs WHERE state = 'waiting') AS parked`),
-      // A running task job whose run has no call yet or a call no Task Runner holds: it waits (a pod, a runner) holding a job.
+      // A running task job whose run has no call yet or a call no Task Runner holds: it waits (a pod, a runner) holding a job. With
+      // parking a call a Task Runner runs is a wait too.
       raw<{ id: unknown }>(`SELECT j.id FROM jobs j JOIN task_runs r ON r.ended_at IS NULL AND r.task_id::text = j.params::json->>'task'
         LEFT JOIN remote_calls c ON c.id::text = r.call_id
-        WHERE j.state = 'running' AND j.step = 'task' AND (c.id IS NULL OR c.state = 'queued')`).catch(() => []),
+        WHERE j.state = 'running' AND j.step = 'task' AND (c.id IS NULL OR c.state ${cfg.park ? "IN ('queued', 'leased')" : "= 'queued'"})`).catch(() => []),
       raw<{ value: string }>("SELECT value FROM lane_state WHERE kind = 'mark' AND step = 'scale' LIMIT 1").catch(() => []),
+      // The worker pool's reading in the job capacity mark: its workers' worst event-loop delay (p99 over each beat).
+      raw<{ value: string }>("SELECT value FROM lane_state WHERE kind = 'mark' AND step = 'job_capacity' LIMIT 1").catch(() => []),
     ]);
     const ids = new Set(held.map((h) => Number(h.id)));
     for (const id of heldSince.keys()) if (!ids.has(id)) heldSince.delete(id);
@@ -315,6 +320,7 @@ async function main(): Promise<number> {
       byApp: Object.fromEntries(Object.entries(lock?.byApp ?? {}).map(([k, v]) => [k.replace(/^autocraft-/, ""), v.n])),
       running: Number(c.running), queued: Number(c.queued), done: Number(c.done), slots: Number(c.slots), runningJobs: Number(c.jobs), taskJobs: Number(c.taskjobs), heldWaiting: ids.size, parked: Number(c.parked),
     });
+    try { workerLagMs = Math.max(workerLagMs, Number((JSON.parse(capacity[0]?.value ?? "{}") as { pool?: { lagMs?: number } }).pool?.lagMs ?? 0)); } catch { /* no reading yet */ }
     const m = scaleOf(mark[0]?.value);
     if (m) marks.set(m.at, m);
   };
@@ -396,8 +402,8 @@ async function main(): Promise<number> {
       await sleep(sc(60_000));
       startRunner(tr);
     });
-    // The worker pool (scale plan phase 6) does not exist yet: its SIGKILL fault is a hook that only says so.
-    at(Math.round(window * 0.8), () => fault("worker SIGKILL skipped: no worker pool in this version"));
+    // A worker SIGKILL fault is not built yet: this hook only says so.
+    at(Math.round(window * 0.8), () => fault("worker SIGKILL skipped: not built into the load test yet"));
   }
 
   // ---- run until every task ended or the time is up -----------------------------------------------------------------------------
@@ -426,6 +432,7 @@ async function main(): Promise<number> {
   await cluster.close();
 
   const logText = Object.fromEntries([...procs.keys()].map((n) => [n, (() => { try { return readFileSync(join(logs, `${n}.log`), "utf8"); } catch { return ""; } })()]));
+  const workerRestarts = Object.entries(logText).flatMap(([n, t]) => (t.match(/.*worker \d+ \(pid \d+\) restarts.*/g) ?? []).map((l) => `${n}: ${l.slice(0, 200)}`));
   const timeouts = Object.entries(logText).flatMap(([n, t]) => (t.match(/.*(lock timeout|canceling statement due to (lock|statement) timeout|timeout exceeded when trying to connect|Connection terminated due to connection timeout|too many clients).*/gi) ?? []).map((l) => `${n}: ${l.slice(0, 200)}`));
   const jobLogTimeouts = (() => { try { return execFileSync("grep", ["-rlE", "lock timeout|timeout exceeded when trying to connect|too many clients", join(dir, "jobs")], { encoding: "utf8" }).trim().split("\n").filter(Boolean).length; } catch { return 0; } })();
 
@@ -461,11 +468,16 @@ async function main(): Promise<number> {
   const fmt = (v: number | null) => (v === null ? "-" : v >= 1000 ? `${(v / 1000).toFixed(1)} s` : `${Math.round(v)} ms`);
   const checks: [string, boolean, string][] = [
     ["no lock or connect timeout", timeouts.length === 0 && jobLogTimeouts === 0, `${timeouts.length} lines in process logs, ${jobLogTimeouts} job logs${timeouts[0] ? `; first: ${timeouts[0]}` : ""}`],
+    ["writer wait p99 < 2 s", (pct(waitsMs, 99) ?? 0) < 2000 && (pct(markWaitP99, 99) ?? 0) < 2000, `sampled p99 ${fmt(pct(waitsMs, 99))}; runner's p99 of p99 ${fmt(pct(markWaitP99, 99))}`],
     ["writer wait <= 2 s", Math.max(0, ...waitsMs, ...markWaitMax) <= 2000, `longest sampled wait ${fmt(Math.max(0, ...waitsMs))}; runner's own max ${fmt(Math.max(0, ...markWaitMax))}`],
     [`connections <= fixed + W(P+1) (${fixed} + ${W * (P + 1)}) and flat in tasks`, peakConn <= fixed + W * (P + 1) && slope < 0.5, `peak ${peakConn} of ${MAX_CONNECTIONS}; ${slope.toFixed(2)} connections per running job`],
     [`no waiting run holds a running job > ${sc(120_000) / 1000} s`, longestHeld <= sc(120_000), `longest ${fmt(longestHeld)}`],
     [`tasks running >= 0.9 x min(slots, open) (under for <= ${sc(5 * 60_000) / 1000} s after the ramp)`, longestUnder <= sc(5 * 60_000), `longest under ${fmt(longestUnder)}`],
     ["no leased call failed 'runner stopped'", stoppedCalls === 0, `${stoppedCalls}`],
+    ...(cfg.pool && cfg.pool !== "none" ? [
+      ["pool worker event-loop delay p99 <= 500 ms", workerLagMs <= 500, `worst ${fmt(workerLagMs)}`] as [string, boolean, string],
+      ["no pool worker restarted", workerRestarts.length === 0, `${workerRestarts.length}${workerRestarts[0] ? `; first: ${workerRestarts[0]}` : ""}`] as [string, boolean, string],
+    ] : []),
     ["RSS per running task <= 30 MB", Math.max(0, ...rssPerTask) <= 30, `max ${Math.round(Math.max(0, ...rssPerTask))} MB over ${rssPerTask.length} marks`],
     ["every review asked", refused === 0, `${refused} of ${items.length} refused`],
     ["every task ended", (final.find((r) => r.state === "queued" || r.state === "running") === undefined), n(final as never)],
