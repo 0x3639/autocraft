@@ -1,6 +1,7 @@
 // The sweep (design 2.6): every 10 minutes re-run the reducer for every item that is not idle, parked or terminal, apply the
 // end or reopening the mirror shows for a row in any state, and check invariants I1–I5. A sweep that changes an item's state
-// counts in health as a missed event. T1.3.
+// counts in health as a missed event. T1.3. The re-runs work in slices: a sweep whose job used its time slice stops after the
+// item it is on and returns where it stopped, and the next sweep goes on from there.
 import type { Db } from "../db/index.ts";
 import { STATES, SWEPT_STATES, TERMINAL_STATES, WAIT_KINDS, itemId, proposalOf } from "./contract.ts";
 import type { ItemEvent, ItemKey, ItemRow, State, Wait, WaitKind } from "./contract.ts";
@@ -15,7 +16,17 @@ import { liftMergeBreakers } from "./merge-breaker.ts";
 export const SWEEP_EVERY_MS = 10 * 60_000;
 
 export type Violation = { item: ItemKey; invariant: "I1" | "I2" | "I3" | "I4" | "I5" | "I8" | "I10"; detail: string };
-export type SweepReport = { checked: number; corrected: { item: ItemKey; waitKind: WaitKind | null }[]; violations: Violation[] };
+/**
+ * `checked` counts the items re-run in this sweep. `resumeAfter` is the last item re-run when the sweep stopped at its time
+ * slice, the start of the next sweep's re-runs; null when the re-runs reached the last item.
+ */
+export type SweepReport = { checked: number; corrected: { item: ItemKey; waitKind: WaitKind | null }[]; violations: Violation[]; resumeAfter: ItemKey | null };
+
+/**
+ * A sweep's slice: `timeUp` is asked before each re-run after the first (StepContext.timeUp), so every sweep re-runs at least
+ * one item; `after` is the previous sweep's `resumeAfter`, the item after which the re-runs start.
+ */
+export type SweepOptions = { timeUp?: () => Promise<boolean>; after?: ItemKey | null };
 
 const PAGE = 200;
 
@@ -51,13 +62,14 @@ export const SWEEP_DEPS: SweepDeps = {
 
 /**
  * Applies the end or reopening the mirror shows for a row it contradicts, in any state, then re-runs every working, waiting
- * and asking item (a state or wait either changes is a missed event, `corrected`), then checks
+ * and asking item after `o.after` (a state or wait either changes is a missed event, `corrected`) until `o.timeUp`, then checks
  * I1–I5 and I10 on every open row that can break one (every working, waiting and asking row; an idle or parked one with a live
- * task or an open question). An open mirror item with no row gets one (state idle) and is reported under I1.
+ * task or an open question). An open mirror item with no row gets one (state idle) and is reported under I1. The invariant
+ * checks read only the database and cover every row whatever the slice.
  */
-export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>): Promise<SweepReport> {
+export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: SweepOptions = {}): Promise<SweepReport> {
   const d = deps ? { ...SWEEP_DEPS, ...deps } : SWEEP_DEPS;
-  const report: SweepReport = { checked: 0, corrected: [], violations: [] };
+  const report: SweepReport = { checked: 0, corrected: [], violations: [], resumeAfter: null };
   // First, so the items a lift resumes are re-run in this pass.
   await d.liftMergeBreakers(db);
 
@@ -70,11 +82,16 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>): Pro
     if (done.after !== r.state) report.corrected.push({ item: r.item, waitKind: null });
   }
 
-  for await (const page of pages(db, d, SWEPT_STATES)) {
+  // Each re-run may read GitHub and git before its transaction: the job's time slice ends the re-runs, and the next sweep starts
+  // after the last one re-run here.
+  let last: ItemKey | null = null;
+  rerun: for await (const page of pages(db, d, SWEPT_STATES, o.after ?? undefined)) {
     for (const item of page) {
+      if (last && o.timeUp && await o.timeUp()) { report.resumeAfter = last; break rerun; }
       const before = await d.loadItemRow(db, item);
       if (!before) continue;
       const r = await d.recheckItem(db, item, now);
+      last = item;
       report.checked++;
       const wait = stateOf(r.next, before).wait;
       if (r.after !== before.state || (before.state === "waiting" && (wait?.kind !== before.wait?.kind || wait?.ref !== before.wait?.ref))) {
@@ -125,8 +142,8 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>): Pro
 const I1_CHUNK = 500;
 const I1_ROUNDS = 20;
 
-async function* pages(db: Db, d: SweepDeps, states: readonly State[]): AsyncGenerator<ItemKey[]> {
-  let after: ItemKey | undefined;
+async function* pages(db: Db, d: SweepDeps, states: readonly State[], start?: ItemKey): AsyncGenerator<ItemKey[]> {
+  let after: ItemKey | undefined = start;
   for (;;) {
     const page = await d.itemsInStates(db, states, { after, limit: PAGE });
     if (!page.length) return;
