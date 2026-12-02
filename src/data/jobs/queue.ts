@@ -6,7 +6,7 @@ import { atomically, retryRows } from "../../db/rows.ts";
 import { JOBS_DOMAIN } from "../../db/domains.ts";
 import { domainWrite } from "../../db/domain-write.ts";
 import { lastLeaseOf, remoteQueuedOf } from "../runners/fragments.ts";
-import { resumingJobs } from "./fragments.ts";
+import { LIVE_JOB_STATES } from "./fragments.ts";
 import { hasFilter, nowIso, numberOf, octets, perItemOf, repoVisible } from "./sql.ts";
 import type { CliJob, HiddenRepos, JobRow, JobState, LiveJob, LogCursor, NewJob, QueuedJob, RunningState } from "./types.ts";
 
@@ -20,7 +20,7 @@ const CALLER_STALE_MS = 75_000;
 export const jobsWrite = <T>(db: Db, fn: () => Promise<T>): Promise<T> => domainWrite(db, [JOBS_DOMAIN], "the job queue", fn);
 
 /**
- * One `INSERT ... SELECT ... WHERE NOT EXISTS` (a queued job with the same step and params) `RETURNING id`; maps input index to job id, refused indexes are duplicates. Validation stays in feature code.
+ * One `INSERT ... SELECT ... WHERE NOT EXISTS` (a queued or parked job with the same step and params) `RETURNING id`; maps input index to job id, refused indexes are duplicates. Validation stays in feature code.
  * A repeat of the same step and params within `jobs` is refused too: the first one is queued. Under the job queue's domain, so
  * two enqueues of the same job cannot both find none queued.
  */
@@ -41,7 +41,7 @@ export async function enqueueJobs(db: Db, jobs: NewJob[]): Promise<{ queued: Map
     const v = kx.valuesTable(db, chunk, { idx: "bigint", step: "text", params: "text", repo: "text", by: "text", at: "text" }, "v");
     const out = await q.all(q.k.insertInto("jobs").columns(["step", "params", "repo", "requested_by", "requested_at", "state"])
       .expression((eb) => eb.selectFrom(v).select(["v.step", "v.params", "v.repo", "v.by", "v.at", kx.literal("queued").as("state")])
-        .where((e) => e.not(e.exists(e.selectFrom("jobs as dup").select(e.lit(1).as("one")).where("dup.state", "=", "queued").whereRef("dup.step", "=", "v.step").whereRef("dup.params", "=", "v.params"))))
+        .where((e) => e.not(e.exists(e.selectFrom("jobs as dup").select(e.lit(1).as("one")).where("dup.state", "in", ["queued", "waiting"]).whereRef("dup.step", "=", "v.step").whereRef("dup.params", "=", "v.params"))))
         .orderBy("v.idx"))
       .returning(["id", "step", "params"]));
     for (const r of out) {
@@ -87,11 +87,11 @@ export async function listJobs(db: Db, filter: { step?: string; state?: string; 
 
 const liveJobs = (db: Db) => {
   const q = queryDb(db);
-  return q.k.selectFrom("jobs").select(["id", "step", "state", "repo", numberOf(db).as("number"), "params", "items", "requested_by", "requested_at", "resumes", "cancel_requested_at", "started_at", "pid"])
-    .$narrowType<{ state: JobState }>().where("state", "in", ["queued", "running"]).orderBy("id");
+  return q.k.selectFrom("jobs").select(["id", "step", "state", "repo", numberOf(db).as("number"), "params", "items", "requested_by", "requested_at", "resumes", "cancel_requested_at", "started_at", "pid", "wake_key", "wake_at"])
+    .$narrowType<{ state: JobState }>().where("state", "in", LIVE_JOB_STATES).orderBy("id");
 };
 
-/** Queued and running jobs. */
+/** Queued, running and parked (`waiting`) jobs. */
 export async function loadLiveJobs(db: Db): Promise<LiveJob[]> {
   return (await queryDb(db).all(liveJobs(db))).map((r) => ({ ...r, number: r.number === null ? null : Number(r.number) }));
 }
@@ -107,7 +107,7 @@ export async function loadRunnerTick(db: Db, nowMs: number, callerStaleMs: numbe
       remoteQueuedOf(eb, "jobs.id", nowMs, callerStaleMs).as("remote_queued"), lastLeaseOf(eb, "jobs.id").as("last_lease")]).where("jobs.state", "=", "running").orderBy("jobs.id")),
     q.all(q.k.selectFrom("jobs").select(["id", "step", "repo", "params", "requested_by", "resumes"]).where("state", "=", "queued").orderBy("id")),
     q.all(q.k.selectFrom("job_log_chunks").select(["job_id", "seq", "next_start", octets(db, "chunk").as("bytes")])
-      .where("job_id", "in", resumingJobs(db)).orderBy("job_id").orderBy("seq")),
+      .where("job_id", "in", q.k.selectFrom("jobs as rj").select("rj.id").where("rj.state", "=", "queued").where("rj.resumes", ">", 0)).orderBy("job_id").orderBy("seq")),
   ]));
   const logCursors = new Map<number, LogCursor>();
   for (const c of chunks) {

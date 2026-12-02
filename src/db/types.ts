@@ -1678,6 +1678,9 @@ export interface Jobs {
   db_round_trips: number | null;
   db_ms: number | null;
   effects: number | null;
+  wake_key: string | null;
+  wake_at: string | null;
+  waits: Generated<number>;
 }
 
 export interface LandingRefusals {
@@ -3978,7 +3981,7 @@ export const COLUMNS = {
   jev_unsure: ["prompt_id", "ref", "input_hash", "answer", "at"],
   job_items: ["id", "job_id", "repo", "number", "outcome", "at", "ref"],
   job_log_chunks: ["job_id", "seq", "start", "next_start", "chunk", "at"],
-  jobs: ["id", "step", "params", "requested_by", "requested_at", "state", "started_at", "ended_at", "progress", "summary", "error", "usage", "log_path", "pid", "cancel_requested_at", "cancel_requested_by", "repo", "items", "acted", "resumes", "crash_resumes", "lease_skips", "lease_skip_keys", "db_statements", "db_round_trips", "db_ms", "effects"],
+  jobs: ["id", "step", "params", "requested_by", "requested_at", "state", "started_at", "ended_at", "progress", "summary", "error", "usage", "log_path", "pid", "cancel_requested_at", "cancel_requested_by", "repo", "items", "acted", "resumes", "crash_resumes", "lease_skips", "lease_skip_keys", "db_statements", "db_round_trips", "db_ms", "effects", "wake_key", "wake_at", "waits"],
   landing_refusals: ["repo", "number", "head", "why", "detail", "task_id", "at"],
   lane_next: ["lane", "total", "items", "at"],
   lane_state: ["kind", "step", "repo", "value", "job_id", "at"],

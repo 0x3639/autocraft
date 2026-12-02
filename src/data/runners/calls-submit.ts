@@ -6,6 +6,7 @@ import { finishRuns, saveTools, setReportedModel } from "../inference/index.ts";
 import { noteFailure, noteSuccess } from "./cooloffs.ts";
 import { ITEM_WITHDRAWN_PREFIX, REFUSED_PREFIX, callDomain, callsWrite, dropQueueCache, runnerDomain, sha256hex } from "./calls-shared.ts";
 import { itemsGoneExpr } from "./cross.ts";
+import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { bury, requeue, unlease } from "./calls-unlease.ts";
 import { moreTurns } from "../../remote/turn-limit.ts";
 import type { LiveLease, ParsedSubmit, RefusalRetry, SubmitResult } from "./types.ts";
@@ -31,6 +32,7 @@ export async function submitLease(db: Db, lease: LiveLease, s: ParsedSubmit, now
     const up = await q.run(q.k.updateTable("main.remote_calls").set({ state: "done", reply: s.reply, usage: JSON.stringify(s.usage), turns: s.turns, session_id: s.sessionId, duration_ms: s.durationMs, ended_at: now, progress: null })
       .where("id", "=", lease.id).where("state", "=", "leased").where("lease_secret_hash", "=", lease.secretHash));
     if (Number(up.changes) !== 1) return { accepted: false };
+    await wakeJobs(db, [wakeKey.call(lease.id)]);
     if (lease.tokenId !== null) await noteSuccess(db, [lease.tokenId]);
     // The claim named the model the helper meant to run (often an alias); the reply names the one that ran.
     if (lease.runId !== null) {
@@ -56,6 +58,7 @@ export async function failLease(db: Db, lease: LiveLease, f: { error: string; sk
     const state = await requeue(db, { id: lease.id, runId: lease.runId, attempt: lease.attempt, maxAttempts: lease.maxAttempts, hash: lease.secretHash }, f.error, now,
       { ...(f.skipRunner && { skip: { login: lease.login, tokenId: lease.tokenId } }), summary: more ? `${summary}; retried with ${more.maxTurns} turns` : summary, ...(f.usage && { tokens: f.usage }), ...(f.output && { output: f.output }) });
     if (state === null) return false;
+    await wakeJobs(db, [wakeKey.call(lease.id)]);
     // The bundle hash stays: a resumed job adopts the call as it was asked.
     if (more && state === "queued") await q.run(q.k.updateTable("main.remote_calls").set({ bundle: JSON.stringify(more) }).where("id", "=", lease.id).where("state", "=", "queued"));
     if (lease.tokenId !== null) await noteFailure(db, { tokenId: lease.tokenId, login: lease.login }, now);
@@ -79,6 +82,7 @@ export async function stopLease(db: Db, lease: LiveLease, a: { error: string; st
     }).where("id", "=", lease.id).where("state", "=", "leased").where("lease_secret_hash", "=", lease.secretHash));
     if (Number(up.changes) !== 1) return false;
     await bury(db, [{ id: lease.id, hash: lease.secretHash }], now);
+    await wakeJobs(db, [wakeKey.call(lease.id)]);
     if (lease.runId !== null) await finishRuns(db, [{ id: lease.runId, state: "failed", ...(a.usage && { tokens: a.usage }), error: a.error, summary: "stopped at its limit", ...(a.output && { output: a.output }) }]);
     return true;
   });
@@ -105,6 +109,8 @@ export async function refuseLease(db: Db, lease: LiveLease, to: RefusalRetry, a:
       }) as any)));
       if (Number(up.changes) !== 1) return false;
       await bury(db, [{ id: lease.id, hash: lease.secretHash }], now);
+      await wakeJobs(db, [wakeKey.call(lease.id)]);
+    await wakeJobs(db, [wakeKey.call(lease.id)]);
       const where = "token" in to ? "another Task Runner" : `the ${to.tier} tier (${to.model})`;
       if (lease.runId !== null) await finishRuns(db, [{ id: lease.runId, state: "failed", ...(a.usage && { tokens: a.usage }), error: a.error, summary: `refused by ${by}; retried on ${where}`, ...(a.output && { output: a.output }), refusal: "retried" }]);
       return true;
@@ -115,6 +121,7 @@ export async function refuseLease(db: Db, lease: LiveLease, to: RefusalRetry, a:
     })));
     if (Number(up.changes) !== 1) return false;
     await bury(db, [{ id: lease.id, hash: lease.secretHash }], now);
+    await wakeJobs(db, [wakeKey.call(lease.id)]);
     if (lease.runId !== null) await finishRuns(db, [{ id: lease.runId, state: "failed", ...(a.usage && { tokens: a.usage }), error: `${why}. ${a.error}`, summary: `refused by ${by}`, ...(a.output && { output: a.output }), refusal: "failed" }]);
     return true;
   });
@@ -151,6 +158,7 @@ export async function discardGoneLease(db: Db, lease: LiveLease, a: { usage: Tok
       .where((eb) => itemsGoneExpr(eb, "remote_calls.id", { lane: "remote_calls.lane", promptId: "remote_calls.prompt_id", forLogin: "remote_calls.for_login" })));
     if (Number(up.changes) !== 1) return false;
     await bury(db, [{ id: lease.id, hash: lease.secretHash }], now);
+    await wakeJobs(db, [wakeKey.call(lease.id)]);
     if (lease.runId !== null) await finishRuns(db, [{ id: lease.runId, state: "failed", error: reason, summary: "result discarded", ...(a.usage && { tokens: a.usage }) }]);
     dropQueueCache(db);
     return true;

@@ -33,8 +33,9 @@ import { watchStalls } from "./stalls.ts";
 const USAGE = `usage: autocraft-server runner serve
        autocraft-server runner steps
        autocraft-server runner enqueue <step> [--<param> <value> ...]
-       autocraft-server runner jobs [--state queued|running|done|failed|cancelled] [--limit N]
-       autocraft-server runner cancel <job id>`;
+       autocraft-server runner jobs [--state queued|running|waiting|done|failed|cancelled] [--limit N]
+       autocraft-server runner cancel <job id>
+       autocraft-server runner unpark`;
 
 function die(msg: string): never {
   console.error(msg);
@@ -237,12 +238,20 @@ async function cancel(args: string[]): Promise<void> {
   }
 }
 
-const SUB: Record<string, (args: string[]) => Promise<void> | void> = { serve, exec, steps, enqueue: enqueueCmd, jobs, cancel };
+/** Wakes every parked job now: the rollback of the setting `runner_park` (src/runner/park.ts), after it is turned off. */
+async function unpark(args: string[]): Promise<void> {
+  if (args.length) die(USAGE);
+  const { unparkAll } = await import("./park.ts");
+  const ids = await unparkAll(await openDb());
+  console.log(ids.length ? `woke ${ids.length} parked job${ids.length === 1 ? "" : "s"}: ${ids.join(", ")}` : "no parked jobs");
+}
+
+const SUB: Record<string, (args: string[]) => Promise<void> | void> = { serve, exec, steps, enqueue: enqueueCmd, jobs, cancel, unpark };
 
 export const commands = {
   pipeline: { summary: "pipeline switch and limits: on | off | drain | status | limit <step> --per-day N | resume <stage>[:<repo>]", run: (args: string[]) => pipeline(args) },
   runner: {
-    summary: "pipeline runner: serve | steps | enqueue | jobs | cancel",
+    summary: "pipeline runner: serve | steps | enqueue | jobs | cancel | unpark",
     run: async (args: string[]) => {
       const f = args[0] ? SUB[args[0]] : undefined;
       if (!f) die(USAGE);

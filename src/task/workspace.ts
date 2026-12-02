@@ -27,6 +27,7 @@ import { workspaceDiff } from "./diff.ts";
 import { ownerOf } from "../owners.ts";
 import type { GateInput, ItemSession, KindModule, SessionInput } from "./contract.ts";
 import { cloneUpstreams, type UpstreamClones } from "./upstreams.ts";
+import { PARK_RECHECK_MS, parkPoint, wakeKey } from "../runner/park.ts";
 
 export type Seed = ReturnType<KindModule["seed"]>;
 /**
@@ -107,6 +108,9 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
   const toolchain = cur ? (await repoToolchain(db, repo, await availableToolchains(db, cur.env_id))).toolchain : null;
   const usable = !!cur && cur.repo === repo && cur.toolchain === toolchain && LIVE_STATES.includes(cur.state as WorkspaceStateName) && !(cur.state === "parked" && cur.resume_tries >= RESUME_TRIES);
   let id = usable ? cur!.id : await make(!cur ? null : cur.toolchain !== toolchain && cur.repo === repo ? `workspace ${cur.id} was made in ${cur.toolchain}, the repo builds in ${toolchain}` : `workspace ${cur.id} was ${cur.state}`);
+  // Starting at this seed and never ready before (no base commit yet): made for it by a run whose job parked (or restarted) during
+  // the start, never used, so it is taken as made here, not reseeded.
+  if (usable && cur!.base_sha === at && cur!.base_commit === null && (["requested", "starting", "seeding"] as string[]).includes(cur!.state)) made = true;
   let seeded: { dependencies: DependencyFetch; upstreams?: UpstreamClones };
   for (;;) {
     const ready = await readyRow(e, id);
@@ -159,11 +163,13 @@ export async function workspaceAsIs(db: Db, session: ItemSession, id: string, en
 
 /**
  * The ready row of workspace `id`, resuming it when parked; `lost` when it will not be ready in time. Each poll first calls the
- * env's stop check and logs a change of the workspace's state.
+ * env's stop check and logs a change of the workspace's state. While the pod starts, a task run's job may park (src/runner/park.ts):
+ * the workspace leaving its start wakes it, and its resumed run finds the session's workspace here again.
  */
 async function readyRow(e: WorkspaceEnv, id: number): Promise<WorkspaceRow | { lost: string }> {
   const now = e.now ?? Date.now;
   const until = now() + READY_LIMIT_MS;
+  const park = parkPoint([wakeKey.workspace(id)]);
   let seen: string | null = null;
   for (;;) {
     await e.stop?.();
@@ -177,6 +183,7 @@ async function readyRow(e: WorkspaceEnv, id: number): Promise<WorkspaceRow | { l
     if (w.state === "parked" && !await resumeWorkspace(e.db, id, now())) return { lost: `workspace ${id} is parked and could not be resumed${w.error ? `: ${w.error}` : ""}` };
     if (!LIVE_STATES.includes(w.state as WorkspaceStateName)) return { lost: `workspace ${id} is ${w.state}${w.error ? `: ${w.error}` : ""}` };
     if (now() > until) return { lost: `workspace ${id} was not ready within ${Math.round(READY_LIMIT_MS / 60_000)} min (still ${w.state})` };
+    await park?.(Math.min(until, now() + PARK_RECHECK_MS));
     await sleep(e.pollMs ?? 3000);
   }
 }

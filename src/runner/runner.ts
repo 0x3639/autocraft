@@ -37,6 +37,7 @@ import { REMOTE_WAIT_CAP_MS } from "../remote/calls.ts";
 import { CALLER_STALE_MS, jobRoom, roomState, type JobCalls, type RoomState } from "../remote/room.ts";
 import { readScale, SCALE_EVERY_MS, SCALE_MARK } from "./scale.ts";
 import { CAPACITY_EVERY_MS, capacityText, JOBS_OTHER, readJobCapacity, type JobCapacity } from "./capacity.ts";
+import { wakeDueJobs } from "./park.ts";
 import { claimJob, failQueued, loadLiveJobs, loadRunnerTick, markDeadlineStops, saveLaneState, setPids, type LogCursor, type QueuedJob, type RunningState } from "../data/jobs/index.ts";
 import { loadSyncState, hasSyncRequests } from "../data/mirror/index.ts";
 import { exclusive } from "../async-seq.ts";
@@ -70,6 +71,8 @@ const CLI = fileURLToPath(new URL("../cli.ts", import.meta.url));
 export const DEFAULT_MAX_JOBS = 32;
 /** How often the runner looks for the item core's due jobs. */
 export const CORE_EVERY_MS = 5_000;
+/** How often the tick wakes parked jobs whose time has come (src/runner/park.ts). */
+const WAKE_EVERY_MS = 5_000;
 /** The job capacity mark: the cap startJobs keeps and where it comes from (JSON JobCapacity). */
 export const JOB_CAPACITY_MARK = "job_capacity";
 /** A Claude job started this recently that has no call queued or leased yet is still preparing its call: it takes room the queue does not show yet. */
@@ -304,7 +307,25 @@ export class Runner {
     this.workerUpdateTick();
     await this.autopilot(read);
     await this.coreTick(read);
+    if (await this.wakeParked()) read.stale = true;
     await this.startJobs(read);
+  }
+
+  private wokeAt = 0;
+
+  /** Wakes the parked jobs whose `wake_at` has come (src/runner/park.ts), every WAKE_EVERY_MS; true when it woke one. */
+  private async wakeParked(): Promise<boolean> {
+    if (Date.now() - this.wokeAt < WAKE_EVERY_MS) return false;
+    this.wokeAt = Date.now();
+    try {
+      const ids = await wakeDueJobs(this.db);
+      this.passed("parked jobs");
+      if (ids.length) this.o.log(`runner: woke parked jobs at their time: ${ids.join(", ")}`);
+      return ids.length > 0;
+    } catch (e) {
+      this.fault("parked jobs", e);
+      return false;
+    }
   }
 
   private coreAt = 0;
@@ -648,6 +669,8 @@ export class Runner {
     try {
       for (const q of queued) {
         if (draining || (q.requested_by === AUTOPILOT_USER && !on)) continue;
+        // Woken right after it parked: its earlier process has not been reaped yet.
+        if (this.running.has(q.id)) continue;
         if (this.running.size >= maxJobs) return;
         // A task job holds its process for its whole run (pod waits and builds included): the capacity's other-work share stays
         // free for readings, commands and the core's other short jobs.
@@ -758,7 +781,7 @@ export class Runner {
 
   private async finish(id: number, code: number | null, signal: NodeJS.Signals | null, spawnError: string | null): Promise<void> {
     const r = await endJob(this.db, id, code, signal, spawnError, this.stopping);
-    if (r) this.o.log(`job ${id}: ${r.state === "queued" ? "queued to resume" : r.state}${r.state === "failed" && r.error ? `: ${r.error}` : ""}`);
+    if (r) this.o.log(`job ${id}: ${r.state === "queued" ? "queued to resume" : r.state === "waiting" ? "parked" : r.state}${r.state === "failed" && r.error ? `: ${r.error}` : ""}`);
   }
 
   /** True when it recorded one. */

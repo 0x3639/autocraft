@@ -18,6 +18,7 @@ import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
 import { budgetLine, pacedAt, stopWrites, WritePacedError } from "../github/write.ts";
 import { jobItem } from "./job-items.ts";
+import { ParkedError, parkJob, parksIn, PARKED_EXIT, stopParking, withParking, type ParkRequest } from "./park.ts";
 
 const liveWrites = async (db: Db): Promise<boolean> => { const c = await loadLiveConfig(db); return c.pipelineEnabled || c.drain; };
 
@@ -67,6 +68,8 @@ export async function execJob(id: number): Promise<number> {
   let stepEnded = (): void => {};
   const ended = new Promise<void>((r) => { stepEnded = r; });
   process.once("SIGTERM", () => {
+    // A wait that can park parks at its next look: the job leaves the stop parked, not queued to run again at once.
+    stopParking();
     ran.stop = (async () => {
       const left = await stopWrites("the job is stopping", WRITE_SETTLE_MS, ended);
       if (left) console.log(`${left} GitHub writes still running at the stop; their outcome is unknown`);
@@ -84,22 +87,32 @@ export async function execJob(id: number): Promise<number> {
       process.exit(ran.code ?? 143);
     })();
   });
-  const { value: { code, result }, stats } = await db.meter(() => runJob(db, id, row, { runs, usageJson, fail, pulse, tracked, settings }));
-  // The outcome, the last progress and counts, and what the job cost the database, in one write.
+  const { value: { code, result, park }, stats } = await db.meter(() => runJob(db, id, row, { runs, usageJson, fail, pulse, tracked, settings }));
+  // The outcome, the last progress and counts, and what the job cost the database, in one write; then a parked run's park.
   ran.ending = (async () => {
     const patch = await pulse.end();
     await recordResult(db, id, { ...result, patch, stats: { statements: loaded.statements + stats.statements, roundTrips: loaded.roundTrips + stats.roundTrips, ms: loaded.ms + stats.ms, effects: stats.effects } });
-    ran.code = code;
+    ran.code = park ? await parked(db, id, park) : code;
   })();
   await ran.ending;
   stepEnded();
   // Stopping: the handler exits once the writes in flight are recorded.
   if (ran.stop) await ran.stop;
-  return code;
+  return ran.code ?? code;
 }
 
-/** How a job's step ended: the exit code and what its row records. */
-type Ended = { code: number; result: JobResult };
+/** How a job's step ended: the exit code and what its row records; `park` when its run parked (src/runner/park.ts). */
+type Ended = { code: number; result: JobResult; park?: ParkRequest };
+
+/**
+ * Writes a parked run's park: PARKED_EXIT once the job is `waiting`, or `queued` again because its wait ended meanwhile; 1 when it
+ * may not park (a cancel or a deadline stop was asked, or it no longer runs), which endJob records as that end.
+ */
+async function parked(db: Db, id: number, req: ParkRequest): Promise<number> {
+  const to = await parkJob(db, id, req);
+  console.log(`${new Date().toISOString()} ${to === "waiting" ? `parked: ${req.on.join(", ")}, until ${new Date(req.until).toISOString()}` : to === "queued" ? "its wait ended while it parked: queued to run again" : "not parked: the job no longer runs, or a stop was asked"}`);
+  return to === null ? 1 : PARKED_EXIT;
+}
 
 /** Runs the job's step in this process. */
 async function runJob(db: Db, id: number, row: JobRow, o: { runs: Set<string>; usageJson: () => Promise<string | undefined>; fail: (msg: string, code?: number) => Promise<Ended>; pulse: JobPulse; tracked: string[]; settings: SettingsSnapshot }): Promise<Ended> {
@@ -147,12 +160,14 @@ async function runJob(db: Db, id: number, row: JobRow, o: { runs: Set<string>; u
     stopping: async () => await ctx.cancelled() || (row.requested_by === AUTOPILOT_USER && !await liveWrites(db)) });
   try {
     // One reading of the settings table serves the step's reads; the keys it polls to stop or throttle stay live.
-    const summary = await withSettingsSnapshot(db, () => step.run(ctx), Promise.resolve(o.settings), { live: LIVE_SETTINGS, watchWrites: true });
+    const run = () => withSettingsSnapshot(db, () => step.run(ctx), Promise.resolve(o.settings), { live: LIVE_SETTINGS, watchWrites: true });
+    const summary = parksIn(step.name, o.settings) ? await withParking({ db, jobId: id, waits: Number(row.waits ?? 0) }, run) : await run();
     // Items skipped for a lease are work left for a later job: the planner retries once no job holds a lease (unchangedSinceIdle).
     const result = { usage: await usageJson(), ...(leaseSkips() ? { leaseSkips: leaseSkips(), leaseSkipKeys: leaseSkipKeys() } : {}), summary: oneLine(summary) };
     console.log(`${new Date().toISOString()} done: ${summary}`);
     return { code: 0, result };
   } catch (e) {
+    if (e instanceof ParkedError) return { code: PARKED_EXIT, park: e.req, result: { usage: await usageJson(), ...(leaseSkips() ? { leaseSkips: leaseSkips(), leaseSkipKeys: leaseSkipKeys() } : {}) } };
     if (e instanceof StoppedError || e instanceof NoTakerError) {
       const summary = e instanceof NoTakerError ? `skipped: ${e.message}` : "stopped: the pipeline was switched off";
       const result = { usage: await usageJson(), ...(leaseSkips() ? { leaseSkips: leaseSkips(), leaseSkipKeys: leaseSkipKeys() } : {}), summary };

@@ -26,10 +26,11 @@ export type ScaleMark = {
   waitersHighSince: string | null;
   /** The runner process's write transactions since the reading before. */
   times: LockWindow;
-  /** Task runs not ended, `task` jobs queued, jobs running (all runners). */
+  /** Task runs not ended, `task` jobs queued, jobs running (all runners), jobs parked (src/runner/park.ts; absent in older marks). */
   taskRuns: number;
   queuedTasks: number;
   runningJobs: number;
+  parkedJobs?: number;
   /** Resident memory in MB of the runner and of each of its job processes it could read (/proc, Linux only). */
   rss: { runnerMb: number; jobsMb: number; jobs: { id: number; mb: number }[] };
 };
@@ -97,7 +98,7 @@ export function scaleText(m: ScaleMark): string {
   const domains = t.domainRetries || t.domainRestarts ? `; domains ${t.domainRetries ?? 0} retried, ${t.domainRestarts ?? 0} run again under the writer lock` : "";
   parts.push(`${t.role} since ${t.since.slice(11, 19)}: ${timesText("writer", t.writer)}${t.shared ? `; ${timesText("shared", t.shared)}` : ""}${t.named ? `; ${timesText("named", t.named)}` : ""}${t.rows ? `; ${timesText("rows", t.rows)}` : ""}${domains}`);
   if (s) parts.push(connectionsText(s));
-  parts.push(`${m.taskRuns} task runs, ${m.queuedTasks} task jobs queued, ${m.runningJobs} jobs running`);
+  parts.push(`${m.taskRuns} task runs, ${m.queuedTasks} task jobs queued, ${m.runningJobs} jobs running${m.parkedJobs ? `, ${m.parkedJobs} parked` : ""}`);
   const top = m.rss.jobs[0];
   parts.push(`job memory ${mb(m.rss.jobsMb)} over ${m.rss.jobs.length} jobs${top ? `, largest ${mb(top.mb)} (job ${top.id})` : ""}; runner ${mb(m.rss.runnerMb)}`);
   return parts.join("; ");
