@@ -4,7 +4,7 @@ import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { finishRuns } from "../inference/index.ts";
 import type { RunEnd } from "../inference/types.ts";
-import { callDomain, callsWrite, dropQueueCache } from "./calls-shared.ts";
+import { callDomain, callsWrite, dropQueueCache, seenAfterRequeue } from "./calls-shared.ts";
 
 /** Keeps the secret hash of a lease that ended or went back to the queue, so its routes answer 410. */
 export async function bury(db: Db, rows: { id: number; hash: string | null }[], now: number): Promise<void> {
@@ -22,7 +22,7 @@ export async function unlease(db: Db, r: { id: number; runId: number | null; has
   return await callsWrite(db, [callDomain(r.id)], async () => {
     const q = queryDb(db);
     const up = await q.run(q.k.updateTable("main.remote_calls").set((eb) => ({
-      state: "queued", lease_secret_hash: null, token_id: null, claim_id: null, lease_timeout_ms: null, started_at: null, queued_since: now, error: why, progress: null, picked_by: null, picked_at: null, pick_until: null,
+      state: "queued", lease_secret_hash: null, token_id: null, claim_id: null, lease_timeout_ms: null, started_at: null, queued_since: now, seen_at: seenAfterRequeue(db, eb, now), error: why, progress: null, picked_by: null, picked_at: null, pick_until: null,
       ...(releasedBy !== null && { released_by: releasedBy.login, released_token: releasedBy.tokenId, released_at: now, release_wait_ms: releasedBy.waitMs, ...(releasedBy.setupRetry && { setup_retries: eb("setup_retries", "+", 1) }) }),
     })).where("id", "=", r.id).where("state", "=", "leased").where((eb) => (r.hash === null ? eb("lease_secret_hash", "is", null) : eb("lease_secret_hash", "=", r.hash))));
     if (Number(up.changes) !== 1) return false;
@@ -43,7 +43,7 @@ export async function requeue(db: Db, l: { id: number; runId: number | null; att
   const fail = l.attempt >= l.maxAttempts;
   const q = queryDb(db);
   const up = await q.run(q.k.updateTable("main.remote_calls").set((eb) => ({
-    state: fail ? "failed" : "queued", attempt: eb("attempt", "+", fail ? 0 : 1), lease_secret_hash: null, token_id: null, claim_id: null, lease_timeout_ms: null, started_at: null, queued_since: fail ? null : now,
+    state: fail ? "failed" : "queued", attempt: eb("attempt", "+", fail ? 0 : 1), lease_secret_hash: null, token_id: null, claim_id: null, lease_timeout_ms: null, started_at: null, queued_since: fail ? null : now, seen_at: seenAfterRequeue(db, eb, now),
     ended_at: fail ? now : null, error: reason, progress: null, picked_by: null, picked_at: null, pick_until: null, ...(opts.skip !== undefined && { released_by: opts.skip.login, released_token: opts.skip.tokenId, released_at: now, release_wait_ms: null }),
   })).where("id", "=", l.id).where("state", "=", "leased").where("attempt", "=", l.attempt).where("lease_secret_hash", "=", l.hash));
   if (Number(up.changes) !== 1) return null;
