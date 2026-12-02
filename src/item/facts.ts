@@ -998,11 +998,14 @@ async function workspacePool(db: Db, envs: readonly EnvRecord[], nowMs: number):
   const all = [...(await loadWorkspaces(db, { env: env.id, states: SLOT_STATES })).values()];
   const readyAt = new Map<string, string>();
   for (const w of all) if (w.state === "ready" && w.state_at && w.state_at > (readyAt.get(w.repo) ?? "")) readyAt.set(w.repo, w.state_at);
-  const idle = all.some((w) => w.state === "ready") ? await idleReady(db, env.id, nowMs) : new Set<number>();
+  const loadUnplaced = async () => (await liveRuns(db)).filter((r) => r.runner !== null && r.workspaceId === null);
+  // Leaving idle ready workspaces out matters only once the count could reach the slots: below that, skip the idle check.
+  let unplaced = all.length < slots ? await loadUnplaced() : undefined;
+  const idle = all.some((w) => w.state === "ready") && all.length + (unplaced?.length ?? 0) >= slots ? await idleReady(db, env.id, nowMs) : new Set<number>();
   const rows = all.filter((w) => !idle.has(w.id));
   let active = rows.length;
   if (active >= slots) return { active, holders: await holdersOf(db, all), readyAt };
-  const unplaced = (await liveRuns(db)).filter((r) => r.runner !== null && r.workspaceId === null);
+  unplaced ??= await loadUnplaced();
   if (active + unplaced.length < slots) return { active: active + unplaced.length, holders: new Set(), readyAt };
   const counted = new Set(rows.map((w) => String(w.id)));
   const sessions = await liveSessions(db);
