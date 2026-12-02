@@ -78,7 +78,9 @@ export const imageAssetId = (repo: string, registry: string): number => -(parseI
 
 /**
  * Stores one repo's reading. A repo never read before, or last read more than STALE_MS ago, gets a baseline: counts are kept,
- * no increase is recorded. An asset GitHub stops listing is marked gone (history stays) and picks up where it was if it returns.
+ * no increase is recorded. A container image gets a baseline on its own too, when it has no stored row or its last good read is more than
+ * STALE_MS old (a registry outage), even if the repo itself was read meanwhile.
+ * An asset GitHub stops listing is marked gone (history stays) and picks up where it was if it returns.
  * `state` is the stored state of at least this repo (`pollReleases` loads it once for all repos).
  */
 export async function recordRepo(db: Db, repo: string, data: RepoReleases, now: number, state?: ReleaseState): Promise<void> {
