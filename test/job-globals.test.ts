@@ -1,6 +1,6 @@
 // Jobs share worker processes (src/runner/pool.ts), so module state a job's code changes is shared by every job of its worker.
-// This scan lists the module-level mutable state reachable from the worker's entry: `let`/`var` bindings and Map/Set/WeakMap
-// instances (constants in UPPER_CASE or typed Readonly* are left out). Each must be in ALLOWED with why sharing it is safe, or
+// This scan lists the module-level mutable state reachable from the worker's entry: `let`/`var` bindings, `const` object and
+// array literals and class instances (`new X(...)`); constants in UPPER_CASE or typed Readonly* are left out. Each must be in ALLOWED with why sharing it is safe, or
 // move into the job's scope (src/runner/job-scope.ts `scoped`).
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
@@ -28,6 +28,12 @@ const SYNC = "changed and restored within one synchronous call";
 const TEST = "a test hook";
 /** The job scope's own state outside any job. */
 const SCOPE = "the job scope's process-wide fallback";
+/** Functions and values fixed when the module loads: no job changes them (tests may swap entries). */
+const TABLE = "a table fixed when the module loads";
+/** Each async context, so each job, reads its own store. */
+const ALS = "an AsyncLocalStorage, read per async context";
+/** Matched inside the text of a script that runs elsewhere. */
+const SCRIPT = "text of a script run elsewhere, not module state";
 
 const ALLOWED: Record<string, string> = {
   "agents/runs.ts:endWakers": KEYED,
@@ -181,6 +187,62 @@ const ALLOWED: Record<string, string> = {
   "worker/environment.ts:building": KEYED,
   "worker/warm.ts:locks": KEYED,
   "../web/src/lib/links.ts:owners": SETUP,
+  "access.ts:commands": TABLE,
+  "agents/call.ts:units": ALS,
+  "agents/call.ts:allocation": TEST,
+  "agents/runs.ts:starts": PROCESS,
+  "agents/runs.ts:ends": PROCESS,
+  "autoci/index.ts:commands": TABLE,
+  "build/worker-update.ts:sshAdmin": TABLE,
+  "build/workspace-tool-specs.ts:id": TABLE,
+  "commands/read.ts:routerJevBodies": TABLE,
+  "data/control/settings.ts:pass": ALS,
+  "data/jobs/park.ts:wakeKey": TABLE,
+  "data/views/snapshot.ts:keep": PROCESS,
+  "db/postgres.ts:lockTurns": PROCESS,
+  "db/sql.ts:sql": TABLE,
+  "deps/cargo.ts:cargoReader": TABLE,
+  "discord/store.ts:mentionLimits": PROCESS,
+  "dupes/compare.ts:commands": TABLE,
+  "dupes/index.ts:commands": TABLE,
+  "embed/index.ts:commands": TABLE,
+  "item/contract.ts:refs": TABLE,
+  "item/step-stats.ts:current": ALS,
+  "itemtools/index.ts:commands": TABLE,
+  "mainci/index.ts:commands": TABLE,
+  "merge/adapter.ts:mergeAdapter": TABLE,
+  "merge/check.ts:commands": TABLE,
+  "merge/train/culprit.ts:modelCulpritCalls": TABLE,
+  "mirror.ts:commands": TABLE,
+  "optional-checks.ts:commands": TABLE,
+  "priority/index.ts:commands": TABLE,
+  "rank/index.ts:commands": TABLE,
+  "reference.ts:commands": TABLE,
+  "repos.ts:commands": TABLE,
+  "runner/autopilot.ts:passScope": ALS,
+  "runner/job-scope.ts:als": ALS,
+  "runner/park.ts:scopes": ALS,
+  "sandbox/workspace.ts:cache": CACHE,
+  "sandbox/workspace.ts:commands": TABLE,
+  "task/gate.ts:gateDeps": TABLE,
+  "task/kinds/autorepin.ts:repinDeps": TABLE,
+  "task/kinds/ci-fix.ts:ciFixKind": TABLE,
+  "task/kinds/conflict.ts:conflictKind": TABLE,
+  "task/kinds/do.ts:doKind": TABLE,
+  "task/kinds/fix.ts:fixKind": TABLE,
+  "task/kinds/implement.ts:implementKind": TABLE,
+  "task/kinds/plan.ts:planKind": TABLE,
+  "task/kinds/review.ts:reviewKind": TABLE,
+  "task/kinds/update.ts:updateKind": TABLE,
+  "task/review/classify.ts:modelBlockingJudge": TABLE,
+  "task/review/context.ts:reviewContextDeps": TABLE,
+  "task/review/lint.ts:reviewLintDeps": TABLE,
+  "task/session.ts:inputDeps": TABLE,
+  "task/session.ts:sessionDeps": TABLE,
+  "task/workspace.ts:workspaceDeps": TABLE,
+  "whitelist.ts:commands": TABLE,
+  "worker/node.ts:refused": SCRIPT,
+  "worker/node.ts:out": SCRIPT,
 };
 
 /** The src files reachable from `entry` by static and literal dynamic imports (type-only imports left out). */
@@ -230,7 +292,7 @@ function mutableGlobals(): string[] {
     for (const line of readFileSync(f, "utf8").split("\n")) {
       const v = /^(?:export )?(?:let|var) (.*)$/.exec(line);
       if (v) for (const n of declared(v[1]!)) out.push(`${rel}:${n}`);
-      const c = /^(?:export )?const ([A-Za-z_$][\w$]*)\s*(:[^=]+)?=\s*new (?:Map|Set|WeakMap|WeakSet|Array)\b/.exec(line);
+      const c = /^(?:export )?const ([A-Za-z_$][\w$]*)\s*(:[^=]+)?=\s*(?:\{|\[|new [A-Za-z_$][\w$.]*\b)/.exec(line);
       if (c && !/^[A-Z][A-Z0-9_]*$/.test(c[1]!) && !/Readonly/.test(c[2] ?? "")) out.push(`${rel}:${c[1]}`);
     }
   }
