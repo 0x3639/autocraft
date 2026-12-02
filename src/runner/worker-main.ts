@@ -104,7 +104,8 @@ export async function workerMain(o: { settleMs?: number } = {}): Promise<void> {
   const hostStop = new AbortController();
   let host: WorkspaceHost | null = null;
   // A stop of the worker stops each job as SIGTERM stopped a job's process, and gives up the serve leases of the workspaces it
-  // hosts, so other workers take them at once; the worker exits once all its jobs have ended and the leases are given up.
+  // hosts where nothing runs, so other workers take them at once; the worker exits once all its jobs have ended and the leases
+  // are given up.
   process.once("SIGTERM", () => {
     hostStop.abort();
     let closed = false;
@@ -129,6 +130,7 @@ export async function workerMain(o: { settleMs?: number } = {}): Promise<void> {
   // takes no new workspace, as it takes no new job: another worker takes it.
   host = startWorkspaceHost(opened, hostStop.signal, {
     accepting: async () => !hostStop.signal.aborted && lagMs < WORKER_LAG_MAX_MS && (await toolHostMode(opened)) === "pool",
+    log: (l) => console.error(l),
     yieldMs: () => (fewest === null ? 0 : Math.min(HOST_YIELD_MAX_MS, Math.max(0, (host?.held.length ?? 0) - fewest) * HOST_YIELD_MS)),
   });
   for (const m of waiting.splice(0)) handle(m);

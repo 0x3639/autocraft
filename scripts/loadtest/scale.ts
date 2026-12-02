@@ -176,7 +176,7 @@ async function main(): Promise<number> {
 
   // ---- fake cluster and ledger -------------------------------------------------------------------------------------------
   const cluster = await startCluster({ startMs: POD_START_MS, toolMs: () => cfg.toolMs[0] + Math.random() * (cfg.toolMs[1] - cfg.toolMs[0]) });
-  const ledger = { started: 0, answered: 0, tools: 0, toolErrors: 0 };
+  const ledger = { started: 0, answered: 0, tools: 0, toolErrors: 0, toolErrorKinds: new Map<string, number>() };
   const ledgerServer = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(c as Buffer);
@@ -185,6 +185,7 @@ async function main(): Promise<number> {
       if (m.ev === "start") ledger.started++;
       else if (m.ev === "answered") ledger.answered++;
       else if (m.ev.startsWith("tools ")) { const [, n, e] = m.ev.split(" "); ledger.tools += Number(n); ledger.toolErrors += Number(e); }
+      else if (m.ev.startsWith("toolerr ")) { const k = m.ev.slice(8, 90).replace(/\d+/g, "N"); ledger.toolErrorKinds.set(k, (ledger.toolErrorKinds.get(k) ?? 0) + 1); }
     } catch { /* ignore */ }
     res.writeHead(200).end("ok");
   });
@@ -571,6 +572,7 @@ async function main(): Promise<number> {
   if (runErrors.length) console.log(`  infra run ends: ${runErrors.map((r) => `${Number(r.n)}x ${r.error}`).join(" | ")}`);
   console.log(`  calls ${n(calls as never)}; harness started ${ledger.started}, answered ${ledger.answered}; failed: ${failedCalls.map((r) => `${Number(r.n)}x ${r.error || "(no error)"}`).join(" | ") || "none"}`);
   console.log(`  workspace tool calls ${n(toolCalls as never)}${toolFailed.length ? `; not done: ${toolFailed.map((r) => `${Number(r.n)}x ${r.error || "-"}`).join(" | ")}` : ""}; runner event-loop delay p99 ${fmt(pct(runnerLagP99, 50))} median, ${fmt(Math.max(0, ...runnerLagP99))} worst`);
+  if (ledger.toolErrorKinds.size) console.log(`  tool calls the harness saw fail: ${[...ledger.toolErrorKinds].sort((x, y) => y[1] - x[1]).map(([k, v]) => `${v}x ${k}`).join(" | ")}`);
   if (cfg.toolHost === "pool") console.log(`  workspaces taken per worker: ${hosted.join(", ") || "none"}; workers started because every worker lagged: ${lagSpawns}`);
   console.log(`  RSS per running task: p50 ${Math.round(pct(rssPerTask, 50) ?? 0)} MB, max ${Math.round(Math.max(0, ...rssPerTask))} MB; pods created ${cluster.counts().podCreates}, execs ${cluster.counts().execs}`);
   console.log(`  faults: ${faults.join("; ") || "none"}`);

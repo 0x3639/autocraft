@@ -2,7 +2,8 @@
 // ConfigMaps and EndpointSlices live in memory. A pod turns Running with every container ready `startMs` after its create
 // (the cluster's pod start, scaled). Exec answers the workspace helper (`/opt/ws/ws`) with success: `untar` and `put` say ok,
 // `read`, `cat` and `rg` return a file or matches, a session's `run ... -- bash -c` exits 0 with a build's output after
-// `toolMs`, the launcher's other `run`s exit 0 with no output (so a tree never holds a change), other commands exit 1.
+// `toolMs`, `status` and `kill` answer for those commands, the launcher's other `run`s exit 0 with no output (so a tree
+// never holds a change), other commands answer ok.
 //
 //   node scripts/loadtest/cluster.mjs <port> <startMs>      standalone; or import { startCluster }
 import { createHash } from "node:crypto";
@@ -38,6 +39,7 @@ export function startCluster(o) {
   const slices = new Map();
   const counts = { podCreates: 0, podDeletes: 0, execs: 0, ready: 0 };
   const key = (ns, name) => `${ns}/${name}`;
+  const runs = new Map(); // `${pod}#${n}` -> a session's shell command
   const err = (status, message) => Object.assign(new Error(message), { status });
   const node = (i) => ({
     metadata: { name: `fake-node-${i}`, labels: { "kubernetes.io/hostname": `fake-node-${i}`, "kubernetes.io/arch": "amd64" } },
@@ -115,8 +117,25 @@ export function startCluster(o) {
           // A session's shell command (run n limit --cwd d -- bash -c cmd; the launcher's own runs have no --cwd) runs for toolMs() with a build's output.
           if (!argv.includes("--cwd")) return out(0, "WS exited 0 25 0\n");
           const ms = Math.round(o.toolMs?.() ?? 0);
-          await new Promise((r) => setTimeout(r, ms));
+          let end = () => {};
+          const done = new Promise((r) => { end = r; setTimeout(r, ms); });
+          runs.set(`${key(ns, name)}#${argv[2]}`, { at: Date.now(), ms, done, end, over: false });
+          await done;
+          runs.get(`${key(ns, name)}#${argv[2]}`).over = true;
           return out(0, `WS exited 0 ${ms} ${SHELL_OUT.length}\n${SHELL_OUT}`);
+        }
+        // A restarted host re-attaches the commands it finds running (src/build/workspace-tools.ts reattach).
+        case "status": {
+          const r = runs.get(`${key(ns, name)}#${argv[2]}`);
+          if (!r) return out(1, "WS error nocall no such command\n");
+          const wait = argv.indexOf("--wait");
+          if (!r.over && wait > 0) await Promise.race([r.done, new Promise((x) => setTimeout(x, Number(argv[wait + 1]) * 1000))]);
+          if (!r.over) return out(0, `WS running - ${Date.now() - r.at} 0\n`);
+          return out(0, argv.includes("--since") ? `WS exited 0 ${r.ms} ${SHELL_OUT.length}\n` : `WS exited 0 ${r.ms} ${SHELL_OUT.length}\n${SHELL_OUT}`);
+        }
+        case "kill": {
+          runs.get(`${key(ns, name)}#${argv[2]}`)?.end();
+          return out(0, "WS ok\n");
         }
         case "read": return out(0, `WS ok text ${FILE_LINES}\n${FILE_TEXT}`);
         case "cat": return out(0, `WS ok ${Buffer.byteLength(FILE_TEXT)} ${createHash("sha256").update(FILE_TEXT).digest("hex")}\n${FILE_TEXT}`);

@@ -39,8 +39,9 @@ async function toolCall(server, i) {
       body: JSON.stringify({ jsonrpc: "2.0", id: i + 1, method: "tools/call", params: { name, arguments: args } }), signal: AbortSignal.timeout(15 * 60_000),
     });
     const body = await res.json();
-    return res.ok && !body.error && !body.result?.isError;
-  } catch { return false; }
+    if (res.ok && !body.error && !body.result?.isError) return null;
+    return `${name}: ${!res.ok ? `HTTP ${res.status}` : body.error ? `rpc ${body.error.message ?? body.error.code}` : body.result?.content?.[0]?.text ?? "error"}`;
+  } catch (e) { return `${name}: ${e instanceof Error ? e.message : String(e)}`; }
 }
 const say = (o) => process.stdout.write(`${JSON.stringify(o)}\n`);
 const note = async (ev) => {
@@ -59,9 +60,12 @@ if (work && SCALE.toolsPerMin > 0) {
     const gap = (-Math.log(1 - Math.random()) * 60_000) / SCALE.toolsPerMin;
     if (Date.now() + gap >= until) break;
     await new Promise((r) => setTimeout(r, gap));
-    const ok = await toolCall(work, i);
+    const failed = await toolCall(work, i);
     tools++;
-    if (!ok) toolErrors++;
+    if (failed) {
+      toolErrors++;
+      await note(`toolerr ${failed.slice(0, 160)}`);
+    }
   }
 }
 await new Promise((r) => setTimeout(r, Math.max(0, until - Date.now())));

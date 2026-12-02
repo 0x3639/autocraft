@@ -129,11 +129,15 @@ export class WorkspaceHost {
     return await h.passing;
   }
 
-  /** Gives every lease up (the process is ending); calls still running are taken over by the next holder. */
+  /**
+   * Stops hosting (the process is ending) and gives up the leases of the workspaces where nothing runs. One with calls running
+   * keeps its lease: a free lease draws a host only with a call queued, so the next holder takes it over (and re-attaches its
+   * shell commands) once this process has exited, or its lease has run out.
+   */
   async close(): Promise<void> {
-    const ids = [...this.#held.keys()];
+    const idle = [...this.#held].filter(([, h]) => !h.rows.running && !h.left.size).map(([id]) => id);
     this.#held.clear();
-    await releaseServeLeases(this.db, ids, this.holder);
+    await releaseServeLeases(this.db, idle, this.holder);
   }
 
   /** Waits the yieldMs option's time; returns the ms waited. */
