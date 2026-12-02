@@ -2,7 +2,7 @@
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
-import { atomically } from "../../db/rows.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import { octets } from "./sql.ts";
 import type { LogChunkRow, LogDrop, LogTail } from "./types.ts";
 
@@ -14,16 +14,16 @@ export async function addLogChunks(db: Db, rows: LogChunkRow[]): Promise<void> {
   if (!rows.length) return;
   const q = queryDb(db);
   const parts = kx.batches(rows);
-  await atomically(db, parts.length, async () => { for (const p of parts) await q.run(q.k.insertInto("job_log_chunks").values(p)); });
+  await retryRows(db, () => atomically(db, parts.length, async () => { for (const p of parts) await q.run(q.k.insertInto("job_log_chunks").values(p)); }));
 }
 
-/** The `copyLogs` delete: each job's chunks up to its `upTo`, in one statement, taking only the row locks of those jobs' chunks, which their copier alone writes. */
+/** The `copyLogs` delete: each job's chunks up to its `upTo`, in one statement, taking only the row locks of those jobs' chunks, which their copier alone writes; tried again after a deadlock with the prune. */
 export async function dropLogChunks(db: Db, drops: LogDrop[]): Promise<number> {
   if (!drops.length) return 0;
   const q = queryDb(db);
   const v = kx.valuesTable(db, drops.map((d) => ({ job: d.job, upto: d.upTo })), { job: "bigint", upto: "bigint" }, "d");
-  return await atomically(db, 1, async () => (await q.run(q.k.deleteFrom("job_log_chunks").where((eb) => eb.exists(eb.selectFrom(v).select(eb.lit(1).as("one"))
-    .whereRef("d.job", "=", "job_log_chunks.job_id").whereRef("job_log_chunks.seq", "<=", "d.upto"))))).changes);
+  return await retryRows(db, () => atomically(db, 1, async () => (await q.run(q.k.deleteFrom("job_log_chunks").where((eb) => eb.exists(eb.selectFrom(v).select(eb.lit(1).as("one"))
+    .whereRef("d.job", "=", "job_log_chunks.job_id").whereRef("job_log_chunks.seq", "<=", "d.upto"))))).changes));
 }
 
 /** `DELETE ... WHERE at < ?` limited by a subselect on `(job_id, seq)`; one batch. */

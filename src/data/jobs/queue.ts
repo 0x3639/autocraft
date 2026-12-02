@@ -2,7 +2,7 @@
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
-import { atomically } from "../../db/rows.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import { lastLeaseOf, remoteQueuedOf } from "../runners/fragments.ts";
 import { resumingJobs } from "./fragments.ts";
 import { hasFilter, nowIso, numberOf, octets, perItemOf, repoVisible } from "./sql.ts";
@@ -163,10 +163,10 @@ export async function claimJob(db: Db, c: { id: number; step: string; repo: stri
 
 /**
  * One `updateFrom`, taking only row locks: each row sets the pid of a job the caller has just started, which nothing else
- * writes. Callers set one job at a time.
+ * writes. Callers set one job at a time; several rows are tried again after a deadlock.
  */
 export async function setPids(db: Db, rows: { id: number; pid: number }[]): Promise<number> {
-  return await atomically(db, kx.chunks(rows).length, () => kx.updateFrom(db, "jobs", ["id"], rows));
+  return await retryRows(db, () => atomically(db, kx.chunks(rows).length, () => kx.updateFrom(db, "jobs", ["id"], rows)));
 }
 
 /** Fails queued jobs that cannot run (unknown step, no Task Runner); a job that left the queue meanwhile is untouched. */

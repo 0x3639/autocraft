@@ -2,7 +2,7 @@
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
-import { atomically } from "../../db/rows.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import { itemsStartedSince, limitResets } from "./cross.ts";
 import { loadHeldLeaseKeys } from "./leases.ts";
 import { PACED_SUMMARY, RUNNER_STOPPED } from "./fragments.ts";
@@ -79,8 +79,8 @@ const itemFp = (db: Db, eb: kx.AnyEb) => eb.or([kx.like(db, eb.ref("step"), eb.v
 
 /**
  * One upsert for everything a pass or an apply writes: fingerprints, resets, cursors, marks. The last row of a key wins.
- * Marks alone take only their row locks: each is a status value computed before the write and replaced whole, which no
- * other row depends on; they go in key order.
+ * Rows go in key order, so two saves lock shared keys in the same order. Marks alone take only their row locks: each is a
+ * status value computed before the write and replaced whole, which no other row depends on; tried again after a deadlock.
  */
 export async function saveLaneState(db: Db, rows: LaneStatePut[]): Promise<void> {
   if (!rows.length) return;
@@ -89,8 +89,7 @@ export async function saveLaneState(db: Db, rows: LaneStatePut[]): Promise<void>
   const byKey = new Map<string, LaneStatePut>();
   for (const r of rows) byKey.set(`${r.kind}\0${r.step}\0${r.repo ?? ""}`, r);
   const marks = rows.every((r) => r.kind === "mark");
-  const keys = [...byKey.keys()];
-  if (marks) keys.sort();
+  const keys = [...byKey.keys()].sort();
   const parts = kx.batches(keys.map((k) => byKey.get(k)!));
   const write = async () => {
     for (const part of parts) {
@@ -98,7 +97,7 @@ export async function saveLaneState(db: Db, rows: LaneStatePut[]): Promise<void>
         .onConflict((oc) => oc.columns(["kind", "step", "repo"]).doUpdateSet(kx.excluded(["value", "job_id", "at"]))));
     }
   };
-  if (marks) await atomically(db, parts.length, write);
+  if (marks) await retryRows(db, () => atomically(db, parts.length, write));
   else if (parts.length === 1) await write(); else await db.write(write);
 }
 

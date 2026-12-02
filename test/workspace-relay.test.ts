@@ -150,7 +150,12 @@ describe("workspace relay", async () => {
     const all = db.all.bind(db);
     let failed = false;
     t.mock.method(db, "all", (async (q: Parameters<typeof db.all>[0], o?: Parameters<typeof db.all>[1]) => {
-      if (!failed && new Error().stack!.includes("markCalls")) {
+      // Enough frames to reach markCalls through the transaction and retry wrappers.
+      const limit = Error.stackTraceLimit;
+      Error.stackTraceLimit = 50;
+      const stack = new Error().stack!;
+      Error.stackTraceLimit = limit;
+      if (!failed && stack.includes("markCalls")) {
         failed = true;
         throw new Error("the second write failed");
       }

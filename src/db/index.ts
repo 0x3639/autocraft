@@ -61,11 +61,13 @@ export interface WriteOptions {
    */
   lock?: string;
   /**
-   * Postgres: the transaction takes no writer lock, only its row locks (and a fenced process's fence check), so it never
-   * waits for another write transaction. For writes whose correctness needs no other row: a single-row compare-and-set,
-   * an upsert of values computed beforehand, or an append whose order one writer keeps. A statement that changes several
-   * rows lists them in key order, so two such writes cannot deadlock. With the setting `row_writes` stored as "off" it takes the writer lock as
-   * before. Joins any open write transaction; a write without `rows` inside a `rows` transaction throws. SQLite ignores it.
+   * Postgres: the transaction takes no writer lock, only its row locks (and a fenced process's fence check), so it waits
+   * only for transactions that hold the same rows. For writes whose correctness needs no other row: a single-row
+   * compare-and-set, an upsert of values computed beforehand, or an append whose order one writer keeps. A write that
+   * locks several rows can deadlock with another transaction that locks them in another order, which Postgres ends by
+   * failing one of the two; callers run such writes through retryRows (src/db/rows.ts). With the setting `row_writes`
+   * stored as "off" it takes the writer lock as before (a lone statement on a rowWrites handle, `lone`, still takes none).
+   * Joins any open write transaction; a write without `rows` inside a `rows` transaction throws. SQLite ignores it.
    */
   rows?: boolean;
   /**

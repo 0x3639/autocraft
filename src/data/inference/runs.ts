@@ -3,7 +3,7 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
-import { atomically } from "../../db/rows.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import { keptRuns } from "../runners/fragments.ts";
 import { ERROR_MAX, MAX_ITEM_REFS, RUN_KEEP_MS, TEXT_KEEP_MS, TEXT_MAX, packText, type RunEnd, type RunStart, type ToolRow } from "./types.ts";
 
@@ -112,14 +112,14 @@ export async function setReportedModel(db: Db, rows: { id: number; model: string
 
 /**
  * Sets one text column of runs, taking only row locks: the value replaces the run's own column, computed before the write,
- * and nothing else depends on it. Callers set one run at a time.
+ * and nothing else depends on it. Callers set one run at a time; several rows are tried again after a deadlock.
  */
 async function patchRuns(db: Db, rows: { id: number; value: string }[], col: "progress" | "reported_model", onlyRunning: boolean): Promise<number> {
   if (rows.length === 0) return 0;
   const q = queryDb(db);
   const last = new Map(rows.map((r) => [r.id, r]));
   const parts = kx.chunks([...last.values()], 500);
-  return await atomically(db, parts.length, async () => {
+  return await retryRows(db, () => atomically(db, parts.length, async () => {
     let n = 0;
     for (const chunk of parts) {
       const v = kx.valuesTable(db, chunk, { id: "bigint", value: "text" }, "v");
@@ -127,7 +127,7 @@ async function patchRuns(db: Db, rows: { id: number; value: string }[], col: "pr
         .where((eb: kx.Eb) => eb.and([eb("agent_runs.id", "=", eb.ref("v.id")), ...(onlyRunning ? [eb("agent_runs.state", "=", "running")] : [])])))).changes);
     }
     return n;
-  });
+  }));
 }
 
 /** Fails running runs, except those of adoptable calls of resuming jobs (the runners fragment `keptRuns`). */

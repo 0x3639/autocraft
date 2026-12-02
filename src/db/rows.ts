@@ -5,9 +5,11 @@ import { isConflict, isLockTimeout } from "./errors.ts";
 /**
  * Runs `fn`, which sends `statements` write statements, as a write that takes only its row locks (WriteOptions.rows): one
  * statement alone where a lone write takes no writer lock anyway (WriteOptions.lone), several in one transaction. Inside a
- * transaction it joins it.
+ * transaction it joins it. `lockTimeoutMs` bounds each row-lock wait (WriteOptions.lockTimeoutMs; a lone statement on a
+ * rowWrites handle keeps its pool's limit).
  */
-export const atomically = <T>(db: Db, statements: number, fn: () => Promise<T>): Promise<T> => db.write(fn, { rows: true, lone: statements <= 1 });
+export const atomically = <T>(db: Db, statements: number, fn: () => Promise<T>, o: { lockTimeoutMs?: number } = {}): Promise<T> =>
+  db.write(fn, { rows: true, lone: statements <= 1, lockTimeoutMs: o.lockTimeoutMs });
 
 /** Pause before the next try of a row write: a growing wait with jitter, so writers that collided spread out. */
 const backoffMs = (attempt: number): number => 200 * attempt + Math.floor(Math.random() * 200);
