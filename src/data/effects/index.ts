@@ -32,11 +32,22 @@ export async function insertEffects(db: Db, effects: Effect[], at: string): Prom
   return ids;
 }
 
-/** Pending effects due at `now`, oldest first. */
-export async function dueEffects(db: Db, now: string, limit: number): Promise<EffectRow[]> {
+/**
+ * Pending effects due at `now`, oldest first. `ordered`: kinds of which a row is left out while an earlier row of the same kind on
+ * its item is still pending and not due (backing off or leased), so it waits for that one. 1 statement.
+ */
+export async function dueEffects(db: Db, now: string, limit: number, o: { ordered?: readonly Effect["kind"][] } = {}): Promise<EffectRow[]> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.effects").select(["id", "payload", "state", "tries", "next_at", "created_at", "done_at", "error", "result"])
-    .where("state", "=", "pending").where("next_at", "<=", now).orderBy("id").limit(limit));
+  const ordered = o.ordered ?? [];
+  const rows = await q.all(q.k.selectFrom("main.effects as e").select(["e.id", "e.payload", "e.state", "e.tries", "e.next_at", "e.created_at", "e.done_at", "e.error", "e.result"])
+    .where("e.state", "=", "pending").where("e.next_at", "<=", now)
+    .$if(ordered.length > 0, (b) => b.where((eb) => eb.or([
+      eb("e.kind", "not in", [...ordered]),
+      eb.not(eb.exists(eb.selectFrom("main.effects as p").select(eb.lit(1).as("one"))
+        .whereRef("p.repo", "=", "e.repo").whereRef("p.number", "=", "e.number").whereRef("p.kind", "=", "e.kind")
+        .where("p.state", "=", "pending").whereRef("p.id", "<", "e.id").where("p.next_at", ">", now))),
+    ])))
+    .orderBy("e.id").limit(limit));
   return rows.map(rowOf);
 }
 
@@ -48,14 +59,6 @@ export async function claimEffect(db: Db, id: number, readNextAt: string, leaseU
   const q = queryDb(db);
   const r = await q.run(q.k.updateTable("main.effects").set({ next_at: leaseUntil }).where("id", "=", id).where("state", "=", "pending").where("next_at", "=", readNextAt));
   return r.changes > 0;
-}
-
-/** Whether an earlier effect of the same kind on the item is still pending and not due (backing off or leased): this one waits for it. */
-export async function hasEarlierPending(db: Db, row: EffectRow, now: string): Promise<boolean> {
-  const q = queryDb(db);
-  const r = await q.get(q.k.selectFrom("main.effects").select("id").where("repo", "=", row.effect.item.repo).where("number", "=", row.effect.item.number)
-    .where("kind", "=", row.effect.kind).where("state", "=", "pending").where("id", "<", row.id).where("next_at", ">", now).limit(1));
-  return !!r;
 }
 
 /** The items (`repo#number`) with a pending effect of `kind`. 1 statement. */

@@ -1,6 +1,6 @@
 // The outbox worker (design 3.6): sends due effects through src/github/write.ts, idempotently, retried by the infra rule. T1.7.
 import type { Db } from "../db/index.ts";
-import { claimEffect, dueEffects, hasEarlierPending, insertEffects, recordEffectFailed, settleEffect } from "../data/effects/index.ts";
+import { claimEffect, dueEffects, insertEffects, recordEffectFailed, settleEffect } from "../data/effects/index.ts";
 import { loadItemRow, lockItemRow, writeItemRow } from "../data/item/index.ts";
 import { carryEndedKey, itemId, type ItemKey } from "../item/contract.ts";
 import { setting, SETTINGS } from "../data/control/index.ts";
@@ -10,7 +10,31 @@ import { pacedBy, pacedResultOf } from "./paced.ts";
 import { emit } from "../item/events.ts";
 import { markChecksRerun } from "../data/mirror/index.ts";
 
-export type EffectSender = (db: Db, row: EffectRow) => Promise<EffectOutcome>;
+/**
+ * What one outbox run shares with the writers it calls: the due rows it read, and `memo`, which runs a load once per run under its
+ * key (a load that fails is run again by the next writer that asks). A writer reads what must be current for its own write
+ * itself; a shared load is for what the run's rows need alike.
+ */
+export type OutboxBatch = { rows: readonly EffectRow[]; memo<T>(key: string, load: () => Promise<T>): Promise<T> };
+
+export type EffectSender = (db: Db, row: EffectRow, batch?: OutboxBatch) => Promise<EffectOutcome>;
+
+/** The batch of one outbox run over `rows`. */
+export function outboxBatch(rows: readonly EffectRow[]): OutboxBatch {
+  const loads = new Map<string, Promise<unknown>>();
+  return {
+    rows,
+    memo<T>(key: string, load: () => Promise<T>): Promise<T> {
+      const known = loads.get(key);
+      if (known) return known as Promise<T>;
+      const p = load();
+      loads.set(key, p);
+      // Not awaited on purpose: the caller awaits `p` and sees its error; this only forgets the failed load.
+      void p.catch(() => { if (loads.get(key) === p) loads.delete(key); });
+      return p;
+    },
+  };
+}
 
 /** Adds effects to the outbox (inside the reducer's transaction); an effect whose key is there already is not added again. */
 export async function enqueue(db: Db, effects: Effect[], at: string): Promise<number[]> {
@@ -30,15 +54,33 @@ const RUN_KINDS: readonly EffectKind[] = ["approve-runs", "rerun-failed", "resta
  * or rate limit held back stays pending until the limit frees and counts no try. A thrown error is retried on the series; only
  * the writer's explicit `retry: false` is final. A failure past the last retry is an `effect-failed`
  * history line; it never changes the item's state. Does nothing while core_v2 is off.
+ *
+ * A row of an ordered kind waits while an earlier one of its item and kind is pending and not due: dueEffects leaves out those
+ * pending before the run, and the run skips those behind a row it left pending itself. `timeUp`, asked before each row after the
+ * first: once true, the rows not reached are left pending and unclaimed for the next run (`left`).
  */
-export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?: EffectSender }): Promise<{ sent: number; failed: number; retried: number; paced: number }> {
-  const out = { sent: 0, failed: 0, retried: 0, paced: 0 };
+export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?: EffectSender; timeUp?: () => Promise<boolean> }): Promise<{ sent: number; failed: number; retried: number; paced: number; left: number }> {
+  const out = { sent: 0, failed: 0, retried: 0, paced: 0, left: 0 };
   if (!SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name))) return out;
   const send = o?.send ?? sendEffect;
-  for (const row of await dueEffects(db, now, o?.limit ?? 50)) {
-    if (ORDERED_KINDS.includes(row.effect.kind) && (await hasEarlierPending(db, row, now))) continue;
+  const rows = await dueEffects(db, now, o?.limit ?? 50, { ordered: ORDERED_KINDS });
+  const batch = outboxBatch(rows);
+  // The item and kind of each ordered row this run left pending (held back, backing off, or taken by another run): later rows of
+  // the same item and kind wait for it.
+  const waiting = new Set<string>();
+  for (const [i, row] of rows.entries()) {
+    if (i > 0 && o?.timeUp && (await o.timeUp())) {
+      out.left = rows.length - i;
+      break;
+    }
+    const order = ORDERED_KINDS.includes(row.effect.kind) ? `${row.effect.kind}|${itemId(row.effect.item)}` : null;
+    if (order !== null && waiting.has(order)) continue;
+    const hold = (): void => { if (order !== null) waiting.add(order); };
     const leaseUntil = new Date(Date.parse(now) + EFFECT_LEASE_MS).toISOString();
-    if (!(await claimEffect(db, row.id, row.nextAt, leaseUntil))) continue;
+    if (!(await claimEffect(db, row.id, row.nextAt, leaseUntil))) {
+      hold();
+      continue;
+    }
     if (RUN_KINDS.includes(row.effect.kind)) {
       const it = await loadItemRow(db, row.effect.item);
       if (it && (it.state === "parked" || it.state === "asking")) {
@@ -48,12 +90,13 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
     }
     let outcome: EffectOutcome;
     try {
-      outcome = await send(db, row);
+      outcome = await send(db, row, batch);
     } catch (e) {
       // GitHub's write budget or rate limit held it back: no try counted, pending until the limit frees, and the limit named
       // for the items whose next step waits on it (src/item/next.ts pacedHold).
       const paced = pacedBy(e, Date.parse(now));
       if (paced) {
+        hold();
         const nextAt = new Date(paced.until).toISOString();
         if (await settleEffect(db, row.id, { state: "pending", tries: row.tries, nextAt, error: paced.reason, result: { paced: { ref: paced.ref, reason: paced.reason } } })) {
           out.paced++;
@@ -84,6 +127,7 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
     }
     const tries = row.tries + 1;
     if (outcome.retry && tries <= EFFECT_BACKOFF_MS.length) {
+      hold();
       const nextAt = new Date(Date.parse(now) + EFFECT_BACKOFF_MS[tries - 1]).toISOString();
       if (await settleEffect(db, row.id, { state: "pending", tries, nextAt, error: outcome.error, ...(wasPaced(row) ? { result: null } : {}) })) {
         out.retried++;
@@ -172,7 +216,7 @@ async function markFiled(db: Db, item: ItemKey, part: number, issue: number, rep
  * What the one sender calls for each effect kind: the wiring to src/github/write.ts (its grants, queriers and the person it
  * runs as) is installed once at start-up by the code that owns those. A kind with no writer is a failure that no retry helps.
  */
-export type EffectWriters = { [K in EffectKind]?: (db: Db, effect: Extract<Effect, { kind: K }>, row: EffectRow) => Promise<unknown> };
+export type EffectWriters = { [K in EffectKind]?: (db: Db, effect: Extract<Effect, { kind: K }>, row: EffectRow, batch?: OutboxBatch) => Promise<unknown> };
 
 /** Whether the writers were installed in this process (the effects step installs the real ones once). */
 export const effectWritersInstalled = (): boolean => installed;
@@ -205,11 +249,11 @@ export const mayHaveSent = (row: EffectRow): boolean => row.tries > 0 || row.nex
 const MARKED: readonly EffectKind[] = ["comment", "reply", "open-issue", "open-red-main-pr", "ask-author"];
 
 /** The one sender: each effect kind through its writer, as the person it runs as. A missing writer before start-up wiring is retried. */
-export const sendEffect: EffectSender = async (db, row) => {
+export const sendEffect: EffectSender = async (db, row, batch) => {
   const kind = row.effect.kind;
-  const write = writers[kind] as ((db: Db, e: Effect, row: EffectRow) => Promise<unknown>) | undefined;
+  const write = writers[kind] as ((db: Db, e: Effect, row: EffectRow, batch?: OutboxBatch) => Promise<unknown>) | undefined;
   if (!write) return { ok: false, error: installed ? `no writer for ${kind}` : "effect writers are not installed yet", retry: !installed };
   let effect = row.effect;
   if (MARKED.includes(kind) && "body" in effect) effect = { ...effect, body: `${effect.body}\n\n${effectMarker(row)}` } as Effect;
-  return { ok: true, result: (await write(db, effect, row)) ?? null };
+  return { ok: true, result: (await write(db, effect, row, batch)) ?? null };
 };
