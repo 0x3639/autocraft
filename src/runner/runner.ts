@@ -9,6 +9,7 @@ import { copyLogs, JobLogCopy, pruneJobLogs } from "./job-log.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { appendFileSync, statSync, closeSync, mkdirSync, openSync, readFileSync, utimesSync } from "node:fs";
 import { homedir } from "node:os";
+import { niceChild } from "./nice.ts";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { dbEnv, dbLockName, dbTarget } from "../db/open.ts";
@@ -854,6 +855,7 @@ export class Runner {
     } finally {
       closeSync(fd);
     }
+    niceChild(child, this.o.log);
     if (viaRunner) forwardListens(this.db, child);
     return child;
   }
