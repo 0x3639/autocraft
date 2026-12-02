@@ -8,9 +8,10 @@
 // A key stays on the nodes it was placed on while they have room and reported within the agents' grace period (a node that
 // missed a few status writes keeps its keys), since moving it means downloading the whole version again. Only nodes with a
 // fresh status take new keys. Room is free disk plus the warm bytes the node holds now, at most the `warm-assign` cap, less
-// what keys placed before it take. Keys are placed largest first; a key whose version is not published yet counts 0 bytes
-// until it is. When fewer than PLACEMENT_MIN_COPIES nodes have room, the roomiest others take it too (their agents' cap drops
-// the lowest-priority keys).
+// what keys placed before it take. Placement runs in two passes: PLACEMENT_MIN_COPIES of every key, largest first, then
+// further copies from the room left, in priority order. A key whose version is not published yet counts 0 bytes until it is.
+// When fewer than PLACEMENT_MIN_COPIES nodes have room, the roomiest others take it too (their agents' cap drops the
+// lowest-priority keys).
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { KeyStatus } from "./sync-agent.ts";
@@ -65,17 +66,28 @@ export function placeKeys(keys: { key: string; bytes: number | null }[], nodes: 
     return [n.node, Math.min(room, capBytes ?? Infinity)];
   }));
   const before = new Map((prev?.keys ?? []).map((k) => [k.key, k.nodes]));
-  const placed = new Map<string, string[]>();
+  const placed = new Map<string, string[]>(keys.map(({ key }) => [key, []]));
+  const byRoom = () => nodes.filter((n) => n.fresh).map((n) => n.node).sort((a, b) => left.get(b)! - left.get(a)! || a.localeCompare(b));
+  const orderOf = (key: string) => {
+    const holding = nodes.filter((n) => n.fresh && n.keys[key]).map((n) => n.node);
+    return [...new Set([...(before.get(key) ?? []), ...holding, ...byRoom()])].filter((n) => left.has(n));
+  };
+  const put = (key: string, n: string, need: number) => {
+    left.set(n, left.get(n)! - need);
+    placed.get(key)!.push(n);
+  };
+  // First PLACEMENT_MIN_COPIES of every key, largest first, so the large keys cannot take the room the small ones need.
   for (const { key, bytes } of [...keys].sort((a, b) => (b.bytes ?? 0) - (a.bytes ?? 0) || a.key.localeCompare(b.key))) {
     const need = bytes ?? 0;
     const fits = (n: string) => (left.get(n) ?? -1) >= need;
-    const holding = nodes.filter((n) => n.fresh && n.keys[key]).map((n) => n.node);
-    const byRoom = nodes.filter((n) => n.fresh).map((n) => n.node).sort((a, b) => left.get(b)! - left.get(a)! || a.localeCompare(b));
-    const order = [...new Set([...(before.get(key) ?? []), ...holding, ...byRoom])].filter((n) => left.has(n));
-    const room = order.filter(fits);
-    const chosen = room.length >= PLACEMENT_MIN_COPIES ? room : [...new Set([...room, ...byRoom.filter((n) => !fits(n))])].slice(0, PLACEMENT_MIN_COPIES);
-    for (const n of chosen) left.set(n, left.get(n)! - need);
-    placed.set(key, chosen.sort());
+    const room = orderOf(key).filter(fits);
+    // When fewer nodes have room, the roomiest others take it (their agents' cap drops the lowest-priority keys).
+    for (const n of [...new Set([...room, ...byRoom().filter((x) => !fits(x))])].slice(0, PLACEMENT_MIN_COPIES)) put(key, n, need);
   }
-  return { version: 1, keys: keys.map(({ key }) => ({ key, nodes: placed.get(key) ?? [] })) };
+  // Then a copy on every other node with room left, in priority order.
+  for (const { key, bytes } of keys) {
+    const need = bytes ?? 0;
+    for (const n of orderOf(key)) if (!placed.get(key)!.includes(n) && left.get(n)! >= need) put(key, n, need);
+  }
+  return { version: 1, keys: keys.map(({ key }) => ({ key, nodes: placed.get(key)!.sort() })) };
 }

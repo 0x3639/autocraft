@@ -44,6 +44,8 @@ export type WarmUse = {
   sameLock: boolean;
   /** Only the version's CARGO_HOME is copied (decideCargoWarm): the target starts cold. */
   cargoOnly?: boolean;
+  /** With `cargoOnly`: the version was built with the pod's toolchain, so a matching Cargo.lock needs no fetch after the copy. */
+  sameToolchain?: boolean;
 };
 
 export type WarmInputs = {

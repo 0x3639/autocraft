@@ -91,6 +91,8 @@ test("a workspace whose target cannot start warm still copies a node's CARGO_HOM
   assert.ok(crates.use?.cargoOnly, "the target is cold but CARGO_HOME is copied");
   assert.equal(crates.use.node, "k3s-2", "the version of the same Cargo.lock comes first");
   assert.match(crates.why ?? "", /another CI env/);
+  assert.equal(crates.use.sameToolchain, true, "a matching Cargo.lock of the same toolchain may skip the fetch");
+  assert.equal(chooseWarm({ ...choice, nodes: [node("k3s-2", { ...other, image: "rust:0" })] }).use?.sameToolchain, false, "another toolchain's crates are copied, but the fetch still runs");
   assert.equal(chooseWarm({ ...choice, nodes: [] }).use, null, "no node holds a version");
 
   const s = parseSettings({ toolchainImages: { "rust-stable": "rust:1" } });

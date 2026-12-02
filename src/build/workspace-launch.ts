@@ -410,17 +410,20 @@ async function planWarm(c: Ctx, w: WorkspaceRow, fresh: boolean, image: string):
 /** A starting pod pinned to its warm node that the scheduler cannot place there: it starts again cold, wherever it fits. */
 async function coldInstead(c: Ctx, w: WorkspaceRow, warm: WorkspaceWarm, why: string): Promise<void> {
   const name = workspaceName(w.id, c.now().toString(36));
-  const next: WorkspaceWarm = { ...warm, use: null, why: `node ${warm.use?.node} had no room for it (${why})` };
+  const { crates: _crates, ...rest } = warm;
+  const next: WorkspaceWarm = { ...rest, use: null, why: `node ${warm.use?.node} had no room for it (${why})` };
   const at = new Date(c.now()).toISOString();
   if (!await patchIf(c, w, ["starting"], { pod: w.pod }, { pod: name, warm: JSON.stringify(next), warm_commit: null, create_tries: 0, pod_created_at: null, state_at: at, updated_at: at })) return;
   c.d.log(`workspace launcher: workspace ${w.id}: ${next.why}; starting cold on another node`);
   if (w.pod) await c.api.deletePod(c.s.namespace, w.pod).catch(() => {});
 }
 
-/** The row's warm plan once its volume is replaced by an empty one: nothing to copy from the old node. */
+/** The row's warm plan once its volume is replaced by an empty one: nothing to copy from the old node, and no crates on the new volume. */
 const lostWarm = (w: WorkspaceRow, why: string): Partial<Pick<WorkspaceRow, "warm" | "warm_commit">> => {
   const warm = warmOf(w);
-  return warm ? { warm: JSON.stringify({ ...warm, use: null, why } satisfies WorkspaceWarm), warm_commit: null } : {};
+  if (!warm) return {};
+  const { crates: _crates, ...rest } = warm;
+  return { warm: JSON.stringify({ ...rest, use: null, why } satisfies WorkspaceWarm), warm_commit: null };
 };
 
 /** A pod of the same name is still being deleted: the create is tried again once it is gone. */
@@ -921,14 +924,16 @@ async function warmDone(c: Ctx, w: WorkspaceRow, warm: WorkspaceWarm, mtimes: bo
 
 /**
  * The outcome of a copy of CARGO_HOME only (the target started cold): its mark on the volume names the version it copied, which
- * the row keeps as `crates`, so the seed's fetch runs only when the base commit's Cargo.lock files differ from that version's.
+ * the row keeps as `crates` when it was built with the workspace's toolchain, so the seed's fetch runs only when the base
+ * commit's Cargo.lock files differ from that version's.
  */
 async function cratesDone(c: Ctx, w: WorkspaceRow, warm: WorkspaceWarm, use: WarmUse, done: WarmDone): Promise<Partial<Pick<WorkspaceRow, "warm" | "warm_commit">>> {
   const raw = await execInWorkspace(c.d.db, c.api, w.id, ["cat", `/work/${CARGO_MARK_FILE}`], { maxOut: 4096, timeoutMs: 30_000 });
   const mark = raw.exitCode === 0 ? parse<{ commit?: string }>(raw.stdout.toString("utf8")) : null;
   const cold = `started cold: ${warm.why ?? "the target has no warm version"}`;
   if (mark?.commit !== use.commit) return done(`${cold}; CARGO_HOME was not copied from ${use.key}@${use.commit.slice(0, 12)}`, null);
-  return done(`${cold}; CARGO_HOME copied from ${use.key}@${use.commit.slice(0, 12)} on ${use.node}`, null, { crates: use.commit });
+  // A version of another toolchain still saves the downloads, but the seed's fetch runs anyway: only `crates` skips it.
+  return done(`${cold}; CARGO_HOME copied from ${use.key}@${use.commit.slice(0, 12)} on ${use.node}`, null, use.sameToolchain ? { crates: use.commit } : {});
 }
 
 /** Applies the stored checkpoint to a rebuilt tree; false when there is none. Throws when it does not apply. */

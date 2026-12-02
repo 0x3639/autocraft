@@ -22,7 +22,7 @@ import { OLD_MTIME_SEC } from "../worker/warm-copy.ts";
 import { gateEnvOf, warmEnvHash } from "./pods.ts";
 import { checkoutsOf, type CheckoutRef } from "../worker/ext-checkouts.ts";
 import { decideCargoWarm, decideWarm, type WarmTarget, type WarmUse } from "./warm-mount.ts";
-import type { ToolchainId } from "../warm/toolchain.ts";
+import { toolchainRefusal, type ToolchainId } from "../warm/toolchain.ts";
 import type { WarmNode } from "./warm-status.ts";
 
 export const LAYOUT_CI = 2;
@@ -141,7 +141,8 @@ export function chooseWarm(c: WarmChoice): { use: WarmUse; why: string | null } 
   const sameLock = (n: WarmNode) => (c.prepared.cargoLock !== null && n.cargoLock === c.prepared.cargoLock ? 1 : 0);
   for (const n of [...nodes].sort((a, b) => sameLock(b) - sameLock(a))) {
     const d = decideCargoWarm({ target: c.target, key: c.key, node: n.node, status: n, checkout: c.checkout });
-    if (d.use) return { use: d.use, why };
+    const tc = { image: c.image, rustc: c.toolchain?.rustc ?? null, toolchain: c.toolchain?.toolchain ?? null };
+    if (d.use) return { use: { ...d.use, sameToolchain: toolchainRefusal({ image: n.image, rustc: n.rustc ?? null, toolchain: n.toolchain ?? null }, tc) === null }, why };
   }
   return { use: null, why };
 }
