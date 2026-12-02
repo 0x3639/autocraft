@@ -130,7 +130,10 @@ export async function enqueueCall(db: Db, c: NewCall, nowMs: number = Date.now()
 
 /** Ends a call that is in one of `states` as failed; true when it did. A leased call's agent run fails with it. */
 export async function withdrawCall(db: Db, id: number, reason: string, states: ("queued" | "leased")[] = ["queued", "leased"], nowMs: number = Date.now()): Promise<boolean> {
-  return (await runners.withdrawCalls(db, [{ id, reason }], { states, now: nowMs })).length > 0;
+  const ended = (await runners.withdrawCalls(db, [{ id, reason }], { states, now: nowMs })).length > 0;
+  // The caller ended the call itself, so it has read the end: a later park of its job must not find it unread.
+  if (ended) await runners.takeReplies(db, [id], nowMs);
+  return ended;
 }
 
 /**
@@ -1035,7 +1038,7 @@ class CallPoller {
 
   /** Answers the waiters of `ids`; the reply of a done call is taken (runners.takeReplies) before it is handed out. */
   async #hand(batch: ReadonlyMap<number, { reject: (e: unknown) => void }[]>, ids: number[], polls: ReadonlyMap<number, runners.CallPoll>, now: number, resolve: (id: number, p: runners.CallPoll) => void): Promise<void> {
-    const taken = ids.filter((id) => { const c = polls.get(id)!.call; return c?.state === "done" && c.consumedAt === null; });
+    const taken = ids.filter((id) => { const c = polls.get(id)!.call; return (c?.state === "done" || c?.state === "failed") && c.consumedAt === null; });
     for (const id of ids) if (!taken.includes(id)) resolve(id, polls.get(id)!);
     try {
       await runners.takeReplies(this.#db, taken, now);
@@ -1106,8 +1109,8 @@ export async function peekCall(db: Db, id: number, nowMs: number = Date.now()): 
   const r = (await runners.loadCallPolls(db, [id], nowMs)).get(id)?.call ?? null;
   if (!r) return { state: "failed", error: "the call is gone", tokens: null, runId: null };
   if (r.state === "queued" || r.state === "leased") return { state: "waiting" };
+  await runners.takeReplies(db, [id], nowMs);
   if (r.state === "done") {
-    await runners.takeReplies(db, [id], nowMs);
     const stored = parseJson(r.usage) as { byModel?: Record<string, { input: number; output: number; cacheRead: number; cacheWrite: number }>; costUsd?: number };
     const costUsd = typeof stored.costUsd === "number" ? stored.costUsd : null;
     return { state: "done", text: r.reply ?? "", usage: { ...storedTokens(stored), cost: costUsd }, byModel: stored.byModel ?? null, costUsd, turns: r.turns, sessionId: r.sessionId, runId: r.runId };

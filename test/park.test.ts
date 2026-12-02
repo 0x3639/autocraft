@@ -203,6 +203,54 @@ test("a lease lost while its job is parked puts the call back in the queue and w
   await s.t.close();
 });
 
+test("a call of a parked job that is requeued keeps a fresh caller stamp; one that fails wakes the job once, and after its read the job parks again", async () => {
+  const s = await setup(true);
+  const first = firstRun(s).then(() => null, (e: unknown) => e);
+  let [call] = await s.calls();
+  while (!call) { await sleep(5); [call] = await s.calls(); }
+  await s.lease();
+  const thrown = await first;
+  assert.ok(thrown instanceof ParkedError);
+  assert.equal(await parkJob(s.db, s.jobId, thrown.req), "waiting");
+  const parkedSeen = Number((await s.calls())[0]!.seen_at);
+
+  // A lost lease puts the call back with a stamp no older than the requeue, so it does not look abandoned.
+  await s.db.run(s.db.k.updateTable("remote_calls").set({ heartbeat_at: 0, leased_at: 0 }).where("id", "=", call.id));
+  const now = Math.max(Date.now(), parkedSeen) + 10 * 60_000;
+  assert.deepEqual((await expireLeases(s.db, { now })).requeued, [call.id]);
+  assert.ok(Number((await s.calls())[0]!.seen_at) >= now, "the requeued call's caller stamp moved forward");
+  assert.equal((await s.job()).state, "queued");
+
+  // Its attempts used up, the next lost lease fails the call and the job is woken for it.
+  await s.lease();
+  await s.db.run(s.db.k.updateTable("remote_calls").set({ heartbeat_at: 0, leased_at: 0, attempt: 99 }).where("id", "=", call.id));
+  await s.db.run(s.db.k.updateTable("jobs").set({ state: "running", wake_key: null, wake_at: null }).where("id", "=", s.jobId));
+  const failedAt = Date.now() + 20 * 60_000;
+  assert.deepEqual((await expireLeases(s.db, { now: failedAt })).failed, [call.id]);
+  const { peekCall } = await import("../src/remote/calls.ts");
+  // Unread, the failure keeps a park from sleeping; once the job reads it, the park holds.
+  assert.equal(await parkJob(s.db, s.jobId, { on: [], until: failedAt + 60_000, since: failedAt - 1 }), "queued");
+  await s.db.run(s.db.k.updateTable("jobs").set({ state: "running", wake_key: null, wake_at: null }).where("id", "=", s.jobId));
+  assert.equal((await peekCall(s.db, call.id, failedAt)).state, "failed");
+  assert.equal(await parkJob(s.db, s.jobId, { on: [], until: failedAt + 60_000, since: failedAt - 1 }), "waiting");
+  await s.t.close();
+});
+
+test("with the tool host `job`, leasing the call of a parked job wakes it to serve the workspace tools", async () => {
+  const s = await setup(true);
+  const first = firstRun(s).then(() => null, (e: unknown) => e);
+  let [call] = await s.calls();
+  while (!call) { await sleep(5); [call] = await s.calls(); }
+  const thrown = await first;
+  assert.ok(thrown instanceof ParkedError);
+  assert.equal(await parkJob(s.db, s.jobId, thrown.req), "waiting");
+  // Back to the default host, which is stored as no row.
+  await saveSettings(s.db, [{ key: "workspace_tool_host", value: null }], "test");
+  await s.lease();
+  assert.equal((await s.job()).state, "queued", "the lease woke the job");
+  await s.t.close();
+});
+
 test("parked jobs count against no job ceiling: a queued job starts beside them", async () => {
   const s = await setup(true);
   await s.db.run(s.db.k.updateTable("jobs").set({ state: "waiting", pid: null, wake_key: "|call:999|", wake_at: new Date(Date.now() + 3_600_000).toISOString() }).where("id", "=", s.jobId));
@@ -389,10 +437,12 @@ test("in the worker pool a parked job ends in its worker beside a sibling that r
     assert.equal(pidOf(sibling), worker, "in the same worker");
 
     // A Task Runner takes the call and answers; the reply wakes the job, which resumes in a worker and takes it.
+    // The claim may come before the queue shows the parked job's call (a cached snapshot): ask again until it is offered.
     const [call] = await s.calls();
-    const lease = await s.lease();
-    assert.equal(lease.id, call!.id);
-    assert.deepEqual(await submitCall(s.db, lease.secret, { ok: true, text: JSON.stringify(REPORT), model: "claude-opus-4-5", usage: { inputTokens: 10, outputTokens: 2 } }), { accepted: true });
+    let lease: Awaited<ReturnType<typeof s.lease>> | undefined;
+    await until("a claim of the call", async () => ((lease = await s.lease()) !== undefined));
+    assert.equal(lease!.id, call!.id);
+    assert.deepEqual(await submitCall(s.db, lease!.secret, { ok: true, text: JSON.stringify(REPORT), model: "claude-opus-4-5", usage: { inputTokens: 10, outputTokens: 2 } }), { accepted: true });
     await until("the resumed job's end", async () => ["done", "failed", "cancelled"].includes((await s.job()).state));
     assert.equal((await stateOf(s.jobId)).state, "done", `${(await stateOf(s.jobId)).error}; runner log:\n${lines.join("\n")}`);
     assert.equal(lines.filter((l) => l.startsWith(`job ${s.jobId}: started (worker pool`)).length, 2, lines.join("\n"));

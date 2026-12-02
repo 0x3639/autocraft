@@ -158,6 +158,8 @@ export const STEPS: StepDef[] = [
   },
   {
     name: "classify-all",
+    // Reads and labels every open item, up to 30000 in one job.
+    isolate: true,
     title: "Classification pass",
     description: "Jev labels every open item of the tracked repos into the given run, then Haiku the ones Jev is unsure of. A stopped pass continues where it left off when started again with the same run id; once complete, the run becomes the current one.",
     stage: runStage("classify-all"),
@@ -191,6 +193,8 @@ export const STEPS: StepDef[] = [
   },
   {
     name: "labels-ensure",
+    // Reads or rewrites the whole corpus, so its synchronous work would hold up the other jobs of a worker.
+    isolate: true,
     title: "Create the pipeline labels on GitHub",
     description: "Creates the labels of the set that the repo is missing, on an operator's request.",
     stage: runStage("labels-ensure"),
@@ -207,6 +211,8 @@ export const STEPS: StepDef[] = [
   },
   {
     name: "labels-apply",
+    // Reads or rewrites the whole corpus, so its synchronous work would hold up the other jobs of a worker.
+    isolate: true,
     title: "Apply labels on GitHub",
     description: "Puts the settled type label and flags of the current classification run onto the open items of one repo on GitHub, in a repo approved for labelling.",
     stage: runStage("labels-apply"),
@@ -248,6 +254,8 @@ export const STEPS: StepDef[] = [
   },
   {
     name: "prioritize",
+    // Reads or rewrites the whole corpus, so its synchronous work would hold up the other jobs of a worker.
+    isolate: true,
     title: "Prioritize open items",
     description: "Jev rates the priority level (P0 to P4, P4 = backlog) of open items whose text has no priority yet; Haiku decides where Jev is under 90 % sure. Then every item's reach (the tie-breaker inside a level) is recomputed from comments, linked PRs, duplicates, age and the security flag.",
     stage: runStage("prioritize"),
@@ -262,6 +270,8 @@ export const STEPS: StepDef[] = [
   },
   {
     name: "dupes",
+    // Reads or rewrites the whole corpus, so its synchronous work would hold up the other jobs of a worker.
+    isolate: true,
     title: "Find duplicates",
     description: "Looks up the nearest neighbours of new and changed open items in the same repo, among open items and items closed in the last year. Jev checks each pair; Haiku gives a second opinion where Jev is under 90 % sure either way. A confirmed duplicate is a signal on both items; it closes nothing and holds back only a pull request nobody started. Writes nothing to GitHub.",
     stage: runStage("dupes"),
@@ -363,6 +373,8 @@ export const STEPS: StepDef[] = [
   },
   {
     name: "rank",
+    // Reads or rewrites the whole corpus, so its synchronous work would hold up the other jobs of a worker.
+    isolate: true,
     title: "Rank open items",
     description: "Computes the work rank of every open item: priority level (raised by one for the security flag), type label, size (changed lines of a PR; an issue has none), then reach. Task Runners take the calls of items nobody started in this order, after started work. Calls no model and writes nothing to GitHub.",
     stage: runStage("rank"),
@@ -379,6 +391,8 @@ export const STEPS: StepDef[] = [
   },
   {
     name: "dupes-compare",
+    // Reads or rewrites the whole corpus, so its synchronous work would hold up the other jobs of a worker.
+    isolate: true,
     title: "Compare duplicate groups",
     description: "Compares each group of duplicates in one pass: Opus, with read-only tools on the base checkout, for the pull requests of a group (diffs, titles, bodies and linked issues; CI and review state as background), Sonnet for its issues. It picks the best item to keep, and lists what the others do better or add. A closed or merged member wins without a call; a failed call falls back to the older-wins rule. A group is compared again only when a member's state, head or text changes. Writes nothing to GitHub.",
     stage: runStage("dupes-compare"),
@@ -416,6 +430,8 @@ export const STEPS: StepDef[] = [
   },
   {
     name: "areas-rescan",
+    // Reads every open item of a repo without an area, up to 30000 in one job.
+    isolate: true,
     title: "Re-scan areas",
     description: "Asks again for the open items of a repo that have no area (never asked, none of these, or unassigned by a removed area) against the repo's current area list: Jev first, Haiku where Jev is under 90 % sure or unavailable.",
     stage: runStage("areas-rescan"),

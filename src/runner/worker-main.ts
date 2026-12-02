@@ -1,7 +1,7 @@
 // `autocraft-server runner worker <n>`: one process of the runner's worker pool (src/runner/pool.ts). It runs the jobs the
 // runner sends it side by side, each in its own scope (src/runner/job-scope.ts) with its own log file, on one database pool
 // (role `worker`) and the runner's listening connection (src/db/ipc-listener.ts). Messages on the IPC channel:
-//   runner → worker  start {id, logPath, deadlineMin}  stop {id}
+//   runner → worker  start {id, step, logPath, deadlineMin}  stop {id}
 //   worker → runner  ready  ended {id, code}  stuck {id}  beat {rssMb, lagMs, jobs}
 // `ended` carries the exit code the job's own process would have exited with (src/runner/exec.ts), so the runner records
 // every end the same way (endJob).
@@ -13,7 +13,7 @@ import { runJobScoped, type ScopedJob } from "./exec.ts";
 import { JobScope, routeConsoleToJobs } from "./job-scope.ts";
 
 export const POOL_KIND = "pool";
-export type ToWorker = { k: typeof POOL_KIND; op: "start"; id: number; logPath: string; deadlineMin: number } | { k: typeof POOL_KIND; op: "stop"; id: number };
+export type ToWorker = { k: typeof POOL_KIND; op: "start"; id: number; step?: string; logPath: string; deadlineMin: number } | { k: typeof POOL_KIND; op: "stop"; id: number };
 export type FromWorker =
   | { k: typeof POOL_KIND; op: "ready" }
   | { k: typeof POOL_KIND; op: "ended"; id: number; code: number }
@@ -28,7 +28,10 @@ export const BEAT_MS = 2000;
 /** How long an ended job's leftover work may run on before the worker reports it stuck, and the runner retires the worker. */
 export const SETTLE_MS = 30_000;
 
-type Running = { scope: JobScope; job: ScopedJob; log: WriteStream };
+type Running = { scope: JobScope; job: ScopedJob; log: WriteStream; step: string | null };
+
+/** An event-loop stall this long is logged with the jobs the worker runs. */
+export const STALL_LOG_MS = 1000;
 
 export async function workerMain(o: { settleMs?: number } = {}): Promise<void> {
   const settleMs = o.settleMs ?? SETTLE_MS;
@@ -46,7 +49,7 @@ export async function workerMain(o: { settleMs?: number } = {}): Promise<void> {
     log.on("error", (e) => console.error(`job ${m.id}: log not written: ${e.message}`));
     const scope = new JobScope(m.id, (t) => void log.write(t));
     const job = runJobScoped(m.id, { db, scope, deadlineMin: m.deadlineMin > 0 ? m.deadlineMin : null });
-    jobs.set(m.id, { scope, job, log });
+    jobs.set(m.id, { scope, job, log, step: m.step ?? null });
     void job.done.then(async (code) => {
       // A job stopped mid-step ends as its process's exit ended it; one whose step returned leaves shared work running.
       const cut = !job.isSettled();
@@ -101,5 +104,12 @@ export async function workerMain(o: { settleMs?: number } = {}): Promise<void> {
     send({ k: POOL_KIND, op: "beat", rssMb: Math.round(process.memoryUsage().rss / 2 ** 20), lagMs: Math.round(lag.percentile(99) / 1e6), jobs: [...jobs.keys()] });
     lag.reset();
   }, BEAT_MS);
+  // A timer that fires late means something held the event loop; the jobs running then are the suspects. Only logs.
+  let expected = Date.now() + 100;
+  setInterval(() => {
+    const late = Date.now() - expected;
+    expected = Date.now() + 100;
+    if (late >= STALL_LOG_MS) console.error(`event loop stalled ${Math.round(late)} ms; running: ${[...jobs].map(([id, r]) => `${id}${r.step ? ` ${r.step}` : ""}`).join(", ") || "none"}`);
+  }, 100).unref();
   send({ k: POOL_KIND, op: "ready" });
 }

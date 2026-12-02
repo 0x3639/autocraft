@@ -194,6 +194,16 @@ const parsedCalls = new WeakMap<Db, Map<number, Parsed>>();
 export const parsedOf = (db: Db): ReadonlyMap<number, Parsed> => parsedCalls.get(db) ?? new Map();
 export const keepParsed = (db: Db, m: Map<number, Parsed>): void => void parsedCalls.set(db, m);
 
+/**
+ * SET value of `seen_at` for a call that goes back to the queue at `now`: a job that is not running (parked, or queued to resume) cannot poll, so
+ * the stamp it left when it parked would be old and the call would look abandoned; a running job's poll keeps its own stamp.
+ */
+export function seenAfterRequeue(db: Db, eb: Eb, now: number): Expression<number> {
+  const w = schemaEb(eb) as any;
+  const running = w.exists(w.selectFrom("main.jobs as sj").select(w.lit(1).as("one")).where("sj.id", "=", ref<number>("remote_calls.job_id")).where("sj.state", "=", "running"));
+  return w.case().when(running).then(w.ref("seen_at")).else(greatest(db, [w.ref("seen_at"), w.val(now)])).end();
+}
+
 /** SET value of `queued_ms` for a call that ends or leaves the queue at `now`: the time it waited since `queued_since` is added. */
 export function queuedMsAfter(db: Db, eb: Eb, now: number): Expression<number> {
   const w = schemaEb(eb) as any;

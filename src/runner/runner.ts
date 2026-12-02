@@ -805,7 +805,7 @@ export class Runner {
     });
     let proc: JobProc;
     if (pool) {
-      const started = pool.start(id, logPath, deadlineMin, (e) => ended(e));
+      const started = pool.start(id, logPath, deadlineMin, (e) => ended(e), stepName);
       if (!started) {
         // Claimed, but no worker took it (room() said there was): the job ends as one whose process did not start, and resumes.
         ended({ code: null, signal: null, spawnError: "No worker of the runner's pool took the job.", graceful: true });
