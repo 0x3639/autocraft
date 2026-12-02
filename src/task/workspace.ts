@@ -13,6 +13,7 @@ import { updateSession } from "../data/task/index.ts";
 import { envSettings, listEnvs, sessionEnvProblem } from "../build/envs.ts";
 import { guardedApi, inClusterApi, type KubeApi } from "../build/kube-api.ts";
 import { startSeedFetch } from "../build/workspace-fetch.ts";
+import { warmOf } from "../build/workspace-layout.ts";
 import { availableToolchains, isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { cargoLocksDiffer, READY_LIMIT_MS, SEED_LIMIT_MS, sourceArchive } from "../build/workspace-launch.ts";
 import {
@@ -206,8 +207,8 @@ async function readyRow(e: WorkspaceEnv, id: number): Promise<WorkspaceRow | { l
 }
 
 /**
- * Starts the dependency fetch of a tree that changed when its Cargo.lock files differ from those of the warm version the target came
- * from (with no warm version, whenever it has any), through the environment's crate mirror. A Node workspace has no warm
+ * Starts the dependency fetch of a tree that changed when its Cargo.lock files differ from those of the warm version the target or
+ * CARGO_HOME came from (with no warm version, whenever it has any), through the environment's crate mirror. A Node workspace has no warm
  * version: its packages are fetched into the store and installed offline at every seed (src/build/workspace-fetch.ts). The fetch
  * runs beside the model call (startSeedFetch): the session's tools that need the dependencies wait for it, and a fetch that
  * fails does not fail the task: the tool call that waited returns the failure, and the gate's checks on a build pod, which can
@@ -217,7 +218,7 @@ export async function fetchIfNeeded(env: WorkspaceEnv, w: WorkspaceRow, at: stri
   const db = env.db;
   const node = isNodeToolchain(w.toolchain);
   if (!node) {
-    if (!await cargoLocksDiffer(w.repo, w.warm_commit, at)) return { state: "unchanged" };
+    if (!await cargoLocksDiffer(w.repo, w.warm_commit ?? warmOf(w)?.crates ?? null, at)) return { state: "unchanged" };
     const s = envSettings((await loadEnvs(db, { ids: [w.env_id] }))[0] ?? { settings: null });
     if (!s.crateMirror) return { state: "no-mirror" };
   }
