@@ -217,7 +217,7 @@ export function fakeRunners(state: SimState, pods: SimPods): SimRunners {
       await o.queued?.(id);
       if (process !== state.process) return await never();
       const c = { work: work(o, id), state: "open" as EarlierCall };
-      c.work.catch(() => { c.state = "ended"; });
+      void c.work.catch(() => { c.state = "ended"; });
       calls.set(id, c);
       return await take(c, process);
     },
