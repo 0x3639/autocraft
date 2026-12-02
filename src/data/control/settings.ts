@@ -82,6 +82,12 @@ export const SETTINGS = {
    * Read by the runner at each job start, so `none` sends the next jobs back to processes of their own; running jobs finish where they are.
    */
   runnerPoolSteps: reg("runner_pool_steps", "text", "none", { live: true, owner: "jobs", shown: false }, (r) => poolStepsText(parsePoolSteps(r))),
+  /**
+   * Who serves a leased model call's workspace tool calls (src/build/workspace-host.ts): `job`, the job waiting for the call, or
+   * `pool`, the process that holds the workspace's serve lease (a worker of the pool, else the runner). Read when a call's wait
+   * starts and by the hosts every few seconds.
+   */
+  workspaceToolHost: reg<"job" | "pool">("workspace_tool_host", "text", "job", { live: true, owner: "jobs", shown: false }, (r) => (r === "pool" ? "pool" : "job")),
   writerLockDomains: reg("writer_lock_domains", "text", "none", { live: true, owner: "control", shown: false }, (r) => [...parseDomainClasses(r)].join(",") || "none"),
   /** The `now` of the core's last time-due re-check (src/runner/core-steps.ts itemStep): the next one re-checks the waits due after it. */
   coreDueAt: reg<string | null>("core_due_at", "text", null, { live: true, owner: "core", shown: false }, (r) => r ?? null),

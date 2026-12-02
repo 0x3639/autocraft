@@ -4,6 +4,7 @@ import { resumeStage, TripError } from "../data/control/index.ts";
 import { DEFAULT_WORKER_LISTEN, startWorkerServer } from "../build/worker-api.ts";
 import { startPodLauncher } from "../build/launcher.ts";
 import { startAgentWorkspaces } from "../build/agent-workspaces.ts";
+import { startWorkspaceHost, toolHostMode } from "../build/workspace-host.ts";
 import { acquireLock } from "../mirror.ts";
 import { audit } from "../dash/audit.ts";
 import { scopeToTracked } from "../repos.ts";
@@ -32,6 +33,7 @@ import { watchStalls } from "./stalls.ts";
 
 const USAGE = `usage: autocraft-server runner serve
        autocraft-server runner pool [none|core|task|all|<step>,...]
+       autocraft-server runner tool-host [job|pool]
        autocraft-server runner steps
        autocraft-server runner enqueue <step> [--<param> <value> ...]
        autocraft-server runner jobs [--state queued|running|done|failed|cancelled] [--limit N]
@@ -157,6 +159,8 @@ async function serve(): Promise<void> {
   startPodLauncher(db, ac.signal, (l) => console.log(l), fenceGuard);
   // Runs the tool calls of workspaces agents opened through the MCP Connector (src/build/agent-workspaces.ts).
   startAgentWorkspaces(db, ac.signal, (l) => console.log(l), fenceGuard);
+  // Serves leased model calls' workspace tool calls under the setting workspace_tool_host `pool` while no worker of the pool runs (src/build/workspace-host.ts).
+  startWorkspaceHost(db, ac.signal, { accepting: async () => runner.poolWorkers === 0 && (await toolHostMode(db)) === "pool", log: (l) => console.log(`runner: ${l}`) });
   // Optional: counts Discord mentions of tracked items when a bot token file is configured. A failure is logged and never stops the runner.
   try {
     await startDiscord(db, ac.signal, (l) => console.log(l));
@@ -212,6 +216,17 @@ async function pool(args: string[]): Promise<void> {
   console.log(`runner_pool_steps is ${(await readConfig(db, [key])).runnerPoolSteps}`);
 }
 
+/** Shows or sets who serves leased model calls' workspace tool calls (setting workspace_tool_host): the waiting job, or the pool's hosts. */
+async function toolHost(args: string[]): Promise<void> {
+  const [to, ...more] = args;
+  if (more.length || (to !== undefined && to !== "job" && to !== "pool")) die(USAGE);
+  const { SETTINGS, readConfig, saveSettings } = await import("../data/control/index.ts");
+  const db = await openDb();
+  const key = SETTINGS.workspaceToolHost.name;
+  if (to !== undefined) await saveSettings(db, [{ key, value: to === "job" ? null : to }], "cli", { action: "runner-tool-host", target: key, details: { host: to } });
+  console.log(`workspace_tool_host is ${(await readConfig(db, [key])).workspaceToolHost}`);
+}
+
 async function steps(): Promise<void> {
   for (const s of (await loadSteps()).values()) {
     const why = s.available?.();
@@ -264,7 +279,7 @@ async function cancel(args: string[]): Promise<void> {
   }
 }
 
-const SUB: Record<string, (args: string[]) => Promise<void> | void> = { serve, exec, worker, pool, steps, enqueue: enqueueCmd, jobs, cancel };
+const SUB: Record<string, (args: string[]) => Promise<void> | void> = { serve, exec, worker, pool, "tool-host": toolHost, steps, enqueue: enqueueCmd, jobs, cancel };
 
 export const commands = {
   pipeline: { summary: "pipeline switch and limits: on | off | drain | status | limit <step> --per-day N | resume <stage>[:<repo>]", run: (args: string[]) => pipeline(args) },

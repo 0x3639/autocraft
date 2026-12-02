@@ -659,6 +659,22 @@ Jobs of the steps the setting `runner_pool_steps` names run side by side in a fe
 - A worker gets 8 jobs before the next worker starts, so a few jobs share one worker's memory; past that the jobs spread over the workers, at most `AUTOCRAFT_RUNNER_WORKER_JOBS` each.
 - Each worker logs what its jobs print outside their own logs to `worker-<n>.log` in the job log directory.
 
+#### Workspace tool host
+
+The tool calls a model session makes in its workspace (shell, read, edit and the rest) come in through the dashboard and are run by one process per workspace. The setting `workspace_tool_host` picks which:
+
+| Value | Who serves a leased model call's tool calls |
+|---|---|
+| `job` (default) | the job waiting for the call, for as long as it waits |
+| `pool` | the holder of the workspace's serve lease: a worker of the pool, or the runner while no worker runs. The job waiting for the call only reads it, so its end or its worker's restart does not stop the call's tool calls. |
+
+`autocraft-server runner tool-host [job|pool]` shows or sets it (recorded as `cli`).
+
+- A workspace's serve lease (`workspaces.served_by`, `served_until`) is taken by compare-and-set and lasts 30 seconds past its last renewal; its holder renews it every 10 seconds. The holder serves every tool call of the workspace, whichever job made the model call, on one session per workspace, so the session's limits, queue and ordering are those a job's session had.
+- Hosts take a workspace when a tool call is queued in it (on the call's wake, and every 5 seconds behind it). A lease that ran out, or whose holder process on the same machine has exited, is taken over: the new holder re-attaches the shell commands the old one started and fails its other running calls (their outcome is unknown), as after a job's restart.
+- A holder gives a lease up once no model call bound to the workspace is queued or leased and nothing has run for 60 seconds, so a session's next turn usually finds the same holder. When a model call ends, its holder refuses the call's queued tool calls and, for a failed call, kills its run's shell commands, as the waiting job did.
+- `job` is the rollback: no host takes a new lease from then on, leases held go on until they are idle, and a job serves nothing of a workspace a host still holds. A switch to `pool` while a job serves a workspace can fail the tool calls running there at that moment, as a restart does; from then on the job claims nothing a host holds.
+
 ### Item core
 
 The item core (design in [docs/pipeline.md](docs/pipeline.md#item-states)) runs while the setting `core_v2` is on and does nothing while it is off. Four steps carry it, queued by `src/runner/core-schedule.ts`:

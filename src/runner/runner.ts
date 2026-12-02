@@ -798,6 +798,11 @@ export class Runner {
     return child;
   }
 
+  /** Worker processes of the pool now: while there are any, they host workspace tool calls and the runner does not (src/build/workspace-host.ts). */
+  get poolWorkers(): number {
+    return this.pool?.reading().workers ?? 0;
+  }
+
   /** The worker pool (src/runner/pool.ts), started at its first pooled job. */
   private workerPool(): WorkerPool {
     this.pool ??= new WorkerPool({ db: this.db, dbTarget: this.o.dbTarget, logs: this.o.logs, killAfterMs: this.o.killAfterMs, forward: forwardsListens(this.db), log: this.o.log, ...(this.o.workers !== undefined && { size: this.o.workers }) });

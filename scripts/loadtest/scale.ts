@@ -6,10 +6,11 @@
 // when a fail condition holds. No model call and no GitHub request is made.
 //
 //   pnpm loadtest:scale [--smoke] [--dir D] [--tasks N] [--repos N] [--runners N] [--slots N] [--runner-jobs N]
-//                       [--time-scale S] [--max-minutes M] [--no-faults] [--domains LIST] [--pool STEPS]
+//                       [--time-scale S] [--max-minutes M] [--no-faults] [--domains LIST] [--pool STEPS] [--tool-host job|pool]
 //
 // --domains seeds the setting `writer_lock_domains` (a comma list of classes, src/db/domains.ts) before the processes start.
 // --pool seeds `runner_pool_steps` (none, core, task, all or step names, src/runner/pool-steps.ts): those steps' jobs run in the worker pool.
+// --tool-host seeds `workspace_tool_host` (src/build/workspace-host.ts): `pool` serves workspace tool calls from the serve lease holders.
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createWriteStream, mkdirSync, readFileSync, writeFileSync, chmodSync, existsSync, symlinkSync } from "node:fs";
 import { createServer } from "node:http";
@@ -26,7 +27,7 @@ const { values: a } = parseArgs({
     smoke: { type: "boolean", default: false }, dir: { type: "string" },
     tasks: { type: "string" }, repos: { type: "string" }, runners: { type: "string" }, slots: { type: "string" },
     "runner-jobs": { type: "string" }, "time-scale": { type: "string" }, "max-minutes": { type: "string" }, "no-faults": { type: "boolean", default: false },
-    domains: { type: "string" }, pool: { type: "string" },
+    domains: { type: "string" }, pool: { type: "string" }, "tool-host": { type: "string" },
   },
 });
 const smoke = a.smoke;
@@ -41,7 +42,9 @@ const cfg = {
   faults: !a["no-faults"],
   domains: a.domains ?? null,
   pool: a.pool ?? null,
+  toolHost: a["tool-host"] ?? null,
 };
+if (cfg.toolHost !== null && cfg.toolHost !== "job" && cfg.toolHost !== "pool") throw new Error("--tool-host is job or pool");
 const S = cfg.scale;
 /** Real ms of a production-time duration. */
 const sc = (ms: number) => Math.max(1, Math.round(ms * S));
@@ -159,7 +162,7 @@ async function main(): Promise<number> {
   const { saveUserSettings } = await import("../../src/data/runners/user-settings.ts");
   const { saveRunnerMaxCalls } = await import("../../src/data/runners/helpers.ts");
   const now = () => new Date().toISOString();
-  await saveSettings(db, [{ key: "core_v2", value: "1" }, { key: "github_identity", value: "box" }, ...(cfg.domains ? [{ key: "writer_lock_domains", value: cfg.domains }] : []), ...(cfg.pool ? [{ key: "runner_pool_steps", value: cfg.pool }] : [])], "loadtest");
+  await saveSettings(db, [{ key: "core_v2", value: "1" }, { key: "github_identity", value: "box" }, ...(cfg.domains ? [{ key: "writer_lock_domains", value: cfg.domains }] : []), ...(cfg.pool ? [{ key: "runner_pool_steps", value: cfg.pool }] : []), ...(cfg.toolHost ? [{ key: "workspace_tool_host", value: cfg.toolHost }] : [])], "loadtest");
   await q.run(q.k.insertInto("main.build_envs").values({ id: "lt-k8s", label: "load test cluster", kind: "kubernetes", enabled: 1, slots: cfg.tasks + 20, key_hash: "none", created_at: now(),
     settings: JSON.stringify({ image: "loadtest/autocraft:fake", toolchainImages: { "rust-stable": "loadtest/toolchain:fake" }, workspaceSlots: cfg.tasks + 20, workspaceCpuRequest: "100m", workspaceMemoryRequest: "256Mi", cpuRequest: "100m", memoryRequest: "256Mi" }) }));
   for (const repo of repos) {

@@ -33,6 +33,7 @@ const ALLOWED: Record<string, string> = {
   "agents/runs.ts:endWakers": KEYED,
   "autoci/index.ts:failures": KEYED,
   "build/workspace-fetch.ts:seedFetches": KEYED,
+  "build/workspace-host.ts:modes": CACHE,
   "build/workspace-relay.ts:sessions": KEYED,
   "classify/run.ts:runner": TEST,
   "classify/run.ts:workspaceOf": TEST,

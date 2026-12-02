@@ -60,14 +60,19 @@ export async function markCalls(db: Db, rows: { id: number; where?: string[]; se
   return await patchRows(db, "workspace_calls", rows.map((r) => ({ id: r.id, from: r.where, set: r.set })), NUMERIC);
 }
 
+/** True while no workspace tool host holds the workspace's serve lease (src/build/workspace-host.ts): its holder serves every call. */
+const unhosted = (db: Db, workspaceId: number) => (eb: any) => eb.not(eb.exists(queryDb(db).k.selectFrom("main.workspaces").select(eb.lit(1).as("one"))
+  .where("id", "=", workspaceId).where("served_by", "is not", null).where("served_until", ">=", new Date().toISOString())));
+
 /**
  * Starts the queued calls of the workspace that belong to the live lease of `callId`: one `UPDATE ... RETURNING`. The arguments
- * returned are the stored ones in full; the caller cuts the row's copy to its record size with `markCalls`.
+ * returned are the stored ones in full; the caller cuts the row's copy to its record size with `markCalls`. None while a
+ * workspace tool host holds the workspace.
  */
 export async function claimQueuedCalls(db: Db, workspaceId: number, callId: number): Promise<{ id: number; tool: string; args: string; runId: number | null }[]> {
   const q = queryDb(db);
   const rows = await db.write(async () => await q.all(q.k.updateTable("main.workspace_calls").set({ state: "running", started_at: new Date().toISOString() })
-    .where("workspace_id", "=", workspaceId).where("state", "=", "queued").where("run_id", "=", leasedRunOf(db, callId)).returning(["id", "tool", "args", "run_id"])));
+    .where("workspace_id", "=", workspaceId).where("state", "=", "queued").where("run_id", "=", leasedRunOf(db, callId)).where(unhosted(db, workspaceId)).returning(["id", "tool", "args", "run_id"])));
   return rows.map((r) => ({ id: Number(r.id), tool: r.tool, args: r.args, runId: r.run_id === null ? null : Number(r.run_id) })).sort((a, b) => a.id - b.id);
 }
 
@@ -102,11 +107,11 @@ export async function refuseQueuedCalls(db: Db, workspaceId: number, callId: num
   return rows.map((r) => Number(r.id)).sort((a, b) => a - b);
 }
 
-/** Calls of the live lease of `callId` still marked running (a dead process left them), for takeover; oldest first. */
+/** Calls of the live lease of `callId` still marked running (a dead process left them), for takeover; oldest first. None while a workspace tool host holds the workspace. */
 export async function loadRunningCalls(db: Db, workspaceId: number, callId: number): Promise<WorkspaceCallRow[]> {
   const q = queryDb(db);
   return await q.all(q.k.selectFrom("main.workspace_calls").selectAll().where("workspace_id", "=", workspaceId).where("state", "=", "running")
-    .where("run_id", "=", leasedRunOf(db, callId)).orderBy("id"));
+    .where("run_id", "=", leasedRunOf(db, callId)).where(unhosted(db, workspaceId)).orderBy("id"));
 }
 
 /** Fails calls running past their deadline: the process that ran them died. Rows without a deadline are the relay's own. Returns the rows failed. */

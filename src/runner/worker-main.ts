@@ -7,6 +7,7 @@
 // every end the same way (endJob).
 import { createWriteStream, type WriteStream } from "node:fs";
 import { monitorEventLoopDelay } from "node:perf_hooks";
+import { startWorkspaceHost, toolHostMode } from "../build/workspace-host.ts";
 import { openDb } from "../db/open.ts";
 import { runJobScoped, type ScopedJob } from "./exec.ts";
 import { JobScope, routeConsoleToJobs } from "./job-scope.ts";
@@ -88,6 +89,10 @@ export async function workerMain(o: { settleMs?: number } = {}): Promise<void> {
   });
 
   db = await openDb();
+  const opened = db;
+  // Serves leased model calls' workspace tool calls under the setting workspace_tool_host `pool` (src/build/workspace-host.ts); a
+  // workspace this process held is taken over by another holder once the process has exited.
+  startWorkspaceHost(opened, new AbortController().signal, { accepting: async () => (await toolHostMode(opened)) === "pool" });
   for (const m of waiting.splice(0)) handle(m);
   const lag = monitorEventLoopDelay({ resolution: 20 });
   lag.enable();

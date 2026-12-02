@@ -34,6 +34,7 @@ import { scaled, scaledS } from "./time-scale.ts";
 import { CALLER_STALE_MS, SEEN_EVERY_MS } from "./room.ts";
 import { loadQueuedWorkspaces } from "../data/build/index.ts";
 import { WorkspaceServer, type ToolSession } from "../build/workspace-relay.ts";
+import { toolHostMode } from "../build/workspace-host.ts";
 import { resumePrompt } from "../build/workspace-call.ts";
 import { WORKSPACE_SERVER } from "../build/workspace-tools.ts";
 import { NO_TAKER_SKIP, skipItem } from "../runner/leases.ts";
@@ -1058,10 +1059,11 @@ const pollerOf = (db: Db): CallPoller => {
  * because of its item (runners.ITEM_WITHDRAWN_PREFIX: merged or closed, its work ended, or taken over by a person's workflow) throws an
  * ItemWithdrawnError: the item is skipped without a failure, and nothing plans it again on that account. While the
  * call is leased, each poll runs the tool calls of the workspace bound to the call (src/build/workspace-relay.ts), which also run as soon as their wake
- * arrives. The helper's progress lines go to `onProgress`, each once. `workspace` gives the session they run on (default: the process's session on the workspace, jobSession).
+ * arrives; with the setting workspace_tool_host `pool` the workspace's tool host serves them instead (src/build/workspace-host.ts), and the wait
+ * only reads the call. The helper's progress lines go to `onProgress`, each once. `workspace` gives the session they run on (default: the process's session on the workspace, jobSession).
  */
 export async function awaitCall(db: Db, id: number, opts: AwaitOptions = {}): Promise<Outcome> {
-  const ws = await WorkspaceServer.open(db, id, opts.workspace);
+  const ws = (await toolHostMode(db)) === "pool" ? null : await WorkspaceServer.open(db, id, opts.workspace);
   const poller = pollerOf(db);
   poller.hold(id, { workspaceId: ws?.workspaceId ?? null });
   try {
