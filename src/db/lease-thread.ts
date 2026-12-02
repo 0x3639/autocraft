@@ -27,7 +27,7 @@ export type LeaseThreadData = {
   connectMs: number;
   /** Two or more replicas: a standby waits to take over, so a lease that is not renewed in time is lost. */
   watchdog: boolean;
-  /** When the takeover or last renewal was sent (ms, performance.timeOrigin + performance.now()). */
+  /** When the takeover or last renewal was sent (ms, nowMs()). */
   lastOk: number;
   /** [0]: the main thread's last tick (the same clock), as Float64; byte 8: the main thread's acknowledgment of a loss, as Int32. */
   shared: SharedArrayBuffer;
@@ -38,8 +38,12 @@ export type LeaseThreadData = {
 /** Thread → main. */
 export type LeaseThreadMessage = { lost: string } | { conn: { keepalivesIdle: string | null; userTimeout: string | null; clientAddr: string | null } } | { log: string };
 
-/** The clock both threads compare: monotonic within a process, the same origin in every thread. */
-export const nowMs = (): number => performance.timeOrigin + performance.now();
+/**
+ * The clock both threads compare: the process's monotonic clock in ms. Each thread has a performance.timeOrigin of its own,
+ * taken from the wall clock when the thread started, so performance-based times of two threads differ by any step of the
+ * wall clock between their starts.
+ */
+export const nowMs = (): number => Number(process.hrtime.bigint() / 1_000_000n);
 
 export const mainTick = (shared: SharedArrayBuffer): Float64Array => new Float64Array(shared, 0, 1);
 export const lossAck = (shared: SharedArrayBuffer): Int32Array => new Int32Array(shared, 8, 1);
@@ -53,7 +57,7 @@ async function run(d: LeaseThreadData, port: NonNullable<typeof parentPort>): Pr
   const tick = mainTick(d.shared), ack = lossAck(d.shared);
   let client: Pg.Client | null = null;
   let lastOk = d.lastOk;
-  let renewing = false, lost = false;
+  let lost = false;
   const drop = (c: Pg.Client | null): void => {
     if (c && client === c) client = null;
     void c?.end().catch(() => undefined);
@@ -92,14 +96,16 @@ async function run(d: LeaseThreadData, port: NonNullable<typeof parentPort>): Pr
     }, Math.max(100, (d.leaseMs - d.lossMs) / 2));
   };
 
+  /** The renewal that has not answered yet: a hung one must not stack up further renewals, and a stop waits for it. */
+  let renewing: Promise<void> | null = null;
   const check = setInterval(() => {
     if (renewing || lost) return;
-    renewing = true;
     const sent = nowMs();
-    void (async () => {
+    renewing = (async () => {
       let c = client;
       try {
         c = client ??= await within(open(), d.queryMs + d.connectMs, "the lease connection");
+        if (lost) return drop(c);
         const r = await within(c.query(renewal, [d.leaseMs, d.role, d.holder, d.epoch]), d.queryMs, "the lease query");
         if (!r.rowCount) return lose("another copy took the lease");
         lastOk = Math.max(lastOk, sent);
@@ -107,7 +113,7 @@ async function run(d: LeaseThreadData, port: NonNullable<typeof parentPort>): Pr
         if (c === client) drop(c);
         if (!d.watchdog) log(`leader: the ${d.role} lease was not renewed: ${(e as Error).message}`);
       } finally {
-        renewing = false;
+        renewing = null;
       }
     })();
   }, d.checkMs);
@@ -121,13 +127,19 @@ async function run(d: LeaseThreadData, port: NonNullable<typeof parentPort>): Pr
     if (stalled > d.stallMs) lose(`the event loop has not run for ${Math.round(stalled / 1000)} s`);
   }, Math.min(250, d.checkMs));
 
+  // The leader's release ends the lease (expires_ms = 0) once this thread has exited: a renewal already sent has committed by
+  // then, so none lands after the release.
   port.on("message", (m: unknown) => {
-    if ((m as { stop?: boolean } | null)?.stop) {
-      lost = true;
-      clearInterval(check);
-      clearInterval(watch);
-      drop(client);
-      port.close();
-    }
+    if (!(m as { stop?: boolean } | null)?.stop) return;
+    lost = true;
+    clearInterval(check);
+    clearInterval(watch);
+    void (async () => {
+      await renewing;
+      const c = client;
+      client = null;
+      await c?.end().catch(() => undefined);
+      process.exit(0);
+    })();
   });
 }

@@ -59,6 +59,8 @@ export type HostOptions = {
   sessionOf?: (db: Db, workspaceId: number) => ToolSession;
   /** Whether the host takes new leases now; leases it holds go on either way. */
   accepting: () => boolean | Promise<boolean>;
+  /** How long to wait before taking a free workspace (default 0): a host holding more waits, so one holding fewer takes it first. */
+  yieldMs?: () => number;
   log?: (line: string) => void;
 };
 
@@ -88,7 +90,11 @@ export class WorkspaceHost {
   /** One pass: renews the leases when due, takes the workspaces that need a host, serves every one held, gives idle ones up. */
   async tick(nowMs: number = Date.now()): Promise<void> {
     await this.#renew(nowMs);
-    if (await this.#o.accepting()) for (const w of await loadHostWork(this.db, this.holder)) await this.#take(w, nowMs);
+    if (await this.#o.accepting()) {
+      const work = await loadHostWork(this.db, this.holder);
+      const waited = work.length ? await this.#yield() : 0;
+      for (const w of work) await this.#take(w, nowMs + waited);
+    }
     for (const id of [...this.#held.keys()]) await this.pass(id, nowMs);
   }
 
@@ -96,6 +102,8 @@ export class WorkspaceHost {
   async wake(id: number): Promise<void> {
     if (this.#held.has(id)) return await this.pass(id);
     if ((this.#elsewhere.get(id) ?? 0) > Date.now() || !(await this.#o.accepting())) return;
+    await this.#yield();
+    if (this.#held.has(id) || (this.#elsewhere.get(id) ?? 0) > Date.now()) return;
     await this.#take({ workspaceId: id, servedBy: null, servedUntil: null }, Date.now());
   }
 
@@ -126,6 +134,13 @@ export class WorkspaceHost {
     const ids = [...this.#held.keys()];
     this.#held.clear();
     await releaseServeLeases(this.db, ids, this.holder);
+  }
+
+  /** Waits the yieldMs option's time; returns the ms waited. */
+  async #yield(): Promise<number> {
+    const ms = this.#o.yieldMs?.() ?? 0;
+    if (ms > 0) await new Promise((r) => setTimeout(r, ms));
+    return ms;
   }
 
   async #take(w: ServeLease, nowMs: number): Promise<void> {

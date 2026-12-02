@@ -55,6 +55,8 @@ export const LOSS_MS = 8_000;
  * of their own (src/db/lease-thread.ts), so a stall below it loses nothing, and a leader hung longer makes way for a standby.
  */
 export const STALL_MS = 30_000;
+/** Longest wait at a release for the lease thread to finish a renewal in flight and exit. */
+const RELEASE_WAIT_MS = 2_000;
 /** Longest wait for a query on the lease connection. */
 const QUERY_MS = 3_000;
 /** Leader and standbys write their status row this often (health checks read it). */
@@ -218,7 +220,7 @@ export async function elect(handle: Db, role: LeaderRole, o: ElectOptions = {}):
     void c.end().catch(() => undefined);
   };
   let epoch = 0;
-  /** performance.now() when the winning statement was sent: the lease runs LEASE_MS from no earlier than that. */
+  /** nowMs() when the winning statement was sent: the lease runs LEASE_MS from no earlier than that. */
   let wonAt = 0;
   for (;;) {
     if (o.signal?.aborted) {
@@ -233,7 +235,7 @@ export async function elect(handle: Db, role: LeaderRole, o: ElectOptions = {}):
         // The epoch moves in a write transaction, so every write of an earlier holder committed before it or is fenced. It
         // is at least the server's clock in ms, so it stays above every earlier epoch even when the row was lost or
         // replaced (a database copy) or an earlier version counted epochs elsewhere.
-        const sent = performance.now();
+        const sent = nowMs();
         const won = await takeLease(handle, role, holder, leaseMs);
         if (won) {
           epoch = Number(won.epoch);
@@ -280,7 +282,7 @@ export async function elect(handle: Db, role: LeaderRole, o: ElectOptions = {}):
     workerData: {
       leaseThread: true, url, role, holder, epoch, checkMs, leaseMs, lossMs, stallMs, queryMs: QUERY_MS, connectMs: CONNECT_MS, watchdog,
       // The lease runs from no earlier than when the takeover was sent.
-      lastOk: performance.timeOrigin + wonAt, shared, kill: o.killOnStall ?? true,
+      lastOk: wonAt, shared, kill: o.killOnStall ?? true,
     } satisfies LeaseThreadData & { leaseThread: true },
   });
   let beat: NodeJS.Timeout | undefined;
@@ -302,6 +304,7 @@ export async function elect(handle: Db, role: LeaderRole, o: ElectOptions = {}):
     else log(m.log);
   });
   thread.on("error", (e: Error) => lose(`the lease thread failed: ${e.message}`));
+  const threadExited = new Promise<void>((resolve) => thread.once("exit", () => resolve()));
   thread.on("exit", (code) => { if (!released) lose(`the lease thread exited (${code})`); });
   thread.unref();
   ticker.unref();
@@ -337,8 +340,12 @@ export async function elect(handle: Db, role: LeaderRole, o: ElectOptions = {}):
       released = true;
       stopTimers();
       Atomics.store(lossAck(shared), 0, 1);
-      // Ends the lease now, so a standby takes it at its next read.
+      // Ends the lease now, so a standby takes it at its next read: after the thread has exited, so that a renewal it had in
+      // flight does not commit after this and keep the lease alive.
       if (!ac.signal.aborted) {
+        let timer: NodeJS.Timeout | undefined;
+        await Promise.race([threadExited, new Promise<void>((r) => { timer = setTimeout(r, RELEASE_WAIT_MS); })]);
+        clearTimeout(timer);
         await db.run(k.updateTable(leases).set({ expires_ms: 0 }).where("role", "=", role).where("holder", "=", holder).where("epoch", "=", epoch))
           .catch((e: unknown) => log(`leader: the ${role} lease was not given up (${(e as Error).message}); it expires on its own`));
       }
