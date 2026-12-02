@@ -105,13 +105,13 @@ export async function queuedRouteCands(db: Db): Promise<{ task: Task; row: Route
   const rows = await q.all(q.k.selectFrom("tasks as t").innerJoin("item_state as s", (j) => j.onRef("s.repo", "=", "t.repo").onRef("s.number", "=", "t.number"))
     .select(["t.id", "t.repo", "t.number", "t.kind", "t.scope", "t.pushes", "t.trigger", "t.requested_by", "t.requested_via", "t.head_at_start", "t.state", "t.outcome",
       "t.pushed_head", "t.tries", "t.infra_failures", "t.not_before", "t.session_id", "t.created_at", "t.ended_at",
-      "s.kind as item_kind", "s.state as item_state", "s.weight", "s.wait_kind", "s.red_main", "s.started_by", "s.started_at", "s.started_via", "s.approved_by", "s.approved_at", "s.approved_via"])
+      "s.kind as item_kind", "s.state as item_state", "s.goal", "s.weight", "s.wait_kind", "s.red_main", "s.started_by", "s.started_at", "s.started_via", "s.approved_by", "s.approved_at", "s.approved_via"])
     .where("t.state", "=", "queued").orderBy("t.created_at").orderBy("t.id"));
   const by = (login: string | null, at: string | null, via: string | null): By | null => (login === null || at === null ? null : { login, at, via: (via ?? "github") as Via });
   return rows.map((r) => ({
     task: taskOf({ ...(r as unknown as TaskDbRow), instruction: null, result: null }),
     row: {
-      item: { repo: r.repo as string, number: Number(r.number) }, kind: r.item_kind as RouteRow["kind"], state: r.item_state as RouteRow["state"], weight: Number(r.weight),
+      item: { repo: r.repo as string, number: Number(r.number) }, kind: r.item_kind as RouteRow["kind"], state: r.item_state as RouteRow["state"], goal: (r.goal ?? null) as RouteRow["goal"], weight: Number(r.weight),
       started: by(r.started_by as string | null, r.started_at as string | null, r.started_via as string | null),
       approved: by(r.approved_by as string | null, r.approved_at as string | null, r.approved_via as string | null),
       redMain: parse<RouteRow["redMain"]>(r.red_main as string | null, null), wait: r.wait_kind === null ? null : { kind: r.wait_kind as NonNullable<RouteRow["wait"]>["kind"] },
