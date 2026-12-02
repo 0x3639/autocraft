@@ -755,17 +755,17 @@ export class Handle implements QueryDb {
 
   /**
    * An outermost write that may run again: one with domains (WriteOptions.locks) after a deadlock or serialization failure
-   * while it held the writer lock shared (also one a callee caught: Tx.conflict), and once more under the writer lock
-   * exclusive when it reached state outside its domains (requireWriter); a serializable one (any but a row, named or global
-   * write, in `pg_write_mode` serializable) after a conflict, up to SERIAL_TRIES tries in all. Anything else, or a nested
-   * write, goes straight to #transaction.
+   * while it held the writer lock shared (also one a callee caught: Tx.conflict), and once more without its domains when it
+   * reached state outside them (requireWriter): under the writer lock exclusive, or in `pg_write_mode` serializable as a
+   * serializable write; a serializable one (any but a row, named or global write, in that mode) after a conflict, up to
+   * SERIAL_TRIES tries in all. Anything else, or a nested write, goes straight to #transaction.
    */
   async #declaredWrite<T>(fn: () => Promise<T>, opts: WriteOptions): Promise<T> {
     if (opts.lock && opts.global) throw new Error("db.write: `global` goes with no `lock`");
     if (this.#current()) return await this.#transaction("write", fn, opts);
     if (opts.locks?.length && (opts.lock || opts.rows || opts.global)) throw new Error("db.write: `locks` goes with neither `lock`, `rows` nor `global`");
     if (opts.rows || opts.lock || this.dialect !== "postgres") return await this.#transaction("write", fn, opts);
-    const locks = opts.locks?.length ? [...new Set(opts.locks)] : undefined;
+    let locks = opts.locks?.length ? [...new Set(opts.locks)] : undefined;
     // Refuses a key of no known class before anything opens.
     if (locks) domainLocks(locks);
     for (let attempt = 1; ; attempt++) {
@@ -773,9 +773,12 @@ export class Handle implements QueryDb {
       try {
         return await this.#transaction("write", fn, { ...opts, locks }, (t) => { tx = t; });
       } catch (e) {
+        // The run without domains starts its tries afresh: a serializable one runs again on a conflict like any other.
         if (tx?.restart !== undefined) {
           noteDomainRestart();
-          return await this.#transaction("write", fn, { ...opts, locks: undefined });
+          locks = undefined;
+          attempt = 0;
+          continue;
         }
         // A conflict a callee caught leaves the transaction aborted, so a later statement fails with 25P02 instead.
         const conflict = isConflict(e) || tx?.conflict !== undefined;
