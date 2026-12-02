@@ -6,7 +6,9 @@
 // when a fail condition holds. No model call and no GitHub request is made.
 //
 //   pnpm loadtest:scale [--smoke] [--dir D] [--tasks N] [--repos N] [--runners N] [--slots N] [--runner-jobs N]
-//                       [--time-scale S] [--max-minutes M] [--no-faults]
+//                       [--time-scale S] [--max-minutes M] [--no-faults] [--domains LIST]
+//
+// --domains seeds the setting `writer_lock_domains` (a comma list of classes, src/db/domains.ts) before the processes start.
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createWriteStream, mkdirSync, readFileSync, writeFileSync, chmodSync, existsSync, symlinkSync } from "node:fs";
 import { createServer } from "node:http";
@@ -23,6 +25,7 @@ const { values: a } = parseArgs({
     smoke: { type: "boolean", default: false }, dir: { type: "string" },
     tasks: { type: "string" }, repos: { type: "string" }, runners: { type: "string" }, slots: { type: "string" },
     "runner-jobs": { type: "string" }, "time-scale": { type: "string" }, "max-minutes": { type: "string" }, "no-faults": { type: "boolean", default: false },
+    domains: { type: "string" },
   },
 });
 const smoke = a.smoke;
@@ -35,6 +38,7 @@ const cfg = {
   maxMinutes: Number(a["max-minutes"] ?? (smoke ? 4 : 18)),
   runnerJobs: a["runner-jobs"],
   faults: !a["no-faults"],
+  domains: a.domains ?? null,
 };
 const S = cfg.scale;
 /** Real ms of a production-time duration. */
@@ -151,8 +155,9 @@ async function main(): Promise<number> {
   const { emit } = await import("../../src/item/events.ts");
   const { createToken } = await import("../../src/dash/mcp/tokens.ts");
   const { saveUserSettings } = await import("../../src/data/runners/user-settings.ts");
+  const { saveRunnerMaxCalls } = await import("../../src/data/runners/helpers.ts");
   const now = () => new Date().toISOString();
-  await saveSettings(db, [{ key: "core_v2", value: "1" }, { key: "github_identity", value: "box" }], "loadtest");
+  await saveSettings(db, [{ key: "core_v2", value: "1" }, { key: "github_identity", value: "box" }, ...(cfg.domains ? [{ key: "writer_lock_domains", value: cfg.domains }] : [])], "loadtest");
   await q.run(q.k.insertInto("main.build_envs").values({ id: "lt-k8s", label: "load test cluster", kind: "kubernetes", enabled: 1, slots: cfg.tasks + 20, key_hash: "none", created_at: now(),
     settings: JSON.stringify({ image: "loadtest/autocraft:fake", toolchainImages: { "rust-stable": "loadtest/toolchain:fake" }, workspaceSlots: cfg.tasks + 20, workspaceCpuRequest: "100m", workspaceMemoryRequest: "256Mi", cpuRequest: "100m", memoryRequest: "256Mi" }) }));
   for (const repo of repos) {
@@ -186,8 +191,9 @@ async function main(): Promise<number> {
   }
   const runners: { login: string; token: string }[] = [];
   for (const login of logins.slice(1)) {
-    const { token } = await createToken(db, login, login, { kind: "runner" });
-    await saveUserSettings(db, login, { maxCalls: cfg.slots, manualOnly: false, repos: [] }, "loadtest");
+    const { token, row } = await createToken(db, login, login, { kind: "runner" });
+    await saveUserSettings(db, login, { manualOnly: false, repos: [] }, "loadtest");
+    await saveRunnerMaxCalls(db, { tokenId: row.id, login, max: cfg.slots, now: Date.now() });
     runners.push({ login, token });
   }
   note(`seeded ${items.length} PRs, ${runners.length} runner credentials`);
