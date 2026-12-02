@@ -7,7 +7,7 @@ import type * as K from "kysely";
 import type * as Pg from "pg";
 import type { Args, Engine, EngineContext, Listener, Op, Tx } from "./handle.ts";
 import { callSite, siteError, withoutInsertId } from "./handle.ts";
-import type { DB, DbRole, Row } from "./index.ts";
+import type { BatchResult, DB, DbRole, Row } from "./index.ts";
 import { bindParams, parseParams, rewriteForPostgres, rewriteScriptForPostgres, type ParsedParams } from "./params.ts";
 import { plainSchema, SCOPED_SCHEMA } from "./scoped.ts";
 import { fenceSql } from "./fence.ts";
@@ -271,6 +271,118 @@ const fromBrokenConnection = (e: unknown): boolean => {
   return false;
 };
 
+/** Heads the text of a batch (Engine.batch): its client answers with the results of all its statements (batchResults). */
+const BATCH_MARK = "/* batch */ ";
+
+/** The text observers see for a batch in flight, by the text sent: its statements with `$n` in place of the values, as for any statement. */
+const shownBatches = new Map<string, { shown: string; n: number }>();
+
+/** Registers `shown` as what observers see of `sent` until the returned function is called. */
+function showBatchAs(sent: string, shown: string): () => void {
+  const e = shownBatches.get(sent) ?? { shown, n: 0 };
+  e.n++;
+  shownBatches.set(sent, e);
+  return () => { if (--e.n === 0) shownBatches.delete(sent); };
+}
+
+/** What observers see of a statement text: a batch's without its values. */
+const observedText = (text: string): string => (text.startsWith(BATCH_MARK) ? shownBatches.get(text)?.shown ?? `${BATCH_MARK}(values hidden)` : text);
+
+/**
+ * A batch's one round trip answers with one result per statement; Kysely keeps only a single result's rows, so a batch's
+ * results come back as the rows of one result.
+ */
+function batchResults(client: Pg.PoolClient): void {
+  const query = client.query.bind(client) as (...a: unknown[]) => unknown;
+  (client as { query: unknown }).query = (...a: unknown[]): unknown => {
+    const r = query(...a);
+    if (typeof a[0] !== "string" || !a[0].startsWith(BATCH_MARK) || !(r instanceof Promise)) return r;
+    return (r as Promise<Pg.QueryResult | Pg.QueryResult[]>).then((x) => {
+      const all = (Array.isArray(x) ? x : [x]).map((r) => ({ command: r.command, rowCount: r.rowCount, rows: r.rows }));
+      return { command: "BATCH", rowCount: all.length, rows: all, fields: [] };
+    });
+  };
+}
+
+/** A statement's text with each `$n` outside quotes and comments replaced by its value as a literal, for a batch sent with no parameters. */
+export function inlineParams(text: string, values: readonly unknown[]): string {
+  let out = "", last = 0;
+  for (let i = 0; i < text.length;) {
+    const c = text[i]!;
+    if (c === "'" || c === '"') {
+      // E'...' strings take backslash escapes.
+      const backslash = c === "'" && /[eE]/.test(text[i - 1] ?? "") && !/[\w$]/.test(text[i - 2] ?? "");
+      for (i++; i < text.length; i++) {
+        if (backslash && text[i] === "\\") { i++; continue; }
+        if (text[i] === c) {
+          if (text[i + 1] !== c) break;
+          i++;
+        }
+      }
+      i++;
+      continue;
+    }
+    if (c === "-" && text[i + 1] === "-") {
+      const nl = text.indexOf("\n", i);
+      i = nl < 0 ? text.length : nl;
+      continue;
+    }
+    if (c === "/" && text[i + 1] === "*") {
+      const end = text.indexOf("*/", i + 2);
+      i = end < 0 ? text.length : end + 2;
+      continue;
+    }
+    if (c === "$" && !/[\w$]/.test(text[i - 1] ?? "")) {
+      const ahead = text.slice(i, i + 64);
+      const param = /^\$(\d+)/.exec(ahead);
+      if (param) {
+        const k = Number(param[1]) - 1;
+        if (k < 0 || k >= values.length) throw new Error(`db.batch: no value for $${param[1]}`);
+        out += text.slice(last, i) + sqlLiteral(values[k]);
+        i += param[0].length;
+        last = i;
+        continue;
+      }
+      const tag = /^\$(?:[A-Za-z_]\w*)?\$/.exec(ahead);
+      if (tag) {
+        const end = text.indexOf(tag[0], i + tag[0].length);
+        i = end < 0 ? text.length : end + tag[0].length;
+        continue;
+      }
+    }
+    i++;
+  }
+  return out + text.slice(last);
+}
+
+/**
+ * A parameter value as an SQL literal of unknown type, which Postgres resolves from its use as it does an untyped parameter:
+ * the text pg would send for it, quoted (E'' when it holds a backslash, whatever standard_conforming_strings says).
+ */
+function sqlLiteral(v: unknown): string {
+  if (v === null || v === undefined) return "NULL";
+  let text: string;
+  if (typeof v === "string") {
+    if (v.includes("\0")) throw new Error("db.batch: a string with a NUL character cannot be inlined (Postgres text holds none)");
+    text = v;
+  }
+  else if (typeof v === "number" || typeof v === "bigint" || typeof v === "boolean") text = String(v);
+  else if (v instanceof Uint8Array) text = `\\x${Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString("hex")}`;
+  // pg writes a Date in the process's time zone and an array as a Postgres array; the code passes neither.
+  else if (typeof v === "object" && !(v instanceof Date) && !Array.isArray(v)) text = JSON.stringify(v);
+  else throw new Error(`db.batch: a parameter of type ${Object.prototype.toString.call(v)} cannot be inlined`);
+  return text.includes("\\") ? ` E'${text.replaceAll("\\", "\\\\").replaceAll("'", "''")}'` : `'${text.replaceAll("'", "''")}'`;
+}
+
+/** What a batch statement returned: changes counted for row writes only, as Kysely counts them. */
+const batchResult = (r: Pg.QueryResult): BatchResult => ({
+  rows: (r.rows ?? []) as Row[],
+  changes: r.command === "INSERT" || r.command === "UPDATE" || r.command === "DELETE" || r.command === "MERGE" ? Number(r.rowCount ?? 0) : 0,
+});
+
+/** Ms since the server received the batch: after its locks, and after its statements (Tx.lockWaitMs, Tx.holdMs). */
+const BATCH_CLOCK = "SELECT (extract(epoch FROM clock_timestamp() - statement_timestamp()) * 1000)::float8 AS ms";
+
 /**
  * Ends `client` once a round trip fails because its connection broke, so the pool drops it at its release instead of handing
  * it out again: a session the server ended (57P01) can still look usable until its socket closes.
@@ -301,7 +413,7 @@ function observeClient(client: Pg.PoolClient, ctx: EngineContext): void {
       if (!observed) return r;
       // A script with several statements answers with one result per statement.
       const rows = (Array.isArray(r) ? r : [r]).flatMap((x) => x.rows ?? []);
-      ctx.emit({ kind: "query", sql: text, rows: rows.length, bytes: rows.length ? Buffer.byteLength(JSON.stringify(rows)) : 0, ms, site });
+      ctx.emit({ kind: "query", sql: observedText(text), rows: rows.length, bytes: rows.length ? Buffer.byteLength(JSON.stringify(rows)) : 0, ms, site });
       return r;
     }, (e: unknown) => {
       if (m) m.ms += performance.now() - t0;
@@ -356,6 +468,8 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
     answerWithin(client, answerMs);
     observeClient(client, ctx);
     dropWhenLost(client);
+    // Outermost, so the meter and observers see a batch's own results.
+    batchResults(client);
     // The pool listens only while a connection is idle. One the server ends while it is checked out (an idle transaction
     // past its limit, a terminated backend) must not crash the process: its next statement fails, and the pool drops it.
     client.on("error", () => {});
@@ -434,6 +548,8 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
     const run = conn.executeQuery.bind(conn);
     conn.executeQuery = async <R>(q: K.CompiledQuery): Promise<K.QueryResult<R>> => {
       const inTx = inTransaction.has(conn);
+      const tx = ctx.tx();
+      if (inTx && tx?.committed && tx.conn === conn) throw new Error("db: a statement after its transaction's batch committed it");
       if (inTx || !writesRows(q.sql) || (opts.rowWrites && !fenceSql())) {
         try {
           return await run<R>(q);
@@ -499,12 +615,13 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
       }
     }
 
+    // A batch with `commit` sent the COMMIT already (Tx.committed); a rollback after it has nothing left to undo.
     override async commitTransaction(conn: K.DatabaseConnection): Promise<void> {
-      try { await super.commitTransaction(conn); } finally { inTransaction.delete(conn); }
+      try { if (!ctx.tx()?.committed) await super.commitTransaction(conn); } finally { inTransaction.delete(conn); }
     }
 
     override async rollbackTransaction(conn: K.DatabaseConnection): Promise<void> {
-      try { await super.rollbackTransaction(conn as Parameters<K.PostgresDriver["rollbackTransaction"]>[0]); } finally { inTransaction.delete(conn); }
+      try { if (!ctx.tx()?.committed) await super.rollbackTransaction(conn as Parameters<K.PostgresDriver["rollbackTransaction"]>[0]); } finally { inTransaction.delete(conn); }
     }
   }
 
@@ -580,6 +697,50 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
       return withoutInsertId(Number(r.numAffectedRows ?? 0n));
     },
     script: async (text, tx) => void (await on(tx, (conn) => conn.executeQuery(raw(rewriteScriptForPostgres(text, opts.scope))))),
+    // One simple-query message: a failed statement skips the rest, COMMIT included, and leaves an open transaction aborted.
+    batch: async (statements, tx, o) => {
+      const body = statements.map((c) => inlineParams(c.sql, c.parameters));
+      // Observers see the statements with their parameters, not their values (showBatchAs).
+      const send = async (conn: K.DatabaseConnection, parts: readonly string[]): Promise<Pg.QueryResult[]> => {
+        const text = BATCH_MARK + parts.join(";\n");
+        let i = 0;
+        const done = showBatchAs(text, BATCH_MARK + parts.map((p) => (p === body[i] ? statements[i++]!.sql : p)).join(";\n"));
+        try {
+          return (await conn.executeQuery(raw(text))).rows as unknown as Pg.QueryResult[];
+        } finally {
+          done();
+        }
+      };
+      if (tx.state === "open") {
+        if (!tx.conn) throw new Error("db: transaction has no connection");
+        const all = await send(tx.conn, o.commit ? [...body, "COMMIT"] : body);
+        if (o.commit) tx.committed = true;
+        return all.slice(0, statements.length).map(batchResult);
+      }
+      return await on(undefined, async (conn) => {
+        if (tx.locks?.length) {
+          const enabled = await enabledClasses(conn);
+          tx.shared = tx.locks.every((k) => enabled.has(classOf(k) as DomainClass));
+        }
+        tx.conn = conn;
+        inTransaction.add(conn);
+        try {
+          const all = await send(conn, [beginWrite(tx), BATCH_CLOCK, ...body, BATCH_CLOCK, "COMMIT"]);
+          // BEGIN's text holds several statements: the batch's own results are counted from the end.
+          const end = all.length - 2, start = end - statements.length;
+          const ms = (r: Pg.QueryResult | undefined): number => Number((r?.rows[0] as { ms?: unknown } | undefined)?.ms ?? 0);
+          tx.lockWaitMs = ms(all[start - 1]);
+          tx.holdMs = Math.max(0, ms(all[end]) - tx.lockWaitMs);
+          tx.committed = true;
+          return all.slice(start, end).map(batchResult);
+        } catch (e) {
+          await conn.executeQuery(raw("ROLLBACK")).catch(() => undefined);
+          throw safeIf(e, neverSent(e));
+        } finally {
+          inTransaction.delete(conn);
+        }
+      });
+    },
     // Each read becomes `(select coalesce(json_agg(agg), '[]') from (<read>) as agg) AS qN`, as Kysely's jsonArrayFrom
     // helper writes it; the compiler puts the parentheses around a SELECT inside raw SQL. CTEs the reads share head the statement.
     fuse: (kysely, nodes) => {

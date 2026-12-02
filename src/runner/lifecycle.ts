@@ -4,7 +4,7 @@
 // calls or agent runs, which lie outside it, runs again under the writer lock (outsideJobs).
 import { appendFileSync } from "node:fs";
 import type { Db } from "../db/index.ts";
-import { clearLeases, jobsWrite, loadJobs, loadLaneState, loadRunning, markCancelQueued, markCancelRequested, markEnded, markResumed, releaseLeases, removeLaneState, RUNNER_STOPPED, saveLaneState } from "../data/jobs/index.ts";
+import { clearLeases, jobLeftovers, jobsBatch, jobsWrite, loadJobs, loadLaneState, loadRunning, markCancelQueued, markCancelRequested, markEnded, markEndedStatements, markResumed, releaseJobLeases, releaseLeases, removeLaneState, RUNNER_STOPPED, saveLaneState } from "../data/jobs/index.ts";
 import { failRunning } from "../data/inference/index.ts";
 import { clearJobReplies, withdrawJobCalls } from "../data/runners/index.ts";
 import { MAX_RESUMES } from "./resuming.ts";
@@ -134,7 +134,9 @@ export async function resumeJob(db: Db, id: number, why: string, kind: "graceful
  * ends it failed; its error then counts as AutoCraft's own (INFRA_ERROR), not its items'.
  */
 export async function endJob(db: Db, id: number, code: number | null, signal: NodeJS.Signals | null, spawnError: string | null, stopping = false): Promise<{ state: "done" | "failed" | "cancelled" | "queued" | "waiting"; error: string | null } | null> {
-  const row = (await loadJobs(db, [id])).get(id);
+  // Its process has ended, so it starts no call or run: what it left is read once, beside its row.
+  const [jobs, leftovers] = await db.together(() => Promise.all([loadJobs(db, [id]), jobLeftovers(db, id)]));
+  const row = jobs.get(id);
   // Its process exits PARKED_EXIT only once the park is written; a job running again by then is a later run's.
   if (code === PARKED_EXIT) return row && (row.state === "waiting" || row.state === "queued") ? { state: row.state, error: null } : null;
   if (!row || row.state !== "running") return null;
@@ -155,12 +157,24 @@ export async function endJob(db: Db, id: number, code: number | null, signal: No
     else if (lost && !/database connection was lost/i.test(error ?? "")) error = `The database connection was lost${error ? `: ${error}` : "."}`;
     error ??= spawnError ?? (signal ? `The job's process ended on ${signal}.` : `The job's process exited with code ${code}.`);
   }
-  await jobsWrite(db, async () => {
-    // Replies an earlier run of the job left unread are not kept, but for a stop's: an open task run's call stays for the task's next job.
-    await dropJobCalls(db, "The job ended during this call.", [id], state === "failed" && error === RUNNER_STOPPED);
-    await releaseLeases(db, { jobIds: [id] });
-    await markEnded(db, [{ id, state, error: state === "failed" ? error : null, clearProgress: state === "done" }]);
-  });
+  const ended = { id, state, error: state === "failed" ? error : null, clearProgress: state === "done" };
+  // With nothing left behind, the end is one batch: the leases and the row. An error text travels as a parameter, so a failed end
+  // writes its row first and sends the leases' release with the COMMIT.
+  if (!leftovers && ended.error === null) await jobsBatch(db, [releaseJobLeases(db, [id]), ...markEndedStatements(db, [ended])]);
+  else if (!leftovers) {
+    const own = !db.inTransaction("write");
+    await jobsWrite(db, async () => {
+      await markEnded(db, [ended]);
+      await jobsBatch(db, [releaseJobLeases(db, [id])], { commit: own });
+    });
+  } else {
+    await jobsWrite(db, async () => {
+      // Replies an earlier run of the job left unread are not kept, but for a stop's: an open task run's call stays for the task's next job.
+      await dropJobCalls(db, "The job ended during this call.", [id], state === "failed" && error === RUNNER_STOPPED);
+      await releaseLeases(db, { jobIds: [id] });
+      await markEnded(db, [ended]);
+    });
+  }
   return { state, error: state === "failed" ? error : null };
 }
 
