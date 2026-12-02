@@ -140,11 +140,16 @@ test("a sweep stops at its time slice after the item it is on, and the next one 
     const first = await run(null, 2);
     assert.deepEqual(first.rechecked, [1, 2], "stops once its slice is used");
     assert.deepEqual(first.r.resumeAfter, key(2), "and says where it stopped");
-    assert.deepEqual([...new Set(first.r.violations.filter((v) => v.invariant === "I2").map((v) => v.item.number))].sort(), [1, 2, 3, 4, 5], "the invariants are checked on every row");
+    const faulty = (r: { violations: { invariant: string; item: ItemKey }[] }) => [...new Set(r.violations.filter((v) => v.invariant === "I2").map((v) => v.item.number))].sort();
+    assert.deepEqual(faulty(first.r), [1, 2], "the invariants are checked on the rows it re-ran, not reported on the ones it did not reach");
 
     const next = await run(first.r.resumeAfter, 99);
     assert.deepEqual(next.rechecked, [3, 4, 5], "the next sweep goes on after it");
+    assert.deepEqual(faulty(next.r), [3, 4, 5], "and checks the rows it re-ran");
     assert.equal(next.r.resumeAfter, null, "and the one after starts at the first item again");
+
+    const past = await run(key(5), 99);
+    assert.deepEqual(past.rechecked, [1, 2, 3, 4, 5], "a resume point with no item after it starts again at the first item");
 
     const late = await run(null, 0);
     assert.deepEqual(late.rechecked, [1], "a slice used from the start still re-runs one item");
