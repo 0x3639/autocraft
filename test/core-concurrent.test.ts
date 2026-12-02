@@ -16,6 +16,7 @@ import { openBurst, recordCarLanded, releaseEjection } from "../src/data/merge/t
 import { writeItemNode } from "../src/mirror.ts";
 import { claimCliJob, claimJob, enqueueJobs, loadJobs, type NewJob } from "../src/data/jobs/index.ts";
 import { takeWriteLockTimes } from "../src/db/lock-stats.ts";
+import { defaultWriteMode } from "../src/db/write-mode.ts";
 import { tripStage, resumeTrips } from "../src/data/control/trips.ts";
 import { reduceItem, recheckItem, type ReduceDeps } from "../src/item/reduce.ts";
 import { reviewFacts, ownEdges, workspaceSlotFree } from "../src/item/facts.ts";
@@ -403,7 +404,9 @@ async function randomHistory(t: Awaited<ReturnType<typeof testDatabase>>, o: His
     assert.deepEqual(errors, [], `round ${round}: moves failed`);
     assert.deepEqual(await violations(check), [], `round ${round}: invariants`);
   }
-  assert.ok(peakShared >= 2, `transactions of different items ran at once (at most ${peakShared} held the writer lock shared together)`);
+  // Serializable writes (AUTOCRAFT_PG_WRITE_MODE) take no writer lock: the lock's holders say nothing there.
+  const serializable = defaultWriteMode() === "serializable";
+  if (!serializable) assert.ok(peakShared >= 2, `transactions of different items ran at once (at most ${peakShared} held the writer lock shared together)`);
 
   // Two task steps claim the same queued task at once: one run, the item working.
   const item = key(ITEMS + 1);
@@ -418,6 +421,7 @@ async function randomHistory(t: Awaited<ReturnType<typeof testDatabase>>, o: His
   assert.deepEqual(await violations(check), []);
 
   const times = takeWriteLockTimes();
+  if (serializable) return;
   assert.ok((times.shared?.writes ?? 0) > 0, "declared writes held the writer lock shared");
   assert.ok((times.domainRestarts ?? 0) > 0, "writes that reached breaker trips ran again under the writer lock");
 }
