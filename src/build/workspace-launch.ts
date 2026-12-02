@@ -6,6 +6,8 @@
 //   ready      → parked    no call for IDLE_PARK_MS, or at once for a pushing item session whose item has no queued or
 //                          running task; no bound remote call queued or leased and no background command running:
 //                          checkpoint, pod deleted, volume kept (PARKED_VOLUME_MS, then deleted)
+//   ready      → parked    a requested workspace waits for a slot and this one is idle (src/build/workspace-idle.ts holdsSlot):
+//                          as many as wait, least recently used first, the same way
 //   parked     → requested its bound remote call is queued or leased, or a session asks for it (resumeWorkspace). The new
 //                          pod uses the kept volume, which seeding only checks (never seeds again); without one, seeding
 //                          fills a new volume from the base and applies the checkpoint. A resume onto a volume whose node
@@ -55,6 +57,7 @@ import { effect } from "../db/effects.ts";
 import { liveSessions, liveTasks, liveTasksMany } from "../data/task/index.ts";
 import type { ItemKey } from "../item/contract.ts";
 import { workspaceFreed, workspaceReady } from "./core-events.ts";
+import { backgroundRunning, boundCall, callRunning, idleReady, lastActive } from "./workspace-idle.ts";
 
 export const SEED_LIMIT_MS = 10 * 60_000;
 export const IDLE_PARK_MS = 30 * 60_000;
@@ -85,8 +88,6 @@ export const PREPARE_TRIES = 3;
 const PREPARE_RETRY_MS = 30_000;
 /** A pod pinned to a warm node that the scheduler cannot place there for this long starts again cold, on any node. */
 export const WARM_PLACE_MS = 3 * 60_000;
-/** Grace past a background command's own limit before the launcher stops counting it as running (the helper's kill -k 5). */
-const BACKGROUND_GRACE_MS = 30_000;
 /**
  * The script that writes the workspace's diff against the commit in `$1` to `/work/.ws/<name>.diff`, with its own index copy and
  * temporary files per name. `flags` go before the commit. The diff is cut one byte past the cap, so an oversized one shows as such;
@@ -116,6 +117,8 @@ export class WorkspaceState {
   counts = new Map<string, string>();
   /** Failed reads of each requested workspace's CI gate: how many, and when the next may start. */
   prepareTries = new Map<number, { tries: number; next: number }>();
+  /** The idle ready workspaces being parked for a requested one that waits for their slot. */
+  yielding = new Set<number>();
   /** The nodes' warm status, shared with the build-task launcher (it refreshes it); null: no workspace starts warm. */
   warm: WarmStatus | null = null;
   /** Resolves when nothing runs in the background (tests). */
@@ -188,9 +191,15 @@ async function envPass(c: Ctx): Promise<void> {
   if (c.env.enabled && !(back && back > c.now())) {
     const rows = await liveRows(c);
     let active = rows.filter((w) => POD_STATES.includes(w.state as WorkspaceStateName)).length;
+    // The requested workspaces left without a slot, a CI layout whose gate is still unread included: it starts once one is free.
+    let waiting = 0;
     for (const w of rows) {
-      if (w.state !== "requested" || c.state.busy.has(w.id)) continue;
-      if (active >= s.workspaceSlots) break;
+      if (w.state !== "requested") continue;
+      if (active >= s.workspaceSlots) {
+        waiting++;
+        continue;
+      }
+      if (c.state.busy.has(w.id)) continue;
       if (w.layout === LAYOUT_CI && w.prepared === null) {
         if ((c.state.prepareTries.get(w.id)?.next ?? 0) <= c.now()) background(c, w.id, () => prepare(c, w.id));
         continue;
@@ -198,6 +207,7 @@ async function envPass(c: Ctx): Promise<void> {
       if (!await start(c, w)) break;
       active++;
     }
+    if (waiting) await yieldSlots(c, rows, waiting);
   }
 
   // Pods and volumes no live row owns: ended and failed workspaces, a parked one's old pod, a create that failed late, and
@@ -242,6 +252,25 @@ async function sessionRelease(c: Ctx): Promise<Map<number, Release>> {
     for (const [id, item] of pushing) if (!tasks.get(`${item.repo}#${item.number}`)?.length) out.set(id, { kind: "idle", item });
   }
   return out;
+}
+
+/**
+ * Parks idle ready workspaces (workspace-idle.ts) for the `waiting` requested ones that found no free slot, least recently used
+ * first, less those already being parked for them. Each park checks again, after its checkpoint, that the workspace is still idle:
+ * one that got a call or a running task meanwhile keeps its pod. Its capacity-freed re-check lets the next pass start a waiting one.
+ */
+async function yieldSlots(c: Ctx, rows: readonly WorkspaceRow[], waiting: number): Promise<void> {
+  for (const id of c.state.yielding) if (!c.state.busy.has(id)) c.state.yielding.delete(id);
+  const need = waiting - c.state.yielding.size;
+  if (need <= 0) return;
+  // Ready by the rows read after this pass's moves, not only by the pass's own read.
+  const ready = new Set(rows.filter((w) => w.state === "ready").map((w) => w.id));
+  const idle = await idleReady(c.d.db, c.env.id, c.now(), c.pass);
+  const take = c.pass.rows.filter((w) => ready.has(w.id) && idle.has(w.id) && !c.state.busy.has(w.id)).sort((a, b) => lastActive(a) - lastActive(b)).slice(0, need);
+  for (const w of take) {
+    c.state.yielding.add(w.id);
+    background(c, w.id, () => park(c, w.id, "another workspace waits for its slot", async () => (await idleReady(c.d.db, c.env.id, c.now())).has(w.id)));
+  }
 }
 
 /** The re-check for a workspace that left its slot; nothing for one that held none (requested, parked). */
@@ -590,11 +619,11 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[]): Promise<void> {
   }
   // ready
   const lastCall = Math.max(Date.parse(w.state_at), w.last_call_at ? Date.parse(w.last_call_at) : 0);
-  const bound = boundCall(c, w);
+  const bound = boundCall(c.pass, w);
   if (bound === "leased" && now - lastCall > LEASE_TOUCH_MS) {
     const at = new Date(now).toISOString();
     await patchWorkspaces(c.d.db, [{ id: w.id, whereState: ["ready"], set: { last_call_at: at, updated_at: at } }]);
-  } else if (!bound && (release?.kind === "idle" || now - lastCall > IDLE_PARK_MS) && !callRunning(c, w.id, now) && !backgroundRunning(c, w, now)) {
+  } else if (!bound && (release?.kind === "idle" || now - lastCall > IDLE_PARK_MS) && !callRunning(c.pass, w.id, now) && !backgroundRunning(c.pass, w, now)) {
     if (release?.kind !== "idle") return background(c, w.id, () => park(c, w.id, `${IDLE_PARK_MS / 60_000} min without a call`));
     // A task queued while the checkpoint ran takes the workspace as it is.
     const { item } = release;
@@ -606,36 +635,14 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[]): Promise<void> {
   const requeued = bound === "queued" && w.last_call_at !== null && (w.checkpoint_at === null || w.last_call_at > w.checkpoint_at) && now - tried > REQUEUE_CHECKPOINT_MS;
   // A checkpoint waits for a dependency fetch, which rewrites Cargo.lock, and for a seed call (a fix session's reseed, restore
   // or dependency fetch), which replaces the tree: the next pass takes it. (a fix session's reseed, restore or dependency fetch) replaces the tree: the next pass takes it.
-  if ((now - lastCheckpoint > CHECKPOINT_EVERY_MS || requeued) && !callRunning(c, w.id, now, "fetch_dependencies") && !callRunning(c, w.id, now, "seed") && !callRunning(c, w.id, now, UPSTREAM_CLONE_TOOL)) {
+  if ((now - lastCheckpoint > CHECKPOINT_EVERY_MS || requeued) && !callRunning(c.pass, w.id, now, "fetch_dependencies") && !callRunning(c.pass, w.id, now, "seed") && !callRunning(c.pass, w.id, now, UPSTREAM_CLONE_TOOL)) {
     c.state.checkpointTried.set(w.id, now);
     background(c, w.id, async () => void await checkpoint(c, w.id));
   }
 }
 
-/** Whether a call (of `tool`, when given) is running in the workspace within its time limit (plus CALL_GRACE_MS); a row past it no longer holds the pod. */
-function callRunning(c: Ctx, id: number, now: number, tool?: string): boolean {
-  const at = new Date(now).toISOString();
-  return !!c.pass.calls.get(id)?.running.some((r) => r.deadlineAt > at && (!tool || r.tool === tool));
-}
-
-/** The state of the remote call bound to the workspace while it is queued or leased (its session may still make tool calls), else null. */
-function boundCall(c: Ctx, w: WorkspaceRow): "queued" | "leased" | null {
-  return c.pass.bound.get(w.id) ?? null;
-}
-
 /** The state of the call a parked workspace resumes for, while it has resumes left, or null. */
-const resumesFor = (c: Ctx, w: WorkspaceRow): "queued" | "leased" | null => w.resume_tries < RESUME_TRIES ? boundCall(c, w) : null;
-
-/**
- * Whether a background shell command the session started in the current pod may still run, by the session's bookkeeping
- * on its rows (WorkspaceSession): started, not seen ending by a shell_status or shell_kill, and within its own limit.
- */
-function backgroundRunning(c: Ctx, w: WorkspaceRow, now: number): boolean {
-  const rows = c.pass.calls.get(w.id)?.background ?? [];
-  const ended = new Set(rows.filter((r) => r.tool !== "shell" && r.ended === 1).map((r) => r.ref));
-  return rows.some((r) => r.tool === "shell" && r.bg === 1 && !ended.has(r.id) && r.startedAt !== null
-    && Date.parse(r.startedAt) + (r.limit ?? 0) * 1000 + BACKGROUND_GRACE_MS > now);
-}
+const resumesFor = (c: Ctx, w: WorkspaceRow): "queued" | "leased" | null => w.resume_tries < RESUME_TRIES ? boundCall(c.pass, w) : null;
 
 /**
  * Why the node holding a kept volume is gone, or null when it may not be. Gone: the node does not exist, or has not been
