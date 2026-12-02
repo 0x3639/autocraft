@@ -22,7 +22,7 @@ import { classifyPodEnd, disruptionPolicy, MAX_DISRUPTIONS, pendingKind } from "
 import { guardedApi, inClusterApi, KubeError, type CapacityApi, type KResourceQuota, type ConfigMapApi, type ContainerStatus, type KPod, type KubeApi } from "./kube-api.ts";
 import { podPhases, recordPodPhases } from "./pod-phases.ts";
 import { gib, memoryOf, raiseAfterOom, repoMemory, repoSizing } from "./sizing.ts";
-import { decideWarm, WARM_COPY_CONTAINER, type WarmUse } from "./warm-mount.ts";
+import { decideCargoWarm, decideWarm, WARM_COPY_CONTAINER, type WarmUse } from "./warm-mount.ts";
 import { TOOLCHAIN_ID_CONTAINER } from "../warm/toolchain.ts";
 import { STATUS_NAMESPACE, WarmStatus } from "./warm-status.ts";
 import { takeLog, type LogPos } from "./pod-log.ts";
@@ -1000,14 +1000,15 @@ async function createStage(c: EnvCtx, run: Run, t: TaskRow, stage: number): Prom
     memory = await repoMemory(db, t.repo, c.s);
     cpu = (await sizingOf(c, t.repo)).cpu;
     let use: WarmUse | undefined;
-    // A network group before an offline group (the dependency fetch) copies CARGO_HOME from the version that group would
-    // start from, so the fetch downloads only what it lacks; a warm producer's fetch starts empty, as its publish carries it.
+    // A network group before an offline group (the dependency fetch) copies CARGO_HOME from the node's version, whether or not
+    // the offline group starts warm from it, so the fetch downloads only what it lacks; a warm producer's fetch starts empty,
+    // as its publish carries it.
     const seeds = g.network !== "none" && t.step !== WARM_STEP && groups.slice(index + 1).some((x) => x.network === "none");
     const target = (g.network === "none" && !warm) || seeds ? await warmTargetOf(c, t) : "none";
     if (target !== "none") {
       const step = stepMemory(c.s, memory);
-      const view = target === "tmpfs" && c.cluster ? await capacityView(c) : null;
-      const d = decideWarm({
+      const view = target === "tmpfs" && !seeds && c.cluster ? await capacityView(c) : null;
+      const d = seeds ? decideCargoWarm({ target, key: warmKeyOf(t.repo), node: run.node, status: nodeWarm(c, t.repo, run.node), checkout: ciCheckout(t.repo) }) : decideWarm({
         target, key: warmKeyOf(t.repo), node: run.node, status: nodeWarm(c, t.repo, run.node), image: kept.image, toolchain: c.state.warm?.toolchainOf(kept.image) ?? null, envHash: warmEnvHash(kept),
         checkout: ciCheckout(t.repo), cargoLock: kept.cargoLock ?? null, memoryLimitBytes: quantity(step.limit),
         memoryRoomBytes: run.reserved_mem_bytes === null ? null : Math.max(0, run.reserved_mem_bytes - quantity(step.request)),

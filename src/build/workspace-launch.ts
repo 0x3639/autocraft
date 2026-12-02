@@ -40,7 +40,7 @@ import type { LauncherDeps } from "./launcher.ts";
 import { CREATE_TRIES, ciCheckout, LIST_GRACE_MS, PENDING_LIMIT_MS, PULL_LIMIT_MS, PULL_REASONS, quantity, STUCK_MS, type KubeSettings } from "./pods.ts";
 import { repoWarmTarget } from "./sizing.ts";
 import { warmKeyOf } from "./tasks.ts";
-import { COPY_MARK_FILE, type WarmTarget } from "./warm-mount.ts";
+import { COPY_MARK_FILE, type WarmTarget, type WarmUse } from "./warm-mount.ts";
 import { warmBytes } from "./warm-queue.ts";
 import type { WarmStatus } from "./warm-status.ts";
 import { chooseWarm, LAYOUT_CI, sha256, warmOf, WARM_CHANGED_DIRS, WARM_CHANGED_FILES, WARM_MTIMES_SH, workspacePreparedOf, workspaceStorageBytes, type WorkspacePrepared, type WorkspaceWarm } from "./workspace-layout.ts";
@@ -49,7 +49,7 @@ import { SRC_ROOT } from "./workspace-tool-specs.ts";
 import { checkoutRefs, resolveGate } from "../worker/gate.ts";
 import { gateConfig } from "./gate-settings.ts";
 import { EXT_ARCHIVE_MAX_BYTES, gateStepEnv } from "../worker/environment.ts";
-import { changedFrom, parseLsTree, type CopyMark } from "../worker/warm-copy.ts";
+import { CARGO_MARK_FILE, changedFrom, parseLsTree, type CopyMark } from "../worker/warm-copy.ts";
 import { describeHeader, endWorkspace, execInWorkspace, execWs, getCheckpoint, getWorkspace, itemSessionOf, limitsOf, LIVE_STATES, moveWorkspace, POD_STATES, RESUME_TRIES, resumeWorkspace, type WorkspaceRow, type WorkspaceStateName, type WsCallResult } from "./workspaces.ts";
 import { effect } from "../db/effects.ts";
 import { liveSessions, liveTasks, liveTasksMany } from "../data/task/index.ts";
@@ -320,8 +320,10 @@ async function start(c: Ctx, w: WorkspaceRow): Promise<boolean> {
   let ci: Partial<Pick<WorkspaceRow, "warm" | "warm_commit">> = {};
   if (w.layout === LAYOUT_CI) {
     const warm = await planWarm(c, w, fresh === 1, images.toolchainImage);
-    ci = { warm: JSON.stringify(warm), warm_commit: fresh ? warm.use?.commit ?? null : w.warm_commit };
-    c.d.log(`workspace launcher: workspace ${w.id}: ${warm.use ? `starts warm from ${warm.use.key}@${warm.use.commit.slice(0, 12)} on ${warm.use.node} (${warm.use.target})` : warm.why ? `starts cold: ${warm.why}` : "keeps its volume's target"}`);
+    const full = warm.use && !warm.use.cargoOnly ? warm.use : null;
+    ci = { warm: JSON.stringify(warm), warm_commit: fresh ? full?.commit ?? null : w.warm_commit };
+    const crates = warm.use?.cargoOnly ? `; copies CARGO_HOME from ${warm.use.key}@${warm.use.commit.slice(0, 12)} on ${warm.use.node}` : "";
+    c.d.log(`workspace launcher: workspace ${w.id}: ${full ? `starts warm from ${full.key}@${full.commit.slice(0, 12)} on ${full.node} (${full.target})` : warm.why ? `starts cold: ${warm.why}${crates}` : "keeps its volume's target"}`);
   }
   if (!await moveWorkspace(c.d.db, w.id, ["requested"], "starting", { pod: name, pvc, volume_fresh: fresh, create_tries: 0, error: null, ...ci }, c.now())) return true;
   return await create(c, { ...w, state: "starting", pod: name, pvc, volume_fresh: fresh, create_tries: 0, ...ci }, images);
@@ -392,7 +394,7 @@ async function planWarm(c: Ctx, w: WorkspaceRow, fresh: boolean, image: string):
   const prepared = preparedOf(w);
   const checkout = ciCheckout(w.repo);
   if (!prepared || !checkout) return { target, storageBytes, use: null, why: "the workspace has no CI layout" };
-  if (!fresh) return { target, storageBytes, use: null, why: null };
+  if (!fresh) return { target, storageBytes, use: null, why: null, ...(prev?.crates && { crates: prev.crates }) };
   const nodes = c.state.warm?.warmNodesFor(key) ?? [];
   const load = new Map<string, number>();
   for (const r of await liveRows(c)) {
@@ -871,6 +873,9 @@ async function putExt(c: Ctx, id: number, name: string, ref: string, deadline: n
   if (r.header?.kind !== "status" || r.header.state !== "exited" || r.header.exit !== 0) throw new Error(`${name} could not be unpacked (${r.error ?? describeHeader(r.header)})`);
 }
 
+/** The row's `warm` with seeding's note (and `more`), and its `warm_commit`. */
+type WarmDone = (note: string, commit: string | null, more?: Pick<WorkspaceWarm, "crates">) => Partial<Pick<WorkspaceRow, "warm" | "warm_commit">>;
+
 /**
  * What warm-copy did in the current pod (its mark on the volume), as the row's note: the copy's size and time, or why it
  * started cold. With `mtimes` (a fresh checkout) it then sets the checkout's mtimes against the warm commit: every file old
@@ -879,12 +884,13 @@ async function putExt(c: Ctx, id: number, name: string, ref: string, deadline: n
 async function warmDone(c: Ctx, w: WorkspaceRow, warm: WorkspaceWarm, mtimes: boolean): Promise<Partial<Pick<WorkspaceRow, "warm" | "warm_commit">>> {
   const { db } = c.d;
   const at = new Date(c.now()).toISOString();
-  const done = (note: string, commit: string | null) => {
+  const done: WarmDone = (note, commit, more) => {
     c.d.log(`workspace launcher: workspace ${w.id}: ${note}`);
-    return { warm: JSON.stringify({ ...warm, note, at } satisfies WorkspaceWarm), warm_commit: commit };
+    return { warm: JSON.stringify({ ...warm, ...more, note, at } satisfies WorkspaceWarm), warm_commit: commit };
   };
   const use = warm.use;
   if (!use) return done(warm.why ? `started cold: ${warm.why}` : "kept its volume's target", mtimes ? null : w.warm_commit);
+  if (use.cargoOnly) return await cratesDone(c, w, warm, use, done);
   const raw = await execInWorkspace(db, c.api, w.id, ["cat", `/work/${COPY_MARK_FILE}`], { maxOut: 4096, timeoutMs: 30_000 });
   const mark = raw.exitCode === 0 ? parse<CopyMark>(raw.stdout.toString("utf8")) : null;
   if (mark?.state !== "done" || mark.commit !== use.commit) return done(`started cold: ${mark?.why ?? "the warm copy left no result"}`, null);
@@ -911,6 +917,18 @@ async function warmDone(c: Ctx, w: WorkspaceRow, warm: WorkspaceWarm, mtimes: bo
       : `; every file counts as changed (${!mark.trimmed ? "the version may hold units its build did not check" : ch && "error" in ch ? `no list of changed files: ${ch.error}` : "too many files changed"})`;
   }
   return done(`warm copy ${((mark.bytes ?? use.bytes) / 1e9).toFixed(1)} GB in ${Math.round(mark.secs ?? 0)} s from ${use.key}@${use.commit.slice(0, 12)} on ${use.node} (${use.target === "pvc" ? "volume" : "memory"})${how}`, use.commit);
+}
+
+/**
+ * The outcome of a copy of CARGO_HOME only (the target started cold): its mark on the volume names the version it copied, which
+ * the row keeps as `crates`, so the seed's fetch runs only when the base commit's Cargo.lock files differ from that version's.
+ */
+async function cratesDone(c: Ctx, w: WorkspaceRow, warm: WorkspaceWarm, use: WarmUse, done: WarmDone): Promise<Partial<Pick<WorkspaceRow, "warm" | "warm_commit">>> {
+  const raw = await execInWorkspace(c.d.db, c.api, w.id, ["cat", `/work/${CARGO_MARK_FILE}`], { maxOut: 4096, timeoutMs: 30_000 });
+  const mark = raw.exitCode === 0 ? parse<{ commit?: string }>(raw.stdout.toString("utf8")) : null;
+  const cold = `started cold: ${warm.why ?? "the target has no warm version"}`;
+  if (mark?.commit !== use.commit) return done(`${cold}; CARGO_HOME was not copied from ${use.key}@${use.commit.slice(0, 12)}`, null);
+  return done(`${cold}; CARGO_HOME copied from ${use.key}@${use.commit.slice(0, 12)} on ${use.node}`, null, { crates: use.commit });
 }
 
 /** Applies the stored checkpoint to a rebuilt tree; false when there is none. Throws when it does not apply. */
