@@ -40,7 +40,7 @@ export type ScaleMark = {
    * Task admission as the runner applies it: the setting task_admission, its in-flight limit (null under `jobs`), and the job
    * processes below which task jobs start (absent in older marks).
    */
-  admission?: { mode: "jobs" | "inflight"; limit: number | null; activeCap: number };
+  admission?: { mode: "jobs" | "inflight"; limit: number | null; activeCap: number; /** Runs in flight whose call waited too long to count toward the limit, at the last start pass. */ stalled?: number };
   /** Resident memory in MB of the runner and of each of its jobs it could read (/proc, Linux only): a pooled job's share of its worker's. */
   rss: { runnerMb: number; jobsMb: number; jobs: { id: number; mb: number }[] };
   /** The runner process's event-loop delay since the reading before, in ms (absent in older marks). */
@@ -141,7 +141,7 @@ export function scaleText(m: ScaleMark): string {
   parts.push(`${m.taskRuns} task runs, ${m.queuedTasks} task jobs queued, ${m.runningJobs} jobs running${m.parkedJobs ? `, ${m.parkedJobs} parked` : ""}`);
   const a = m.admission;
   if (a && m.tasksInFlight !== undefined) {
-    parts.push(`task admission ${a.mode}: ${m.tasksInFlight} in flight${a.limit !== null ? ` of ${a.limit}` : ""}, ${m.tasksActive ?? 0} running; task jobs start below ${a.activeCap} job processes`);
+    parts.push(`task admission ${a.mode}: ${m.tasksInFlight} in flight${a.limit !== null ? ` (limit ${a.limit}${a.stalled ? `; ${a.stalled} waited too long for a Task Runner to count` : ""})` : ""}, ${m.tasksActive ?? 0} running; task jobs start below ${a.activeCap} job processes`);
   }
   const top = m.rss.jobs[0];
   parts.push(`job memory ${mb(m.rss.jobsMb)} over ${m.rss.jobs.length} jobs${top ? `, largest ${mb(top.mb)} (job ${top.id})` : ""}; runner ${mb(m.rss.runnerMb)}${m.lag ? `, event-loop delay p99 ${ms(m.lag.p99)} (max ${ms(m.lag.max)})` : ""}`);

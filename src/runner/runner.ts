@@ -36,10 +36,10 @@ import { noTakerFor } from "../remote/takers.ts";
 import { JOB_DEADLINE_ENV, RUNNER_FAILING_MS, stepDeadlineMin, stepNoProgressMin, type DeadlineLimits } from "./deadlines.ts";
 import { envVar } from "../env.ts";
 import { REMOTE_WAIT_CAP_MS } from "../remote/calls.ts";
-import { CALLER_STALE_MS, jobRoom, roomState, type JobCalls, type RoomState } from "../remote/room.ts";
+import { CALLER_STALE_MS, roomState, type JobCalls, type RoomState } from "../remote/room.ts";
 import { readScale, SCALE_EVERY_MS, SCALE_MARK } from "./scale.ts";
 import { CAPACITY_EVERY_MS, capacityText, readJobCapacity, type JobCapacity } from "./capacity.ts";
-import { admission, admit, admitted, roomGated, taskCounts } from "./admission.ts";
+import { admission, admit, admitted, roomGated, stalledTaskJobs, startRooms, taskCounts, type AdmissionMode } from "./admission.ts";
 import { wakeDueJobs } from "./park.ts";
 import { jobsWithLeasedCalls } from "../data/runners/index.ts";
 import { toolHostMode } from "../build/workspace-host.ts";
@@ -195,6 +195,9 @@ export class Runner {
   /** When the scale mark was last read, and since when too many sessions wait for the writer lock (src/runner/scale.ts). */
   private scaleAt = 0;
   private scaleHighSince: string | null = null;
+  /** Task admission as the last start read read it, and the task runs in flight the last start pass found stalled (src/runner/admission.ts). */
+  private admitCfg: { mode: AdmissionMode; limit: number } | null = null;
+  private stalled = 0;
   /** Planner passes that failed in a row (their detection, or queueing what it found), and when the planner runs again for it. */
   private planRetry: { times: number; at: number } | null = null;
   private readonly planThread: OffThread;
@@ -265,10 +268,11 @@ export class Runner {
   /** Reads and stores the scale mark; a failure counts as the part's, and never fails the pass. */
   private async storeScale(): Promise<void> {
     try {
-      const cfg = await freshConfig(this.db, [SETTINGS.taskAdmission.name, SETTINGS.taskAdmissionLimit.name]);
-      // The capacity as the last start pass read it (the ceiling before any): admission() takes the reading only under `jobs`.
-      const a = admission(cfg.taskAdmission, cfg.taskAdmissionLimit, this.capacity?.c.max ?? this.o.maxJobs, this.o.maxJobs, 0);
-      const m = await readScale(this.db, new Map([...this.running].map(([id, r]) => [id, r.proc.pid])), this.scaleHighSince, Date.now(), { mode: a.mode, limit: a.limit, activeCap: a.activeCap });
+      // The settings as the last start read read them, the capacity as the last start pass read it (the ceiling before any).
+      const c = this.admitCfg;
+      const a = c && admission(c.mode, c.limit, this.capacity?.c.max ?? this.o.maxJobs, this.o.maxJobs, { inFlight: 0, all: 0 });
+      const m = await readScale(this.db, new Map([...this.running].map(([id, r]) => [id, r.proc.pid])), this.scaleHighSince, Date.now(),
+        a ? { mode: a.mode, limit: a.limit, activeCap: a.activeCap, stalled: this.stalled } : undefined);
       this.scaleHighSince = m.waitersHighSince;
       await saveLaneState(this.db, [{ kind: "mark", step: SCALE_MARK, value: JSON.stringify(m) }]);
       this.passed("scale reading");
@@ -417,7 +421,8 @@ export class Runner {
     const [jobs, live, cfg, room] = await db.together(() => Promise.all([
       loadRunnerTick(db, at, CALLER_STALE_MS), loadLiveJobs(db), freshConfig(db, [KEY_ENABLED, STEP_PARALLEL_KEY, SETTINGS.sessionCapMinutes.name, SETTINGS.runnerPoolSteps.name, SETTINGS.taskAdmission.name, SETTINGS.taskAdmissionLimit.name]), this.jobsWaited ? roomState(db, at) : undefined,
     ]));
-    return { jobs, live, on: cfg.pipelineEnabled, draining: cfg.pipelineDraining, cap: cfg.stepParallel, room, limits: { sessionCapMinutes: cfg.sessionCapMinutes } satisfies DeadlineLimits, poolSteps: parsePoolSteps(cfg.runnerPoolSteps), admit: { mode: cfg.taskAdmission, limit: cfg.taskAdmissionLimit } };
+    this.admitCfg = { mode: cfg.taskAdmission, limit: cfg.taskAdmissionLimit };
+    return { jobs, live, on: cfg.pipelineEnabled, draining: cfg.pipelineDraining, cap: cfg.stepParallel, room, limits: { sessionCapMinutes: cfg.sessionCapMinutes } satisfies DeadlineLimits, poolSteps: parsePoolSteps(cfg.runnerPoolSteps), admit: this.admitCfg };
   }
 
   /**
@@ -707,18 +712,20 @@ export class Runner {
     // Automatic jobs wait while the pipeline is off; they are cancelled when it is switched off. While it drains, nothing new starts.
     const st = state ?? await roomState(this.db);
     const pass = await queueRoomPass(this.db, undefined, st);
-    const rooms = jobRoom(st);
-    // The capacity reading stays current under `inflight` too: the health check and `pipeline status` show it.
-    const adm = admission(admitCfg.mode, admitCfg.limit, await this.jobCap(st), this.o.maxJobs, taskCounts(live).inFlight);
-    // Claude jobs still preparing their call hold a slot the queue does not show yet, of a Task Runner that would take it, as this pass's starts do.
     const nowMs = Date.now();
+    const stalled = stalledTaskJobs(st.queue.all, nowMs);
+    this.stalled = stalled.size;
+    // The capacity reading stays current under `inflight` too: the health check and `pipeline status` show it.
+    const adm = admission(admitCfg.mode, admitCfg.limit, await this.jobCap(st), this.o.maxJobs, taskCounts(live, stalled));
+    const rooms = startRooms(st, adm);
+    // Claude jobs still preparing their call hold a slot the queue does not show yet, of a Task Runner that would take it, as this pass's starts do.
     const calling = new Map(tick.running.map((r) => [r.id, r.queued || r.lastLeaseAt !== null]));
     for (const j of running) {
       const r = this.running.get(j.id), step = steps.get(j.step);
       if (!r || calling.get(j.id) !== false || nowMs - r.startedAt > PREPARING_MS || !step) continue;
       let claude = false;
       try { claude = usesClaude(modelsOf(step, JSON.parse(j.params) as Params)); } catch { /* not a Claude job */ }
-      if (claude) rooms.take(step.priority ?? 0, jobCalls(j.step, j.repo, j.params));
+      if (claude && roomGated(adm, j.step === "task")) rooms.take(step.priority ?? 0, jobCalls(j.step, j.repo, j.params));
     }
     const pids: Promise<unknown>[] = [];
     const failed: { id: number; error: string }[] = [];

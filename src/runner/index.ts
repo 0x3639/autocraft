@@ -254,7 +254,7 @@ async function admissionCmd(args: string[]): Promise<void> {
   const n = at < 0 ? undefined : args[at + 1];
   const rest = at < 0 ? args : args.filter((_, i) => i !== at && i !== at + 1);
   const [to, ...more] = rest;
-  if (more.length || (to !== undefined && to !== "jobs" && to !== "inflight") || (at >= 0 && !/^[1-9]\d{0,4}$/.test(n ?? ""))) die(USAGE);
+  if (more.length || (to !== undefined && to !== "jobs" && to !== "inflight") || (at >= 0 && !(/^\d+$/.test(n ?? "") && Number(n) >= 1 && Number(n) <= 100_000))) die(USAGE);
   const { SETTINGS, readConfig, saveSettings } = await import("../data/control/index.ts");
   const db = await openDb();
   const mode = SETTINGS.taskAdmission.name, limit = SETTINGS.taskAdmissionLimit.name;
