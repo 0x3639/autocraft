@@ -8,8 +8,11 @@
 // pods on one volume). A lock whose heartbeat stopped is taken over; a holder whose event loop stalled past that point
 // only lets a second fetch run beside its own, which git tolerates.
 import { randomBytes } from "node:crypto";
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
-import { dirname } from "node:path";
+import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
+import { basename, dirname, join, resolve, sep } from "node:path";
+
+/** The fetch lock's file name inside a clone. */
+export const FETCH_LOCK = "autocraft-fetch.lock";
 
 export type FetchLockOpts = { pollMs?: number; heartbeatMs?: number; staleMs?: number };
 
@@ -98,5 +101,48 @@ function readRecord(record: string): Record<string, number> {
     return v && typeof v === "object" ? (v as Record<string, number>) : {};
   } catch {
     return {};
+  }
+}
+
+/**
+ * Age past which a git lock file or temporary pack in a clone is a leftover of a killed git process: git holds its locks for
+ * moments, and a fetch's temporary pack lives only while that fetch runs. The clones outlive the processes (a persistent
+ * volume), so without this a SIGKILLed git would leave the clone refusing ref updates for good.
+ */
+export const LEFTOVER_MS = 2 * 60_000;
+
+/** Removes the git lock file `path` named in an "Unable to create '…lock'" error when it is inside `dir` and a leftover. */
+export function clearLeftoverLock(dir: string, path: string, now = Date.now()): boolean {
+  const p = resolve(dir, path), root = resolve(dir) + sep;
+  if (!p.startsWith(root) || !p.endsWith(".lock") || basename(p) === FETCH_LOCK) return false;
+  try {
+    if (now - statSync(p).mtimeMs <= LEFTOVER_MS) return false;
+    unlinkSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Removes what an interrupted fetch left in the clone: its temporary pack files and the .keep file that holds its pack
+ * back from repacking. Run under the clone's fetch lock, so no fetch of ours is writing them.
+ */
+export function sweepInterruptedFetch(dir: string, now = Date.now()): void {
+  const packs = join(dir, "objects", "pack");
+  let names: string[];
+  try {
+    names = readdirSync(packs);
+  } catch {
+    return;
+  }
+  for (const n of names) {
+    const p = join(packs, n);
+    try {
+      if (now - statSync(p).mtimeMs <= LEFTOVER_MS) continue;
+      if (/^tmp_(pack|idx|rev)_/.test(n) || (n.endsWith(".keep") && readFileSync(p, "utf8").startsWith("fetch-pack"))) unlinkSync(p);
+    } catch {
+      // gone already
+    }
   }
 }

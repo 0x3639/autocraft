@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { Git, HARDENING, type Exec } from "../src/github/git.ts";
+import { exec as realExec, Git, HARDENING, type Exec } from "../src/github/git.ts";
 
 test("fetches into one clone run one at a time, and a fetch the one before it already made is not repeated", async () => {
   const root = mkdtempSync(join(tmpdir(), "fetch-lock-"));
@@ -43,4 +43,27 @@ test("fetches into one clone run one at a time, and a fetch the one before it al
   assert.equal(main1, remote.get("refs/heads/main"));
   assert.equal(main2, remote.get("refs/heads/main"));
   assert.equal(fetches, 2, "the second request for main joins the first");
+});
+
+test("a clone left behind by a killed git is completed and its leftover lock files cleared, while a live lock is kept", async () => {
+  const root = mkdtempSync(join(tmpdir(), "fetch-lock-"));
+  const g = new Git(realExec, root, "app");
+  // A first init cut short: HEAD and the object and ref directories, no config.
+  mkdirSync(join(g.dir, "objects"), { recursive: true });
+  mkdirSync(join(g.dir, "refs"), { recursive: true });
+  writeFileSync(join(g.dir, "HEAD"), "ref: refs/heads/main\n");
+  await g.init();
+  assert.match(readFileSync(join(g.dir, "config"), "utf8"), /bare = true/);
+
+  const tree = (await g.must(["mktree"])).trim();
+  const who = { GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" };
+  const commit = (await g.must(["commit-tree", tree, "-m", "c"], { env: who })).trim();
+  mkdirSync(join(g.dir, "refs", "heads"), { recursive: true });
+  const lock = join(g.dir, "refs", "heads", "x.lock");
+  writeFileSync(lock, "");
+  assert.notEqual((await g.git(["update-ref", "refs/heads/x", commit])).code, 0, "a fresh lock is another git's: kept");
+  const old = new Date(Date.now() - 10 * 60_000);
+  utimesSync(lock, old, old);
+  await g.must(["update-ref", "refs/heads/x", commit]);
+  assert.equal((await g.must(["rev-parse", "refs/heads/x"])).trim(), commit);
 });
