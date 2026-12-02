@@ -72,6 +72,19 @@ export const freeSlotsOf = (r: RunnerRow, o: { past?: boolean } = {}): number =>
   return Math.max(0, all - (all >= 2 ? 1 : 0) - r.leased + (o.past ? r.yielding : 0));
 };
 
+/** The oldest helper that may run a workspace call: earlier ones run the session with no tools, and bill it, when the MCP server fails to load (worker `claudeMcpProblem`). */
+export const WORKSPACE_HELPER = "1.3.7";
+
+/** Whether dotted version `v` is older than `min` (numeric parts compared in order; a part that is not a number counts as 0). */
+export function olderVersion(v: string, min: string): boolean {
+  const a = v.split(/[.+-]/).map((x) => Number.parseInt(x, 10) || 0), b = min.split(".").map((x) => Number(x));
+  for (let i = 0; i < b.length; i++) if ((a[i] ?? 0) !== b[i]) return (a[i] ?? 0) < b[i]!;
+  return false;
+}
+
+/** A runner whose helper is too old to run a workspace call (WORKSPACE_HELPER), as it last reported; an unreported version is not. */
+export const tooOldForWorkspaces = (r: Pick<RunnerRow, "helperVersion">): boolean => r.helperVersion !== null && olderVersion(r.helperVersion, WORKSPACE_HELPER);
+
 /** The calls the login may still start under its Max calls at once. */
 export const callsLeftOf = (s: RunnerSnapshot, login: string): number =>
   Math.max(0, settingsOf(s, login).maxCalls - (s.leasedByLogin.get(login.toLowerCase())?.leased ?? 0));
