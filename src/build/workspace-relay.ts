@@ -39,11 +39,14 @@ export type ToolSession = Pick<WorkspaceSession, "call"> & Partial<Pick<Workspac
 const refusal = (why: string): WorkspaceToolResult => ({ text: `refused: ${why}`, isError: true });
 const iso = (): string => new Date().toISOString();
 
-/** The live workspace whose tools a remote call uses (the session's own call, or a read-only sibling beside it), if any. */
-async function boundWorkspace(db: Db, callId: number): Promise<{ id: number } | undefined> {
+/**
+ * The live workspace whose tools a remote call uses (the session's own call, or a read-only sibling beside it), if any;
+ * `sibling` when the call is not the one the workspace names as its own (workspaces.remote_call_id).
+ */
+async function boundWorkspace(db: Db, callId: number): Promise<{ id: number; sibling: boolean } | undefined> {
   const id = await callWorkspaceId(db, callId);
   const w = id === null ? undefined : (await loadWorkspaces(db, { ids: [id] })).get(id);
-  return w && (LIVE_STATES as readonly string[]).includes(w.state) ? w : undefined;
+  return w && (LIVE_STATES as readonly string[]).includes(w.state) ? { id: w.id, sibling: w.remote_call_id === null || Number(w.remote_call_id) !== callId } : undefined;
 }
 
 /** Resolves a waiter early: `poke` before `wait` makes the next wait return at once. */
@@ -233,6 +236,8 @@ export class WorkspaceServer {
   readonly callId: number;
   readonly workspaceId: number;
   readonly session: ToolSession;
+  /** The call is a read-only sibling's, whose tool calls do not wait for the seed's fetch (WorkspaceSession.call). */
+  readonly sibling: boolean;
   #sub: { off(): void } | null = null;
   /** Rows this process handed to the session and that have not settled. */
   readonly #running = new Set<number>();
@@ -241,11 +246,12 @@ export class WorkspaceServer {
   /** The kill of the previous run's shells, which the new run's calls wait for. */
   #stopping: Promise<void> | null = null;
 
-  private constructor(db: Db, callId: number, workspaceId: number, session: ToolSession) {
+  private constructor(db: Db, callId: number, workspaceId: number, session: ToolSession, sibling: boolean) {
     this.db = db;
     this.callId = callId;
     this.workspaceId = workspaceId;
     this.session = session;
+    this.sibling = sibling;
   }
 
   /**
@@ -258,7 +264,7 @@ export class WorkspaceServer {
   static async open(db: Db, callId: number, sessionOf: (db: Db, workspaceId: number) => ToolSession = jobSession): Promise<WorkspaceServer | null> {
     const ws = await boundWorkspace(db, callId);
     if (!ws) return null;
-    const s = new WorkspaceServer(db, callId, ws.id, sessionOf(db, ws.id));
+    const s = new WorkspaceServer(db, callId, ws.id, sessionOf(db, ws.id), ws.sibling);
     const left = await loadRunningCalls(db, ws.id, callId);
     for (const r of left) {
       if (r.n !== null) s.#run(r.id, r.tool, parseArgs(r.args));
@@ -300,7 +306,7 @@ export class WorkspaceServer {
   /** Runs one claimed row on the session and wakes the dashboard. A row the session left unsettled gets the result it returned. */
   #run(id: number, tool: string, args: unknown): void {
     this.#running.add(id);
-    void this.session.call(tool, args, id)
+    void this.session.call(tool, args, id, ...(this.sibling ? [{ sibling: true }] as const : []))
       .then(async (res) => { await this.#settle(id, "done", res); }, async (e: unknown) => {
         await this.#settle(id, "failed", { text: `failed: ${String((e as Error)?.message ?? e).slice(0, 200)}`, isError: true, ...(isWorkspaceInfra(e) && { infra: true as const }) });
       })
