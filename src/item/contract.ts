@@ -809,9 +809,24 @@ export function runsAs(row: Pick<ItemRow, "approved">): string | null {
   return login === AUTO_RULE ? null : login;
 }
 
-/** The person who approved the item, else the person who started it; null when only the automatic merge rule did, or nobody. */
 /** The part of an item's row the Task Runner routing reads (src/runner/core-route.ts): an ItemRow is one. */
-export type RouteRow = Pick<ItemRow, "item" | "kind" | "state" | "weight" | "approved" | "started" | "redMain"> & { wait: Pick<Wait, "kind"> | null };
+export type RouteRow = Pick<ItemRow, "item" | "kind" | "state" | "goal" | "weight" | "approved" | "started" | "redMain"> & { wait: Pick<Wait, "kind"> | null };
+
+/** A pull request approved for merge: goal merge with a merge approval, a person's or the automatic merge rule's. */
+export const mergeApproved = (row: Pick<ItemRow, "kind" | "goal"> & { approved: object | null }): boolean => row.kind === "pr" && row.goal === "merge" && row.approved !== null;
+
+/**
+ * Whether a task is on the merge path: it carries a pull request approved for merge into the default branch, so it is claimed
+ * before every other task (core-route.ts claimOrder, the runner's task-job order). That is every pushing task on such a PR (a
+ * fix-up of its planned parts, a CI fix, a merge-train ejection's fix, a conflict resolution on the branch or for a merge car, a
+ * default-branch update, the automatic repin, a person's change before the merge) and every review of it before the merge (the
+ * full review of `review and merge`, the delta review of a moved head, the pre-merge check): next() merges none of these PRs until
+ * they end. A queued question on such a PR (a read-only `do`) does not hold its merge, and a post-merge review runs after it.
+ */
+export const onMergePath = (task: Pick<Task, "kind" | "scope" | "pushes">, row: Pick<ItemRow, "kind" | "goal"> & { approved: object | null }): boolean =>
+  mergeApproved(row) && (task.pushes || (task.kind === "review" && task.scope !== "post-merge"));
+
+/** The person who approved the item, else the person who started it; null when only the automatic merge rule did, or nobody. */
 
 /**
  * Work the automatic rule took up and no person started or approved: the only work a switch or the surge breaker pauses

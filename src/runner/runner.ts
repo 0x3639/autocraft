@@ -656,8 +656,8 @@ export class Runner {
   }
 
   /**
-   * Starts queued jobs: security first (priority 2), then the path to merge (priority 1: the item core's jobs, then `task` jobs in
-   * claim order), then the rest by id; `task` jobs only while JOBS_OTHER processes stay free. A job whose step calls Claude starts only while a Task Runner
+   * Starts queued jobs: security first (priority 2), then the path to merge (priority 1: the item core's jobs, the merge train's
+   * among them, then `task` jobs in claim order, the merge path's first), then the rest by id; `task` jobs only while JOBS_OTHER processes stay free. A job whose step calls Claude starts only while a Task Runner
    * user who would take its calls (its repo, its step's task and, for a lane job, its item; the people whose started work it is
    * first) has a slot left after the queued calls that user would take (src/remote/room.ts jobRoom), so processes do not sit
    * waiting for slots, unless no job of its step runs. Calls no free runner takes hold nobody's room. A job without a repo param
@@ -673,13 +673,14 @@ export class Runner {
     // share. With the pool's host such a job needs no head start: it only adopts its call and parks again.
     const leased = (await toolHostMode(this.db)) === "job"
       ? await jobsWithLeasedCalls(this.db, tick.queued.filter((q) => q.step === "task" && q.resumes > 0).map((q) => q.id)) : new Set<number>();
-    // Task jobs start in the routing's claim order (src/runner/core-route.ts): a run already under way, then people's work before
-    // automatic work, each heaviest item first. Their ids only tell when the schedule queued them.
+    // Task jobs start in the routing's claim order (src/runner/core-route.ts claimOrder): the merge path first (onMergePath), then
+    // in each a run already under way, people's work before automatic work, the heaviest item first. Their ids only tell when the
+    // schedule queued them.
     const items = await taskJobItems(this.db, tick.queued.flatMap((q) => {
       if (q.step !== "task" || !q.repo) return [];
       try {
-        const n = (JSON.parse(q.params) as { number?: unknown }).number;
-        return typeof n === "number" ? [{ id: q.id, repo: q.repo, number: n }] : [];
+        const p = JSON.parse(q.params) as { number?: unknown; task?: unknown };
+        return typeof p.number === "number" ? [{ id: q.id, repo: q.repo, number: p.number, task: typeof p.task === "number" ? p.task : null }] : [];
       } catch { return []; }
     }), AUTO_RULE);
     // Within a priority class the other jobs come before the task jobs, so the order is a total one (sort needs that) and the
@@ -689,7 +690,8 @@ export class Runner {
       if (ta !== tb) return Number(ta) - Number(tb);
       if (!ta) return 0;
       const x = items.get(a.id), y = items.get(b.id);
-      return Number(b.resumes > 0) - Number(a.resumes > 0) || Number(y?.person ?? false) - Number(x?.person ?? false) || (y?.weight ?? 0) - (x?.weight ?? 0);
+      return Number(y?.mergePath ?? false) - Number(x?.mergePath ?? false) || Number(b.resumes > 0) - Number(a.resumes > 0)
+        || Number(y?.person ?? false) - Number(x?.person ?? false) || (y?.weight ?? 0) - (x?.weight ?? 0);
     };
     const queued = tick.queued.sort((a, b) => Number(leased.has(b.id)) - Number(leased.has(a.id)) || (steps.get(b.step)?.priority ?? 0) - (steps.get(a.step)?.priority ?? 0) || claim(a, b) || a.id - b.id);
     this.jobsWaited = queued.length > 0;

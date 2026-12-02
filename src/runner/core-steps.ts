@@ -189,8 +189,8 @@ async function factsOf(db: Db, items: readonly ItemKey[], now: string): Promise<
 }
 
 /**
- * Every queued model task a Task Runner may claim now with the login it is bound to, in claim order (core-route.ts routeRunnable:
- * heaviest item first, shared runners first, people's work before work nobody asked for), of every queued task: a read-only task
+ * Every queued model task a Task Runner may claim now with the login it is bound to, in claim order (core-route.ts claimOrder: the
+ * merge path first, people's work before work nobody asked for, then the heaviest item; shared runners first), of every queued task: a read-only task
  * whatever its item waits on, a pushing one of an item that works or waits for a runner, none in its backoff; and of those only
  * the tasks whose hold (src/item/next.ts queuedHold) is the runner wait, so a paused task, or one waiting for a pod or an infra
  * layer, holds no runner's room ahead of the tasks behind it. Automatic work a switch pauses is left out before any facts are

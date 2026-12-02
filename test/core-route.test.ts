@@ -94,6 +94,21 @@ test("approved work takes a shared runner before heavier automatic work", () => 
   assert.deepEqual(routed(v, automatic, theirs), { 1: "mira" });
 });
 
+test("the merge path claims first: a conflict of a PR approved for merge binds before a heavier review, the rule's after a person's", () => {
+  const waits = { state: "waiting" as const, wait: { kind: "runner" as const, ref: "repo:app" as const, since: T, detail: { task: "review" as const } } };
+  const review = { task: task(1, "review"), row: row(1, { goal: "review", approved: null, weight: 10, ...waits }) };
+  const conflict = { task: task(2, "conflict"), row: row(2, { weight: 2, ...waits }) };
+  const ruleConflict = { task: task(3, "conflict"), row: row(3, { ...auto, weight: 2, ...waits }) };
+  const one = () => view([runner("lee", { slots: 2 })]);
+  assert.deepEqual(routed(one(), review, conflict), { 2: "lee" });
+  assert.deepEqual(routed(one(), review, ruleConflict), { 3: "lee" });
+  assert.deepEqual(routed(view([runner("lee", { slots: 3 })]), review, ruleConflict, conflict), { 2: "lee", 3: "lee" });
+  // The state lines agree: the review reads the hold the conflict leaves it, and so does a new review of an item as heavy.
+  const a = aheadOf(one(), [review, conflict]);
+  const routeOf = (id: number, r: ItemRow, kind: TaskKind) => runnerRoute(viewFor(a, `app#${id}`, r), { row: r, repo: "app", kind }).ready;
+  assert.deepEqual([routeOf(2, conflict.row, "conflict"), routeOf(1, review.row, "review"), routeOf(9, row(9, { goal: "review", approved: null, weight: 10 }), "review")], [true, false, false]);
+});
+
 test("approved work binds to a shared runner first and to the approver's runner only when no shared runner has room", () => {
   const review = { task: task(1, "review"), row: row(1) };
   const set = { mira: { manualOnly: true } };
