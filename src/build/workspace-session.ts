@@ -257,8 +257,8 @@ export async function sessionStats(db: Db, workspaceId: number, callId: number):
 }
 
 /**
- * A Node workspace's packages before the model call, as an item session's seed has them (src/task/workspace.ts fetchIfNeeded):
- * fetched into the store and installed offline. A failure is logged and the session runs anyway.
+ * A Node workspace's packages, fetched into the store and installed offline as an item session's seed does (src/task/workspace.ts
+ * fetchIfNeeded), here before the model call. A failure is logged and the session runs anyway.
  */
 async function seedPackages(ctx: StepContext, wsId: number): Promise<void> {
   const w = await getWorkspace(ctx.db, wsId);

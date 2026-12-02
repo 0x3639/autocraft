@@ -51,20 +51,21 @@ async function readSnapshot(db: Db, now: number, deps: SnapshotDeps): Promise<Ru
       .select((eb) => ["c.token_id", "c.user_login", "c.own_lane", eb.fn.countAll<number>().as("n"), eb.fn.max<number | null>("c.heartbeat_at").as("beat"),
         eb.fn.coalesce(eb.fn.sum<number>(eb.case().when(onInteractiveSlots(db, eb, "c")).then(1).else(0).end()), eb.lit(0)).as("interactive"),
         eb.fn.coalesce(eb.fn.sum<number>(eb.case().when("c.for_login", "is not", null).then(1).else(0).end()), eb.lit(0)).as("bound"),
-        eb.fn.coalesce(eb.fn.sum<number>(eb.case().when(eb.or([eb("c.prompt_id", "like", TASK_PROMPT_LIKE), eb("c.prompt_id", "=", ASK_PROMPT)])).then(1).else(0).end()), eb.lit(0)).as("asks")])
+        eb.fn.coalesce(eb.fn.sum<number>(eb.case().when(eb.or([eb("c.prompt_id", "like", TASK_PROMPT_LIKE), eb("c.prompt_id", "=", ASK_PROMPT)])).then(1).else(0).end()), eb.lit(0)).as("asks"),
+        eb.fn.coalesce(eb.fn.sum<number>(eb.case().when(eb.and([eb("c.for_login", "is", null), eb("c.fallback_login", "is", null), eb.not(onInteractiveSlots(db, eb, "c"))])).then(1).else(0).end()), eb.lit(0)).as("yielding")])
       .where("c.state", "=", kx.literal("leased")).groupBy(["c.token_id", "c.user_login", "c.own_lane"])),
     deps.started(db, now),
     deps.denials(db, { runners: true }, now),
   ]));
   const logins = [...new Set(creds.map((r) => r.login))];
 
-  const perToken = new Map<number, { leased: number; own: number; beat: number | null }>();
+  const perToken = new Map<number, { leased: number; own: number; yielding: number; beat: number | null }>();
   const leasedByLogin = new Map<LowerLogin, LoginLeases>();
   for (const l of leases) {
     const n = Number(l.n), own = Number(l.own_lane) === 1;
     if (l.token_id !== null) {
-      const t = perToken.get(Number(l.token_id)) ?? { leased: 0, own: 0, beat: null };
-      if (own) t.own += n; else t.leased += n;
+      const t = perToken.get(Number(l.token_id)) ?? { leased: 0, own: 0, yielding: 0, beat: null };
+      if (own) t.own += n; else { t.leased += n; t.yielding += Number(l.yielding); }
       if (l.beat !== null && (t.beat === null || Number(l.beat) > t.beat)) t.beat = Number(l.beat);
       perToken.set(Number(l.token_id), t);
     }
@@ -84,7 +85,7 @@ async function readSnapshot(db: Db, now: number, deps: SnapshotDeps): Promise<Ru
   const runners = creds.map((c) => {
     const row = runnerRowOf(c);
     const t = perToken.get(row.tokenId);
-    return { ...row, leased: t?.leased ?? 0, ownLaneLeased: t?.own ?? 0, beatAt: t?.beat ?? null };
+    return { ...row, leased: t?.leased ?? 0, yielding: t?.yielding ?? 0, ownLaneLeased: t?.own ?? 0, beatAt: t?.beat ?? null };
   });
   return {
     at: now, runners, settings: settingsByLogin(settingRows, logins),

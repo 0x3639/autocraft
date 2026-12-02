@@ -94,6 +94,16 @@ export async function noteRun(db: Db, runId: number, p: { callId?: string | null
   })).where("id", "=", runId).where("ended_at", "is", null)));
 }
 
+/**
+ * A task job that did not run the open run before takes it over from a job that ended (src/runner/core-steps.ts taskStep): counts
+ * that job's end on the run. False, counting nothing, when `max` jobs have ended on it already or it ended. 1 statement.
+ */
+export async function takeOverRun(db: Db, runId: number, max: number): Promise<boolean> {
+  const q = queryDb(db);
+  return !!(await db.write(async () => await q.get(q.k.updateTable("main.task_runs").set((eb) => ({ job_ends: eb("job_ends", "+", 1) }))
+    .where("id", "=", runId).where("ended_at", "is", null).where("job_ends", "<", max).returning("id"))));
+}
+
 /** A run's passes record (task_runs.pass_record), null when it has none. 1 statement. */
 export async function loadPassRecord(db: Db, runId: number): Promise<PassRecord | null> {
   const q = queryDb(db);

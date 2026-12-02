@@ -4,6 +4,9 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { Compilable, CompiledQuery, DatabaseConnection, Kysely, OperationNode, OperationNodeSource, SelectQueryNode, TransactionBuilder } from "kysely";
 import type { DatabaseSync } from "node:sqlite";
 import { bytesRead } from "./bytes-read.ts";
+import { domainLocks, domainsCover, RestartUnderWriter } from "./domains.ts";
+import { isConflict } from "./errors.ts";
+import { noteDomainRestart, noteDomainRetry, noteWriteLock, type LockKind } from "./lock-stats.ts";
 import type { DB, DbEvent, DbStats, Dialect, ListenOptions, NamedParams, ObserveOpts, Param, QueryOpts, Row, RunResult, Statement, Subscription, WriteOptions } from "./index.ts";
 import type { QueryDb } from "./query-db.ts";
 
@@ -17,6 +20,16 @@ export interface Tx {
   lockTimeoutMs?: number;
   /** The named lock the transaction takes in place of the writer lock (WriteOptions.lock). */
   lock?: string;
+  /** The transaction takes no writer lock (WriteOptions.rows). */
+  rows?: boolean;
+  /** The writer-lock domains the transaction declared (WriteOptions.locks), deduplicated. */
+  locks?: readonly string[];
+  /** Set by the engine at BEGIN: the transaction holds the writer lock shared with its domains' locks (Postgres, domains enabled). */
+  shared?: boolean;
+  /** Set by Db.requireWriter: the state outside the domains that the transaction reached; it runs again under the writer lock exclusive. */
+  restart?: string;
+  /** Set by the engine: the first deadlock or serialization failure of a statement in the transaction, caught or not. */
+  conflict?: unknown;
   /** The connection the transaction runs on, recorded by the engine's driver at BEGIN. */
   conn?: DatabaseConnection;
   /** The transaction's Kysely (a Transaction<DB> typed as its base class, assigned through `unknown`: checking the subclass against the base over the full DB type is too large for the checker). */
@@ -25,6 +38,8 @@ export interface Tx {
   savepoints?: number;
   /** What `afterCommit` queued, run once the transaction committed. */
   afterCommit?: (() => void | Promise<void>)[];
+  /** Set by an engine that times its write BEGIN: ms from sending it until its locks were granted. */
+  lockWaitMs?: number;
 }
 
 /** What a handle gives its engine. */
@@ -72,6 +87,8 @@ export interface Engine {
    * in this process.
    */
   exclusiveLock?(name: string, waitMs: number): Promise<{ release: () => Promise<void>; held: () => boolean }>;
+  /** Whether a write statement outside a transaction takes no writer lock now, so a `rows` write of one statement may run alone (WriteOptions.lone). */
+  loneRowWrite?(): boolean;
   close(): Promise<void>;
 }
 
@@ -81,24 +98,45 @@ export interface Listener {
   close(): Promise<void>;
 }
 
-/** Write transactions holding the lock longer than this log their site. */
+const lockName = (o: { lock?: string; rows?: boolean; locks?: readonly string[] }): string =>
+  (o.lock ? `the lock "${o.lock}"` : o.rows ? "row locks only" : o.locks?.length ? `the domains ${o.locks.join(", ")}` : "the writer lock");
+
+/** Tries more of a declared transaction (WriteOptions.locks) after a deadlock or serialization failure. */
+const DOMAIN_RETRIES = 3;
+/** Pause before the next try of a declared transaction: a growing wait with jitter, so the two that collided spread out. */
+const domainBackoffMs = (attempt: number): number => 20 * attempt + Math.floor(Math.random() * 30);
+
+/** Write transactions holding the lock, or waiting for it, longer than this log their site. */
 const SLOW_HOLD_MS = 1000;
+const SLOW_WAIT_MS = 1000;
 
 /** Most sites `slowWriteHolds` keeps. */
 const SLOW_HOLD_SITES = 200;
-const slowHolds = new Map<string, { count: number; maxMs: number }>();
+type SlowSite = { count: number; maxMs: number; waits: number; maxWaitMs: number };
+const slowHolds = new Map<string, SlowSite>();
 
-/** Write transactions of this process that held their lock over a second, per site, for the health checks. */
-export function slowWriteHolds(): ReadonlyMap<string, { readonly count: number; readonly maxMs: number }> {
+/**
+ * Write transactions of this process that held their lock (`count`, `maxMs`) or waited for it (`waits`, `maxWaitMs`) over a
+ * second, per site.
+ */
+export function slowWriteHolds(): ReadonlyMap<string, Readonly<SlowSite>> {
   return slowHolds;
 }
 
-function noteSlowHold(site: string, ms: number): void {
-  const s = slowHolds.get(site);
-  if (s) {
+function noteSlowWrite(site: string, holdMs: number, waitMs: number): void {
+  let s = slowHolds.get(site);
+  if (!s) {
+    if (slowHolds.size >= SLOW_HOLD_SITES) return;
+    slowHolds.set(site, s = { count: 0, maxMs: 0, waits: 0, maxWaitMs: 0 });
+  }
+  if (holdMs > SLOW_HOLD_MS) {
     s.count++;
-    s.maxMs = Math.max(s.maxMs, ms);
-  } else if (slowHolds.size < SLOW_HOLD_SITES) slowHolds.set(site, { count: 1, maxMs: ms });
+    s.maxMs = Math.max(s.maxMs, holdMs);
+  }
+  if (waitMs > SLOW_WAIT_MS) {
+    s.waits++;
+    s.maxWaitMs = Math.max(s.maxWaitMs, waitMs);
+  }
 }
 
 /** An Error whose stack reaches past the layers of Kysely and this module. The stack text is formatted only when read. */
@@ -654,19 +692,64 @@ export class Handle implements QueryDb {
   }
 
   write<T>(fn: () => Promise<T>, opts: WriteOptions = {}): Promise<T> {
-    return this.#forgetting(() => this.#transaction("write", fn, opts));
+    return this.#forgetting(() => this.#declaredWrite(fn, opts));
   }
 
-  async #transaction<T>(mode: Tx["mode"], fn: () => Promise<T>, opts: WriteOptions): Promise<T> {
+  requireWriter(why: string): void {
+    const tx = this.#als.getStore();
+    if (tx?.mode !== "write" || tx.state !== "open" || !tx.shared) return;
+    tx.restart ??= why;
+    throw new RestartUnderWriter(`db: a transaction under the domains ${tx.locks!.join(", ")} reached ${why}: it runs again under the writer lock`);
+  }
+
+  /**
+   * A write with domains (WriteOptions.locks), outermost: run again after a deadlock or serialization failure while it held
+   * the writer lock shared (also one a callee caught: Tx.conflict), and once
+   * more under the writer lock exclusive when it reached state outside its domains (requireWriter). Anything else, or a
+   * nested write, goes straight to #transaction.
+   */
+  async #declaredWrite<T>(fn: () => Promise<T>, opts: WriteOptions): Promise<T> {
+    if (!opts.locks?.length || this.#current()) return await this.#transaction("write", fn, opts);
+    if (opts.lock || opts.rows) throw new Error("db.write: `locks` goes with neither `lock` nor `rows`");
+    const locks = [...new Set(opts.locks)];
+    // Refuses a key of no known class before anything opens.
+    domainLocks(locks);
+    for (let attempt = 1; ; attempt++) {
+      let tx: Tx | undefined;
+      try {
+        return await this.#transaction("write", fn, { ...opts, locks }, (t) => { tx = t; });
+      } catch (e) {
+        if (tx?.restart !== undefined) {
+          noteDomainRestart();
+          return await this.#transaction("write", fn, { ...opts, locks: undefined });
+        }
+        // Only a transaction that held the writer lock shared runs alongside others; under it exclusive nothing changes.
+        // A conflict a callee caught leaves the transaction aborted, so a later statement fails with 25P02 instead.
+        if (!tx?.shared || attempt > DOMAIN_RETRIES || !(isConflict(e) || tx.conflict !== undefined)) throw e;
+        noteDomainRetry();
+        await new Promise((r) => setTimeout(r, domainBackoffMs(attempt)));
+      }
+    }
+  }
+
+  async #transaction<T>(mode: Tx["mode"], fn: () => Promise<T>, opts: WriteOptions, opened?: (tx: Tx) => void): Promise<T> {
     const cur = this.#current();
     if (cur) {
       if (mode === "write" && cur.mode === "read") throw new Error("db.write inside db.read: a read snapshot cannot write");
-      // Taking a second lock inside a transaction could deadlock, and running under the outer lock alone would not exclude the inner one's other holders.
-      if (mode === "write" && cur.lock !== opts.lock) throw new Error(`db.write under ${opts.lock ? `the lock "${opts.lock}"` : "the writer lock"} inside a transaction under ${cur.lock ? `the lock "${cur.lock}"` : "the writer lock"}`);
+      // Taking a second lock inside a transaction could deadlock, and running under the outer lock alone would not exclude
+      // the inner one's other holders. A `rows` write needs no lock but its row locks, so it joins any write transaction;
+      // one with domains joins a transaction under the writer lock exclusive (declared or not), or a shared one whose domains
+      // cover its own; one without domains joins any but a named or rows one (code that reaches state outside the domains
+      // calls requireWriter).
+      if (mode === "write" && !opts.rows && (cur.lock !== opts.lock || cur.rows)) throw new Error(`db.write under ${lockName(opts)} inside a transaction under ${lockName(cur)}`);
+      if (mode === "write" && opts.locks?.length && cur.shared && !domainsCover(cur.locks!, opts.locks)) throw new Error(`db.write under ${lockName(opts)} inside a transaction under ${lockName(cur)}`);
       return fn();
     }
+    if (mode === "write" && opts.rows && opts.lone && this.#engine.loneRowWrite?.()) return fn();
     const site = mode === "write" ? siteError() : undefined;
-    const tx: Tx = { mode, state: "opening", lockTimeoutMs: opts.lockTimeoutMs, lock: opts.lock };
+    const tx: Tx = { mode, state: "opening", lockTimeoutMs: opts.lockTimeoutMs, lock: opts.lock, rows: opts.rows && !opts.lock, ...(mode === "write" && opts.locks?.length ? { locks: opts.locks } : {}) };
+    opened?.(tx);
+    const openedAt = performance.now();
     let lockedAt: number | undefined;
     let value: T;
     let failure: unknown;
@@ -677,7 +760,12 @@ export class Handle implements QueryDb {
           tx.state = "open";
           lockedAt = performance.now();
           try {
-            return await fn();
+            const v = await fn();
+            // A requireWriter throw that the code caught on the way still rolls the transaction back, and a conflict a callee
+            // caught (the transaction is aborted: its COMMIT would only roll back) fails it, to run again.
+            if (tx.restart !== undefined) throw new RestartUnderWriter(`db: the transaction reached ${tx.restart}: it runs again under the writer lock`);
+            if (tx.shared && tx.conflict !== undefined) throw tx.conflict;
+            return v;
           } catch (e) {
             failure = e;
             throw e;
@@ -695,12 +783,17 @@ export class Handle implements QueryDb {
       if (settingsWriteHook && this.#settingsTx.has(tx)) settingsWriteHook(this);
       if (site && lockedAt !== undefined) {
         const holdMs = performance.now() - lockedAt;
-        if (holdMs > SLOW_HOLD_MS) {
+        // Without the engine's timing of BEGIN, the wait also counts the wait for a pooled connection.
+        const waitMs = tx.lockWaitMs ?? lockedAt - openedAt;
+        const kind: LockKind = tx.lock ? "named" : tx.rows ? "rows" : tx.shared ? "shared" : "writer";
+        noteWriteLock(kind, waitMs, holdMs);
+        if (holdMs > SLOW_HOLD_MS || waitMs > SLOW_WAIT_MS) {
           const where = callSite(site);
-          noteSlowHold(where, holdMs);
-          console.warn(`db: ${tx.lock ? `lock "${tx.lock}"` : "write lock"} held ${Math.round(holdMs)} ms by ${where}`);
+          noteSlowWrite(where, holdMs, waitMs);
+          const what = tx.lock ? `lock "${tx.lock}"` : tx.rows ? "row write" : tx.shared ? `shared write lock (${tx.locks!.join(", ")})` : "write lock";
+          console.warn(`db: ${what} waited ${Math.round(waitMs)} ms, held ${Math.round(holdMs)} ms by ${where}`);
         }
-        if (this.#observers.size) this.#emit({ kind: "write-lock", holdMs, site: this.#siteObservers ? callSite(site) : "" });
+        if (this.#observers.size) this.#emit({ kind: "write-lock", holdMs, waitMs, site: this.#siteObservers ? callSite(site) : "", lock: kind });
       }
     }
     // Committed: outside the transaction and its lock now.

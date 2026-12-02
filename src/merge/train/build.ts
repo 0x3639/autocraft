@@ -20,8 +20,13 @@ export type BuildInput = {
   base: string;
   /** In build order; a PR that conflicts onto the commits before it and has no resolution at that base is left out (`unresolved`). */
   prs: readonly BuildPr[];
-  /** The author and committer of the merge commits. */
+  /** The committer of the merge commits, and the author of those of PRs with no entry in `authors`. */
   who: { name: string; email: string };
+  /**
+   * By PR number: who put it in the merge queue at `head` (queueAuthors), the author of its merge commit, with `who` as its co-author.
+   * A PR built at another head was not queued by them there, and its merge commit is `who`'s alone.
+   */
+  authors?: ReadonlyMap<number, { head: string; name: string; email: string }>;
   resolution: ResolutionLookup;
   /** The car repin; absent: pins merge as plain git. */
   repin?: CarRepinHook;
@@ -90,10 +95,13 @@ export async function buildBurst(git: BatchGit, input: BurstInput): Promise<Buil
   let cur = input.base;
 
   const take = async (into: BurstCar["merged"], pr: BuildPr, tree: string, via: string | null, carSide = false): Promise<void> => {
+    const queued = input.authors?.get(pr.number);
+    const author = queued?.head === pr.head ? { name: queued.name, email: queued.email } : undefined;
+    const coAuthor = author && author.email !== input.who.email ? `\nCo-authored-by: ${input.who.name} <${input.who.email}>\n` : "";
     const note = via ? `\nWith AutoCraft's conflict resolution ${short(via)}.\n` : carSide ? "\nIts dependency pins take the car's side; the car's repin moves them.\n" : "";
-    const message = `Merge pull request #${pr.number}\n${note}`;
+    const message = `Merge pull request #${pr.number}\n${note}${coAuthor}`;
     const parents = [cur, pr.head];
-    cur = await git.mergeCommit(tree, parents, message, input.who, await git.fixedDate(parents));
+    cur = await git.mergeCommit(tree, parents, message, input.who, await git.fixedDate(parents), author);
     into.push({ number: pr.number, head: pr.head, commit: cur, resolved: via !== null });
   };
 

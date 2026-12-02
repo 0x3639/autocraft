@@ -118,7 +118,7 @@ Tool-using Claude calls run in `bwrap`. Under default container settings it fail
 |---|---|
 | Inbound | The dashboard (3005) over TLS, behind the ingress or proxy, at the public origin. Nothing else. |
 | Inbound, only with separate build boxes | The worker API (8981), over TLS, reachable by those boxes only. Never through the public ingress. |
-| Outbound | GitHub (`github.com`, `api.github.com`, and the hosts for repository and image downloads) and Anthropic (the Claude API). The first use of semantic search also downloads a 34 MB model from Hugging Face; allow it once or pre-seed the cache. |
+| Outbound | GitHub (`github.com`, `api.github.com`, and the hosts for repository and image downloads), Docker Hub (`hub.docker.com`, for image pull counts) and Anthropic (the Claude API). The first use of semantic search also downloads a 34 MB model from Hugging Face; allow it once or pre-seed the cache. |
 
 The proxy must pass `Host`, set `X-Forwarded-For` when `AUTOCRAFT_TRUST_PROXY=1`, and not buffer or time out `GET /api/live` (an event stream) too early.
 

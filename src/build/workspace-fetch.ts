@@ -10,10 +10,15 @@
 // pnpm store on the volume; then `pnpm install --offline --frozen-lockfile` runs in the workspace pod, which has no network.
 // When the session changed a package.json, the pod first runs `pnpm install --lockfile-only` (same hardening) and writes the
 // resolved pnpm-lock.yaml back to the tree. The harness runs the same at seed (src/task/workspace.ts fetchIfNeeded).
+//
+// The seed's fetch runs beside the session's model call (startSeedFetch): the call is made once the tree and the inputs are in
+// place, and the tools that need the dependencies (NEEDS_DEPENDENCIES) wait for the fetch first (seedFetchWait). Its running
+// `seed` row is the record that a fetch is in flight; a job that restarts takes the row over and fetches again on it
+// (adoptSeedFetches), which finds its fetch pod again when that still runs.
 import type { Db } from "../db/index.ts";
 import { envVar } from "../env.ts";
 import type { ExecResult, KPod, KubeApi } from "./kube-api.ts";
-import { loadEnvs } from "../data/build/index.ts";
+import { addWorkspaceCalls, loadEnvs, loadRunningSeeds, loadToolCalls, markCalls } from "../data/build/index.ts";
 import { envSettings } from "./envs.ts";
 import { MIRROR_WAIT_CONTAINER, PULL_REASONS } from "./pods.ts";
 import { cutMiddle, seconds } from "./workspace-tool-specs.ts";
@@ -22,7 +27,7 @@ import { isNodeToolchain, LOCK_SOURCE_EXIT, NODE_OFFLINE_EXPORTS, nodeInstall, W
 import {
   FETCH_CONTAINER, FETCH_DEADLINE_SEC, FETCH_LIMIT_SEC, FETCH_LOG_TAIL, FETCH_START_MS, fetchCommand, fetchPodName, fetchSelector, NODE_COPY_EXIT, nodeFetchCommand, workspaceFetchPodSpec,
 } from "./workspace-pods.ts";
-import { cleanOutput, execInWorkspace, getWorkspace, type WorkspaceRow } from "./workspaces.ts";
+import { CALL_GRACE_MS, cleanOutput, execInWorkspace, getWorkspace, MAX_CALL_OUTPUT, type WorkspaceRow } from "./workspaces.ts";
 import { effect } from "../db/effects.ts";
 import { isFenced } from "../db/fence.ts";
 
@@ -266,3 +271,145 @@ async function lockDiff(db: Db, api: KubeApi, w: WorkspaceRow, log: string, ms: 
   const diff = cleanOutput(cutMiddle(r.stdout));
   return { text: `${head}${out}\n${diff ? `Cargo.lock changes against the base commit:\n${diff}` : "No Cargo.lock changes against the base commit."}` };
 }
+
+// ---- the seed's fetch, beside the model call --------------------------------------------
+
+/** The tools that run in the tree with its dependencies, and so wait for a seed fetch in flight. File reads and edits do not. */
+export const NEEDS_DEPENDENCIES: ReadonlySet<string> = new Set(["shell", "app_start", "fetch_dependencies"]);
+/** How often a wait on a fetch another process runs reads its row. */
+const SEED_POLL_MS = 3000;
+
+/** One seed fetch this process runs: `done` never rejects. `told`: a tool call has returned its failure. */
+type SeedFetch = { row: number; node: boolean; done: Promise<FetchResult>; settled: boolean; told: boolean };
+/** By workspace id: the seed fetch this process runs, or the one that failed until a tool call has returned its failure. */
+const seedFetches = new Map<number, SeedFetch>();
+
+/** The directory a `seed` row's arguments name for a dependency fetch, or null for any other seed step. */
+export function seedFetchDir(args: string): string | null {
+  try {
+    const a = JSON.parse(args) as { fetch?: unknown };
+    return typeof a?.fetch === "string" ? a.fetch : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * What a session is told when the seed's fetch failed: a build that fails on a missing package or crate is not the code's
+ * fault. The note a session's prompt carried when the model call was made only after the fetch.
+ */
+export function seedFetchFailure(text: string, node: boolean): string {
+  const said = text.trim().split("\n").slice(-3).join(" / ").slice(0, 400);
+  return node
+    ? `Note: fetching and installing the packages of pnpm-lock.yaml failed at seed, so node_modules may be missing or incomplete. A build, check or test that fails on a missing package is not a fault of the code. The fetch said: ${said}`
+    : `Note: fetching the crates of the changed Cargo.lock files failed at seed, so some may be missing. A build that fails on a missing crate is not a fault of the code. The fetch said: ${said}`;
+}
+
+/** Runs the fetch of seed row `row` in the background and records it as this process's fetch of the workspace. */
+function runSeedFetch(db: Db, api: KubeApi, w: Pick<WorkspaceRow, "id" | "toolchain">, row: number, dir: string, o: { now?: () => number; log?: (line: string) => void }): SeedFetch {
+  const now = o.now ?? Date.now;
+  // A fetch of an earlier seed of the workspace still running finishes first: two fetches never write the same tree and store.
+  const prior = seedFetches.get(w.id)?.done;
+  const f: SeedFetch = { row, node: isNodeToolchain(w.toolchain), settled: false, told: false, done: Promise.resolve({ text: "" }) };
+  f.done = (async (): Promise<FetchResult> => {
+    await prior;
+    let r: FetchResult;
+    try {
+      r = await fetchDependencies(db, api, w.id, row, dir, { now });
+    } catch (e) {
+      r = failed(`the fetch could not run: ${cleanOutput(Buffer.from((e as Error)?.message ?? String(e))).slice(0, 300)}`);
+    }
+    try {
+      await markCalls(db, [{ id: row, set: { state: r.isError ? "failed" : "done", result: JSON.stringify({ output: r.text.slice(0, MAX_CALL_OUTPUT) }), finished_at: new Date(now()).toISOString() } }]);
+      o.log?.(`workspace ${w.id}: dependencies ${r.isError ? "not fetched" : "fetched"}`);
+    } catch { /* the database is closed: the process is ending, and the next job takes the row over */ }
+    f.settled = true;
+    // A fetch that succeeded has nothing to tell: the calls that wait hold it, later ones find no running row.
+    if (!r.isError && seedFetches.get(w.id) === f) seedFetches.delete(w.id);
+    return r;
+  })();
+  seedFetches.set(w.id, f);
+  return f;
+}
+
+/**
+ * Starts the dependency fetch of a seeded tree at `dir`: records its running `seed` row, then fetches in the background, so the
+ * model call is made without waiting for it. Returns the row.
+ */
+export async function startSeedFetch(db: Db, api: KubeApi, w: Pick<WorkspaceRow, "id" | "toolchain">, dir: string, o: { now?: () => number; log?: (line: string) => void } = {}): Promise<number> {
+  const now = o.now ?? Date.now;
+  const iso = new Date(now()).toISOString();
+  const row = (await addWorkspaceCalls(db, [{
+    workspace_id: w.id, n: null, tool: "seed", args: JSON.stringify({ fetch: dir }), state: "running", result: null, created_at: iso, started_at: iso,
+    deadline_at: new Date(now() + DEPENDENCIES_CALL_MS + CALL_GRACE_MS).toISOString(), finished_at: null, run_id: null,
+  }]))[0]!;
+  runSeedFetch(db, api, w, row, dir, o);
+  return row;
+}
+
+/**
+ * The job's takeover of the workspace's seed fetch when it starts serving the workspace's tool calls: a running fetch row that no
+ * fetch of this process runs was left by a process that ended (a runner restart). The newest such row is fetched again on the same
+ * row, which waits for its fetch pod when that still runs; older ones, and all of them when this process runs a later fetch, were
+ * superseded and are failed.
+ */
+export async function adoptSeedFetches(db: Db, api: KubeApi, workspaceId: number, o: { now?: () => number } = {}): Promise<void> {
+  const now = o.now ?? Date.now;
+  const mine = seedFetches.get(workspaceId);
+  const left = (await loadRunningSeeds(db, [workspaceId])).filter((r) => seedFetchDir(r.args) !== null && r.id !== mine?.row);
+  if (!left.length) return;
+  const newest = left.at(-1)!;
+  const take = mine && (!mine.settled || mine.row > newest.id) ? undefined : newest;
+  const old = left.filter((r) => r !== take);
+  const iso = new Date(now()).toISOString();
+  if (old.length) {
+    await markCalls(db, old.map((r) => ({ id: r.id, where: ["running"], set: { state: "failed", result: JSON.stringify({ output: "failed: a later fetch of the workspace took its place after the job restarted" }), finished_at: iso } })));
+  }
+  if (!take) return;
+  const w = await getWorkspace(db, workspaceId);
+  if (!w) return;
+  await markCalls(db, [{ id: take.id, where: ["running"], set: { deadline_at: new Date(now() + DEPENDENCIES_CALL_MS + CALL_GRACE_MS).toISOString() } }]);
+  runSeedFetch(db, api, w, take.id, seedFetchDir(take.args)!, o);
+}
+
+/**
+ * Waits for the workspace's seed fetch, for a tool call that needs the dependencies (NEEDS_DEPENDENCIES). Returns what the call
+ * returns in place of running when the fetch failed: to every call that waited for it, and to the first call after it ended. Null:
+ * run the call. A fetch row that another process runs is read until it ends, or until its deadline has passed.
+ */
+export async function seedFetchWait(db: Db, workspaceId: number, o: { pollMs?: number } = {}): Promise<string | null> {
+  const f = seedFetches.get(workspaceId);
+  if (f) {
+    const waited = !f.settled;
+    const r = await f.done;
+    if (seedFetches.get(workspaceId) === f && (!r.isError || f.told)) seedFetches.delete(workspaceId);
+    if (!r.isError || (!waited && f.told)) return null;
+    f.told = true;
+    return failureResult(seedFetchFailure(r.text, f.node));
+  }
+  let waited = false;
+  for (;;) {
+    const row = (await loadRunningSeeds(db, [workspaceId])).find((r) => seedFetchDir(r.args) !== null);
+    if (!row || (row.deadline_at !== null && row.deadline_at < new Date().toISOString())) break;
+    waited = true;
+    await new Promise((r) => setTimeout(r, o.pollMs ?? SEED_POLL_MS));
+  }
+  if (!waited) return null;
+  const w = await getWorkspace(db, workspaceId);
+  const last = await lastSeedFetch(db, workspaceId);
+  return last?.state === "failed" ? failureResult(seedFetchFailure(last.output, !!w && isNodeToolchain(w.toolchain))) : null;
+}
+
+/** The workspace's latest seed fetch row: its state and output. */
+async function lastSeedFetch(db: Db, workspaceId: number): Promise<{ state: string; output: string } | null> {
+  const row = (await loadToolCalls(db, workspaceId, { tool: "seed" })).filter((r) => seedFetchDir(r.args) !== null).at(-1);
+  if (!row) return null;
+  let output = "";
+  try {
+    const o = JSON.parse(row.result ?? "{}") as { output?: unknown; text?: unknown };
+    output = typeof o.output === "string" ? o.output : typeof o.text === "string" ? o.text : "";
+  } catch { /* unreadable: no text */ }
+  return { state: row.state, output };
+}
+
+const failureResult = (note: string): string => `not run: AutoCraft's fetch of the workspace's dependencies failed; call it again to run it as the workspace is.\n\n${note}`;

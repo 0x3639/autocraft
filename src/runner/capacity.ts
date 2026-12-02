@@ -5,7 +5,10 @@ import { envSettings } from "../build/envs.ts";
 import type { RoomState } from "../remote/room.ts";
 import type { Db } from "../db/index.ts";
 
-/** Jobs that use neither a Task Runner nor a pod: sync, classification with Jev, labels, merges, status comments. */
+/**
+ * Jobs that use neither a Task Runner nor a pod: sync, classification with Jev, labels, merges, status comments, readings and
+ * commands. `task` jobs leave this many of the cap free (src/runner/runner.ts startJobs).
+ */
 export const JOBS_OTHER = 6;
 /** The fewest job processes, whatever the capacity reads: work that needs neither keeps running while no Task Runner is connected. */
 export const JOBS_FLOOR = 8;

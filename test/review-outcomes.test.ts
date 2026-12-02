@@ -200,6 +200,8 @@ test("a diff neither GitHub nor git gives backs off with its reason named, and t
   const error = "GitHub does not serve the diff (the diff is over GitHub's size limit); git: commit 1a2b3c4 could not be fetched";
   const before = await reviewBeforeRun({} as Db, task(), deps({ prDiff: async () => ({ ok: false, tooLarge: false, error }) }));
   assert.ok("end" in before && before.end.end === "unread", "the review ends before its seed, with no pod");
+  // An issue's review has no pull request diff: GitHub's 404 for one does not end it.
+  assert.ok("task" in await reviewBeforeRun({} as Db, task({ scope: "issue" }), deps({ prDiff: async () => ({ ok: false, tooLarge: false, error: "gh: Not Found (HTTP 404)" }) })), "an issue review runs");
   if (!("end" in before) || before.end.end !== "unread") return;
   const end = before.end;
 

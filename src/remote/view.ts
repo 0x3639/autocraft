@@ -33,7 +33,7 @@ export async function loadView(db: Db, now: number = Date.now()): Promise<Remote
   return { now, snapshot, ...models };
 }
 
-const DEFAULTS: UserSettings = { reserve: { fiveHour: 20, weekly: 20 }, repos: [], maxCalls: null, interactiveSlots: null, manualOnly: false, skipTasks: [], taskItems: "all", runnerPrivate: false, fixRedMain: false, fixRedMainRepos: [] };
+const DEFAULTS: UserSettings = { reserve: { fiveHour: 20, weekly: 20 }, repos: [], interactiveSlots: null, manualOnly: false, skipTasks: [], taskItems: "all", runnerPrivate: false, fixRedMain: false, fixRedMainRepos: [] };
 
 /** A runner user's settings (the defaults for a login the snapshot does not hold). */
 export const settingsOf = (s: RunnerSnapshot, login: string): UserSettings => s.settings.get(login.toLowerCase()) ?? DEFAULTS;
@@ -62,16 +62,19 @@ export const takesCalls = (r: RunnerRow): boolean => r.role === "maintainer" || 
 export const isActive = (r: RunnerRow, now: number): boolean =>
   (r.beatAt ?? -Infinity) >= now - LIVE_LEASE_MS || (r.idleClaimAt ?? -Infinity) >= now - IDLE_FRESH_MS;
 
-/** A runner's slots that are free now: its slots less the fast lane (with two or more slots) less its leases outside the own lane. */
-export const freeSlotsOf = (r: RunnerRow): number => {
-  const all = r.slots ?? 1;
-  return Math.max(0, all - (all >= 2 ? 1 : 0) - r.leased);
-};
+/**
+ * A runner's slots that are free now: its slots less the fast lane (with two or more slots), at most its Max calls at once, less
+ * its leases outside the own lane. `past`: for a person's core task, less only the leases that are not background calls
+ * (RunnerRow.yielding): the task's bound call takes the next slot that frees, ahead of the background queue. `max: false`: its slots
+ * alone, without its Max calls at once.
+ */
+export const freeSlotsOf = (r: RunnerRow, o: { past?: boolean; max?: boolean } = {}): number =>
+  Math.max(0, slotsLimitOf(r, o.max ?? true) - r.leased + (o.past ? r.yielding : 0));
 
-/** The calls the login may still start under its Max calls at once (Infinity without a limit). */
-export const callsLeftOf = (s: RunnerSnapshot, login: string): number => {
-  const max = settingsOf(s, login).maxCalls;
-  return max === null ? Infinity : Math.max(0, max - (s.leasedByLogin.get(login.toLowerCase())?.leased ?? 0));
+/** The calls a runner runs at once in its slots: the slots it reported (the fast lane not counted) up to its Max calls at once (`max`). */
+export const slotsLimitOf = (r: Pick<RunnerRow, "slots" | "maxCalls">, max = true): number => {
+  const all = r.slots ?? 1, slots = all - (all >= 2 ? 1 : 0);
+  return max ? Math.min(slots, r.maxCalls) : slots;
 };
 
 /**

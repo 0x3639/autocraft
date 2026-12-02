@@ -19,6 +19,7 @@ import type { FailingTest } from "../../item/contract.ts";
 import { optionalChecks } from "../../optional-checks.ts";
 import { readFailure, type CiFailure } from "../../task/ci-logs.ts";
 import { flakeConfig, knownFlakesIn, learnFlakes, passedSince } from "../flakes.ts";
+import { queueAuthors } from "./authors.ts";
 import { buildCar, REPIN_BELOW } from "./build.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
 import { failingOf as storedFailing, UNREPORTED_NOTE } from "./ci.ts";
@@ -281,12 +282,13 @@ export async function startLayers(ctx: PassCtx, input: StartInput): Promise<Car[
   const actor = await pipelineActor(ctx.db, ctx.repo, ctx.deps.exec, ctx.deps.bot);
   const resolution = resolutionLookup(ctx.db, ctx.repo, ctx.git);
   const repin = repinHook(await repinEnvFor(ctx, input.root, { name: actor.name, email: actor.email }));
+  const authors = await queueAuthors(ctx.db, ctx.queue);
   const news: NewCar[] = [];
   const held = new Set<number>();
   let cur = input.base;
   for (const [i, layer] of layers.entries()) {
     if (!layer.length) continue;
-    const built = await buildCar(ctx.git, { repo: ctx.repo, base: cur, prs: layer, who: { name: actor.name, email: actor.email }, resolution, repin });
+    const built = await buildCar(ctx.git, { repo: ctx.repo, base: cur, prs: layer, who: { name: actor.name, email: actor.email }, authors, resolution, repin });
     for (const e of resolutionEvents(ctx.repo, built)) await ctx.emit(e);
     for (const l of built.later) await ctx.emit({ kind: "left-car", item: { repo: ctx.repo, number: l.number }, car: input.splitOf, reason: l.why });
     if (!built.merged.length) continue;

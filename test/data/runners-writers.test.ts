@@ -84,13 +84,12 @@ both("loadUserSettings: raw values with defaults, the stored `fast` item choice 
   const q = queryDb(db);
   const at = "2026-06-01T00:00:00.000Z";
   await q.run(q.k.insertInto("main.user_settings").values([
-    { login: "Ann", key: "task_items", value: "fast", updated_at: at }, { login: "Ann", key: "max_calls", value: "3", updated_at: at }, { login: "Ann", key: "manual_only", value: "1", updated_at: at },
+    { login: "Ann", key: "task_items", value: "fast", updated_at: at }, { login: "Ann", key: "manual_only", value: "1", updated_at: at },
     { login: "Ann", key: "repos", value: JSON.stringify(["b", "a"]), updated_at: at }, { login: "Ann", key: "reserve_weekly", value: "50", updated_at: at },
   ]));
   const s = await loadUserSettings(db, ["ann", "nobody"]);
-  assert.deepEqual(s.get("ann"), { reserve: { fiveHour: 20, weekly: 50 }, repos: ["a", "b"], maxCalls: 3, interactiveSlots: null, manualOnly: true, skipTasks: [], taskItems: "started", runnerPrivate: false, fixRedMain: false, fixRedMainRepos: [] });
+  assert.deepEqual(s.get("ann"), { reserve: { fiveHour: 20, weekly: 50 }, repos: ["a", "b"], interactiveSlots: null, manualOnly: true, skipTasks: [], taskItems: "started", runnerPrivate: false, fixRedMain: false, fixRedMainRepos: [] });
   assert.equal(s.get("nobody")!.manualOnly, false);
-  assert.equal(s.get("nobody")!.maxCalls, null);
 });
 
 both("passages: rows added in one insert are counted per call and run", async ({ db }) => {

@@ -2,7 +2,8 @@
 // any pod is made; with one, the fetch pod runs on the workspace's volume with network `mirror` and the mirror's
 // hostAliases, and the tool returns the Cargo.lock diff against the base commit (git run on a local checkout standing in
 // for /work/src) and deletes the pod. A Node workspace's seed fetches its packages in a pod of the fetch class, with or without a
-// crate mirror, and only then installs them offline in the workspace pod.
+// crate mirror, and only then installs them offline in the workspace pod. The seed's fetch runs beside the model call: a shell
+// call waits for it and returns its failure, a read does not wait.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync, appendFileSync } from "node:fs";
@@ -12,6 +13,7 @@ import { createEnv } from "../src/build/envs.ts";
 import type { ExecOptions, ExecResult, KPod, KubeApi } from "../src/build/kube-api.ts";
 import { WorkspaceSession } from "../src/build/workspace-tools.ts";
 import { createWorkspace, getWorkspace, moveWorkspace } from "../src/build/workspaces.ts";
+import { seedFetchWait, startSeedFetch } from "../src/build/workspace-fetch.ts";
 import { fetchIfNeeded } from "../src/task/workspace.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
@@ -114,7 +116,8 @@ test("a Node workspace's seed fetches the lockfile's packages in a fetch-class p
   kube.created.length = 0;
   kube.events.length = 0;
   const r = await fetchIfNeeded({ db, api, log: () => {} }, (await getWorkspace(db, id))!, base);
-  assert.equal(r.state, "fetched", JSON.stringify(r));
+  assert.equal(r.state, "started", JSON.stringify(r));
+  assert.equal(await seedFetchWait(db, id), null, "the fetch succeeded");
   assert.deepEqual(kube.events.map((e) => e.split(" ").slice(0, 2).join(" ")), ["exec git", "exec git", "pod fetch", "exec sh"], "package.json is compared with the base, then the fetch pod runs, the install after it");
   const pod = kube.created[0]!;
   assert.equal(pod.spec.hostAliases, undefined, "a fetch-class pod does not go through the crate mirror");
@@ -123,4 +126,28 @@ test("a Node workspace's seed fetches the lockfile's packages in a fetch-class p
   assert.doesNotMatch(fetch, /pnpm install/, "with package.json unchanged, nothing is resolved or installed where the network is");
   assert.match(kube.events[3]!, /pnpm install --offline --frozen-lockfile/);
   assert.doesNotMatch(kube.events[3]!, /pnpm fetch/);
+});
+
+test("a shell call made while the seed's fetch runs waits for it and returns its failure; a read does not wait", async () => {
+  const id = await workspace("mirrored");
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  const slow = Object.create(api) as KubeApi;
+  slow.createPod = async () => {
+    await gate;
+    throw new Error("no room on any node");
+  };
+  await startSeedFetch(db, slow, (await getWorkspace(db, id))!, "/work/src");
+  const queue = async (tool: string, args: object) => Number((await db.get(db.k.insertInto("workspace_calls")
+    .values({ workspace_id: id, tool, args: JSON.stringify(args), state: "running", created_at: new Date().toISOString() }).returning("id")))!.id);
+  const session = new WorkspaceSession(db, slow, id);
+  let shellDone = false;
+  const shell = session.call("shell", { command: "cargo build" }, await queue("shell", { command: "cargo build" })).finally(() => { shellDone = true; });
+  await session.call("read", { path: "/work/src/Cargo.toml" }, await queue("read", { path: "/work/src/Cargo.toml" }));
+  assert.equal(shellDone, false, "the read ran while the shell call still waits for the fetch");
+  release();
+  const r = await shell;
+  assert.ok(r.isError, r.text);
+  assert.match(r.text, /^not run: .*dependencies failed/);
+  assert.match(r.text, /fetching the crates .* failed at seed.*no room on any node/s);
 });

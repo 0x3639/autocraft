@@ -29,9 +29,7 @@ export function pickerLoginsOf(s: RunnerSnapshot, now: number): Set<string> {
   const out = new Set<string>();
   for (const r of s.runners) {
     const login = r.login.toLowerCase();
-    if (out.has(login) || r.reportedAt === null || r.reportedAt < now - STATUS_FRESH_MS || s.cooled.has(r.tokenId)) continue;
-    const max = s.settings.get(login)?.maxCalls ?? null;
-    if (max !== null && (s.leasedByLogin.get(login)?.leased ?? 0) >= max) continue;
+    if (out.has(login) || r.reportedAt === null || r.reportedAt < now - STATUS_FRESH_MS || s.cooled.has(r.tokenId) || r.leased >= r.maxCalls) continue;
     out.add(login);
   }
   return out;

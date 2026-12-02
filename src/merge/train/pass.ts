@@ -16,6 +16,7 @@ import { mainFailingAt, newAgainst } from "../../mainci/no-new.ts";
 import { ownerOf } from "../../owners.ts";
 import { CAR_PUBLISH_BACKOFF_MIN, CAR_PUBLISH_RETRY_MIN, CAR_PUBLISH_TRIES } from "../../stages/registry.ts";
 import { BatchGit } from "../batch-git.ts";
+import { queueAuthors } from "./authors.ts";
 import { buildBurst, type BurstCar } from "./build.ts";
 import { githubCarCi, MEMBER_LEFT, NOT_GRANTED, silentCar, UNREPORTED_NOTE } from "./ci.ts";
 import { closeRule } from "./close.ts";
@@ -396,10 +397,11 @@ async function buildAndStart(ctx: PassCtx, train: Train, layers: Waiting[][], ma
     const who = author ?? await pipelineActor(ctx.db, repo, ctx.deps.exec, ctx.deps.bot);
     const resolution = resolutionLookup(ctx.db, repo, ctx.git);
     const repin = repinHook(await repinEnvFor(ctx, top ? top.root : base, { name: who.name, email: who.email }));
+    const authors = await queueAuthors(ctx.db, ctx.queue);
     let cur = base;
     for (const g of groups) {
       if (!g.length) continue;
-      const b = await buildBurst(ctx.git, { repo, base: cur, layers: g.map((l) => l.map((w) => ({ number: w.item.number, head: w.head }))), who: { name: who.name, email: who.email }, resolution, repin });
+      const b = await buildBurst(ctx.git, { repo, base: cur, layers: g.map((l) => l.map((w) => ({ number: w.item.number, head: w.head }))), who: { name: who.name, email: who.email }, authors, resolution, repin });
       for (const e of resolutionEvents(repo, b)) await ctx.emit(e);
       for (const l of b.later) ctx.log(`  ${repo}#${l.number}: waits for the next car: ${l.why}`);
       built.push(...b.cars);

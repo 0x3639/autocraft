@@ -11,6 +11,7 @@ import { frame } from "../../itemtools/server/tools.ts";
 import * as modelQueue from "../api/model-queue.ts";
 import * as userSettings from "../api/user-settings.ts";
 import { MAX_RESERVE, userReserve } from "../../remote/reserve.ts";
+import { MAX_CALLS_MAX } from "../../remote/max-calls.ts";
 import { parseItemRef } from "../api/item-ref.ts";
 import * as v2Queue from "../api/v2/queue.ts";
 import * as adm from "../api/admin.ts";
@@ -24,6 +25,8 @@ import type { ItemsRow } from "../api/v2/shapes.ts";
 import { loadItemRows } from "../../data/item/index.ts";
 import { hasSyncRequests, loadComments, loadItemReads, loadItems, loadPrMirror, requestReadsAfter } from "../../data/mirror/index.ts";
 import { reader, veiled } from "../api/v2/common.ts";
+import { loadLaneState } from "../../data/jobs/index.ts";
+import { scaleOf, scaleText, SCALE_MARK } from "../../runner/scale.ts";
 import { setTimeout as sleep } from "node:timers/promises";
 import { callStatus, claimableCalls } from "../../remote/calls.ts";
 import { BuildError } from "../../build/envs.ts";
@@ -53,6 +56,7 @@ import { listRevisions, textAt } from "../../data/prompts/index.ts";
 import * as v2Item from "../api/v2/item.ts";
 import * as v2Events from "../api/v2/events.ts";
 import * as v2Request from "../api/v2/request.ts";
+import { ITEMS_MAX } from "../api/v2/request.ts";
 import * as v2Github from "../api/v2/github.ts";
 import * as v2Home from "../api/v2/home.ts";
 import * as v2Stats from "../api/v2/stats.ts";
@@ -137,7 +141,7 @@ const MODEL_PICK_INSTRUCTIONS = ` pick_model_call reserves a call for your user'
 // ---- arguments ------------------------------------------------------------
 
 class BadArgs extends Error {}
-type Kind = "reserve" | "count" | "number" | "repos" | "repo" | "id" | "text" | "body" | "rev" | "limit" | "cursor" | "item" | "flag" | "parts";
+type Kind = "reserve" | "count" | "number" | "repos" | "repo" | "id" | "text" | "body" | "rev" | "limit" | "cursor" | "item" | "items" | "flag" | "parts";
 const REPO = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 
 function args(raw: unknown, spec: Record<string, Kind>, required: string[] = []): Record<string, string | number | boolean> {
@@ -156,7 +160,7 @@ function args(raw: unknown, spec: Record<string, Kind>, required: string[] = [])
       continue;
     }
     if (t === "limit" || t === "reserve" || t === "count") {
-      const [lo, hi] = t === "limit" ? [1, LIST_MAX] : t === "reserve" ? [0, MAX_RESERVE] : [k === "max_calls" ? 1 : 0, 1_000_000];
+      const [lo, hi] = t === "limit" ? [1, LIST_MAX] : t === "reserve" ? [0, MAX_RESERVE] : k === "max_calls" ? [1, MAX_CALLS_MAX] : [0, 1_000_000];
       if (!Number.isInteger(v) || (v as number) < lo || (v as number) > hi) throw new BadArgs(`"${k}" must be a whole number from ${lo} to ${hi}`);
       out[k] = v as number;
       continue;
@@ -165,6 +169,11 @@ function args(raw: unknown, spec: Record<string, Kind>, required: string[] = [])
       const r = typeof v === "number" ? String(v) : v;
       if (typeof r !== "string" || !/^(?:[1-9]\d{0,8}|release|active)$/.test(r)) throw new BadArgs(`"${k}" must be a revision number, release or active`);
       out[k] = r;
+      continue;
+    }
+    if (t === "items") {
+      if (!Array.isArray(v) || v.length === 0 || v.length > ITEMS_MAX || !v.every((x) => typeof x === "string" && x.length <= 300 && !/[\0-\x1f]/.test(x))) throw new BadArgs(`"${k}" must be a list of 1 to ${ITEMS_MAX} items`);
+      out[k] = v as unknown as string;
       continue;
     }
     if (t === "parts") {
@@ -202,6 +211,7 @@ const reqOf = (user: User, o: { method?: Req["method"]; params?: Record<string, 
 // ---- tools ------------------------------------------------------------------
 
 const ITEM_HELP = "The item: a GitHub URL, repo#number or owner/repo#number.";
+const ITEMS_HELP = `Instead of item, up to ${ITEMS_MAX} items to send it to at once, each as item takes it: the same as selecting them on the Items page. Each item gets its own reply line.`;
 /** The longest read_item waits for a read from GitHub it asked for. */
 const REFRESH_WAIT_MAX = 30;
 /** search_items: the Items page's views, the GitHub states and AutoCraft states it filters by, and the steps. */
@@ -232,7 +242,7 @@ export const TOOLS = [
   },
   {
     name: "stats",
-    description: "The overview of Home and the Stats page over the repositories you can see: items per state, each repository's queued, working, asking and waiting items, the tasks running now (and on whose Task Runner, staff only), the connected Task Runners (staff only), and the last 7 days of tasks per kind with how they ended (cost: staff only).",
+    description: "The overview of Home and the Stats page over the repositories you can see: items per state, each repository's queued, working, asking and waiting items, the tasks running now (and on whose Task Runner, staff only), the connected Task Runners (staff only), and the last 7 days of tasks per kind with how they ended (cost: staff only); for staff also the runner's latest scale reading (writer-lock waits and holds, connections per role, task runs, job memory).",
     inputSchema: { type: "object", additionalProperties: false, properties: {} },
     annotations: { readOnlyHint: true },
   },
@@ -321,9 +331,10 @@ export const WORKFLOW_COMMAND_TOOLS = [
     name: "command",
     description: `Sends a command to an item, as your user and with their permissions: the same text and the same reply as a GitHub comment or the dashboard's command box. Commands: ${listed().filter((e) => e.kind !== "outcome" && !(e.kind === "skill" && e.answer)).map((e) => `${e.usage} (${t(e.summary)})`).join("; ")}. In answer to an open recommendation, "yes" runs it as written; drop and fix name its parts. The reply says what runs and when AutoCraft comes back; an unclear text runs nothing.`,
     inputSchema: {
-      type: "object", additionalProperties: false, required: ["item", "text"],
+      type: "object", additionalProperties: false, required: ["text"],
       properties: {
         item: { type: "string", description: ITEM_HELP },
+        items: { type: "array", minItems: 1, maxItems: ITEMS_MAX, items: { type: "string" }, description: ITEMS_HELP },
         text: { type: "string", maxLength: COMMAND_TEXT_MAX, description: "The command in words, e.g. \"fix-up and merge\", \"urgent\", \"yes\", \"drop 2\". Send only what your user chose." },
         asked: { type: "string", maxLength: 40, description: "With an answer to a recommendation: the question id get_item gave with the recommendation your user read. An answer to one that was replaced since runs nothing." },
       },
@@ -334,9 +345,10 @@ export const WORKFLOW_COMMAND_TOOLS = [
     name: "run_skill",
     description: `Starts one skill on an item, as your user and with their permissions, without free text: the same reply as the command tool. Skills: ${listed().filter((e) => e.kind !== "outcome").map((e) => `${e.name} (${t(e.summary)})`).join("; ")}. Also ask (a question for the model; instructions is the question) and do (a change in your user's words). Send only what your user chose.`,
     inputSchema: {
-      type: "object", additionalProperties: false, required: ["item", "skill"],
+      type: "object", additionalProperties: false, required: ["skill"],
       properties: {
         item: { type: "string", description: ITEM_HELP },
+        items: { type: "array", minItems: 1, maxItems: ITEMS_MAX, items: { type: "string" }, description: ITEMS_HELP },
         skill: { type: "string", enum: runnableSkillNames(), description: "The skill's name." },
         instructions: { type: "string", maxLength: COMMAND_TEXT_MAX, description: "Your user's words, passed on as written: instructions for fix-up, fix, implement, merge or do; the question for ask; words for the author for ask author; the reason for close (completed, not planned, duplicate of <item>); the weight for weight (urgent, high, low or 1-10); the pull request for autorepin and ignore." },
         parts: { type: "array", items: { type: "integer", minimum: 1 }, description: "Part numbers of the item's plan, for fix-up, fix and drop." },
@@ -488,7 +500,7 @@ export const WORK_READ_TOOLS = [
 export const RUNNER_TOOLS = [
   {
     name: "list_runners",
-    description: "Your user's Task Runners as on the Connect page: id, name, machine, readiness, last seen, harness, version, agent access, whether it sends commands, made and expiry.",
+    description: "Your user's Task Runners as on the Connect page: id, name, machine, readiness, last seen, harness, version, Max calls at once, agent access, whether it sends commands, made and expiry.",
     inputSchema: { type: "object", additionalProperties: false, properties: {} },
     annotations: { readOnlyHint: true },
   },
@@ -496,6 +508,15 @@ export const RUNNER_TOOLS = [
     name: "rename_runner",
     description: "Renames one of your user's Task Runners by its id from list_runners; an operator may rename anyone's.",
     inputSchema: { type: "object", additionalProperties: false, required: ["id", "label"], properties: { id: { type: "integer", minimum: 1 }, label: { type: "string", maxLength: runnersApi.RUNNER_LABEL_MAX } } },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: "set_runner_settings",
+    description: "Sets one of your user's Task Runners' own settings, as its row on the Connect page does: max_calls, its Max calls at once (the most calls that Task Runner runs together; 4 until set). Name the runner by its id or its name from list_runners.",
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["runner", "max_calls"],
+      properties: { runner: { type: "string", description: "The Task Runner's id or name, as list_runners shows them." }, max_calls: { type: "integer", minimum: 1, maximum: MAX_CALLS_MAX } },
+    },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
@@ -676,8 +697,6 @@ export const SETTINGS_TOOLS = [
         reserve_five_hour: { type: "integer", minimum: 0, maximum: 90, description: "Percent of the 5-hour plan window kept free." },
         reserve_weekly: { type: "integer", minimum: 0, maximum: 90, description: "Percent of the weekly plan window kept free." },
         repos: { type: "array", items: { type: "string" }, description: "Repos your Task Runners take calls from; [\"all\"] or an empty list takes every repo." },
-        max_calls: { type: "integer", minimum: 1, description: "The most calls your Task Runners run at once." },
-        no_max_calls: { type: "boolean", description: "Remove the limit on calls at once." },
         interactive_slots: { type: "integer", minimum: 0, description: "Slots for interactive calls such as Discord replies." },
         manual_only: { type: "boolean", description: "Take only the calls you picked, calls for work you started or approved, and follow-ups of your own sessions." },
         fix_red_main: { type: "boolean", description: "Take Fix red main calls of fix_red_main_repos on repos where Fix red main is on, also under manual only; it adds no other work." },
@@ -1050,6 +1069,11 @@ const itemArg = (s: unknown): { repo: string; number: number } => {
   }
 };
 const refText = (r: { repo: string; number: number }): string => `${r.repo}#${r.number}`;
+/** The items of a command or skill call: `item`, or the `items` list; exactly one of them. */
+const itemsArg = (a: Record<string, unknown>): { repo: string; number: number }[] => {
+  if ((a.item === undefined) === (a.items === undefined)) throw new BadArgs(`give "item" or "items", not both or neither`);
+  return a.item !== undefined ? [itemArg(a.item)] : (a.items as unknown as string[]).map(itemArg);
+};
 
 async function needWorkflowItem(env: McpEnv, r: { repo: string }): Promise<User> {
   const user = await env.user(false);
@@ -1075,7 +1099,7 @@ async function myItems(env: McpEnv, raw: unknown): Promise<ToolResult> {
 function helpText(): ToolResult {
   const lines = listed().map((e) => `${e.usage}${e.kind === "skill" && e.answer ? " (answer to a plan only)" : ""}: ${t(e.does)} ${t(e.back)} Example: ${e.example}`);
   return { text: [t("Reply to go ahead with an open recommendation, or write what to do instead. AutoCraft waits for an unambiguous instruction."), ...lines, "",
-    "The other tools do what the dashboard's pages do: get_item, item_history, read_item and mark_notes_read for an item; my_items, search_items, list_repos, stats and list_merge_queue to find work; get_merge_report for a repository's merge report; set_repo_switch, set_fix_red_main, set_optional_check, set_build_feature, set_merge_settings, set_merge_dry_run, set_merge_check and resume_breaker for a repository's settings; list_jobs, cancel_job, list_tasks and cancel_task for pipeline jobs and build tasks; list_prompts, get_prompt, check_prompt and edit_prompt for prompts; my_settings and the model call tools for Task Runners; list_tokens, create_token and revoke_token for your user's tokens; list_runners, rename_runner and revoke_runner for their Task Runners. The tools your user's role and credential may not use are not listed."].join("\n") };
+    "The other tools do what the dashboard's pages do: get_item, item_history, read_item and mark_notes_read for an item; my_items, search_items, list_repos, stats and list_merge_queue to find work; get_merge_report for a repository's merge report; set_repo_switch, set_fix_red_main, set_optional_check, set_build_feature, set_merge_settings, set_merge_dry_run, set_merge_check and resume_breaker for a repository's settings; list_jobs, cancel_job, list_tasks and cancel_task for pipeline jobs and build tasks; list_prompts, get_prompt, check_prompt and edit_prompt for prompts; my_settings and the model call tools for Task Runners; list_tokens, create_token and revoke_token for your user's tokens; list_runners, rename_runner, set_runner_settings and revoke_runner for their Task Runners. The tools your user's role and credential may not use are not listed."].join("\n") };
 }
 
 async function setRepoSwitch(env: McpEnv, raw: unknown): Promise<ToolResult> {
@@ -1090,14 +1114,15 @@ async function setRepoSwitch(env: McpEnv, raw: unknown): Promise<ToolResult> {
 
 async function sendCommand(env: McpEnv, raw: unknown): Promise<ToolResult> {
   requireCommands(env);
-  const a = args(raw, { item: "item", text: "text", asked: "text" }, ["item", "text"]);
+  const a = args(raw, { item: "item", items: "items", text: "text", asked: "text" }, ["text"]);
   if (a.asked !== undefined && !/^\d{1,12}$/.test(a.asked as string)) throw new BadArgs(`"asked" must be the question id get_item gave`);
-  const r = itemArg(a.item);
+  const items = itemsArg(a);
+  if (a.asked !== undefined && a.items !== undefined) throw new BadArgs(`"asked" answers one item's question; send it with "item"`);
   const user = await env.user(true);
   if (user.role !== "operator" && user.role !== "maintainer") throw new HttpError(403, `only operators and maintainers send commands; ${user.login} is a ${user.role}`);
   const q = a.asked === undefined ? undefined : Number(a.asked);
   if (q !== undefined && !Number.isInteger(q)) throw new BadArgs(`"asked" must be the question id get_item gave`);
-  const text = await sendCommandV2(env.db, user, { item: r, text: a.text as string, ...(q !== undefined ? { question: q } : {}) });
+  const text = await sendCommandV2(env.db, user, { items, text: a.text as string, ...(q !== undefined ? { question: q } : {}) });
   return { text: /has no write access to/.test(text) ? text + PERMISSION_HINT : text };
 }
 
@@ -1122,12 +1147,12 @@ async function withdrawMessage(env: McpEnv, raw: unknown): Promise<ToolResult> {
 
 async function runSkill(env: McpEnv, raw: unknown): Promise<ToolResult> {
   requireCommands(env);
-  const a = args(raw, { item: "item", skill: "id", instructions: "text", parts: "parts", approveMerge: "flag" }, ["item", "skill"]);
-  const r = itemArg(a.item);
+  const a = args(raw, { item: "item", items: "items", skill: "id", instructions: "text", parts: "parts", approveMerge: "flag" }, ["skill"]);
+  const items = itemsArg(a);
   const user = await env.user(true);
   if (user.role !== "operator" && user.role !== "maintainer") throw new HttpError(403, `only operators and maintainers start skills; ${user.login} is a ${user.role}`);
   const res = await runSkillV2(env.db, user, {
-    item: r, skill: a.skill as string,
+    items, skill: a.skill as string,
     ...(a.instructions !== undefined ? { instructions: a.instructions as string } : {}),
     ...(a.parts !== undefined ? { parts: a.parts as unknown as number[] } : {}),
     ...(a.approveMerge !== undefined ? { approveMerge: a.approveMerge as boolean } : {}),
@@ -1150,9 +1175,9 @@ async function listMergeQueue(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const staff = user.role !== "viewer";
   const prs = page.map((e) => ({
     item: `${e.item.repo}#${e.item.number}`, title: e.title, author: e.author, state: e.label, line: e.line, place: e.place, weight: e.weight,
-    car: e.car ? `${e.car.index} of ${e.car.of}` : null, approvedBy: staff ? e.approver : null, refused: e.refused, link: link(env, itemPath(e.item.repo, e.item.number)),
+    car: e.car ? e.car.index : null, carPr: e.car?.pr ?? null, approvedBy: staff ? e.approver : null, refused: e.refused, link: link(env, itemPath(e.item.repo, e.item.number)),
   }));
-  const cars = queue.repos.flatMap((r) => r.cars.map((c) => ({ repo: r.repo, car: `${c.index} of ${c.of}`, state: c.state, pr: c.pr, members: c.members.map((n) => `${r.repo}#${n}`), minutesLeft: c.minutesLeft,
+  const cars = queue.repos.flatMap((r) => r.cars.map((c) => ({ repo: r.repo, car: c.index, state: c.state, pr: c.pr, members: c.members.map((n) => `${r.repo}#${n}`), minutesLeft: c.minutesLeft,
     waitsOn: c.waitText, checks: c.checks.map((k) => ({ name: k.name, state: k.state, role: k.role, url: k.url })), openedAt: c.openedAt, ciStartedAt: c.ciStartedAt, ciEndsAt: c.ciEndsAt,
     feed: c.feed.map((f) => ({ at: f.at, event: f.kind, pr: f.number, detail: f.text })) })));
   const header = `${all.length} PR${all.length === 1 ? "" : "s"} in the merge queue; showing ${prs.length}.${next !== null ? ` More: call again with cursor "${next}".` : ""}`;
@@ -1178,8 +1203,8 @@ async function pickModelCall(env: McpEnv, raw: unknown, pick: boolean): Promise<
   return { text: pick ? `Picked model call ${a.id as string}: your user's Task Runners take it next.` : `Ended the pick of model call ${a.id as string}.` };
 }
 
-const settingsText = (r: { reserve: { fiveHour: number; weekly: number }; repos: string[]; maxCalls: number | null; interactiveSlots: number; manualOnly: boolean; fixRedMain: boolean; fixRedMainRepos: string[] }): string =>
-  `reserve kept free: 5-hour ${r.reserve.fiveHour}%, weekly ${r.reserve.weekly}%\nrepos: ${r.repos.length ? r.repos.join(", ") : "all"}\nmax calls at once: ${r.maxCalls ?? "no limit"}\ninteractive slots: ${r.interactiveSlots}\nmanual only: ${r.manualOnly ? "on" : "off"}` +
+const settingsText = (r: { reserve: { fiveHour: number; weekly: number }; repos: string[]; interactiveSlots: number; manualOnly: boolean; fixRedMain: boolean; fixRedMainRepos: string[] }): string =>
+  `reserve kept free: 5-hour ${r.reserve.fiveHour}%, weekly ${r.reserve.weekly}%\nrepos: ${r.repos.length ? r.repos.join(", ") : "all"}\ninteractive slots: ${r.interactiveSlots}\nmanual only: ${r.manualOnly ? "on" : "off"}` +
   `\nfix red main: ${r.fixRedMain ? `on, ${r.fixRedMainRepos.length ? r.fixRedMainRepos.join(", ") : "all repos"}` : "off"}`;
 
 /** my_settings: GET /api/me/settings. */
@@ -1190,7 +1215,7 @@ async function mySettings(env: McpEnv, raw: unknown): Promise<ToolResult> {
 
 /** set_my_settings: PUT /api/me/settings, with its checks and audit rows. */
 async function setMySettings(env: McpEnv, raw: unknown): Promise<ToolResult> {
-  const a = args(raw, { reserve_five_hour: "reserve", reserve_weekly: "reserve", repos: "repos", max_calls: "count", no_max_calls: "flag", interactive_slots: "count", manual_only: "flag", fix_red_main: "flag", fix_red_main_repos: "repos" });
+  const a = args(raw, { reserve_five_hour: "reserve", reserve_weekly: "reserve", repos: "repos", interactive_slots: "count", manual_only: "flag", fix_red_main: "flag", fix_red_main_repos: "repos" });
   const user = await env.user(true);
   const body: Record<string, unknown> = {};
   if (a.reserve_five_hour !== undefined || a.reserve_weekly !== undefined) {
@@ -1198,14 +1223,11 @@ async function setMySettings(env: McpEnv, raw: unknown): Promise<ToolResult> {
     body.reserve = { fiveHour: a.reserve_five_hour ?? was.fiveHour, weekly: a.reserve_weekly ?? was.weekly };
   }
   if (a.repos !== undefined) body.repos = (a.repos as unknown as string[]).includes("all") ? [] : a.repos;
-  if (a.max_calls !== undefined && a.no_max_calls) throw new BadArgs("give max_calls or no_max_calls, not both");
-  if (a.max_calls !== undefined) body.maxCalls = a.max_calls;
-  if (a.no_max_calls) body.maxCalls = null;
   if (a.interactive_slots !== undefined) body.interactiveSlots = a.interactive_slots;
   if (a.manual_only !== undefined) body.manualOnly = a.manual_only;
   if (a.fix_red_main !== undefined) body.fixRedMain = a.fix_red_main;
   if (a.fix_red_main_repos !== undefined) body.fixRedMainRepos = (a.fix_red_main_repos as unknown as string[]).includes("all") ? [] : a.fix_red_main_repos;
-  if (!Object.keys(body).length) throw new BadArgs("send reserve_five_hour, reserve_weekly, repos, max_calls, no_max_calls, interactive_slots, manual_only, fix_red_main or fix_red_main_repos");
+  if (!Object.keys(body).length) throw new BadArgs("send reserve_five_hour, reserve_weekly, repos, interactive_slots, manual_only, fix_red_main or fix_red_main_repos");
   const reply = await userSettings.setSettings(env.db, reqOf(user, { method: "PUT", json: body }));
   return { text: `Saved.\n${settingsText(reply)}` };
 }
@@ -1581,9 +1603,11 @@ async function stats(env: McpEnv, raw: unknown): Promise<ToolResult> {
   args(raw, {});
   spend(env);
   const req = reqOf(await env.user(false));
-  const [home, work] = await Promise.all([v2Home.get(env.db, req), v2Stats.get(env.db, req)]);
-  const header = `${home.running.length} task${home.running.length === 1 ? "" : "s"} running now across ${home.repos.length} repositor${home.repos.length === 1 ? "y" : "ies"}; ${work.queued} queued. The last ${work.days} days per task kind follow.`;
-  return show(header, "stats", { counts: home.counts, repos: home.repos, running: home.running, runners: home.runnerCount, lastDays: work });
+  const [home, work, r] = await Promise.all([v2Home.get(env.db, req), v2Stats.get(env.db, req), reader(env.db, req)]);
+  const scale = r.staff ? scaleOf((await loadLaneState(env.db, ["mark"])).get(`mark|${SCALE_MARK}|`)?.value) : null;
+  const header = `${home.running.length} task${home.running.length === 1 ? "" : "s"} running now across ${home.repos.length} repositor${home.repos.length === 1 ? "y" : "ies"}; ${work.queued} queued. The last ${work.days} days per task kind follow.`
+    + (scale ? `\nScale at ${scale.at.slice(11, 19)}: ${scaleText(scale)}.` : "");
+  return show(header, "stats", { counts: home.counts, repos: home.repos, running: home.running, runners: home.runnerCount, lastDays: work, ...(scale && { scale }) });
 }
 
 // ---- repository settings ------------------------------------------------------------
@@ -1768,7 +1792,7 @@ async function cancelTaskTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
 const runnersText = (r: Awaited<ReturnType<typeof runnersApi.list>>): ToolResult =>
   show(`${r.runners.length} Task Runner${r.runners.length === 1 ? "" : "s"}.`, "task runners", r.runners.map((h) => ({
     id: h.tokenId, label: h.label, machine: h.machine ? `${h.machine.hostname} (${h.machine.platform} ${h.machine.arch})` : null, readiness: h.readiness, lastSeen: h.lastSeen,
-    harness: h.harness, version: h.helperVersion, agent: h.agent, answer: h.answer, createdAt: h.createdAt, expiresAt: h.expiresAt,
+    harness: h.harness, version: h.helperVersion, maxCalls: h.maxCalls, agent: h.agent, answer: h.answer, createdAt: h.createdAt, expiresAt: h.expiresAt,
   })));
 
 /** list_runners: GET /api/runners. */
@@ -1783,6 +1807,22 @@ async function renameRunner(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const a = args(raw, { id: "count", label: "text" }, ["id", "label"]);
   const r = await runnersApi.rename(env.db, reqOf(await env.user(true), { method: "POST", json: { id: a.id, label: a.label } }));
   return { text: `Renamed Task Runner ${a.id as number}.\n\n${runnersText(r).text}` };
+}
+
+/** set_runner_settings: POST /api/runners/settings, the runner named by its id or by its name (one of the user's runners, any case). */
+async function setRunnerSettings(env: McpEnv, raw: unknown): Promise<ToolResult> {
+  requireCommands(env);
+  const a = args(raw, { runner: "text", max_calls: "count" }, ["runner", "max_calls"]);
+  const user = await env.user(true);
+  const name = String(a.runner).trim();
+  const mine = (await runnersApi.list(env.db, reqOf(user))).runners;
+  const byId = /^\d{1,15}$/.test(name) ? mine.filter((h) => h.tokenId === Number(name)) : [];
+  const found = byId.length ? byId : mine.filter((h) => (h.label ?? "").toLowerCase() === name.toLowerCase());
+  if (!found.length) throw new BadArgs(`you have no Task Runner with the id or name ${JSON.stringify(name)}; list_runners shows them`);
+  if (found.length > 1) throw new BadArgs(`${found.length} of your Task Runners are named ${JSON.stringify(name)}: name it by its id (${found.map((h) => h.tokenId).join(", ")})`);
+  const id = found[0]!.tokenId;
+  const r = await runnersApi.settings(env.db, reqOf(user, { method: "POST", json: { id, maxCalls: a.max_calls } }));
+  return { text: `Task Runner ${id} runs up to ${a.max_calls as number} calls at once.\n\n${runnersText(r).text}` };
 }
 
 /** revoke_runner: POST /api/runners/revoke. */
@@ -1868,6 +1908,7 @@ async function callTool(env: McpEnv, name: unknown, raw: unknown): Promise<ToolR
       case "cancel_task": return await cancelTaskTool(env, raw);
       case "list_runners": return await listRunners(env, raw);
       case "rename_runner": return await renameRunner(env, raw);
+      case "set_runner_settings": return await setRunnerSettings(env, raw);
       case "revoke_runner": return await revokeRunner(env, raw);
       default: {
         const tool = typeof name === "string" ? aw.toolOf(name) : null;
@@ -1934,7 +1975,7 @@ export const external = (msg: Msg): boolean => msg.method === "tools/call" && (m
 export type McpServerDef = { name: string; title: string; instructions?: string; tools: readonly unknown[]; call: (name: unknown, args: unknown) => Promise<ToolResult> };
 
 /** Destructive tools of tokens and Task Runners: listed and allowed only to a credential that sends commands, like the cancel and settings tools. */
-const NEEDS_COMMANDS: ReadonlySet<string> = new Set(["revoke_token", "revoke_runner", "rename_runner"]);
+const NEEDS_COMMANDS: ReadonlySet<string> = new Set(["revoke_token", "revoke_runner", "rename_runner", "set_runner_settings"]);
 
 /** The reply to one JSON-RPC message for `server` (initialize, ping, tools/list, tools/call), or null for a notification or a response. */
 export async function mcpReply(server: McpServerDef, msg: Msg): Promise<Reply | null> {
@@ -1991,6 +2032,7 @@ export const TOOL_ROUTES: Readonly<Record<string, readonly string[]>> = {
   cancel_job: ["POST /api/pipeline/jobs/:id/cancel"],
   cancel_task: ["POST /api/tasks/:id/cancel"],
   rename_runner: ["POST /api/runners/rename"],
+  set_runner_settings: ["POST /api/runners/settings"],
   revoke_runner: ["POST /api/runners/revoke"],
   set_my_settings: ["PUT /api/me/settings"],
   pick_model_call: ["POST /api/model-queue/:id/pick"],

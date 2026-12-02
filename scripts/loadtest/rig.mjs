@@ -169,6 +169,8 @@ export class Rig {
       PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: cfg, XDG_CACHE_HOME: cache, AUTOCRAFT_RUNNER_CLAUDE_BIN: harness, ...this.scaleEnv(),
       NODE_OPTIONS: `--import=${join(here, "preload.mjs")}`,
     };
+    // Each helper is its own user, so the user's Max calls at once is the helper's slots.
+    this.db.prepare("INSERT OR REPLACE INTO main.user_settings (login, key, value, updated_at) VALUES (?, 'max_calls', ?, ?)").run(u.login, String(parallel), new Date().toISOString());
     const h = { i, login: u.login, tokenId: u.tokenId, dir: hd, failing, parallel, env, proc: null, log: join(hd, "helper.log"), stopped: false, restarts: 0 };
     this.helpers[i] = h;
     this.spawnHelper(h);
@@ -177,7 +179,7 @@ export class Rig {
   spawnHelper(h) {
     const out = createWriteStream(h.log, { flags: "a" });
     // Its own process group, so SIGSTOP and SIGKILL reach the harnesses and sandboxes below it as a laptop sleep or a crash would.
-    h.proc = spawn(process.execPath, [join(ROOT, "worker/autocraft.mjs"), "work", "--parallel", String(h.parallel)], { cwd: ROOT, env: h.env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    h.proc = spawn(process.execPath, [join(ROOT, "worker/autocraft.mjs"), "work"], { cwd: ROOT, env: h.env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
     h.proc.stdout.pipe(out); h.proc.stderr.pipe(out);
     h.proc.on("exit", () => out.end());
     h.pid = h.proc.pid;

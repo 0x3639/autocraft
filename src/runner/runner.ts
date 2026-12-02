@@ -23,7 +23,7 @@ import { pruneBench } from "../nightly/index.ts";
 import { drainCommands, pruneCommands } from "../github/commands.ts";
 import { checkPendingUpdate } from "../build/worker-update.ts";
 import { now, pruneJobs, scrub } from "./jobs.ts";
-import { endJob, recoverJobs } from "./lifecycle.ts";
+import { endJob, noteStopped, noteStopping, recoverJobs } from "./lifecycle.ts";
 import { OffThread } from "./offthread.ts";
 import { laneOf, loadSteps, modelsOf, usesClaude, type Params, type StepDef } from "./steps.ts";
 import { jobBlock, STEP_PARALLEL_KEY, wantOf } from "./concurrency.ts";
@@ -35,7 +35,8 @@ import { JOB_DEADLINE_ENV, RUNNER_FAILING_MS, stepDeadlineMin, stepNoProgressMin
 import { envVar } from "../env.ts";
 import { REMOTE_WAIT_CAP_MS } from "../remote/calls.ts";
 import { CALLER_STALE_MS, jobRoom, roomState, type JobCalls, type RoomState } from "../remote/room.ts";
-import { CAPACITY_EVERY_MS, capacityText, readJobCapacity, type JobCapacity } from "./capacity.ts";
+import { readScale, SCALE_EVERY_MS, SCALE_MARK } from "./scale.ts";
+import { CAPACITY_EVERY_MS, capacityText, JOBS_OTHER, readJobCapacity, type JobCapacity } from "./capacity.ts";
 import { claimJob, failQueued, loadLiveJobs, loadRunnerTick, markDeadlineStops, saveLaneState, setPids, type LogCursor, type QueuedJob, type RunningState } from "../data/jobs/index.ts";
 import { loadSyncState, hasSyncRequests } from "../data/mirror/index.ts";
 import { exclusive } from "../async-seq.ts";
@@ -171,6 +172,9 @@ export class Runner {
   /** The job cap startJobs keeps (src/runner/capacity.ts), when it was read, and the text last stored in the mark. */
   private capacity: { at: number; c: JobCapacity } | null = null;
   private storedCapacity = "";
+  /** When the scale mark was last read, and since when too many sessions wait for the writer lock (src/runner/scale.ts). */
+  private scaleAt = 0;
+  private scaleHighSince: string | null = null;
   /** Planner passes that failed in a row (their detection, or queueing what it found), and when the planner runs again for it. */
   private planRetry: { times: number; at: number } | null = null;
   private readonly planThread: OffThread;
@@ -197,7 +201,7 @@ export class Runner {
   /**
    * Jobs left `running` belong to a runner that is gone: what is left of their processes is stopped and each job resumes
    * (resumeJob), or ends cancelled (a cancel was asked) or failed (it may not resume). The remote calls and agent runs of
-   * resuming jobs stay; other calls of jobs, model-queue waits and work leases of the gone runner end.
+   * resuming jobs and of open task runs stay; other calls of jobs, model-queue waits and work leases of the gone runner end.
    */
   async recover(): Promise<number> {
     return await recoverJobs(this.db, {
@@ -223,6 +227,10 @@ export class Runner {
     // Writes are awaited at the end of the pass, so each handles its own failure: a promise that rejects before that would end the process.
     const beside = [saveLaneState(this.db, [{ kind: "mark", step: HEARTBEAT_MARK, value: now() }, ...(failure !== this.storedFailure ? [{ kind: "mark" as const, step: TICK_FAILURE_MARK, value: failure }] : [])])
       .then(() => { this.storedFailure = failure; }, (e) => this.o.log(`runner: heartbeat not stored: ${(e as Error)?.message ?? String(e)}`))];
+    if (Date.now() - this.scaleAt >= SCALE_EVERY_MS) {
+      this.scaleAt = Date.now();
+      beside.push(this.storeScale());
+    }
     try {
       await this.pass(beside);
       this.passed("pass");
@@ -231,6 +239,18 @@ export class Runner {
       throw e;
     } finally {
       await Promise.all(beside);
+    }
+  }
+
+  /** Reads and stores the scale mark; a failure counts as the part's, and never fails the pass. */
+  private async storeScale(): Promise<void> {
+    try {
+      const m = await readScale(this.db, new Map([...this.running].map(([id, r]) => [id, r.child.pid])), this.scaleHighSince);
+      this.scaleHighSince = m.waitersHighSince;
+      await saveLaneState(this.db, [{ kind: "mark", step: SCALE_MARK, value: JSON.stringify(m) }]);
+      this.passed("scale reading");
+    } catch (e) {
+      this.fault("scale reading", e);
     }
   }
 
@@ -592,7 +612,7 @@ export class Runner {
   }
 
   /**
-   * Starts queued jobs: security first (priority 2), then by id. A job whose step calls Claude starts only while a Task Runner
+   * Starts queued jobs: security first (priority 2), then by id; `task` jobs only while JOBS_OTHER processes stay free. A job whose step calls Claude starts only while a Task Runner
    * user who would take its calls (its repo, its step's task and, for a lane job, its item; the people whose started work it is
    * first) has a slot left after the queued calls that user would take (src/remote/room.ts jobRoom), so processes do not sit
    * waiting for slots, unless no job of its step runs. Calls no free runner takes hold nobody's room. A job without a repo param
@@ -628,6 +648,9 @@ export class Runner {
       for (const q of queued) {
         if (draining || (q.requested_by === AUTOPILOT_USER && !on)) continue;
         if (this.running.size >= maxJobs) return;
+        // A task job holds its process for its whole run (pod waits and builds included): the capacity's other-work share stays
+        // free for readings, commands and the core's other short jobs.
+        if (q.step === "task" && this.running.size >= Math.max(1, maxJobs - JOBS_OTHER)) continue;
         const step = steps.get(q.step);
         if (!step) {
           failed.push({ id: q.id, error: "This step does not exist in this build." });
@@ -764,15 +787,21 @@ export class Runner {
     while (this.running.size) await Promise.all([...this.running.values()].map((r) => r.exited));
   }
 
-  /** Stops every running job (SIGTERM, then SIGKILL after the grace time) and waits for them; each unfinished job is queued to resume (endJob). */
+  /**
+   * Stops every running job (SIGTERM, then SIGKILL after the grace time) and waits for them; each unfinished job is queued to resume
+   * (endJob). The stop is marked meanwhile (noteStopping), so a runner that takes over before it ends resumes the jobs it left as
+   * after a stop.
+   */
   async stop(): Promise<void> {
     this.stopping = true;
+    const noted = noteStopping(this.db).then(() => true, (e: unknown) => (this.o.log(`runner: the stop is not marked: ${(e as Error).message}`), false));
     const cancels = exclusive(() => this.cancels());
     const timer = setInterval(() => void cancels.skip().catch((e) => this.o.log(`cancels: ${(e as Error).message}`)), 500);
     await cancels.run();
     await this.idle();
     clearInterval(timer);
     await this.recordEnds();
+    if (await noted && !this.unrecorded.size) await noteStopped(this.db).catch((e: unknown) => this.o.log(`runner: the stop's mark is not removed: ${(e as Error).message}`));
     await this.planThread.close();
   }
 

@@ -130,7 +130,15 @@ export type Encoding = (typeof ENCODINGS)[number];
 export type Envelope = { encoding: Encoding; body: string };
 
 export type ClaimReply = ({ lease: null; /** Seconds to wait before the next claim when nothing is queued. */ retryAfter: number; reserve: Reserve; /** Present while the token gets no calls: why (repeated lost leases, the user's limit of calls at once), and with a cool-off when it may claim again (ms since epoch). `retryAfter` then runs to `until`. */ reason?: string; until?: number; /** The body encodings the server accepts (ENCODINGS); absent from a server that takes plain JSON only. */ encodings?: Encoding[]; /** The server answered the claim's `ownLane`; a server without it ignores the field and leaves this out. */ ownLane?: true; /** On an interactive-lane claim: the user's Interactive slots; a server without the lane leaves it out. */ interactiveSlots?: number }
-  | { lease: { id: number; secret: string; /** One line: prompt id and the item, e.g. "review.opus on designcraft#1502". */ title: string; requiredHelper: string }; reserve: Reserve; encodings?: Encoding[]; ownLane?: true; /** On an interactive-lane claim: the user's Interactive slots; a server without the lane leaves it out. */ interactiveSlots?: number }) & { /** The version of the Task Runner this server serves; a runner older than it may update itself. */ currentHelper?: string };
+  | { lease: { id: number; secret: string; /** One line: prompt id and the item, e.g. "review.opus on designcraft#1502". */ title: string; requiredHelper: string }; reserve: Reserve; encodings?: Encoding[]; ownLane?: true; /** On an interactive-lane claim: the user's Interactive slots; a server without the lane leaves it out. */ interactiveSlots?: number }) & {
+  /** The version of the Task Runner this server serves; a runner older than it may update itself. */
+  currentHelper?: string;
+  /**
+   * The Task Runner's own Max calls at once (1 to 64; set per runner on the Connect page): its slots run up to this many calls
+   * together, read again from every reply. A server without the field leaves it out; the helper then runs one call at a time.
+   */
+  maxCalls?: number;
+};
 
 /**
  * Whether a helper takes calls now. `ready`: it claims. `quota-held`: a plan window is at or below the reserve, its usage
@@ -164,7 +172,7 @@ export type HelperStatus = {
   /** The reserve the helper enforces: the user's, raised by its local setting. */
   reserve: Reserve;
   usage?: UsageReading;
-  /** Calls the helper runs at once: its `--parallel` slots plus the fast lane. */
+  /** Calls the helper runs at once: its Max calls at once as its last claim reply gave it, plus the fast lane. */
   slots: number;
   /** Slots running a call now. */
   busy: number;
@@ -215,6 +223,8 @@ export type RunnerInfo = HelperInfo & {
   agent: boolean;
   /** The credential may send commands on /mcp (with agent access, while the user may act). */
   answer: boolean;
+  /** Max calls at once: the most calls this runner runs together (1 to 64; 4 until set). POST /api/runners/settings sets it. */
+  maxCalls: number;
 };
 /** `answering`: whether the signed-in user may let a runner send commands. */
 export type RunnersReply = { runners: RunnerInfo[]; answering: boolean };
@@ -238,7 +248,7 @@ export type PendingRunnerLogin = {
  * GET and PUT /api/me/settings (session routes): the signed-in user's own settings. `repos`: the repos their helpers take calls
  * from, empty for every repo. A PUT sends any of the fields.
  */
-export type UserSettings = { reserve: Reserve; repos: string[]; /** Calls the user's helpers may hold on the interactive lane together (0 to 4). */ interactiveSlots: number; /** The most calls the user's helpers run at once, all helpers together; null for no limit. */ maxCalls: number | null };
+export type UserSettings = { reserve: Reserve; repos: string[]; /** Calls the user's helpers may hold on the interactive lane together (0 to 4). */ interactiveSlots: number };
 /** The settings with `repoChoices`: the tracked repos with the pipeline on where the user has write permission, sorted. */
 export type UserSettingsReply = UserSettings & { repoChoices: string[] };
 

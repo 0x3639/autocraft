@@ -194,6 +194,9 @@ export class WorkspaceInfraError extends BuildError {
   }
 }
 
+/** Whether `e` is the workspace's infrastructure failing (WorkspaceInfraError, or a cluster API call that failed in a way that passes). */
+export const isWorkspaceInfra = (e: unknown): boolean => e instanceof WorkspaceInfraError || (e instanceof KubeError && passingStatus(e.status));
+
 /** The namespace and pod of a workspace whose pod is up, after checking that the pod labelled with its id is the one the row names. */
 export async function workspacePod(db: Db, api: KubeApi, id: number): Promise<{ ns: string; pod: string; row: WorkspaceRow }> {
   const row = await getWorkspace(db, id);
@@ -209,7 +212,10 @@ export async function workspacePod(db: Db, api: KubeApi, id: number): Promise<{ 
   }
   if (pod.status?.phase !== "Running") {
     const oom = [...(pod.status?.initContainerStatuses ?? []), ...(pod.status?.containerStatuses ?? [])].some((s) => s.state?.terminated?.reason === "OOMKilled");
-    throw oom ? new BuildError(409, `workspace ${id}: its pod ran out of memory (OOMKilled)`) : new WorkspaceInfraError(409, `workspace ${id}: its pod is not running`);
+    if (oom) throw new BuildError(409, `workspace ${id}: its pod ran out of memory (OOMKilled)`);
+    // An eviction for the node's memory or disk is the workload's own, as an OOM kill is: a retry would meet it again.
+    if (pod.status?.reason === "Evicted") throw new BuildError(409, `workspace ${id}: its pod was evicted${pod.status.message ? ` (${pod.status.message.slice(0, 200)})` : ""}`);
+    throw new WorkspaceInfraError(409, `workspace ${id}: its pod is not running`);
   }
   return { ns, pod: row.pod, row };
 }

@@ -217,8 +217,8 @@ function asksOf(pins: readonly DepPin[], self: string, u: Upstreams): DefaultAsk
 }
 
 /**
- * `pins` with each checked commit's reading (OnDefault). `main` is the mirror's default branch head when it has one, since the
- * check is made again when that head moves. A commit GitHub gave no answer for is stored as one failed try (`on` null), which
+ * `pins` with each checked commit's reading (OnDefault). `main` is the default branch head GitHub compared the commit with, and
+ * `seen` the mirror's head when it has one, since the check is made again when the mirror's head moves past both. A commit GitHub gave no answer for is stored as one failed try (`on` null), which
  * recheckOffDefault makes again on the infra retry series; the other pins keep their readings.
  */
 function withOnDefault(pins: readonly DepPin[], self: string, u: Upstreams, got: ReadonlyMap<string, Reading>, at: string): DepPin[] {
@@ -227,8 +227,8 @@ function withOnDefault(pins: readonly DepPin[], self: string, u: Upstreams, got:
     const commit = pinCommit(p);
     if (!name || name === self || !commit) return p;
     const r = got.get(defaultKey(p.repo, commit));
-    const main = u.mains.get(name) ?? null;
-    return { ...p, onDefault: r ? { upstream: name, main: main ?? r.main, on: r.on } : { upstream: name, main: main ?? "", on: null, fails: 1, at } };
+    const seen = u.mains.get(name);
+    return { ...p, onDefault: r ? { upstream: name, main: r.main, ...(seen ? { seen } : {}), on: r.on } : { upstream: name, main: "", ...(seen ? { seen } : {}), on: null, fails: 1, at } };
   });
 }
 
@@ -321,7 +321,7 @@ export async function recheckOffDefault(db: Db, client: Querier, at: string): Pr
     if (!d || d.on === true || !pinCommit(p) || !changedFrom(base.get(repo) ?? [], p) || !tryDue(d, nowMs)) return false;
     if (d.on === null) return true;
     const main = u.mains.get(d.upstream);
-    return !!main && main !== d.main;
+    return !!main && main !== d.main && main !== d.seen;
   };
   const due = heads.filter((x) => x.pins.some(dueIn(x.item.repo))).slice(0, DEPS_PER_PASS);
   if (!due.length) return 0;
@@ -341,10 +341,12 @@ export async function recheckOffDefault(db: Db, client: Querier, at: string): Pr
       if (!isDue(p)) return p;
       const d = p.onDefault!;
       const r = got.get(defaultKey(p.repo, pinCommit(p)!));
-      // A pin still off after a move of its branch counts the move; an answer to a try that had none counts nothing yet.
-      const moves = r && !r.on ? (d.moves ?? 0) + (d.on === false ? 1 : 0) : 0;
+      // A pin still off after a move of its branch counts the move, when the head GitHub compared now is not the one it compared
+      // before (the mirror may only have caught up with it); an answer to a try that had none counts nothing yet.
+      const moves = r && !r.on ? (d.moves ?? 0) + (d.on === false && r.main !== d.main ? 1 : 0) : 0;
+      const seen = u.mains.get(d.upstream);
       const next: OnDefault = r
-        ? { upstream: d.upstream, main: u.mains.get(d.upstream) ?? r.main, on: r.on, ...(moves ? { moves } : {}) }
+        ? { upstream: d.upstream, main: r.main, ...(seen ? { seen } : {}), on: r.on, ...(moves ? { moves } : {}) }
         : { ...d, fails: (d.fails ?? 0) + 1, at };
       if (view(next) !== view(d)) changed = true;
       return { ...p, onDefault: next };

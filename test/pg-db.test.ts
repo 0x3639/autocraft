@@ -10,6 +10,8 @@ import { SCRATCH } from "./scratch.ts";
 import { countQueries } from "../src/db/counter.ts";
 import { isLockTimeout } from "../src/db/errors.ts";
 import { rewriteScriptForPostgres } from "../src/db/params.ts";
+import { sampleLocks } from "../src/db/lock-sample.ts";
+import { takeWriteLockTimes } from "../src/db/lock-stats.ts";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { needsPg, TEST_PG_URL, testDatabase } from "./test-db.ts";
 import type { Generated } from "kysely";
@@ -287,6 +289,43 @@ console.log("listening");
     const out = await new Promise<string>((resolve, reject) => execFile(process.execPath, ["--no-warnings", script, t.target], { timeout: 15_000 }, (e, stdout) => (e ? reject(e) : resolve(stdout))));
     assert.match(out, /listening/);
   } finally {
+    await t.close();
+  }
+});
+
+test("the lock sample shows a write waiting for the writer lock and the holder's role, and the waiter's time is counted", { skip: needsPg }, async () => {
+  const t = await testDatabase(SCHEMA);
+  const holder = await connectDb(t.target, { role: "runner", migrate: false });
+  try {
+    const [writer, looker] = [await t.open(), await t.open()];
+    let release!: () => void;
+    const released = new Promise<void>((r) => (release = r));
+    let holding!: () => void;
+    const held = new Promise<void>((r) => (holding = r));
+    const hold = holder.write(async () => {
+      await holder.prepare("INSERT INTO t (v) VALUES ('held')").run();
+      holding();
+      await released;
+    });
+    await held;
+    takeWriteLockTimes();
+    const write = writer.write(() => writer.prepare("INSERT INTO t (v) VALUES ('waits')").run());
+    const deadline = Date.now() + 20_000;
+    let s = await sampleLocks(looker);
+    while (s && s.waiters < 1 && Date.now() < deadline) {
+      await new Promise((f) => setTimeout(f, 20));
+      s = await sampleLocks(looker);
+    }
+    assert.equal(s?.waiters, 1);
+    assert.equal(s?.holders, 1);
+    assert.equal(s?.oldestHolder?.app, "autocraft-runner");
+    await new Promise((f) => setTimeout(f, 200));
+    release();
+    await Promise.all([hold, write]);
+    assert.ok((takeWriteLockTimes().writer?.waitMax ?? 0) >= 200, "the waiting write's wait for the lock is counted");
+    assert.equal((await sampleLocks(looker))?.waiters, 0);
+  } finally {
+    await holder.close();
     await t.close();
   }
 });
