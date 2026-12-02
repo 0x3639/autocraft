@@ -1,4 +1,4 @@
-// autocraft-server runner serve | exec | enqueue | jobs | cancel | steps; autocraft-server pipeline on | off | status | limit
+// autocraft-server runner serve | exec | worker | pool | enqueue | jobs | cancel | steps; autocraft-server pipeline on | off | status | limit
 import { readSecrets } from "../dash/server/config.ts";
 import { resumeStage, TripError } from "../data/control/index.ts";
 import { DEFAULT_WORKER_LISTEN, startWorkerServer } from "../build/worker-api.ts";
@@ -31,6 +31,7 @@ import { writeSync } from "node:fs";
 import { watchStalls } from "./stalls.ts";
 
 const USAGE = `usage: autocraft-server runner serve
+       autocraft-server runner pool [none|core|task|all|<step>,...]
        autocraft-server runner steps
        autocraft-server runner enqueue <step> [--<param> <value> ...]
        autocraft-server runner jobs [--state queued|running|done|failed|cancelled] [--limit N]
@@ -185,6 +186,32 @@ async function exec(args: string[]): Promise<void> {
   process.exit(await execJob(id).catch((e: unknown) => { console.error((e as Error).stack ?? e); return exitCodeOf(e); }));
 }
 
+// One process of the runner's worker pool (src/runner/pool.ts); the runner starts it.
+async function worker(args: string[]): Promise<void> {
+  if (!/^\d+$/.test(args[0] ?? "")) die(USAGE);
+  setDbRole("worker");
+  const { workerMain } = await import("./worker-main.ts");
+  await workerMain();
+}
+
+/** Shows or sets which steps run in the worker pool (setting runner_pool_steps); `none` runs every job in a process of its own. */
+async function pool(args: string[]): Promise<void> {
+  const [to, ...more] = args;
+  if (more.length) die(USAGE);
+  const [{ SETTINGS, readConfig, saveSettings }, { parsePoolSteps, poolStepsText, POOL_STEP_SETS }] = await Promise.all([import("../data/control/index.ts"), import("./pool-steps.ts")]);
+  const db = await openDb();
+  const key = SETTINGS.runnerPoolSteps.name;
+  if (to !== undefined) {
+    const known = await loadSteps();
+    const words = to.split(",").map((w) => w.trim()).filter(Boolean);
+    const bad = words.filter((w) => w !== "none" && w !== "all" && !POOL_STEP_SETS[w] && !known.has(w));
+    if (!words.length || bad.length) die(`unknown: ${bad.join(", ") || to}; use none, ${Object.keys(POOL_STEP_SETS).join(", ")}, all or step names`);
+    const value = poolStepsText(parsePoolSteps(to));
+    await saveSettings(db, [{ key, value: value === "none" ? null : value }], "cli", { action: "runner-pool", target: key, details: { steps: value } });
+  }
+  console.log(`runner_pool_steps is ${(await readConfig(db, [key])).runnerPoolSteps}`);
+}
+
 async function steps(): Promise<void> {
   for (const s of (await loadSteps()).values()) {
     const why = s.available?.();
@@ -237,7 +264,7 @@ async function cancel(args: string[]): Promise<void> {
   }
 }
 
-const SUB: Record<string, (args: string[]) => Promise<void> | void> = { serve, exec, steps, enqueue: enqueueCmd, jobs, cancel };
+const SUB: Record<string, (args: string[]) => Promise<void> | void> = { serve, exec, worker, pool, steps, enqueue: enqueueCmd, jobs, cancel };
 
 export const commands = {
   pipeline: { summary: "pipeline switch and limits: on | off | drain | status | limit <step> --per-day N | resume <stage>[:<repo>]", run: (args: string[]) => pipeline(args) },

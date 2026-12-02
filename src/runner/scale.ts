@@ -30,7 +30,7 @@ export type ScaleMark = {
   taskRuns: number;
   queuedTasks: number;
   runningJobs: number;
-  /** Resident memory in MB of the runner and of each of its job processes it could read (/proc, Linux only). */
+  /** Resident memory in MB of the runner and of each of its jobs it could read (/proc, Linux only): a pooled job's share of its worker's. */
   rss: { runnerMb: number; jobsMb: number; jobs: { id: number; mb: number }[] };
 };
 
@@ -42,6 +42,14 @@ async function rssMb(pid: number): Promise<number | null> {
   } catch { return null; }
 }
 
+/** Each job's share of the resident memory of its process: a worker process of the pool counts once, split over its jobs. */
+async function jobMemory(jobs: ReadonlyMap<number, number | undefined>): Promise<{ id: number; mb: number | null }[]> {
+  const byPid = new Map<number, number[]>();
+  for (const [id, pid] of jobs) if (pid) byPid.set(pid, [...byPid.get(pid) ?? [], id]);
+  const read = await Promise.all([...byPid].map(async ([pid, ids]) => ({ ids, mb: await rssMb(pid) })));
+  return read.flatMap(({ ids, mb }) => ids.map((id) => ({ id, mb: mb === null ? null : Math.round(mb / ids.length) })));
+}
+
 /**
  * One reading. `jobs`: the runner's job processes by job id; `highSince`: the reading before's waitersHighSince. A failed
  * server sample leaves `lock` null and says why; the counts are read apart from it.
@@ -51,7 +59,7 @@ export async function readScale(db: Db, jobs: ReadonlyMap<number, number | undef
   const [lock, counts, perJob] = await Promise.all([
     sampleLocks(db).then((s) => ({ s, error: undefined }), (e: unknown) => ({ s: null, error: (e as Error)?.message ?? String(e) })),
     loadScaleCounts(db),
-    Promise.all([...jobs].map(async ([id, pid]) => ({ id, mb: pid ? await rssMb(pid) : null }))),
+    jobMemory(jobs),
   ]);
   const read = perJob.filter((j): j is { id: number; mb: number } => j.mb !== null).sort((a, b) => b.mb - a.mb);
   const high = (lock.s?.waiters ?? 0) > SCALE_WAITERS_WARN;

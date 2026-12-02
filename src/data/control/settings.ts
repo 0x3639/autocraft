@@ -5,6 +5,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { Db } from "../../db/index.ts";
 import { onSettingsWrite } from "../../db/handle.ts";
 import { parseDomainClasses } from "../../db/domains.ts";
+import { parsePoolSteps, poolStepsText } from "../../runner/pool-steps.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "./audit.ts";
@@ -75,6 +76,11 @@ export const SETTINGS = {
    * it at a declared write's BEGIN, at most DOMAINS_TTL_MS old (src/db/postgres.ts), so `none` takes every write back to the
    * writer lock exclusive within seconds.
    */
+  /**
+   * The steps whose jobs run in the runner's worker pool (src/runner/pool-steps.ts): `none`, `core`, `task`, `all` or step names.
+   * Read by the runner at each job start, so `none` sends the next jobs back to processes of their own; running jobs finish where they are.
+   */
+  runnerPoolSteps: reg("runner_pool_steps", "text", "none", { live: true, owner: "jobs", shown: false }, (r) => poolStepsText(parsePoolSteps(r))),
   writerLockDomains: reg("writer_lock_domains", "text", "none", { live: true, owner: "control", shown: false }, (r) => [...parseDomainClasses(r)].join(",") || "none"),
   /** The `now` of the core's last time-due re-check (src/runner/core-steps.ts itemStep): the next one re-checks the waits due after it. */
   coreDueAt: reg<string | null>("core_due_at", "text", null, { live: true, owner: "core", shown: false }, (r) => r ?? null),

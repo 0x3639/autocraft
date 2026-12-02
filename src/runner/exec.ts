@@ -1,6 +1,6 @@
-// `autocraft-server runner exec <id>`: runs one claimed job in the runner's child
-// process. Writes progress, the summary or the error, and the job's model
-// usage; the runner sets the final state from the exit code.
+// Runs one claimed job: in a worker process of the runner's pool beside other jobs (src/runner/pool.ts), or in a process of
+// its own (`autocraft-server runner exec <id>`). Writes progress, the summary or the error, and the job's model usage; the
+// runner sets the final state from the exit code.
 import type { JobUsage } from "../../web/src/api/types.ts";
 import { NoTakerError, setCallContext, StoppedError } from "../agents/call.ts";
 import { trackedNames } from "../repos.ts";
@@ -18,13 +18,14 @@ import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
 import { budgetLine, pacedAt, stopWrites, WritePacedError } from "../github/write.ts";
 import { jobItem } from "./job-items.ts";
+import { JobScope } from "./job-scope.ts";
 
 const liveWrites = async (db: Db): Promise<boolean> => { const c = await loadLiveConfig(db); return c.pipelineEnabled || c.drain; };
 
 /** At most one write of a running job's progress, counts and cancel flag per this long. */
 const PULSE_MS = 2000;
 
-/** How long a stopping job waits for its GitHub writes in flight: inside the runner's 10 s before SIGKILL, with time left to record usage. */
+/** How long a stopping job waits for its GitHub writes in flight: inside the runner's 10 s before it kills the job, with time left to record usage. */
 const WRITE_SETTLE_MS = 7000;
 
 /** Settings a running step re-reads to stop or to size its parallelism: the pipeline switch and the parallelism. */
@@ -36,73 +37,151 @@ async function usageOf(db: Db, runs: Set<string>, since: string): Promise<JobUsa
   return await loadJobUsage(db, [...runs], since);
 }
 
-export async function execJob(id: number): Promise<number> {
-  const db = await openDb();
-  // The job's row and what its step starts with, in one wave.
-  const { value: [row, tracked, settings], stats: loaded } = await db.meter(() => db.together(() => Promise.all([jobRow(db, id), trackedNames(db), readSettingsSnapshot(db)])));
-  if (!row || row.state !== "running" || !row.started_at) {
-    console.error(`job ${id} is not running`);
-    return 2;
-  }
-  const startedAt = row.started_at;
-  const runs = new Set<string>();
-  // A resumed job (src/runner/resuming.ts) adds this run's calls to those of its earlier runs.
-  let before: JobUsage | null = null;
-  try { before = row.resumes && row.usage ? JSON.parse(row.usage) as JobUsage : null; } catch { /* unreadable: this run's alone */ }
-  const pulse = await openJobPulse(db, row, { minMs: PULSE_MS });
-  const usageJson = async (): Promise<string | undefined> => {
-    const u = await usageOf(db, runs, startedAt);
-    const all = u && before ? { calls: before.calls + u.calls, input: before.input + u.input, output: before.output + u.output, costUsd: before.costUsd === null && u.costUsd === null ? null : (before.costUsd ?? 0) + (u.costUsd ?? 0) } : u;
-    return all ? JSON.stringify(all) : undefined;
-  };
-  const fail = async (msg: string, code = 1): Promise<Ended> => {
-    console.error(`failed: ${msg}`);
-    return { code, result: { usage: await usageJson(), error: oneLine(msg) } };
-  };
-  // The runner signals this process alone: GitHub writes in flight finish and are recorded, and a write asked for now is
-  // not made (its caller waits, and a resumed run makes it); then what the job handled, counted and used so far is stored and
-  // the rest of its process group (model calls, builds) is stopped. The process exits 143, or with the step's own code when
-  // the step returned during the stop, once its outcome is stored.
-  const ran: { code: number | null; ending: Promise<void> | null; stop: Promise<void> | null } = { code: null, ending: null, stop: null };
+/** A job running in a scope (runJobScoped). */
+export type ScopedJob = {
+  /** The exit code, once the job's outcome is stored: the step's, or 143 when the stop ended it (a stopped job resumes). */
+  done: Promise<number>;
+  /**
+   * Stops the job, as SIGTERM stopped its process: GitHub writes in flight finish and are recorded, and a write asked for now is
+   * not made (its caller waits, and a resumed run makes it); then what the job handled, counted and used so far is stored.
+   * Resolves with the exit code once its outcome is stored: 143, or the step's own code when the step returned meanwhile.
+   */
+  stop(): Promise<number>;
+  /** Resolves once the step's own work has returned or thrown. */
+  settled: Promise<void>;
+};
+
+/**
+ * Runs job `id` as `scope` (src/runner/job-scope.ts) on `db`: writes progress, the summary or the error, and the job's model usage;
+ * the runner sets the final state from the exit code. `deadlineMin`: the deadline the runner enforces, for the step's time slices.
+ * The caller ends the scope once `done` resolves.
+ */
+export function runJobScoped(id: number, o: { db: Db; scope: JobScope; deadlineMin: number | null }): ScopedJob {
+  const { db, scope } = o;
+  const ran: { code: number | null; ending: Promise<void> | null; stop: Promise<number> | null } = { code: null, ending: null, stop: null };
+  let opened: { pulse: JobPulse; usageJson: () => Promise<string | undefined> } | null = null;
+  let ready = (): void => {};
+  const isReady = new Promise<void>((r) => { ready = r; });
   let stepEnded = (): void => {};
   const ended = new Promise<void>((r) => { stepEnded = r; });
-  process.once("SIGTERM", () => {
-    ran.stop = (async () => {
+  let settle = (): void => {};
+  const settled = new Promise<void>((r) => { settle = r; });
+
+  const body = scope.run(async (): Promise<number> => {
+    try {
+      // The job's row and what its step starts with, in one wave.
+      const { value: [row, tracked, settings], stats: loaded } = await db.meter(() => db.together(() => Promise.all([jobRow(db, id), trackedNames(db), readSettingsSnapshot(db)])));
+      if (!row || row.state !== "running" || !row.started_at) {
+        console.error(`job ${id} is not running`);
+        return 2;
+      }
+      const startedAt = row.started_at;
+      const runs = new Set<string>();
+      // A resumed job (src/runner/resuming.ts) adds this run's calls to those of its earlier runs.
+      let before: JobUsage | null = null;
+      try { before = row.resumes && row.usage ? JSON.parse(row.usage) as JobUsage : null; } catch { /* unreadable: this run's alone */ }
+      const pulse = await openJobPulse(db, row, { minMs: PULSE_MS });
+      const usageJson = async (): Promise<string | undefined> => {
+        const u = await usageOf(db, runs, startedAt);
+        const all = u && before ? { calls: before.calls + u.calls, input: before.input + u.input, output: before.output + u.output, costUsd: before.costUsd === null && u.costUsd === null ? null : (before.costUsd ?? 0) + (u.costUsd ?? 0) } : u;
+        return all ? JSON.stringify(all) : undefined;
+      };
+      opened = { pulse, usageJson };
+      ready();
+      const fail = async (msg: string, code = 1): Promise<Ended> => {
+        console.error(`failed: ${msg}`);
+        return { code, result: { usage: await usageJson(), error: oneLine(msg) } };
+      };
+      const step = db.meter(() => runJob(db, id, row, { runs, usageJson, fail, pulse, tracked, settings, deadlineMin: o.deadlineMin }));
+      void step.then(settle, settle);
+      const { value: { code, result }, stats } = await step;
+      // The outcome, the last progress and counts, and what the job cost the database, in one write.
+      ran.ending = (async () => {
+        const patch = await pulse.end();
+        await recordResult(db, id, { ...result, patch, stats: { statements: loaded.statements + stats.statements, roundTrips: loaded.roundTrips + stats.roundTrips, ms: loaded.ms + stats.ms, effects: stats.effects } });
+        ran.code = code;
+      })();
+      await ran.ending;
+      stepEnded();
+      return code;
+    } finally {
+      ready();
+      settle();
+    }
+  });
+
+  const stop = (): Promise<number> => {
+    ran.stop ??= scope.run(async () => {
+      await isReady;
+      const p = opened;
+      // Ended before its pulse opened (not running, or the load failed): the body's outcome is the job's.
+      if (!p) return await body.catch(exitCodeOf);
       const left = await stopWrites("the job is stopping", WRITE_SETTLE_MS, ended);
       if (left) console.log(`${left} GitHub writes still running at the stop; their outcome is unknown`);
       try {
         if (!ran.ending) {
-          const patch = await pulse.end();
-          await recordResult(db, id, { patch, usage: await usageJson() });
+          const patch = await p.pulse.end();
+          await recordResult(db, id, { patch, usage: await p.usageJson() });
           if (!ran.ending) console.log("stopped");
         }
       } catch (e) { console.error(`the stopped job's counts are not stored: ${(e as Error).message}`); }
       // Also a step that returned while the counts were stored.
       try { await ran.ending; } catch (e) { console.error(`the job's outcome is not stored: ${(e as Error).message}`); }
+      return ran.code ?? 143;
+    });
+    return ran.stop;
+  };
+
+  // An error past the step (opening the database, storing the outcome) ends the job too; a broken connection resumes it.
+  const own = body.then(
+    async (code) => (ran.stop ? await ran.stop : code),
+    async (e: unknown) => {
+      if (ran.stop) return await ran.stop;
+      scope.run(() => console.error((e as Error)?.stack ?? e));
+      return exitCodeOf(e);
+    },
+  );
+  let stopAsked = (): void => {};
+  const asked = new Promise<void>((r) => { stopAsked = r; });
+  const done = Promise.race([own, asked.then(() => ran.stop!)]);
+  return {
+    done,
+    stop: () => { const p = stop(); stopAsked(); return p; },
+    settled,
+  };
+}
+
+/**
+ * `autocraft-server runner exec <id>`: the job in a process of its own. On SIGTERM it stops (ScopedJob.stop), then stops the rest of
+ * its process group (model calls, builds) and exits with the stop's code.
+ */
+export async function execJob(id: number): Promise<number> {
+  const db = await openDb();
+  const scope = new JobScope(id, (t) => void process.stdout.write(t));
+  const deadlineMin = Number(process.env[JOB_DEADLINE_ENV]);
+  const job = runJobScoped(id, { db, scope, deadlineMin: deadlineMin > 0 ? deadlineMin : null });
+  let stopping = false;
+  process.once("SIGTERM", () => {
+    stopping = true;
+    void job.stop().then((code) => {
+      scope.end();
       process.on("SIGTERM", () => {});
       try { process.kill(-process.pid, "SIGTERM"); } catch { /* not a group leader (a command-line run) */ }
-      process.exit(ran.code ?? 143);
-    })();
+      process.exit(code);
+    });
   });
-  const { value: { code, result }, stats } = await db.meter(() => runJob(db, id, row, { runs, usageJson, fail, pulse, tracked, settings }));
-  // The outcome, the last progress and counts, and what the job cost the database, in one write.
-  ran.ending = (async () => {
-    const patch = await pulse.end();
-    await recordResult(db, id, { ...result, patch, stats: { statements: loaded.statements + stats.statements, roundTrips: loaded.roundTrips + stats.roundTrips, ms: loaded.ms + stats.ms, effects: stats.effects } });
-    ran.code = code;
-  })();
-  await ran.ending;
-  stepEnded();
-  // Stopping: the handler exits once the writes in flight are recorded.
-  if (ran.stop) await ran.stop;
+  const code = await job.done;
+  // Stopping: the handler exits once the outcome is stored.
+  if (stopping) await new Promise<never>(() => {});
+  scope.end();
   return code;
 }
 
 /** How a job's step ended: the exit code and what its row records. */
 type Ended = { code: number; result: JobResult };
 
-/** Runs the job's step in this process. */
-async function runJob(db: Db, id: number, row: JobRow, o: { runs: Set<string>; usageJson: () => Promise<string | undefined>; fail: (msg: string, code?: number) => Promise<Ended>; pulse: JobPulse; tracked: string[]; settings: SettingsSnapshot }): Promise<Ended> {
+/** Runs the job's step. */
+async function runJob(db: Db, id: number, row: JobRow, o: { runs: Set<string>; usageJson: () => Promise<string | undefined>; fail: (msg: string, code?: number) => Promise<Ended>; pulse: JobPulse; tracked: string[]; settings: SettingsSnapshot; deadlineMin: number | null }): Promise<Ended> {
   const { runs, usageJson, fail, pulse } = o;
   const startedAt = row.started_at!;
   const step = (await loadSteps()).get(row.step);
@@ -119,8 +198,7 @@ async function runJob(db: Db, id: number, row: JobRow, o: { runs: Set<string>; u
 
   let lastProgress = 0;
   // The runner passes the deadline it enforces.
-  const deadlineMin = Number(process.env[JOB_DEADLINE_ENV]);
-  const sliceMs = deadlineMin > 0 ? deadlineMin * 60_000 * SLICE_SHARE : null;
+  const sliceMs = o.deadlineMin !== null ? o.deadlineMin * 60_000 * SLICE_SHARE : null;
   const ctx: StepContext = {
     db,
     job: { id, requestedBy: row.requested_by, startedAt, resumes: Number(row.resumes ?? 0) },

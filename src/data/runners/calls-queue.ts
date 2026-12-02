@@ -11,16 +11,18 @@ import { DECLARED_CALLS_MAX, ITEM_WITHDRAWN_PREFIX, callDomain, callsWrite, drop
 import { itemsGoneExpr } from "./cross.ts";
 import { reuseKey } from "../../remote/reuse-key.ts";
 import type { NewCall } from "./types.ts";
+import { scoped } from "../../runner/job-scope.ts";
 
 /** Why a resumed job's earlier call is withdrawn: the resumed run asked the same prompt about its items with other input. */
 export const RESUME_REPLACED = "replaced by the resumed run's call";
 
-/** Calls this process queued or adopted: a resumed run adopts each earlier call once. */
-const adopted = new Set<number>();
-/** Of those, the earlier runs' calls this process adopted: they belong to the run now, so a later call of it does not withdraw them. */
-const adoptedEarlier = new Set<number>();
-/** One adoption at a time, so two equal calls of one job made side by side do not adopt the same earlier call. */
-let adopting: Promise<unknown> = Promise.resolve();
+/**
+ * The running job's adoptions (src/runner/job-scope.ts): `adopted`, the calls it queued or adopted (a resumed run adopts each
+ * earlier call once); `earlier`, of those, the earlier runs' calls it adopted (they belong to the run now, so a later call of it
+ * does not withdraw them); `turn`, one adoption at a time, so two equal calls of one job made side by side do not adopt the same
+ * earlier call.
+ */
+const adoptions = scoped(() => ({ adopted: new Set<number>(), earlier: new Set<number>(), turn: Promise.resolve() as Promise<unknown> }));
 
 const parentOf = (c: NewCall) => (eb: Eb) => (c.parentId === undefined ? eb("parent_id", "is", null) : eb("parent_id", "=", c.parentId));
 
@@ -33,13 +35,14 @@ const parentOf = (c: NewCall) => (eb: Eb) => (c.parentId === undefined ? eb("par
  */
 function adoptEarlier(db: Db, jobId: number, startedMs: number, c: NewCall, hash: string, now: number): Promise<number | null> {
   const q = queryDb(db);
-  const turn = adopting.then(async (): Promise<number | null> => {
-    const taken = [...adopted];
+  const a = adoptions();
+  const turn = a.turn.then(async (): Promise<number | null> => {
+    const taken = [...a.adopted];
     const earlier = await q.get(q.k.selectFrom("main.remote_calls").select("id").where("job_id", "=", jobId).where("since", "<", startedMs).where("prompt_id", "=", c.promptId)
       .where("prompt_version", "=", c.promptVersion).where("bundle_hash", "=", hash).where(parentOf(c)).where((eb) => adoptableCall(eb))
       .$if(taken.length > 0, (b) => b.where(inList(db, "id", taken, "bigint", true))).orderBy("id").limit(1));
     if (earlier && await takeEarlier(db, Number(earlier.id), now)) return Number(earlier.id);
-    const refs = c.items.map((i) => [i.repo, i.number] as const), kept = [...adoptedEarlier];
+    const refs = c.items.map((i) => [i.repo, i.number] as const), kept = [...a.earlier];
     const stale = await q.all(q.k.selectFrom("main.remote_calls").select("id").where("job_id", "=", jobId).where("since", "<", startedMs).where("prompt_id", "=", c.promptId)
       .where((eb) => {
         const items = () => schemaEb(eb).selectFrom("main.remote_call_items as ri").select(eb.lit(1).as("one")).where("ri.call_id", "=", ref<number>("remote_calls.id"));
@@ -51,7 +54,7 @@ function adoptEarlier(db: Db, jobId: number, startedMs: number, c: NewCall, hash
     if (stale.length) await withdrawCalls(db, stale.map((r) => ({ id: Number(r.id), reason: RESUME_REPLACED })), { states: ["queued"], now });
     return null;
   });
-  adopting = turn.catch(() => undefined);
+  a.turn = turn.catch(() => undefined);
   return turn;
 }
 
@@ -70,8 +73,9 @@ async function takeEarlier(db: Db, id: number, now: number): Promise<boolean> {
     } as any;
   }).where("id", "=", id).where((eb) => adoptableCall(eb)).returning("id")));
   if (!r) return false;
-  adopted.add(id);
-  adoptedEarlier.add(id);
+  const a = adoptions();
+  a.adopted.add(id);
+  a.earlier.add(id);
   dropQueueCache(db);
   return true;
 }
@@ -82,8 +86,9 @@ async function takeEarlier(db: Db, id: number, now: number): Promise<boolean> {
  * unread; the caller asks again.
  */
 export async function adoptCall(db: Db, id: number, now: number = Date.now()): Promise<boolean> {
-  const turn = adopting.then(() => takeEarlier(db, id, now));
-  adopting = turn.catch(() => undefined);
+  const a = adoptions();
+  const turn = a.turn.then(() => takeEarlier(db, id, now));
+  a.turn = turn.catch(() => undefined);
   return await turn;
 }
 
@@ -131,7 +136,7 @@ export async function enqueueCalls(db: Db, calls: NewCall[], now: number = Date.
       for (const b of batches(items)) await q.run(q.k.insertInto("main.remote_call_items").values(b));
       return inserted;
     });
-    fresh.forEach(({ c, at }, i) => { ids[at] = inserted[i]!; if (c.job.jobId !== null) adopted.add(inserted[i]!); });
+    fresh.forEach(({ c, at }, i) => { ids[at] = inserted[i]!; if (c.job.jobId !== null) adoptions().adopted.add(inserted[i]!); });
     dropQueueCache(db);
   }
   return ids as number[];
