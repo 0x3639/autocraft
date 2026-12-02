@@ -22,7 +22,7 @@ import { COLUMNS } from "./types.ts";
 export const POOL_MAX: Record<DbRole, number> = { dashboard: 8, "dashboard-remote": 4, runner: 4, job: 1, planner: 2, periodic: 2, cli: 1 };
 
 /** Key of the one writer lock every write takes (a write transaction, or a write statement outside one), so writes run one at a time as on SQLite. */
-const WRITER_LOCK = 0x61637772; // "acwr"
+export const WRITER_LOCK = 0x61637772; // "acwr"
 /** First key of the named locks (WriteOptions.lock), taken as two 32-bit keys: a space apart from the single-key writer and migration locks. */
 const NAMED_LOCKS = 0x61636e6c; // "acnl"
 /** First key of the session locks of Db.exclusive, taken on a connection of their own. */
@@ -404,7 +404,9 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
       inTransaction.add(conn);
       const text = settings.accessMode === "read only" ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : beginWrite(tx);
       try {
+        const sent = performance.now();
         await conn.executeQuery(raw(text));
+        if (tx?.mode === "write") tx.lockWaitMs = performance.now() - sent;
       } catch (e) {
         // Kysely rolls back only a transaction that began; a failed lock wait leaves this one open on the connection.
         await super.rollbackTransaction(conn as Parameters<K.PostgresDriver["rollbackTransaction"]>[0]).catch(() => undefined);

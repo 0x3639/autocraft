@@ -25,6 +25,8 @@ import type { ItemsRow } from "../api/v2/shapes.ts";
 import { loadItemRows } from "../../data/item/index.ts";
 import { hasSyncRequests, loadComments, loadItemReads, loadItems, loadPrMirror, requestReadsAfter } from "../../data/mirror/index.ts";
 import { reader, veiled } from "../api/v2/common.ts";
+import { loadLaneState } from "../../data/jobs/index.ts";
+import { scaleOf, scaleText, SCALE_MARK } from "../../runner/scale.ts";
 import { setTimeout as sleep } from "node:timers/promises";
 import { callStatus, claimableCalls } from "../../remote/calls.ts";
 import { BuildError } from "../../build/envs.ts";
@@ -233,7 +235,7 @@ export const TOOLS = [
   },
   {
     name: "stats",
-    description: "The overview of Home and the Stats page over the repositories you can see: items per state, each repository's queued, working, asking and waiting items, the tasks running now (and on whose Task Runner, staff only), the connected Task Runners (staff only), and the last 7 days of tasks per kind with how they ended (cost: staff only).",
+    description: "The overview of Home and the Stats page over the repositories you can see: items per state, each repository's queued, working, asking and waiting items, the tasks running now (and on whose Task Runner, staff only), the connected Task Runners (staff only), and the last 7 days of tasks per kind with how they ended (cost: staff only); for staff also the runner's latest scale reading (writer-lock waits and holds, connections per role, task runs, job memory).",
     inputSchema: { type: "object", additionalProperties: false, properties: {} },
     annotations: { readOnlyHint: true },
   },
@@ -1579,9 +1581,11 @@ async function stats(env: McpEnv, raw: unknown): Promise<ToolResult> {
   args(raw, {});
   spend(env);
   const req = reqOf(await env.user(false));
-  const [home, work] = await Promise.all([v2Home.get(env.db, req), v2Stats.get(env.db, req)]);
-  const header = `${home.running.length} task${home.running.length === 1 ? "" : "s"} running now across ${home.repos.length} repositor${home.repos.length === 1 ? "y" : "ies"}; ${work.queued} queued. The last ${work.days} days per task kind follow.`;
-  return show(header, "stats", { counts: home.counts, repos: home.repos, running: home.running, runners: home.runnerCount, lastDays: work });
+  const [home, work, r] = await Promise.all([v2Home.get(env.db, req), v2Stats.get(env.db, req), reader(env.db, req)]);
+  const scale = r.staff ? scaleOf((await loadLaneState(env.db, ["mark"])).get(`mark|${SCALE_MARK}|`)?.value) : null;
+  const header = `${home.running.length} task${home.running.length === 1 ? "" : "s"} running now across ${home.repos.length} repositor${home.repos.length === 1 ? "y" : "ies"}; ${work.queued} queued. The last ${work.days} days per task kind follow.`
+    + (scale ? `\nScale at ${scale.at.slice(11, 19)}: ${scaleText(scale)}.` : "");
+  return show(header, "stats", { counts: home.counts, repos: home.repos, running: home.running, runners: home.runnerCount, lastDays: work, ...(scale && { scale }) });
 }
 
 // ---- repository settings ------------------------------------------------------------
