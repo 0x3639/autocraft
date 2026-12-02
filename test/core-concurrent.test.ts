@@ -363,3 +363,107 @@ test("random histories on 4 connections keep the item invariants under item doma
     await t.close();
   }
 });
+
+// ---- workspace and gh-pace domains ----------------------------------------------------------------------------------------
+
+import { envDomain, paceDomain, WORKSPACE_SLOTS } from "../src/db/domains.ts";
+import { claim as claimTask } from "../src/runner/core-steps.ts";
+import { insertTask } from "../src/data/task/index.ts";
+import { createEnv } from "../src/build/envs.ts";
+import { claimRun, claimTasks, createTasks } from "../src/data/build/tasks-write.ts";
+import { beginWrite } from "../src/data/control/audit.ts";
+
+/** Holds a write under `locks` that has taken its locks (one statement ran) until `release` is called. */
+function holdLocks(db: Db, locks: string[]): { release: () => void; done: Promise<unknown> } {
+  let release!: () => void;
+  const held = new Promise<void>((r) => { release = r; setTimeout(r, 30_000).unref(); });
+  const done = db.write(async () => {
+    await db.prepare("SELECT 1").get();
+    await held;
+  }, { locks });
+  return { release, done };
+}
+
+/** Whether `p` settles within `ms`. */
+const settlesWithin = async (p: Promise<unknown>, ms: number): Promise<boolean> =>
+  await Promise.race([p.then(() => true, () => true), sleep(ms).then(() => false)]);
+
+test("claims of many items over the workspace slots take only the free slots, beside other items' writes; build claims of one environment take a task once", { skip: needsPg, timeout: 60_000 }, async () => {
+  const t = await testDatabase();
+  try {
+    const check = await t.open({ app: true });
+    const workers: Db[] = [];
+    for (let i = 0; i < 4; i++) workers.push(await t.open({ app: true }));
+    await setDomains(check, "item,workspace");
+    const SLOTS = 3;
+    await createEnv(check, { id: "pods", label: "Pods", kind: "kubernetes", slots: 2, settings: { workspaceSlots: SLOTS } }, "op");
+    const at = T0;
+    const tasks: Task[] = [];
+    for (let n = 1; n <= 12; n++) tasks.push(await insertTask(check, { item: key(n), kind: "fix", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: "h1" }, at));
+
+    // An item-domain write of another item holds the writer lock shared all along: the claims run beside it.
+    const other = holdLocks(check, [itemDomain(key(99))]);
+    await sleep(50);
+    const won = await Promise.all(tasks.map((task, i) => claimTask(workers[i % workers.length]!, task, "mira", at)));
+    other.release();
+    await other.done;
+    const open = Number((await check.prepare("SELECT count(*) AS n FROM task_runs WHERE ended_at IS NULL").get())!.n);
+    assert.equal(won.filter(Boolean).length, SLOTS, "as many claims won as there were slots");
+    assert.equal(open, SLOTS, "no more runs than slots");
+
+    // A claim waits for another claim's slot check, not for writes of other items.
+    const late = await insertTask(check, { item: key(20), kind: "review", scope: null, pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "h1" }, at);
+    const slots = holdLocks(check, [WORKSPACE_SLOTS]);
+    await sleep(50);
+    const waiting = claimTask(workers[0]!, late, "mira", at);
+    assert.equal(await settlesWithin(waiting, 300), false, "a claim waits for the workspace slots");
+    slots.release();
+    await slots.done;
+    assert.equal(await waiting, null, "no slot is free for it");
+
+    // Build claims: the same queued task claimed at once for one environment, and across two worker environments.
+    const ids = await createTasks(check, [1, 2, 3].map(() => ({ step: "lint", repo: REPO, headSha: "a".repeat(40), plan: {} })) as never);
+    const runs = await Promise.all(workers.map((db, i) => claimRun(db, { envId: "pods", taskId: ids[0]!, keyHash: "h", pvc: `pvc-${i}`, stage: 0, at })));
+    assert.equal(runs.filter(Boolean).length, 1, "one pod claim wins");
+    assert.equal(Number((await check.prepare("SELECT count(*) AS n FROM build_pod_runs WHERE task_id = ?").get(ids[0]!))!.n), 1);
+    const envB = holdLocks(check, [envDomain("w2")]);
+    await sleep(50);
+    const [a, b] = await Promise.all([claimTasks(workers[0]!, "w1", [{ id: ids[1]! }, { id: ids[2]! }], at), claimTasks(workers[1]!, "w1", [{ id: ids[2]! }, { id: ids[1]! }], at)]);
+    envB.release();
+    await envB.done;
+    assert.deepEqual([...a, ...b].sort(), [ids[1]!, ids[2]!].sort(), "each task went to one claim, while another environment's claims were held");
+  } finally {
+    await t.close();
+  }
+});
+
+test("20 writers on one GitHub pace key book exactly its budget; another key's writes run beside them", { skip: needsPg, timeout: 60_000 }, async () => {
+  const t = await testDatabase();
+  try {
+    const check = await t.open({ app: true });
+    const workers: Db[] = [];
+    for (let i = 0; i < 4; i++) workers.push(await t.open({ app: true }));
+    await setDomains(check, "gh-pace");
+    const at = new Date().toISOString();
+    const pace = { identity: "app", owner: "org", bulk: false };
+    const write = (db: Db, p = pace) => beginWrite(db, { at, login: "autocraft", action: "comment", target: `${p.owner}/app#1`, details: { identity: p.identity }, pace: p });
+    // The minute's budget is 60: 52 writes leave room for 8.
+    for (let i = 0; i < 52; i++) assert.ok("id" in await write(check));
+    const results = await Promise.all(Array.from({ length: 20 }, (_, i) => write(workers[i % workers.length]!)));
+    assert.equal(results.filter((r) => "id" in r).length, 8, "the writers booked the room left and no more");
+    assert.ok(results.filter((r) => "wait" in r).every((r) => "wait" in r && r.wait > 0));
+
+    // While a write holds one key's lock, the other key's write goes ahead and the same key's waits.
+    const held = holdLocks(check, [paceDomain(pace)]);
+    await sleep(50);
+    const other = { identity: "app", owner: "other", bulk: false };
+    assert.equal(await settlesWithin(write(workers[0]!, other), 2000), true, "another key's write runs beside it");
+    const same = write(workers[1]!);
+    assert.equal(await settlesWithin(same, 300), false, "the same key's write waits");
+    held.release();
+    await held.done;
+    assert.ok("wait" in await same, "the full key refuses it");
+  } finally {
+    await t.close();
+  }
+});

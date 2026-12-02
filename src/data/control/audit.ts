@@ -1,5 +1,6 @@
 // The audit table: writers, the GitHub write log and typed readers (M06 control-b).
 import type { Expression, SqlBool } from "kysely";
+import { paceDomain } from "../../db/domains.ts";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
@@ -148,8 +149,9 @@ async function paceRows(db: Db, keys: readonly { identity: string; owner: string
 }
 
 /**
- * Inserts the `started` row after checking the pacing window under the writer lock; `pace: null` inserts without the check.
- * The caller sleeps for `wait` and retries. Call it outside a transaction: the row must commit before the GitHub call.
+ * Inserts the `started` row after checking the pacing window under the key's domain (paceDomain), which every write that
+ * reads and books the key's budget takes; `pace: null` inserts without the check. The caller sleeps for `wait` and retries.
+ * Call it outside a transaction: the row must commit before the GitHub call.
  */
 export async function beginWrite(db: Db, o: { at: string; login: string; action: string; target: string; details: Details; pace: WritePace | null }): Promise<{ id: number; paceOwner: string | null } | { wait: number }> {
   const q = queryDb(db);
@@ -163,12 +165,12 @@ export async function beginWrite(db: Db, o: { at: string; login: string; action:
     const wait = paceWait(await paceRows(db, [pace], now), pace.bulk, now);
     if (wait > 0) return { wait };
     return { id: await insert({ ...started, paceOwner: pace.owner }), paceOwner: pace.owner };
-  });
+  }, { locks: [paceDomain(pace)] });
 }
 
 /**
  * Records a paced write that leaves no audit row of its own (a check run's live output): checks the pacing window under the
- * writer lock, like beginWrite, and records the write in `write_pace`, where it counts toward the budget until the window has
+ * key's domain, like beginWrite, and records the write in `write_pace`, where it counts toward the budget until the window has
  * passed; older records are dropped. The caller sleeps for `wait` and retries.
  */
 export async function beginPacedWrite(db: Db, o: { at: string; pace: WritePace }): Promise<{ ok: true } | { wait: number }> {
@@ -180,7 +182,7 @@ export async function beginPacedWrite(db: Db, o: { at: string; pace: WritePace }
     await q.run(q.k.deleteFrom("write_pace").where("at", "<", new Date(now - PACE_WINDOW_MS).toISOString()));
     await q.run(q.k.insertInto("write_pace").values({ at: o.at, identity: o.pace.identity, owner: o.pace.owner }));
     return { ok: true as const };
-  });
+  }, { locks: [paceDomain(o.pace)] });
 }
 
 /** Writes the final `done` or `failed` details; the caller keeps `paceOwner` in them. */
