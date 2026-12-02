@@ -26,6 +26,7 @@ import { endItemSessions, stopTasks } from "../task/stop.ts";
 import { liftMergeBreakers, tripForPostMerge } from "./merge-breaker.ts";
 import { noteStep } from "./step-stats.ts";
 import { actorOf, emit, eventKeyOf, eventLine, isItemEvent, LINE_KINDS, recheckLine } from "./events.ts";
+import { itemDomain } from "../db/domains.ts";
 
 // ---- seams ----------------------------------------------------------------------------------------------------------------
 
@@ -1403,10 +1404,12 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     }
     later.clear();
   }
+  // Under the item's domain: the step reads and writes the item's own rows; what it reaches outside them (breaker trips,
+  // the merge train's ejections) runs it again under the writer lock (Db.requireWriter).
   const out = await db.write(async () => {
     db.afterCommit(after);
     return await apply(d);
-  });
+  }, { locks: [itemDomain(item)] });
   noteStep(lineKind, appliedBefore ? "applied" : "locked", out.changed);
   return out;
 }

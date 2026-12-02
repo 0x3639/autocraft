@@ -9,6 +9,7 @@ import { EFFECT_BACKOFF_MS, type Effect, type EffectKind, type EffectOutcome, ty
 import { pacedBy, pacedResultOf } from "./paced.ts";
 import { emit } from "../item/events.ts";
 import { markChecksRerun } from "../data/mirror/index.ts";
+import { itemDomain } from "../db/domains.ts";
 
 export type EffectSender = (db: Db, row: EffectRow) => Promise<EffectOutcome>;
 
@@ -162,7 +163,7 @@ async function markFiled(db: Db, item: ItemKey, part: number, issue: number, rep
       const row = await lockItemRow(db, item);
       if (!row || row.parts.every((p) => p.n !== part || (p.filedAs === issue && p.filedIn === filedIn))) return true;
       return await writeItemRow(db, { ...row, parts: row.parts.map((p) => (p.n === part ? { ...p, filedAs: issue, ...(filedIn && { filedIn }) } : p)) }, row.version);
-    });
+    }, { locks: [itemDomain(item)] });
     if (done) return;
   }
   throw new Error(`${itemId(item)}: part ${part} could not record issue #${issue}`);

@@ -31,23 +31,42 @@ class Hist {
   }
 }
 
-/** Write transactions under the writer lock (`writer`), under a named lock of WriteOptions.lock (`named`), or under row locks only (`rows`). */
-export type LockKind = "writer" | "named" | "rows";
+/**
+ * Write transactions under the writer lock exclusive (`writer`), under it shared with their domains' locks (`shared`,
+ * WriteOptions.locks), under a named lock of WriteOptions.lock (`named`), or under row locks only (`rows`).
+ */
+export type LockKind = "writer" | "shared" | "named" | "rows";
 
 /** Times in ms, rounded to 0.1 ms. */
 export type LockTimes = { writes: number; waitP50: number; waitP99: number; waitMax: number; holdP50: number; holdP99: number; holdMax: number };
 
-/** What this process's writes took since `since`: its role and the times per lock kind (null: none of that kind). */
-export type LockWindow = { role: DbRole; since: string; writer: LockTimes | null; named: LockTimes | null; rows: LockTimes | null };
+/**
+ * What this process's writes took since `since`: its role and the times per lock kind (null: none of that kind); with
+ * domains, how many declared transactions ran again after a deadlock or serialization failure (`domainRetries`) and how
+ * many ran again under the writer lock exclusive because they reached state outside their domains (`domainRestarts`).
+ */
+export type LockWindow = {
+  role: DbRole; since: string; writer: LockTimes | null; shared?: LockTimes | null; named: LockTimes | null; rows: LockTimes | null;
+  domainRetries?: number; domainRestarts?: number;
+};
 
 const fresh = () => ({ wait: new Hist(), hold: new Hist() });
-let window = { since: new Date().toISOString(), writer: fresh(), named: fresh(), rows: fresh() };
+const freshWindow = () => ({ since: new Date().toISOString(), writer: fresh(), shared: fresh(), named: fresh(), rows: fresh(), retries: 0, restarts: 0 });
+let window = freshWindow();
 
 /** Records one write transaction: `waitMs` from its BEGIN until its lock was granted, `holdMs` from then until it ended. */
 export function noteWriteLock(kind: LockKind, waitMs: number, holdMs: number): void {
   const h = window[kind];
   h.wait.add(waitMs);
   h.hold.add(holdMs);
+}
+
+export function noteDomainRetry(): void {
+  window.retries++;
+}
+
+export function noteDomainRestart(): void {
+  window.restarts++;
 }
 
 const r1 = (ms: number) => Math.round(ms * 10) / 10;
@@ -60,6 +79,9 @@ const timesOf = (h: { wait: Hist; hold: Hist }): LockTimes | null => h.wait.n ==
 /** The times since the last call (or the process's start), and a new window from now. */
 export function takeWriteLockTimes(): LockWindow {
   const w = window;
-  window = { since: new Date().toISOString(), writer: fresh(), named: fresh(), rows: fresh() };
-  return { role: dbRole(), since: w.since, writer: timesOf(w.writer), named: timesOf(w.named), rows: timesOf(w.rows) };
+  window = freshWindow();
+  return {
+    role: dbRole(), since: w.since, writer: timesOf(w.writer), shared: timesOf(w.shared), named: timesOf(w.named), rows: timesOf(w.rows),
+    domainRetries: w.retries, domainRestarts: w.restarts,
+  };
 }
