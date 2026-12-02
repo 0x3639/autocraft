@@ -1082,7 +1082,9 @@ export function offDefaultPins(pins: readonly DepPin[], head: string, ignored: r
       had.refs = [...new Set([...had.refs, ...refs])].sort();
       if (rank[check] > rank[had.check]) had.check = check;
       had.moves = Math.max(had.moves, d.moves ?? 0);
-    } else out.set(k, { upstream: d.upstream, commit, crates: [...p.crates], head, refs, check, moves: d.moves ?? 0 });
+      if (d.branches?.length) had.branches = [...new Set([...(had.branches ?? []), ...d.branches])];
+      had.merged ??= d.merged;
+    } else out.set(k, { upstream: d.upstream, commit, crates: [...p.crates], head, refs, check, moves: d.moves ?? 0, ...(d.branches?.length ? { branches: [...d.branches] } : {}), ...(d.merged ? { merged: d.merged } : {}) });
   }
   return [...out.values()];
 }
@@ -1348,10 +1350,11 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       neededBy.set(keyOf(l.item), l.item);
       for (const login of [r.started?.login, r.approved?.login]) if (login && login !== AUTO_RULE) people.set(login.toLowerCase(), login);
     }
+    // Once per item and upstream: a repin that left the pin as it was is not tried again; the PR goes on with the pin it has.
+    const repinRan = (on: ItemKey): boolean => tasks.some((x) => x.kind === "do" && x.trigger.preset === "autorepin" && x.requestedBy === null && x.trigger.upstream && keyOf(x.trigger.upstream) === keyOf(on) && x.state === "done");
     const waitsOn = foundOf(k).map((l): WaitLink => {
       const st = upstreams.get(keyOf(l.on))?.state;
-      // Once per item and upstream: a repin that left the pin as it was is not tried again; the PR goes on with the pin it has.
-      const ran = tasks.some((x) => x.kind === "do" && x.trigger.preset === "autorepin" && x.requestedBy === null && x.trigger.upstream && keyOf(x.trigger.upstream) === keyOf(l.on) && x.state === "done");
+      const ran = repinRan(l.on);
       return { item: l.on, source: l.source === "manifest" ? "manifest" : "body", state: st === undefined ? "unknown" : prState(st), pin: l.pin, head: l.source === "manifest" ? l.head : null, atHead: l.source !== "manifest" || l.head === itemHead, repinRan: ran };
     });
     // The same rule as the reader's (src/deps/links.ts): a goal-merge PR that changes a manifest is read in any repo.
@@ -1359,7 +1362,8 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const reads = itemHead !== null && row.kind === "pr" && readsDeps(k.repo, depRepos.has(k.repo), depSlugs, changes);
     const stored = prDeps.get(key);
     const readState = reads ? depsReadState(stored, itemHead!, nowMs) : "read";
-    const offDefault = itemHead !== null && stored?.head === itemHead ? offDefaultPins(stored.pins, itemHead, row.ignored, links.from.get(key) ?? [], basePins.get(k.repo) ?? []) : [];
+    const offDefault = (itemHead !== null && stored?.head === itemHead ? offDefaultPins(stored.pins, itemHead, row.ignored, links.from.get(key) ?? [], basePins.get(k.repo) ?? []) : [])
+      .map((p) => (p.merged ? { ...p, repinRan: repinRan({ repo: p.upstream, number: p.merged.number }) } : p));
     const chain = row.kind === "pr" && row.goal === "merge" && waitsOn.length ? findCycle(waitGraph, k) : null;
     const cycle = chain ? { chain, asks: chain.every((x) => x.repo > k.repo || (x.repo === k.repo && x.number >= k.number)) } : null;
     const named = [...waitsOn.map((l) => l.item), ...neededBy.values(), ...(chain ?? []), ...offDefault.map((p) => ({ repo: p.upstream, number: 0 }))];
