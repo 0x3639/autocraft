@@ -6,7 +6,7 @@
 // when a fail condition holds. No model call and no GitHub request is made.
 //
 //   pnpm loadtest:scale [--smoke] [--dir D] [--tasks N] [--repos N] [--runners N] [--slots N] [--runner-jobs N]
-//                       [--time-scale S] [--max-minutes M] [--no-faults] [--domains LIST] [--pool STEPS] [--tool-host job|pool] [--park]
+//                       [--time-scale S] [--max-minutes M] [--no-faults] [--domains LIST] [--pool STEPS] [--tool-host job|pool] [--park] [--db-latency-ms N]
 //
 // --domains seeds the setting `writer_lock_domains` (a comma list of classes, src/db/domains.ts) before the processes start.
 // --pool seeds `runner_pool_steps` (none, core, task, all or step names, src/runner/pool-steps.ts): those steps' jobs run in the worker pool.
@@ -29,6 +29,7 @@ const { values: a } = parseArgs({
     tasks: { type: "string" }, repos: { type: "string" }, runners: { type: "string" }, slots: { type: "string" },
     "runner-jobs": { type: "string" }, "time-scale": { type: "string" }, "max-minutes": { type: "string" }, "no-faults": { type: "boolean", default: false },
     domains: { type: "string" }, pool: { type: "string" }, "tool-host": { type: "string" }, park: { type: "boolean", default: false },
+    "db-latency-ms": { type: "string" },
   },
 });
 const smoke = a.smoke;
@@ -45,7 +46,10 @@ const cfg = {
   pool: a.pool ?? null,
   toolHost: a["tool-host"] ?? null,
   park: a.park,
+  /** Round-trip time added to every database request of the processes the test starts (production's p50 is 23 ms). */
+  dbLatencyMs: Number(a["db-latency-ms"] ?? 23),
 };
+if (!Number.isFinite(cfg.dbLatencyMs) || cfg.dbLatencyMs < 0) throw new Error("--db-latency-ms is a number of milliseconds, 0 or more");
 if (cfg.toolHost !== null && cfg.toolHost !== "job" && cfg.toolHost !== "pool") throw new Error("--tool-host is job or pool");
 if (cfg.park && cfg.toolHost !== "pool") throw new Error("--park needs --tool-host pool: jobs park only while the pool serves workspace tool calls");
 const S = cfg.scale;
@@ -68,15 +72,31 @@ const note = (l: string) => console.log(`[${String(Math.round((Date.now() - t0) 
 // ---- Postgres -----------------------------------------------------------------------------------------------------------
 
 process.env.DOCKER_HOST ??= `unix:///run/user/${process.getuid?.()}/docker.sock`;
-const pgOut = execFileSync(join(ROOT, "scripts/pg-test.sh"), ["start"], { encoding: "utf8", env: { ...process.env, AUTOCRAFT_TEST_PG_MAX_CONNECTIONS: String(MAX_CONNECTIONS) } }).trim();
+const pgOut = execFileSync(join(ROOT, "scripts/pg-test.sh"), ["start", ...(cfg.dbLatencyMs > 0 ? ["--tcp"] : [])], { encoding: "utf8", env: { ...process.env, AUTOCRAFT_TEST_PG_MAX_CONNECTIONS: String(MAX_CONNECTIONS) } }).trim();
 const container = pgOut.split(" ")[0]!;
+/** The test's own connection (seeding, sampling): direct, so its samples are not delayed. */
 const DB_URL = pgOut.slice(container.length + 1);
+/** What every process the test starts connects to: the latency proxy's address when a latency is set, else DB_URL. */
+let PROC_DB_URL = DB_URL;
+let latencyProxy: ChildProcess | null = null;
+if (cfg.dbLatencyMs > 0) {
+  // The proxy delays each direction, so half the round trip each way. It runs in its own process so the test's event loop does not add delay.
+  const target = DB_URL.slice(DB_URL.indexOf("@") + 1).split("/")[0]!;
+  latencyProxy = spawn(process.execPath, ["--no-warnings", join(ROOT, "scripts/latency-proxy.ts"), target, "--delay", String(cfg.dbLatencyMs / 2)], { detached: true, stdio: ["ignore", "pipe", "inherit"] });
+  const address = await new Promise<string>((resolve, reject) => {
+    latencyProxy!.once("error", reject);
+    latencyProxy!.once("exit", () => reject(new Error("the latency proxy exited before it listened")));
+    latencyProxy!.stdout!.once("data", (d: Buffer) => resolve(String(d).trim()));
+  });
+  PROC_DB_URL = `${DB_URL.slice(0, DB_URL.indexOf("@") + 1)}${address}${DB_URL.slice(DB_URL.indexOf("@") + 1 + target.length)}`;
+}
 const procs = new Map<string, { p: ChildProcess; name: string }>();
 let cleaned = false;
 async function cleanup(): Promise<void> {
   if (cleaned) return;
   cleaned = true;
   for (const { p } of procs.values()) { try { process.kill(-p.pid!, "SIGKILL"); } catch { /* gone */ } }
+  if (latencyProxy?.pid) { try { process.kill(-latencyProxy.pid, "SIGKILL"); } catch { /* gone */ } }
   try { execFileSync(join(ROOT, "scripts/pg-test.sh"), ["stop", container], { stdio: "ignore" }); } catch { /* best effort */ }
 }
 process.once("SIGINT", () => void cleanup().then(() => process.exit(130)));
@@ -209,7 +229,7 @@ async function main(): Promise<number> {
   // ---- processes -------------------------------------------------------------------------------------------------------------
   const common: Record<string, string> = {
     PATH: `${bin}:${process.env.PATH}`, HOME: home, XDG_CACHE_HOME: join(home, ".cache"), XDG_CONFIG_HOME: join(home, ".config"), XDG_DATA_HOME: join(home, ".local/share"),
-    AUTOCRAFT_DB_URL: DB_URL, AUTOCRAFT_REMOTE_TIME_SCALE: String(S), AUTOCRAFT_KUBE_FAKE: cluster.url, AUTOCRAFT_FIXUP_DIR: fixups,
+    AUTOCRAFT_DB_URL: PROC_DB_URL, AUTOCRAFT_REMOTE_TIME_SCALE: String(S), AUTOCRAFT_KUBE_FAKE: cluster.url, AUTOCRAFT_FIXUP_DIR: fixups,
     AUTOCRAFT_RUNNER_REPLICAS: "2", AUTOCRAFT_DASH_REPLICAS: "2", AUTOCRAFT_DEV_AUTH: "1", RIG_GH_STATE: ghStatePath, RIG_GH_LOG: join(logs, "gh.jsonl"),
     GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `url.git://127.0.0.1:${gitPort}/.insteadOf`, GIT_CONFIG_VALUE_0: `https://github.com/${OWNER}/`,
     AUTOCRAFT_RUNNER_LOGS: mk(join(dir, "jobs")), AUTOCRAFT_DIFF_CACHE: mk(join(dir, "diffs")),
@@ -483,7 +503,7 @@ async function main(): Promise<number> {
     ["every task ended", (final.find((r) => r.state === "queued" || r.state === "running") === undefined), n(final as never)],
   ];
 
-  console.log(`\nScale load test (${smoke ? "smoke" : "full"}), ${Math.round((Date.now() - t0) / 1000)} s wall, time scale ${S}; logs in ${dir}`);
+  console.log(`\nScale load test (${smoke ? "smoke" : "full"}), ${Math.round((Date.now() - t0) / 1000)} s wall, time scale ${S}; database latency ${cfg.dbLatencyMs > 0 ? `${cfg.dbLatencyMs} ms per round trip` : "none"}; logs in ${dir}`);
   console.log(`  writer waits (server, longest waiter per 1 s sample): p50 ${fmt(pct(waitsMs, 50))}, p99 ${fmt(pct(waitsMs, 99))}, max ${fmt(Math.max(0, ...waitsMs))}`);
   console.log(`  writer waits (runner process, scale marks): p50 ${fmt(pct(markWaitP50, 50))}, p99 of p99 ${fmt(pct(markWaitP99, 99))}, max ${fmt(Math.max(0, ...markWaitMax))}`);
   console.log(`  waiters peak ${Math.max(0, ...samples.map((s) => s.waiters))}; connections peak ${peakConn} (${Object.entries(appPeak).sort((x, y) => y[1] - x[1]).map(([k, v]) => `${k} ${v}`).join(", ")})`);
