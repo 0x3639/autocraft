@@ -47,7 +47,7 @@ export const REPOS_QUERY = `
 query($login: String!, $after: String) {
   rateLimit { cost remaining resetAt }
   repositoryOwner(login: $login) {
-    repositories(first: 100, after: $after, isArchived: false) {
+    repositories(first: 25, after: $after, isArchived: false) {
       pageInfo { hasNextPage endCursor }
       nodes {
         name visibility defaultBranchRef { name }
@@ -1121,7 +1121,14 @@ async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, trac
       if (!at || now.getTime() - new Date(at).getTime() >= META_REFRESH_MS) {
         // First: a repo the listing finds gone was synced until now.
         await close();
-        await refreshRepoList(db, client, tracked, plan.failing);
+        // The search already read every repo's items: a listing GitHub does not answer is tried again by the next run, and this
+        // run goes on to the chores after the poll.
+        try {
+          await refreshRepoList(db, client, tracked, plan.failing);
+        } catch (e) {
+          if (isFenced(e)) throw e;
+          console.warn(`repo list: not refreshed: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+        }
       }
     } else {
       syncFailures = 0;
