@@ -293,7 +293,7 @@ export function statedWeight(text: string, opts: Pick<ParseOptions, "slug" | "re
   for (const seg of listSegments(pullItems(lines.join("\n"), opts.repo).text)) {
     const low = norm(seg.replace(POLITE_LEAD, "").replace(TRAILER_RE, ""));
     const joined = JOINED_WEIGHT.exec(low);
-    const n = weightOf(low) ?? (joined && bareCommand(joined[1]!) ? weightOf(joined[2]!) : null);
+    const n = weightOf(low) ?? (joined && (YES_WORDS.includes(joined[1]!) || bareCommand(joined[1]!)) ? weightOf(joined[2]!) : null);
     if (n !== null) weights.add(n);
   }
   return weights.size === 1 ? [...weights][0]! : null;
@@ -343,9 +343,15 @@ function readSegment(seg: string, parts: CommandPart[], push: (p: CommandPart) =
   // "merge urgent", "implement weight 3": a command word with its weight after it.
   const joined = JOINED_WEIGHT.exec(low);
   if (joined) {
-    const c = bareCommand(joined[1]!);
     const n = weightOf(joined[2]!);
-    if (!c || n === null) return false;
+    if (n === null) return false;
+    if (YES_WORDS.includes(joined[1]!)) {
+      sayYes();
+      weights.add(n);
+      return true;
+    }
+    const c = bareCommand(joined[1]!);
+    if (!c) return false;
     push(c);
     weights.add(n);
     return true;
