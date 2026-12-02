@@ -130,7 +130,10 @@ export async function enqueueCall(db: Db, c: NewCall, nowMs: number = Date.now()
 
 /** Ends a call that is in one of `states` as failed; true when it did. A leased call's agent run fails with it. */
 export async function withdrawCall(db: Db, id: number, reason: string, states: ("queued" | "leased")[] = ["queued", "leased"], nowMs: number = Date.now()): Promise<boolean> {
-  return (await runners.withdrawCalls(db, [{ id, reason }], { states, now: nowMs })).length > 0;
+  const ended = (await runners.withdrawCalls(db, [{ id, reason }], { states, now: nowMs })).length > 0;
+  // The caller ended the call itself, so it has read the end: a later park of its job must not find it unread.
+  if (ended) await runners.takeReplies(db, [id], nowMs);
+  return ended;
 }
 
 /**

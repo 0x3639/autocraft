@@ -647,7 +647,7 @@ Jobs of the steps the setting `runner_pool_steps` names run side by side in a fe
 | `none` (default) | none: every job has a process of its own |
 | `core` | the item core's short steps: `item`, `effects`, `sweep`, `read` |
 | `task` | `core` and `task` |
-| `all` | every step but those flagged `isolate`: `embed` and the steps that read or rewrite the whole corpus (`prioritize`, `rank`, `dupes`, `dupes-compare`, `labels-ensure`, `labels-apply`) |
+| `all` | every step but those flagged `isolate`: `embed` and the steps that read or rewrite the whole corpus (`prioritize`, `rank`, `dupes`, `dupes-compare`, `classify-all`, `areas-rescan`, `labels-ensure`, `labels-apply`) |
 
 `autocraft-server runner pool [none|core|task|all|<step>,...]` shows or sets it (recorded as `cli`). The runner reads it at each job start, so `none` is the rollback: the next jobs start in processes of their own, and running jobs finish where they are.
 

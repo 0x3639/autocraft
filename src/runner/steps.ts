@@ -158,6 +158,8 @@ export const STEPS: StepDef[] = [
   },
   {
     name: "classify-all",
+    // Reads and labels every open item, up to 30000 in one job.
+    isolate: true,
     title: "Classification pass",
     description: "Jev labels every open item of the tracked repos into the given run, then Haiku the ones Jev is unsure of. A stopped pass continues where it left off when started again with the same run id; once complete, the run becomes the current one.",
     stage: runStage("classify-all"),
@@ -428,6 +430,8 @@ export const STEPS: StepDef[] = [
   },
   {
     name: "areas-rescan",
+    // Reads every open item of a repo without an area, up to 30000 in one job.
+    isolate: true,
     title: "Re-scan areas",
     description: "Asks again for the open items of a repo that have no area (never asked, none of these, or unassigned by a removed area) against the repo's current area list: Jev first, Haiku where Jev is under 90 % sure or unavailable.",
     stage: runStage("areas-rescan"),

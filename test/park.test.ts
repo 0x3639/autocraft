@@ -236,6 +236,21 @@ test("a call of a parked job that is requeued keeps a fresh caller stamp; one th
   await s.t.close();
 });
 
+test("with the tool host `job`, leasing the call of a parked job wakes it to serve the workspace tools", async () => {
+  const s = await setup(true);
+  const first = firstRun(s).then(() => null, (e: unknown) => e);
+  let [call] = await s.calls();
+  while (!call) { await sleep(5); [call] = await s.calls(); }
+  const thrown = await first;
+  assert.ok(thrown instanceof ParkedError);
+  assert.equal(await parkJob(s.db, s.jobId, thrown.req), "waiting");
+  // Back to the default host, which is stored as no row.
+  await saveSettings(s.db, [{ key: "workspace_tool_host", value: null }], "test");
+  await s.lease();
+  assert.equal((await s.job()).state, "queued", "the lease woke the job");
+  await s.t.close();
+});
+
 test("parked jobs count against no job ceiling: a queued job starts beside them", async () => {
   const s = await setup(true);
   await s.db.run(s.db.k.updateTable("jobs").set({ state: "waiting", pid: null, wake_key: "|call:999|", wake_at: new Date(Date.now() + 3_600_000).toISOString() }).where("id", "=", s.jobId));

@@ -71,7 +71,7 @@ export type PoolEnd = { code: number | null; signal: NodeJS.Signals | null; spaw
 /** What the runner's capacity reading takes from the pool (src/runner/capacity.ts). */
 export type PoolReading = { workers: number; jobs: number; rssMb: number; lagMs: number; room: number };
 
-type Entry = { id: number; onEnd: (e: PoolEnd) => void; killed: boolean };
+type Entry = { id: number; step: string | null; onEnd: (e: PoolEnd) => void; killed: boolean };
 type Worker = {
   n: number;
   child: ChildProcess;
@@ -141,7 +141,7 @@ export class WorkerPool {
     if (!w && live < this.size) w = this.#spawn();
     w ??= taking.sort((a, b) => a.jobs.size - b.jobs.size)[0];
     if (!w) return null;
-    w.jobs.set(id, { id, onEnd, killed: false });
+    w.jobs.set(id, { id, step: step ?? null, onEnd, killed: false });
     this.#send(w, { k: POOL_KIND, op: "start", id, logPath, deadlineMin, ...(step !== undefined && { step }) });
     return { pid: w.child.pid };
   }
@@ -168,7 +168,7 @@ export class WorkerPool {
   #restart(w: Worker, why: string): void {
     if (w.killAt !== null) return;
     w.killAt = Date.now() + this.#o.killAfterMs;
-    this.#o.log(`runner: worker ${w.n} (pid ${w.child.pid}) restarts: ${why}; its ${w.jobs.size} jobs stop and resume`);
+    this.#o.log(`runner: worker ${w.n} (pid ${w.child.pid}) restarts: ${why}; its ${w.jobs.size} jobs stop and resume${w.jobs.size ? `: ${[...w.jobs.values()].map((j) => `${j.id}${j.step ? ` ${j.step}` : ""}`).join(", ")}` : ""}`);
     for (const id of w.jobs.keys()) this.#send(w, { k: POOL_KIND, op: "stop", id });
     if (!w.jobs.size) this.#killWorker(w);
   }

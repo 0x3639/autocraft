@@ -5,7 +5,7 @@ import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { ciEq, indexedBy, literal, schemaEb } from "../../db/kx.ts";
 import { openRun } from "../inference/index.ts";
-import { setting } from "../control/index.ts";
+import { SETTINGS, readConfig } from "../control/index.ts";
 import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { manualOnlyExpr } from "./fragments.ts";
 import { LEASE_PREFIX, onInteractiveSlots, queuedMsAfter, remoteLeaseLock, sha256hex, takeFromQueueCache } from "./calls-shared.ts";
@@ -70,7 +70,7 @@ export async function leaseCall(db: Db, req: LeaseRequest): Promise<Lease | "lim
       // The fast lane says nothing about the helper's other slots: only their claims mark it idle or busy.
       if (req.clearIdle) await q.run(q.k.updateTable("main.remote_helpers").set({ idle_claim_at: null }).where("token_id", "=", caller.tokenId));
       // A job parked on the call sleeps on while the pool's host serves its workspace tools; when the job serves them itself, it wakes to do so.
-      if ((await setting(db, "workspace_tool_host")) === "job") await wakeJobs(db, [wakeKey.call(req.id)]);
+      if ((await readConfig(db, [SETTINGS.workspaceToolHost.name])).workspaceToolHost === "job") await wakeJobs(db, [wakeKey.call(req.id)]);
       return { id: req.id, secret, runId, bundle: req.rewrite?.bundle ?? req.source.bundle, attempt: Number(r.attempt) };
     }, { lock: remoteLeaseLock(login) }).then((res) => {
       if (typeof res === "object" && res !== null) takeFromQueueCache(db, req.id);
