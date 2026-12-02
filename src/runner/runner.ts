@@ -27,6 +27,7 @@ import { checkPendingUpdate } from "../build/worker-update.ts";
 import { now, pruneJobs, scrub } from "./jobs.ts";
 import { endJob, noteStopped, noteStopping, recoverJobs } from "./lifecycle.ts";
 import { OffThread } from "./offthread.ts";
+import { section } from "../loop-sections.ts";
 import { laneOf, loadSteps, modelsOf, usesClaude, type Params, type StepDef } from "./steps.ts";
 import { jobBlock, STEP_PARALLEL_KEY, wantOf } from "./concurrency.ts";
 import { queueRoomPass } from "../agents/call.ts";
@@ -252,10 +253,10 @@ export class Runner {
       .then(() => { this.storedFailure = failure; }, (e) => this.o.log(`runner: heartbeat not stored: ${(e as Error)?.message ?? String(e)}`))];
     if (Date.now() - this.scaleAt >= SCALE_EVERY_MS) {
       this.scaleAt = Date.now();
-      beside.push(this.storeScale());
+      beside.push(section("scale", () => this.storeScale()));
     }
     try {
-      await this.pass(beside);
+      await section("pipeline", () => this.pass(beside));
       this.passed("pass");
     } catch (e) {
       this.noteFailure("pass", e, "fail");
@@ -296,22 +297,24 @@ export class Runner {
         // removed under us; the next start notices
       }
     }
-    const read = await this.load();
+    const read = await section("reads", () => this.load());
     const { wave } = read;
     try {
       if (wave) {
-        await this.checkRunning(wave.jobs.running);
-        this.pool?.check();
-        // Workspace tool calls are served by the pool's workers, never by the runner: one runs while they host.
-        if ((await toolHostMode(this.db)) === "pool") this.workerPool().host();
+        await section("running", async () => {
+          await this.checkRunning(wave.jobs.running);
+          this.pool?.check();
+          // Workspace tool calls are served by the pool's workers, never by the runner: one runs while they host.
+          if ((await toolHostMode(this.db)) === "pool") this.workerPool().host();
+        });
         beside.push(this.copyRunningLogs());
-      } else await this.cancels();
+      } else await section("cancels", () => this.cancels());
       this.passed("cancels");
     } catch (e) { this.fault("cancels", e, "fail"); }
-    if (await this.recordEnds()) read.stale = true;
+    if (await section("ends", () => this.recordEnds())) read.stale = true;
     if (this.stopping) return;
     try {
-      const lost = await reapLost(this.db, read.at, wave?.staleTasks);
+      const lost = await section("build-tasks", () => reapLost(this.db, read.at, wave?.staleTasks));
       // A build task another process ended has no NOTIFY on SQLite: the gate's waiters read their tasks again each tick.
       wakeWaiters();
       if (lost) {
@@ -329,12 +332,12 @@ export class Runner {
     } catch (e) { this.fault("webhooks", e); }
     this.reconcileTick();
     this.ciTick();
-    await this.pruneTick();
+    await section("prune", () => this.pruneTick());
     this.workerUpdateTick();
-    await this.autopilot(read);
-    await this.coreTick(read);
-    if (await this.wakeParked(read)) read.stale = true;
-    await this.startJobs(read);
+    await section("plan-apply", () => this.autopilot(read));
+    await section("core", () => this.coreTick(read));
+    if (await section("parked", () => this.wakeParked(read))) read.stale = true;
+    await section("start", () => this.startJobs(read));
   }
 
   private wokeAt = 0;
@@ -431,18 +434,18 @@ export class Runner {
    * (writePage), so a webhook's item never waits for the poll. The poll covers any that fail.
    */
   private webhookTick(requests: boolean): void {
-    this.webhooking = (async () => {
+    this.webhooking = section("webhooks", async () => {
       const { Client, SYNC_RESERVE } = await import("../mirror.ts");
       const c = this.webhookClient = await this.seedRate(this.webhookClient ?? new Client(SYNC_RESERVE));
       if (requests) {
         const { drainSyncRequests } = await import("../github/webhooks.ts");
-        const n = await drainSyncRequests(this.db, c, { limit: 25, log: this.o.log });
+        const n = await section("reads", () => drainSyncRequests(this.db, c, { limit: 25, log: this.o.log }));
         if (n) this.o.log(`webhooks: read ${n} items again`);
       }
       // Commands in comments after the re-reads, so the item is read at its current head.
-      const k = await drainCommands(this.db, { querier: c, log: this.o.log });
+      const k = await section("commands", () => drainCommands(this.db, { querier: c, log: this.o.log }));
       if (k) this.o.log(`webhooks: carried out ${k} commands from comments`);
-    })().catch((e) => this.o.log(`webhooks: ${(e as Error).message}`)).finally(() => (this.webhooking = null));
+    }).catch((e) => this.o.log(`webhooks: ${(e as Error).message}`)).finally(() => (this.webhooking = null));
   }
 
   /**
@@ -470,11 +473,11 @@ export class Runner {
   private ciTick(): void {
     if (this.ciRunning || this.stopping || Date.now() - this.ciAt < CI_EVERY_MS) return;
     this.ciAt = Date.now();
-    this.ciRunning = (async () => {
+    this.ciRunning = section("ci", async () => {
       const { ciPass } = await import("../autoci/index.ts");
       await ciPass(this.db, { log: this.o.log });
       this.passed("autocraft ci");
-    })().catch((e) => this.fault("autocraft ci", e)).finally(() => (this.ciRunning = null));
+    }).catch((e) => this.fault("autocraft ci", e)).finally(() => (this.ciRunning = null));
   }
 
   /**
@@ -485,12 +488,12 @@ export class Runner {
   private reconcileTick(): void {
     if (this.reconciling || Date.now() - this.reconcileAt < RECONCILE_CHECK_MS) return;
     this.reconcileAt = Date.now();
-    this.reconciling = (async () => {
+    this.reconciling = section("reconcile", async () => {
       const { lockHeld, lockPath, fullLockPath, lowPriority, reconcileNext, Client, SYNC_RESERVE } = await import("../mirror.ts");
       const c = this.reconcileClient = await this.seedRate(this.reconcileClient ?? new Client(SYNC_RESERVE));
       const busy = (): boolean => lockHeld(lockPath()) || lockHeld(fullLockPath());
       await reconcileNext(this.db, lowPriority(c, { busy, minRemaining: SYNC_RESERVE }), new Date(), this.o.log);
-    })().catch((e) => this.o.log(`reconcile: ${(e as Error).message}`)).finally(() => (this.reconciling = null));
+    }).catch((e) => this.o.log(`reconcile: ${(e as Error).message}`)).finally(() => (this.reconciling = null));
   }
 
   /**
@@ -544,7 +547,7 @@ export class Runner {
     if (this.updating || Date.now() - this.updateAt < 60_000) return;
     this.updateAt = Date.now();
     this.updating = true;
-    checkPendingUpdate(this.db, undefined, this.o.log)
+    section("worker-update", () => checkPendingUpdate(this.db, undefined, this.o.log))
       .catch((e) => this.o.log(`worker update: ${(e as Error).message}`))
       .finally(() => (this.updating = false));
   }
@@ -618,7 +621,7 @@ export class Runner {
 
   /** The new log lines of every running job, in one write (each job at most every JOB_LOG_FLUSH_MS). */
   private async copyRunningLogs(): Promise<void> {
-    await copyLogs(this.db, [...this.running.values()].map((r) => r.logCopy)).catch((e: Error) => this.o.log(`job logs not stored: ${e.message}`));
+    await section("logs", () => copyLogs(this.db, [...this.running.values()].map((r) => r.logCopy))).catch((e: Error) => this.o.log(`job logs not stored: ${e.message}`));
   }
 
   private async checkRunning(states: RunningState[]): Promise<void> {
@@ -817,7 +820,7 @@ export class Runner {
     let ended = (_e: PoolEnd): void => {};
     const exited = new Promise<void>((resolve) => {
       ended = (e) => {
-        void this.finish(id, e)
+        void section("job-end", () => this.finish(id, e))
           .catch((err) => {
             this.unrecorded.set(id, e);
             this.o.log(`job ${id}: end not recorded: ${(err as Error).message}`);
@@ -832,7 +835,7 @@ export class Runner {
     });
     let proc: JobProc;
     if (pool) {
-      const started = pool.start(id, logPath, deadlineMin, (e) => ended(e), stepName);
+      const started = section("pool-start", () => pool.start(id, logPath, deadlineMin, (e) => ended(e), stepName));
       if (!started) {
         // Claimed, but no worker took it (room() said there was): the job ends as one whose process did not start, and resumes.
         ended({ code: null, signal: null, spawnError: "No worker of the runner's pool took the job.", graceful: true });
@@ -841,7 +844,7 @@ export class Runner {
       }
       proc = { pid: started.pid, pooled: true, term: () => pool.stop(id), kill: () => pool.kill(id) };
     } else {
-      const child = this.spawnJob(id, logPath, deadlineMin);
+      const child = section("spawn", () => this.spawnJob(id, logPath, deadlineMin));
       // Registered before any await, so abandon() reaches every child that runs.
       let spawnError: string | null = null;
       child.on("error", (e) => (spawnError = e.message));
