@@ -300,10 +300,11 @@ async function main(): Promise<number> {
         (SELECT count(*) FROM jobs WHERE state = 'running') AS jobs,
         (SELECT count(*) FROM jobs WHERE state = 'running' AND step = 'task') AS taskjobs,
         (SELECT count(*) FROM jobs WHERE state = 'waiting') AS parked`),
-      // A running task job whose run has no call yet or a call no Task Runner holds: it waits (a pod, a runner) holding a job.
+      // A running task job whose run has no call yet or a call no Task Runner holds: it waits (a pod, a runner) holding a job. With
+      // parking a call a Task Runner runs is a wait too.
       raw<{ id: unknown }>(`SELECT j.id FROM jobs j JOIN task_runs r ON r.ended_at IS NULL AND r.task_id::text = j.params::json->>'task'
         LEFT JOIN remote_calls c ON c.id::text = r.call_id
-        WHERE j.state = 'running' AND j.step = 'task' AND (c.id IS NULL OR c.state = 'queued')`).catch(() => []),
+        WHERE j.state = 'running' AND j.step = 'task' AND (c.id IS NULL OR c.state ${cfg.park ? "IN ('queued', 'leased')" : "= 'queued'"})`).catch(() => []),
       raw<{ value: string }>("SELECT value FROM lane_state WHERE kind = 'mark' AND step = 'scale' LIMIT 1").catch(() => []),
     ]);
     const ids = new Set(held.map((h) => Number(h.id)));
@@ -461,6 +462,7 @@ async function main(): Promise<number> {
   const fmt = (v: number | null) => (v === null ? "-" : v >= 1000 ? `${(v / 1000).toFixed(1)} s` : `${Math.round(v)} ms`);
   const checks: [string, boolean, string][] = [
     ["no lock or connect timeout", timeouts.length === 0 && jobLogTimeouts === 0, `${timeouts.length} lines in process logs, ${jobLogTimeouts} job logs${timeouts[0] ? `; first: ${timeouts[0]}` : ""}`],
+    ["writer wait p99 < 2 s", (pct(waitsMs, 99) ?? 0) < 2000 && (pct(markWaitP99, 99) ?? 0) < 2000, `sampled p99 ${fmt(pct(waitsMs, 99))}; runner's p99 of p99 ${fmt(pct(markWaitP99, 99))}`],
     ["writer wait <= 2 s", Math.max(0, ...waitsMs, ...markWaitMax) <= 2000, `longest sampled wait ${fmt(Math.max(0, ...waitsMs))}; runner's own max ${fmt(Math.max(0, ...markWaitMax))}`],
     [`connections <= fixed + W(P+1) (${fixed} + ${W * (P + 1)}) and flat in tasks`, peakConn <= fixed + W * (P + 1) && slope < 0.5, `peak ${peakConn} of ${MAX_CONNECTIONS}; ${slope.toFixed(2)} connections per running job`],
     [`no waiting run holds a running job > ${sc(120_000) / 1000} s`, longestHeld <= sc(120_000), `longest ${fmt(longestHeld)}`],
