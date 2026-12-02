@@ -11,7 +11,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Db } from "./helpers/raw-db.ts";
 import { isLockTimeout } from "../src/db/errors.ts";
-import { envDomain, forgetDomainSetting, itemDomain, JOBS_DOMAIN, mergeDomain, paceDomain, streamDomain, WORKSPACE_SLOTS } from "../src/db/domains.ts";
+import { domainLocks, envDomain, forgetDomainSetting, itemDomain, JOBS_DOMAIN, mergeDomain, paceDomain, streamDomain, WORKSPACE_SLOTS } from "../src/db/domains.ts";
 import { openBurst, recordCarLanded, releaseEjection } from "../src/data/merge/train.ts";
 import { writeItemNode } from "../src/mirror.ts";
 import { claimCliJob, claimJob, enqueueJobs, loadJobs, type NewJob } from "../src/data/jobs/index.ts";
@@ -183,6 +183,31 @@ test("a declared write runs again after a deadlock; a nested write under other d
 });
 
 // ---- random histories on the item core ----------------------------------------------------------------------------------
+
+test("a declared write waiting for its domain holds no writer lock: an exclusive writer and another domain's write run meanwhile", { skip: needsPg }, async () => {
+  const t = await testDatabase(SCHEMA);
+  try {
+    const [a, b, c] = [await t.open(), await t.open(), await t.open()];
+    await setDomains(a, "item");
+    // Domain A held on its own, as a declared write holds it while it waits for the writer lock: the waiter below then waits
+    // for the domain alone, with only the writer lock left to take after it.
+    const [lock] = domainLocks([A]);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; setTimeout(r, 30_000).unref(); });
+    const domainHeld = a.write(async () => { await a.prepare(`SELECT pg_advisory_xact_lock(${lock!.k1}, ${lock!.k2})`).get(); await gate; }, { rows: true });
+    await sleep(100);
+    const waiter = b.write(() => b.prepare("INSERT INTO t (v) VALUES ('waiter')").run(), { locks: [A] });
+    assert.equal(await Promise.race([waiter.then(() => true, () => true), sleep(200).then(() => false)]), false, "the declared write waits for its domain");
+    assert.deepEqual(await writerModes(c), [], "while it waits it holds no writer lock");
+    await c.write(() => c.prepare("INSERT INTO t (v) VALUES ('exclusive')").run(), { lockTimeoutMs: 1_000 });
+    await c.write(() => c.prepare("INSERT INTO t (v) VALUES ('other item')").run(), { locks: [B], lockTimeoutMs: 1_000 });
+    release();
+    await Promise.all([domainHeld, waiter]);
+    assert.deepEqual((await c.prepare("SELECT v FROM t ORDER BY v").all()).map((r) => String(r.v)), ["exclusive", "other item", "waiter"]);
+  } finally {
+    await t.close();
+  }
+});
 
 const REPO = "org/app";
 const T0 = "2026-12-01T10:00:00.000Z";

@@ -20,7 +20,10 @@ export type LockSample = {
   domainWaiters?: number;
   /** The holder whose transaction began first, and how long ago (ms). */
   oldestHolder: { app: string; ageMs: number } | null;
-  /** The longest wait for the writer lock among the waiters (ms since their statement began). */
+  /**
+   * The longest wait for the writer lock among the waiters (ms since their wait for it began; a declared write's wait for
+   * its domains, earlier in the same statement, does not count).
+   */
   oldestWaitMs: number | null;
   /** Client connections to this database per application name. */
   byApp: Record<string, AppConnections>;
@@ -39,7 +42,7 @@ export async function sampleLocks(db: Db): Promise<LockSample | null> {
   // A two-key advisory lock shows as classid = first key, objid = second key, objsubid = 2.
   const [lockRows, appRows, totals, domainRow] = await db.together(() => Promise.all([
     q.prepare(`SELECT l.granted, l.mode, COALESCE(NULLIF(a.application_name, ''), '?') AS app,
-        floor(extract(epoch FROM now() - a.xact_start) * 1000) AS xact_ms, floor(extract(epoch FROM now() - a.query_start) * 1000) AS query_ms
+        floor(extract(epoch FROM now() - a.xact_start) * 1000) AS xact_ms, floor(extract(epoch FROM now() - COALESCE(l.waitstart, now())) * 1000) AS query_ms
       FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
       WHERE l.locktype = 'advisory' AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
         AND l.classid = ${Math.floor(WRITER_LOCK / 2 ** 32)} AND l.objid = ${WRITER_LOCK % 2 ** 32} AND l.objsubid = 1`).all(),
