@@ -416,7 +416,8 @@ export async function taskWork(db: Db, now: string): Promise<Task[]> {
  * batch (whose CI may have moved), through `merge`. What the merge mechanics did comes back as item events and batch
  * re-checks. A repo whose CI read or merge pass fails is logged and listed on health until that pass succeeds there
  * (src/runner/core-pass-faults.ts); the other repos and the status comments go on. Once `o.timeUp` is true no further write is
- * sent and no further repo's pass starts: what is left stays due, so the next job carries on, and nothing is sent twice.
+ * sent, and each merge-pass worker starts no repo after its first (so up to MERGE_PASSES_AT_ONCE passes may still start):
+ * what is left stays due, so the next job carries on, and nothing is sent twice.
  */
 export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
   if (!(await coreOn(db))) return OFF;

@@ -241,8 +241,10 @@ const byPerson = (login: string | null | undefined): boolean => !!login && login
 /**
  * The sender of the `merge-check` effect (install it with installEffectWriters). It writes what the item should show when it is
  * sent, not what the effect was queued with: a merge since may have posted success, or the item may have left the queue.
- * `batch`: the outbox run it is sent in, whose merge-check writes read the repos' settings and their items' views once (checkBatch);
- * the item's head and posted check are read for each write.
+ * `batch`: the outbox run it is sent in, whose merge-check writes read the repos' settings and their items' views once (checkBatch).
+ * With a batch the view comes from the start of the run (the run's first merge-check write), so a check written later in the run
+ * can show a state a few seconds old; the next queue pass rewrites a stale check. The item's head and posted check are read for
+ * each write.
  */
 export async function writeMergeCheck(db: Db, e: MergeCheckEffect, row: EffectRow, o: { exec?: Exec; mint?: Writer["mint"]; now?: () => Date; batch?: OutboxBatch } = {}): Promise<{ posted: boolean; skipped?: string }> {
   const at = (o.now?.() ?? new Date()).toISOString();
