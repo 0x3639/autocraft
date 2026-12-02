@@ -29,6 +29,7 @@ import { filterSeq, forEachSeq } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
 import { getBatch } from "../data/merge/index.ts";
 import { abandonWrites, addOwnCommits, addOwnPush, beginPacedWrite, beginWrite, finishWrite, landOwnPush, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries } from "../data/control/index.ts";
+import { SECONDARY_LIMIT } from "../data/control/audit.ts";
 import { effect } from "../db/effects.ts";
 
 export { GITHUB_ACTIONS } from "./actions.ts";
@@ -135,12 +136,14 @@ async function laneQuery(w: Writer, g: Guarded | Grant, q: Querier, kind: WriteK
 }
 
 // ---- write pacing -----------------------------------------------------------
-// GitHub limits content-creating requests per account (about 80 a minute, 500 an hour). Writes are paced per
-// (identity, repo owner) under a margin, inside begin(), so every write path is covered. Operator presses (`user:`
-// identities) are exempt.
+// GitHub limits content-creating requests per account (about 80 a minute, 500 an hour). Content-creating writes are paced
+// per (identity, repo owner) under a margin, inside begin(), so every write path is covered. Operator presses (`user:`
+// identities) and the writes in UNPACED_ACTIONS, which create no content, are neither held back nor counted; a failure of
+// an unpaced write that names a secondary rate limit still pauses the key.
 export const PACE_PER_MINUTE = 60;
 /** Bulk writes (the label writes of the labels-apply step, the PR status comments) start only while the key has used less than a share of each limit, so they leave room for the writes that move PRs. */
 const BULK_ACTIONS = new Set(["labels-apply", "pr-status-comment", "pr-status-comment-edit", "merge-check-update", "ci-check-update", "car-branch-delete"]);
+const UNPACED_ACTIONS = new Set(["webhook-redeliver", "ci-run-approve", "ci-cancel", "ci-rerun", "car-branch-delete"]);
 /** The longest a write waits for the budget; past it the write is refused as paced and the caller retries later. */
 export const PACE_MAX_WAIT_MS = 15_000;
 
@@ -184,10 +187,14 @@ export const budgetLine = (at: number): string => `GitHub write budget: retry at
 /** When a paced write may be tried again (ms). */
 export const pacedAt = (e: WritePacedError, now: number = Date.now()): number => now + e.waitMs;
 /** Adds the `started` row when the key is under budget (the module counts the key's rows of the last hour under the key's lock); else how long to wait before the window frees. */
-async function tryBegin(w: Writer, action: string, target: string, details: Details, now: number, ownerArg?: string | null): Promise<{ id: number; paceOwner: string | null } | { wait: number }> {
+async function tryBegin(w: Writer, action: string, target: string, details: Details, now: number, ownerArg?: string | null): Promise<{ id: number; paceOwner: string | null; unpaced?: boolean } | { wait: number }> {
   const identity = String(details.identity ?? "");
-  const pace = identity.startsWith("user:") ? null : { identity, owner: paceOwner(identity, target, ownerArg), bulk: BULK_ACTIONS.has(action) };
-  return await beginWrite(w.db, { at: new Date(now).toISOString(), login: w.login, action, target, details, pace });
+  const owner = paceOwner(identity, target, ownerArg);
+  const unpaced = UNPACED_ACTIONS.has(action);
+  const pace = identity.startsWith("user:") || unpaced ? null : { identity, owner, bulk: BULK_ACTIONS.has(action) };
+  const r = await beginWrite(w.db, { at: new Date(now).toISOString(), login: w.login, action, target, details, pace });
+  // An unpaced write keeps its key so a secondary-limit failure can still pause it (finish).
+  return "id" in r && unpaced && !identity.startsWith("user:") ? { ...r, paceOwner: owner, unpaced } : r;
 }
 
 /** The running job's id, joined to the audit row so a write can be traced to its job. Absent outside a job. */
@@ -199,7 +206,7 @@ const jobOf = (): { jobId?: number } => { const j = currentJobId(); return j ===
  * finished whose caller has not asked for another write since: it may still be recording what the write did (a review's row,
  * a push's outcome), and a stopping job waits a little for them (stopWrites).
  */
-type Gate = { inFlight: Map<number, { done: Promise<void>; end: () => void; owner: string | null }>; stoppedWhy: string | null; owed: number; wake: (() => void) | null };
+type Gate = { inFlight: Map<number, { done: Promise<void>; end: () => void; owner: string | null; unpaced: boolean }>; stoppedWhy: string | null; owed: number; wake: (() => void) | null };
 const gate = scoped<Gate>(() => ({ inFlight: new Map(), stoppedWhy: null, owed: 0, wake: null }));
 
 /** How long a stopping process waits, once its writes in flight finished, for their callers to record what they did. */
@@ -255,10 +262,10 @@ async function park(cleanup?: () => Promise<void>): Promise<never> {
   throw new JobEndedError(s.jobId);
 }
 
-function track(id: number, owner: string | null): void {
+function track(id: number, owner: string | null, unpaced = false): void {
   let end = (): void => {};
   const done = new Promise<void>((r) => { end = r; });
-  gate().inFlight.set(id, { done, end, owner });
+  gate().inFlight.set(id, { done, end, owner, unpaced });
 }
 
 function untrack(id: number): void {
@@ -289,7 +296,7 @@ async function begin(w: Writer, action: string, target: string, details: Details
       // Checked and tracked in one turn of the event loop: stopWrites either waits for this write, or it is not made.
       const id = r.id;
       if (g.stoppedWhy !== null) return await park(async () => { await abandonWrites(w.db, [id]); await beforePark?.(); });
-      track(id, r.paceOwner);
+      track(id, r.paceOwner, r.unpaced);
       return id;
     }
     if (now - t0 + r.wait > PACE_MAX_WAIT_MS) throw new WritePacedError(`${String(details.identity)} on ${paceOwner(String(details.identity), target, owner) || "all owners"}`, r.wait);
@@ -302,7 +309,8 @@ async function finish(w: Writer, id: number, details: Details, error?: string, o
   const d = error === undefined ? { ...details, state: "done" } : { ...details, state: "failed", error };
   // The pacing key's owner, set by begin(), stays on the row.
   const g = gate();
-  const owner = g.inFlight.get(id)?.owner ?? null;
+  const f = g.inFlight.get(id);
+  const owner = f && (!f.unpaced || (error !== undefined && SECONDARY_LIMIT.test(error))) ? f.owner : null;
   try {
     await finishWrite(w.db, id, owner === null ? d : { ...d, paceOwner: owner });
   } finally {
@@ -442,7 +450,8 @@ async function unaudited(w: Writer, identity: string, action: string, target: st
   const clock = w.now ?? Date.now;
   const sleep = w.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const owner = paceOwner(identity, target);
-  const pace = identity.startsWith("user:") ? null : { identity, owner, bulk: BULK_ACTIONS.has(action) };
+  const unpaced = UNPACED_ACTIONS.has(action);
+  const pace = identity.startsWith("user:") || unpaced ? null : { identity, owner, bulk: BULK_ACTIONS.has(action) };
   const t0 = clock();
   refuseEnded();
   for (;;) {
@@ -458,7 +467,7 @@ async function unaudited(w: Writer, identity: string, action: string, target: st
   const r = await f();
   const bad = failure(r);
   if (bad !== null) {
-    const d = { ...details, identity, ...jobOf(), ...(pace ? { paceOwner: owner } : {}) };
+    const d = { ...details, identity, ...jobOf(), ...(pace || (unpaced && !identity.startsWith("user:") && SECONDARY_LIMIT.test(bad)) ? { paceOwner: owner } : {}) };
     const row = await beginWrite(w.db, { at: new Date(clock()).toISOString(), login: w.login, action, target, details: d, pace: null });
     if ("id" in row) await finishWrite(w.db, row.id, { ...d, state: "failed", error: bad });
   }
