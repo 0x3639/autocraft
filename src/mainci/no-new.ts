@@ -93,6 +93,23 @@ export function headFailures(f: CiFailure): HeadFailures {
 
 const oneLine = (s: string): string => s.replace(/\s+/g, " ").trim().slice(0, 300);
 
+const LABEL = /\s*\([^()]*\)\s*$/;
+const SHARD = /\b\d+\s*\/\s*\d+\b/g;
+
+/**
+ * The job a check name stands for, whatever runner it ran on and however its tests were split: the trailing `(<runner label>)`
+ * dropped and every shard `N/M` made `*`. A repo's default branch and its PRs can run one job on different labels with different
+ * shard counts (`gate / test 4/4 (main-runners)` and `gate / test 3/4 (ubuntu-24.04)` are both `gate / test *`).
+ */
+export function checkFamily(name: string): string {
+  return name.replace(LABEL, "").replace(SHARD, "*").replace(/\s+/g, " ").trim();
+}
+
+/** The runner label of a check name: its trailing parenthesised part, or "" when it has none. */
+export function checkLabel(name: string): string {
+  return /\(([^()]*)\)\s*$/.exec(name)?.[1]?.trim() ?? "";
+}
+
 /** Main's failures at its red head `sha`, read once and kept; `why` while a log cannot be read, `permanent` when GitHub no longer serves one. */
 async function mainFailures(db: Db, gh: Gh, repo: string, sha: string, optional: string[], at: string): Promise<{ keys: HeadFailures } | { why: string; permanent: boolean }> {
   const stored = await loadMainFailures(db, repo, sha);
@@ -198,8 +215,8 @@ export type HeadReadsInTx = { given?: ReadonlyMap<string, Reading>; missed?: () 
 export const headReadKey = (repo: string, head: string): string => `${repo}@${head}`;
 
 /**
- * `byName`: a failing check whose log names nothing to compare counts as the default branch's where the same check failed there
- * by name: at the CI's base, a head its run's merge commit may hold, or the current head. Only readings that make an item wait
+ * `byName`: a failing check whose log names nothing to compare counts as the default branch's where the same job (checkFamily)
+ * failed there by name: at the CI's base, a head its run's merge commit may hold, or the current head. Only readings that make an item wait
  * for the default branch or update from it use this (src/item/facts.ts fromDefault); the reading a merge takes never does.
  */
 export type CompareOptions = HeadReadsInTx & { byName?: boolean };
@@ -347,8 +364,10 @@ export async function noNewFailures(db: Db, repo: string, at: { head: string; ba
   const sets = new Map<string, Promise<Set<string> | "unknown" | "late">>();
   const setOf = (sha: string): Promise<Set<string> | "unknown" | "late"> =>
     sets.get(sha) ?? sets.set(sha, setAt(db, repo, sha, now).then((x) => (typeof x === "string" ? x : new Set([...x].map(bare))))).get(sha)!;
+  // By job (checkFamily), so the same job on the default branch's runner label or shard split counts as the same check.
   const names = new Map<string, Promise<Set<string>>>();
-  const namesOf = (sha: string): Promise<Set<string>> => names.get(sha) ?? names.set(sha, checksRedAt(db, repo, sha)).get(sha)!;
+  const namesOf = (sha: string): Promise<Set<string>> =>
+    names.get(sha) ?? names.set(sha, checksRedAt(db, repo, sha).then((s) => new Set([...s].map(checkFamily)))).get(sha)!;
   const stored = new Map<string, Promise<Awaited<ReturnType<typeof loadMainFailures>>>>();
   /** Whether the default branch's head `sha` stopped the entry's check at its step; true for an entry of any other check. */
   const sameStop = async (sha: string, stop: Stop | undefined): Promise<boolean> => {
@@ -361,7 +380,7 @@ export async function noNewFailures(db: Db, repo: string, at: { head: string; ba
     if (name) {
       const shas = [...new Set([...(run ? basesOfRun(heads, run) : []), at.base, current?.head_sha].filter((s): s is string => !!s))];
       let any = false;
-      for (const sha of shas) if ((await namesOf(sha)).has(name) && (await sameStop(sha, stop))) any = true;
+      for (const sha of shas) if ((await namesOf(sha)).has(checkFamily(name)) && (await sameStop(sha, stop))) any = true;
       if (!any) outside = true;
       continue;
     }

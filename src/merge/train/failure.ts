@@ -24,7 +24,7 @@ import { buildCar } from "./build.ts";
 import { failingOf as storedFailing, UNREPORTED_NOTE } from "./ci.ts";
 import { culpritAsk, culpritsOf, modelCulpritCalls, traceCulprits, type CulpritCalls } from "./culprit.ts";
 import { rebuildFrom, stackOf, type RebuildOptions } from "./outside.ts";
-import { carBaseline, handleRedMain, mainRerunWaits, newFailures, outsideFailures } from "./redmain.ts";
+import { carBaseline, handleRedMain, mainRerunWaits, newFailures, outsideFailures, passedOnRoot } from "./redmain.ts";
 import { resolutionEvents, resolutionLookup } from "./resolve.ts";
 import type { Car, CarCiReading, CarMember, Culprit, Ejection, FailureFacts, FailureVerdict, NewCar, Params, PassCtx, Train } from "./types.ts";
 
@@ -483,11 +483,15 @@ export async function handleFailures(ctx: PassCtx, train: Train, readings: Reado
   }
   let verdict = decideFailure(car, reading, facts, { ...ctx.params, runs: Math.max(2, ctx.params.runs - idx) });
   if (noCulprit(verdict) && facts.failing !== "unread") {
+    // A failure whose job passed on the default-branch commit the cars are built on came in with the cars' PRs: it neither points
+    // outside nor waits for main's CI.
+    const own = await passedOnRoot(ctx, car.root);
+    const open = facts.failing.filter((f) => !own(f));
     // A car already sent to the red-main check waits for the run on the default branch's tip before it is split or ejected.
-    if (car.summary?.startsWith(OUTSIDE_NOTE)) {
-      if (await mainRerunWaits(ctx, train, car, facts.failing, car.updatedAt)) verdict = { kind: "wait", why: "main-rerun" };
-    } else {
-      const out = await outsideOf(ctx, car, facts);
+    if (open.length && car.summary?.startsWith(OUTSIDE_NOTE)) {
+      if (await mainRerunWaits(ctx, train, car, open, car.updatedAt)) verdict = { kind: "wait", why: "main-rerun" };
+    } else if (open.length) {
+      const out = await outsideOf(ctx, car, { ...facts, failing: open, above: facts.above.map((a) => ({ ...a, failing: a.failing.filter((f) => !own(f)) })) });
       if (out.length) verdict = { kind: "outside", failing: out };
     }
   }
