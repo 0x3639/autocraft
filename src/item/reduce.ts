@@ -27,6 +27,7 @@ import { liftMergeBreakers, tripForPostMerge } from "./merge-breaker.ts";
 import { noteStep } from "./step-stats.ts";
 import { actorOf, emit, eventKeyOf, eventLine, isItemEvent, LINE_KINDS, recheckLine } from "./events.ts";
 import { itemDomain } from "../db/domains.ts";
+import { section } from "../loop-sections.ts";
 
 // ---- seams ----------------------------------------------------------------------------------------------------------------
 
@@ -1095,7 +1096,11 @@ function dryDeps(d: ReduceDeps): ReduceDeps {
  * A re-check (no event) or a READ_FIRST event first runs on a read snapshot, without the write lock: most of them (the sweep,
  * re-check keys, due waits, repeated CI readings) change nothing, and those end there. One that would write runs again in the write transaction, on facts read there.
  */
-async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, lineKind: EventKind, d: ReduceDeps, pins?: ReadonlyMap<string, string | null>, again = true): Promise<Reduced> {
+function step(...args: Parameters<typeof stepNow>): Promise<Reduced> {
+  return section(`reduce ${itemId(args[1])}`, () => stepNow(...args));
+}
+
+async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | null, lineKind: EventKind, d: ReduceDeps, pins?: ReadonlyMap<string, string | null>, again = true): Promise<Reduced> {
   // An event applied before changes nothing (a reading sent again, an inbox row left behind): found by one read outside a
   // transaction, it ends here, before the prefetches and the write lock; only then is the row read, for the answer. The locked
   // run checks again for one applied in between.

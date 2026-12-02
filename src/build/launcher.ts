@@ -44,6 +44,7 @@ import type { ClaimInputs, EnvRecord, PodRun, PodRunPatch } from "../data/build/
 import type { Db } from "../db/index.ts";
 import { effect } from "../db/effects.ts";
 import { atomically, retryRows } from "../db/rows.ts";
+import { section } from "../loop-sections.ts";
 
 export const PASS_MS = 5000;
 /** Beyond a deadline Kubernetes should have enforced, the runner gives up on the pod itself. */
@@ -1084,13 +1085,13 @@ export function startPodLauncher(db: Db, signal: AbortSignal, log: (line: string
   void (async () => {
     while (!signal.aborted) {
       try {
-        await launcherPass(deps, state);
+        await section("pods", () => launcherPass(deps, state));
       } catch (e) {
         log(`pod launcher: ${(e as Error).stack ?? e}`);
       }
       workspaces.warm = state.warm;
       try {
-        await workspacePass(deps, workspaces);
+        await section("workspaces", () => workspacePass(deps, workspaces));
       } catch (e) {
         log(`workspace launcher: ${(e as Error).stack ?? e}`);
       }
