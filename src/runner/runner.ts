@@ -38,7 +38,8 @@ import { envVar } from "../env.ts";
 import { REMOTE_WAIT_CAP_MS } from "../remote/calls.ts";
 import { CALLER_STALE_MS, jobRoom, roomState, type JobCalls, type RoomState } from "../remote/room.ts";
 import { readScale, SCALE_EVERY_MS, SCALE_MARK } from "./scale.ts";
-import { CAPACITY_EVERY_MS, capacityText, JOBS_OTHER, readJobCapacity, type JobCapacity } from "./capacity.ts";
+import { CAPACITY_EVERY_MS, capacityText, readJobCapacity, type JobCapacity } from "./capacity.ts";
+import { admission, admit, admitted, roomGated, taskCounts } from "./admission.ts";
 import { wakeDueJobs } from "./park.ts";
 import { jobsWithLeasedCalls } from "../data/runners/index.ts";
 import { toolHostMode } from "../build/workspace-host.ts";
@@ -264,7 +265,10 @@ export class Runner {
   /** Reads and stores the scale mark; a failure counts as the part's, and never fails the pass. */
   private async storeScale(): Promise<void> {
     try {
-      const m = await readScale(this.db, new Map([...this.running].map(([id, r]) => [id, r.proc.pid])), this.scaleHighSince);
+      const cfg = await freshConfig(this.db, [SETTINGS.taskAdmission.name, SETTINGS.taskAdmissionLimit.name]);
+      // The capacity as the last start pass read it (the ceiling before any): admission() takes the reading only under `jobs`.
+      const a = admission(cfg.taskAdmission, cfg.taskAdmissionLimit, this.capacity?.c.max ?? this.o.maxJobs, this.o.maxJobs, 0);
+      const m = await readScale(this.db, new Map([...this.running].map(([id, r]) => [id, r.proc.pid])), this.scaleHighSince, Date.now(), { mode: a.mode, limit: a.limit, activeCap: a.activeCap });
       this.scaleHighSince = m.waitersHighSince;
       await saveLaneState(this.db, [{ kind: "mark", step: SCALE_MARK, value: JSON.stringify(m) }]);
       this.passed("scale reading");
@@ -411,9 +415,9 @@ export class Runner {
   private async loadStart(at: number) {
     const db = this.db;
     const [jobs, live, cfg, room] = await db.together(() => Promise.all([
-      loadRunnerTick(db, at, CALLER_STALE_MS), loadLiveJobs(db), freshConfig(db, [KEY_ENABLED, STEP_PARALLEL_KEY, SETTINGS.sessionCapMinutes.name, SETTINGS.runnerPoolSteps.name]), this.jobsWaited ? roomState(db, at) : undefined,
+      loadRunnerTick(db, at, CALLER_STALE_MS), loadLiveJobs(db), freshConfig(db, [KEY_ENABLED, STEP_PARALLEL_KEY, SETTINGS.sessionCapMinutes.name, SETTINGS.runnerPoolSteps.name, SETTINGS.taskAdmission.name, SETTINGS.taskAdmissionLimit.name]), this.jobsWaited ? roomState(db, at) : undefined,
     ]));
-    return { jobs, live, on: cfg.pipelineEnabled, draining: cfg.pipelineDraining, cap: cfg.stepParallel, room, limits: { sessionCapMinutes: cfg.sessionCapMinutes } satisfies DeadlineLimits, poolSteps: parsePoolSteps(cfg.runnerPoolSteps) };
+    return { jobs, live, on: cfg.pipelineEnabled, draining: cfg.pipelineDraining, cap: cfg.stepParallel, room, limits: { sessionCapMinutes: cfg.sessionCapMinutes } satisfies DeadlineLimits, poolSteps: parsePoolSteps(cfg.runnerPoolSteps), admit: { mode: cfg.taskAdmission, limit: cfg.taskAdmissionLimit } };
   }
 
   /**
@@ -658,7 +662,9 @@ export class Runner {
 
   /**
    * Starts queued jobs: security first (priority 2), then the path to merge (priority 1: the item core's jobs, the merge train's
-   * among them, then `task` jobs in claim order, the merge path's first), then the rest by id; `task` jobs only while JOBS_OTHER processes stay free. A job whose step calls Claude starts only while a Task Runner
+   * among them, then `task` jobs in claim order, the merge path's first), then the rest by id; `task` jobs only while JOBS_OTHER
+   * processes stay free and, under task_admission `inflight`, while fewer task runs than its limit are in flight (src/runner/admission.ts).
+   * A job whose step calls Claude (under `inflight`, one that is not a task job) starts only while a Task Runner
    * user who would take its calls (its repo, its step's task and, for a lane job, its item; the people whose started work it is
    * first) has a slot left after the queued calls that user would take (src/remote/room.ts jobRoom), so processes do not sit
    * waiting for slots, unless no job of its step runs. Calls no free runner takes hold nobody's room. A job without a repo param
@@ -668,7 +674,7 @@ export class Runner {
    */
   private async startJobs(read: TickReads): Promise<void> {
     const steps = await loadSteps();
-    const { jobs: tick, live, on, draining, cap, room: state, limits, poolSteps } = read.stale || !read.wave ? await this.loadStart(Date.now()) : read.wave;
+    const { jobs: tick, live, on, draining, cap, room: state, limits, poolSteps, admit: admitCfg } = read.stale || !read.wave ? await this.loadStart(Date.now()) : read.wave;
     // With workspace tool calls served by the jobs (`workspace_tool_host` job), a resumed task job whose call a Task Runner holds
     // (a job woken by `runner unpark`) serves that call's tools once it runs: it starts first, past the job ceiling and the task
     // share. With the pool's host such a job needs no head start: it only adopts its call and parks again.
@@ -702,7 +708,8 @@ export class Runner {
     const st = state ?? await roomState(this.db);
     const pass = await queueRoomPass(this.db, undefined, st);
     const rooms = jobRoom(st);
-    const maxJobs = await this.jobCap(st);
+    // The capacity reading stays current under `inflight` too: the health check and `pipeline status` show it.
+    const adm = admission(admitCfg.mode, admitCfg.limit, await this.jobCap(st), this.o.maxJobs, taskCounts(live).inFlight);
     // Claude jobs still preparing their call hold a slot the queue does not show yet, of a Task Runner that would take it, as this pass's starts do.
     const nowMs = Date.now();
     const calling = new Map(tick.running.map((r) => [r.id, r.queued || r.lastLeaseAt !== null]));
@@ -720,11 +727,12 @@ export class Runner {
         if (draining || (q.requested_by === AUTOPILOT_USER && !on)) continue;
         // Woken right after it parked: its earlier process has not been reaped yet.
         if (this.running.has(q.id)) continue;
-        const serving = leased.has(q.id);
-        if (this.running.size >= maxJobs && !serving) return;
-        // A task job holds its process for its whole run (pod waits and builds included): the capacity's other-work share stays
-        // free for readings, commands and the core's other short jobs.
-        if (q.step === "task" && !serving && this.running.size >= Math.max(1, maxJobs - JOBS_OTHER)) continue;
+        const job = { task: q.step === "task", resumed: q.resumes > 0, serving: leased.has(q.id) };
+        // A running task job holds a process (pod waits and builds included unless it parks): the other-work share stays free for
+        // readings, commands and the core's other short jobs.
+        const verdict = admit(adm, this.running.size, job);
+        if (verdict === "full") return;
+        if (verdict === "wait") continue;
         const step = steps.get(q.step);
         if (!step) {
           failed.push({ id: q.id, error: "This step does not exist in this build." });
@@ -742,7 +750,8 @@ export class Runner {
           continue;
         }
         // Nothing of the step runs: it starts anyway, and takes a slot of the room.
-        if (claude && running.some((j) => j.step === step.name) && rooms.room(cls, calls) <= 0) continue;
+        const gated = claude && roomGated(adm, job.task);
+        if (gated && running.some((j) => j.step === step.name) && rooms.room(cls, calls) <= 0) continue;
         // A step flagged `isolate`, and a job in two worker crashes, keep a process of their own.
         const pooled = pooledStep(poolSteps, step.name) && !step.isolate && !this.pool?.quarantined(q.id);
         const spawned = await this.start(q, step, steps, cap, tick.logCursors.get(q.id), limits, pooled);
@@ -750,7 +759,8 @@ export class Runner {
           // Written at once, beside the next starts: a runner that takes over stops what the process left running by its pid (recover).
           if (spawned.pid !== null) pids.push(setPids(this.db, [{ id: q.id, pid: spawned.pid }]).catch((e: unknown) => this.fault(`job ${q.id}: pid not stored`, e)));
           running.push({ id: q.id, step: step.name, state: "running", repo: q.repo, number: numberOfParams(q.params), params: q.params, items: null, requested_by: q.requested_by, resumes: q.resumes, cancel_requested_at: null, started_at: null, pid: spawned.pid });
-          if (claude) rooms.take(cls, calls);
+          if (gated) rooms.take(cls, calls);
+          admitted(adm, job);
         }
       }
     } finally {

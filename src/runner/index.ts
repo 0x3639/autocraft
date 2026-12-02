@@ -34,6 +34,7 @@ const USAGE = `usage: autocraft-server runner serve
        autocraft-server runner pool [none|core|task|all|<step>,...]
        autocraft-server runner tool-host [job|pool]
        autocraft-server runner park [on|off]
+       autocraft-server runner admission [jobs|inflight] [--limit N]
        autocraft-server runner steps
        autocraft-server runner enqueue <step> [--<param> <value> ...]
        autocraft-server runner jobs [--state queued|running|waiting|done|failed|cancelled] [--limit N]
@@ -244,6 +245,26 @@ async function park(args: string[]): Promise<void> {
   console.log(`runner_park is ${(await readConfig(db, [key])).runnerPark ? "on" : "off"}${to === "off" ? "; `runner unpark` wakes the jobs parked now" : ""}`);
 }
 
+/**
+ * `runner admission [jobs|inflight] [--limit N]`: the settings task_admission and task_admission_limit (src/runner/admission.ts).
+ * Both take effect at the runner's next start pass; jobs already running are not touched.
+ */
+async function admissionCmd(args: string[]): Promise<void> {
+  const at = args.indexOf("--limit");
+  const n = at < 0 ? undefined : args[at + 1];
+  const rest = at < 0 ? args : args.filter((_, i) => i !== at && i !== at + 1);
+  const [to, ...more] = rest;
+  if (more.length || (to !== undefined && to !== "jobs" && to !== "inflight") || (at >= 0 && !/^[1-9]\d{0,4}$/.test(n ?? ""))) die(USAGE);
+  const { SETTINGS, readConfig, saveSettings } = await import("../data/control/index.ts");
+  const db = await openDb();
+  const mode = SETTINGS.taskAdmission.name, limit = SETTINGS.taskAdmissionLimit.name;
+  const rows = [...(to !== undefined ? [{ key: mode, value: to === "jobs" ? null : to }] : []), ...(n !== undefined ? [{ key: limit, value: n }] : [])];
+  if (rows.length) await saveSettings(db, rows, "cli", { action: "runner-admission", target: mode, details: { mode: to ?? null, limit: n === undefined ? null : Number(n) } });
+  const cfg = await readConfig(db, [mode, limit, SETTINGS.runnerPark.name]);
+  console.log(`task_admission is ${cfg.taskAdmission}, task_admission_limit ${cfg.taskAdmissionLimit}${cfg.taskAdmission === "inflight" ? ` (task runs in flight)` : " (applies under inflight)"}`);
+  if (cfg.taskAdmission === "inflight" && !cfg.runnerPark) console.log("runner_park is off: a waiting task run keeps its process, so the job ceiling, not the in-flight limit, bounds task runs");
+}
+
 async function steps(): Promise<void> {
   for (const s of (await loadSteps()).values()) {
     const why = s.available?.();
@@ -304,12 +325,12 @@ async function unpark(args: string[]): Promise<void> {
   console.log(ids.length ? `woke ${ids.length} parked job${ids.length === 1 ? "" : "s"}: ${ids.join(", ")}` : "no parked jobs");
 }
 
-const SUB: Record<string, (args: string[]) => Promise<void> | void> = { serve, exec, worker, pool, "tool-host": toolHost, park, steps, enqueue: enqueueCmd, jobs, cancel, unpark };
+const SUB: Record<string, (args: string[]) => Promise<void> | void> = { serve, exec, worker, pool, "tool-host": toolHost, park, admission: admissionCmd, steps, enqueue: enqueueCmd, jobs, cancel, unpark };
 
 export const commands = {
   pipeline: { summary: "pipeline switch and limits: on | off | drain | status | limit <step> --per-day N | resume <stage>[:<repo>]", run: (args: string[]) => pipeline(args) },
   runner: {
-    summary: "pipeline runner: serve | pool | tool-host | park | steps | enqueue | jobs | cancel | unpark",
+    summary: "pipeline runner: serve | pool | tool-host | park | admission | steps | enqueue | jobs | cancel | unpark",
     run: async (args: string[]) => {
       const f = args[0] ? SUB[args[0]] : undefined;
       if (!f) die(USAGE);
