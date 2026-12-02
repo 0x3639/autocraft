@@ -12,6 +12,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { closeSync, openSync, readFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { join } from "node:path";
+import { niceChild } from "./nice.ts";
 import { fileURLToPath } from "node:url";
 import type { Db } from "../db/index.ts";
 import { dbEnv } from "../db/open.ts";
@@ -258,6 +259,7 @@ export class WorkerPool {
     } finally {
       closeSync(fd);
     }
+    niceChild(child, this.#o.log);
     if (this.#o.forward) forwardListens(this.#o.db, child);
     let spawnError: string | null = null;
     const w: Worker = { n, child, ready: false, queue: [], jobs: new Map(), retiring: false, killAt: null, beatAt: Date.now(), rssMb: 0, lagMs: 0, hosts: 0, fewest: undefined, exited: Promise.resolve() };
