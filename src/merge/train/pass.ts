@@ -17,7 +17,7 @@ import { ownerOf } from "../../owners.ts";
 import { CAR_PUBLISH_BACKOFF_MIN, CAR_PUBLISH_RETRY_MIN, CAR_PUBLISH_TRIES } from "../../stages/registry.ts";
 import { BatchGit } from "../batch-git.ts";
 import { queueAuthors } from "./authors.ts";
-import { buildBurst, type BurstCar } from "./build.ts";
+import { buildBurst, fixesOf, type BurstCar } from "./build.ts";
 import { githubCarCi, MEMBER_LEFT, NOT_GRANTED, silentCar, UNREPORTED_NOTE } from "./ci.ts";
 import { closeRule } from "./close.ts";
 import type { CarChange, CarPlace, MergeEvent, TrainPassResult } from "./events.ts";
@@ -388,7 +388,7 @@ async function buildAndStart(ctx: PassCtx, train: Train, layers: Waiting[][], ma
   const at = ctx.now.toISOString();
   const news: NewCar[] = built.map((c) => ({
     repo, base: c.base, tip: c.tip, below: top?.id ?? null, root: top ? top.root : base, state: "checking",
-    members: c.merged.map((m) => ({ number: m.number, head: m.head, resolved: m.resolved })),
+    members: c.merged.map((m) => ({ number: m.number, head: m.head, resolved: m.resolved })), carFixes: fixesOf(c.merged),
   }));
   const opened = await openBurst(ctx.db, news, at, `train:${repo}:${at}`);
   const live = [...stack, ...opened].map((c) => c.id);

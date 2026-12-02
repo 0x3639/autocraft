@@ -195,6 +195,8 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   // A red car's CI fix (its failure comes only from combining its PRs): when it was asked, and the task that makes it.
   ["merge_batches", "fix_at", "TEXT"],
   ["merge_batches", "fix_task", "INTEGER"],
+  // The car CI fixes a car was built with (JSON [car_fixes.id]).
+  ["merge_batches", "car_fixes", "TEXT"],
   ["merge_repo_state", "main_sha", "TEXT"],
   ["merge_repo_state", "main_by", "TEXT"],
   ["merge_repo_state", "main_at", "TEXT"],

@@ -1703,7 +1703,8 @@ CREATE TABLE IF NOT EXISTS merge_batches (
   burst_id INTEGER,                   -- the layered batch the car was built in: the id of its bottom car; null: built before the train
   split_of INTEGER,                   -- the red car this one is a split part of
   fix_at TEXT,                        -- when the car's CI fix was asked (its failure comes only from combining its PRs); null: none
-  fix_task INTEGER                    -- the ci-fix task that makes it, once the item core started one
+  fix_task INTEGER,                   -- the ci-fix task that makes it, once the item core started one
+  car_fixes TEXT                      -- JSON [car_fixes.id]: the car CI fixes it was built with; null: none
 );
 CREATE INDEX IF NOT EXISTS merge_batches_repo ON merge_batches(repo, state);
 CREATE TABLE IF NOT EXISTS merge_batch_prs (

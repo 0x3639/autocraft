@@ -10,8 +10,8 @@ import * as itemData from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
-import { releaseEjection } from "../data/merge/index.ts";
-import { carFixesAt, pruneCarFixes, resolutionBranches } from "../data/landing/index.ts";
+import { loadCars, releaseEjection } from "../data/merge/index.ts";
+import { carFixesByIds, pruneCarFixes, resolutionBranches } from "../data/landing/index.ts";
 import { droppedPushes, headAccepted, loadFacts, prefetchReads, prefetchSensitive, readPins } from "./facts.ts";
 import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, next } from "./next.ts";
 import { answersQuestion, applyCommands, recommendedImplement, reviewedOf, withInstructions } from "../commands/apply.ts";
@@ -63,8 +63,8 @@ export type ReduceDeps = {
   droppedPushes: typeof droppedPushes;
   /** The branches that hold the PR's conflict resolutions for a batch (src/data/landing). */
   resolutionBranches: typeof resolutionBranches;
-  /** The PR's car fixes at its head that the car builder still merged (not retired), and its car_fixes rows dropped: it ended. */
-  carFixesEnded: (db: Db, item: ItemKey, head: string | null) => Promise<{ car: number; tip: string; commit: string }[]>;
+  /** The PR's car fixes that car `car` (the one that landed it; null: none) was built with; its car_fixes rows are dropped: it ended. */
+  carFixesEnded: (db: Db, item: ItemKey, car: number | null) => Promise<{ car: number; tip: string; commit: string }[]>;
   next: typeof next;
   applyCommands: typeof applyCommands;
   answer: typeof answer;
@@ -97,8 +97,9 @@ export type ReduceDeps = {
   trackedRepos: (db: Db) => Promise<string[]>;
 };
 
-async function carFixesEnded(db: Db, item: ItemKey, head: string | null): Promise<{ car: number; tip: string; commit: string }[]> {
-  const fixes = head ? await carFixesAt(db, item, head) : [];
+async function carFixesEnded(db: Db, item: ItemKey, car: number | null): Promise<{ car: number; tip: string; commit: string }[]> {
+  const ids = car !== null ? (await loadCars(db, [car])).get(car)?.carFixes ?? [] : [];
+  const fixes = (await carFixesByIds(db, ids)).filter((f) => f.number === item.number);
   await pruneCarFixes(db, item);
   return fixes.map((f) => ({ car: f.car, tip: f.tip, commit: f.commit }));
 }
@@ -637,6 +638,8 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
     if (end.end === "outcome" && end.cannot) {
       // A failed end counts as a work try, as every failed end does (triesAt sums `tries`).
       done("failed", { ...(end.result ?? { summary: end.why }), cannot: end.cannot }, null, { tries: task.tries + 1 });
+      // A car's CI fix asks nobody: the train goes on with the car as a red car with no fix.
+      if (task.trigger.carFix) return;
       const rule = end.cannot.rule;
       if ((rule === "fork-workflows" || rule === "cannot-push") && carries(row, task, rule, carry)) {
         carryOut(it, task, end.cannot.detail, at, { kind: "cannot", rule, detail: end.cannot.detail, triesLeft: tries.work + 1 < WORK_TRIES_MAX });
@@ -885,6 +888,7 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | 
     case "cannot":
       // Neither a work try nor an infra failure: the task ends and a person is asked.
       it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome: "failed", result: { summary: d.block.detail, cannot: d.block } } });
+      if (task.trigger.carFix) break;
       it.asks.push({ kind: "cannot", text: cannotText(d.block), recommendation: [], cause: cannotCause(task, d.block, null) });
       break;
     case "infra":
@@ -1362,15 +1366,15 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
       await d.liftMergeBreakers(db, [item.repo]);
     }
     // The branches that held the PR's conflict resolutions and car fixes are AutoCraft's own: they go once the PR ended, and so do
-    // its car fixes. Those at its head that a car merged with it go to the post-merge review.
+    // its car fixes. Those the car that landed it was built with go to the post-merge review.
     let carFixes: { car: number; tip: string; commit: string }[] = [];
     if ((entering("merged") || entering("closed")) && facts.kind === "pr") {
       for (const b of await d.resolutionBranches(db, item)) {
         effects.push({ item, as: null, key: `delete-resolution:${itemId(item)}:${b.remote}:${b.branch}`, kind: "delete-branch", branch: b.branch, remote: b.remote });
       }
-      const landed = entering("merged") && original.mergeStarted?.call.by === "batch";
-      const fixes = await d.carFixesEnded(db, item, facts.github.head);
-      if (landed) carFixes = fixes;
+      const call = original.mergeStarted?.call;
+      const landedBy = entering("merged") && call?.by === "batch" ? call.batch : null;
+      carFixes = await d.carFixesEnded(db, item, landedBy ?? null);
     }
     if (entering("merged")) {
       effects.push(...(await d.followUpEffects(db, item, at)));

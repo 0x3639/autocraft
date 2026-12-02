@@ -9,7 +9,7 @@
 // only from combining its PRs, rebuilt, carries the commit that made it pass in the merge of its last PR.
 import { ownerOf } from "../../owners.ts";
 import type { BatchGit } from "../batch-git.ts";
-import type { BuiltCar, ResolutionLookup } from "./types.ts";
+import type { BuiltCar, CarFixLookup, ResolutionLookup } from "./types.ts";
 
 export type BuildPr = { number: number; head: string; title?: string };
 
@@ -28,7 +28,7 @@ export type BuildInput = {
   authors?: ReadonlyMap<number, { head: string; name: string; email: string }>;
   resolution: ResolutionLookup;
   /** A car CI fix of the PR at its head onto the commit it merges onto (carFixLookup); absent: none is looked up. */
-  fix?: ResolutionLookup;
+  fix?: CarFixLookup;
 };
 
 /**
@@ -53,6 +53,9 @@ export type BurstInput = Omit<BuildInput, "prs"> & {
   layers: readonly (readonly BuildPr[])[];
 };
 
+/** The car CI fixes (car_fixes ids) a built car merged: its Car.carFixes. */
+export const fixesOf = (merged: BuiltCar["merged"]): number[] => merged.flatMap((m) => (m.fix !== undefined ? [m.fix] : []));
+
 /** One car on `input.base`: a layered batch of one layer. */
 export async function buildCar(git: BatchGit, input: BuildInput): Promise<BuiltCar & { later: LaterPr[] }> {
   const b = await buildBurst(git, { ...input, layers: [input.prs] });
@@ -76,12 +79,12 @@ export async function buildBurst(git: BatchGit, input: BurstInput): Promise<Buil
     const coAuthor = author && author.email !== input.who.email ? `\nCo-authored-by: ${input.who.name} <${input.who.email}>\n` : "";
     // The car fix carries the PR's merge (and its resolution) in its tree; one that does not merge here leaves the PR as it was.
     const fix = input.fix ? await input.fix(pr.number, pr.head, cur) : null;
-    const fixed = fix ? await git.mergeTree(cur, fix) : null;
+    const fixed = fix ? await git.mergeTree(cur, fix.commit) : null;
     const tree = fixed ?? merged;
-    const message = `Merge pull request #${pr.number}\n${via ? `\nWith AutoCraft's conflict resolution ${short(via)}.\n` : ""}${fixed ? `\nWith AutoCraft's CI fix ${short(fix!)} for the pull requests merged with it.\n` : ""}${coAuthor}`;
+    const message = `Merge pull request #${pr.number}\n${via ? `\nWith AutoCraft's conflict resolution ${short(via)}.\n` : ""}${fixed ? `\nWith AutoCraft's CI fix ${short(fix!.commit)} for the pull requests merged with it.\n` : ""}${coAuthor}`;
     const parents = [cur, pr.head];
     cur = await git.mergeCommit(tree, parents, message, input.who, await git.fixedDate(parents), author);
-    into.push({ number: pr.number, head: pr.head, commit: cur, resolved: via !== null });
+    into.push({ number: pr.number, head: pr.head, commit: cur, resolved: via !== null, ...(fixed ? { fix: fix!.id } : {}) });
   };
 
   for (const [i, layer] of input.layers.entries()) {

@@ -87,7 +87,7 @@ export function passedJobs(checks: readonly CommitCheck[]): Set<string> {
 }
 
 // Reads of a fixed commit that cannot change any more are kept for this process: check runs once every one passed (a rerun of failed
-// jobs leaves them as they are), and the workflow runs of a head once every one completed.
+// jobs leaves them as they are) and the commit's CI has settled (settledCi), and the workflow runs of a head once every one completed.
 const KEPT_MAX = 2000;
 const keptChecks = new Map<string, CommitCheck[]>();
 const keptRuns = new Map<string, Map<number, string | null>>();
@@ -95,6 +95,23 @@ const keep = <T>(m: Map<string, T>, key: string, v: T): void => {
   if (m.size >= KEPT_MAX) m.delete(m.keys().next().value!);
   m.set(key, v);
 };
+
+/**
+ * Whether commit `sha`'s CI can add no more check runs: every check suite with runs completed, and the first suite started at least the
+ * CI report bound ago, so a workflow that starts late or after another one had its time to show. False when the suites cannot be read.
+ */
+async function settledCi(ctx: PassCtx, sha: string): Promise<boolean> {
+  try {
+    const r = await ctx.deps.exec("gh", ["api", "--paginate", `repos/${slugOf(ctx.repo)}/commits/${sha}/check-suites?per_page=100`, "--jq", ".check_suites[] | select(.latest_check_runs_count > 0) | {status, created_at}"]);
+    if (r.code !== 0) return false;
+    const suites = r.stdout.split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l) as { status?: string; created_at?: string });
+    if (!suites.length || suites.some((s) => s.status !== "completed")) return false;
+    const first = Math.min(...suites.map((s) => Date.parse(s.created_at ?? "")));
+    return Number.isFinite(first) && ctx.now.getTime() - first >= ciReportBoundMs(ctx.params.ciMs);
+  } catch {
+    return false;
+  }
+}
 
 /** The latest check runs on commit `sha`; null when they cannot be read. */
 async function commitChecks(ctx: PassCtx, sha: string): Promise<CommitCheck[] | null> {
@@ -113,7 +130,7 @@ async function commitChecks(ctx: PassCtx, sha: string): Promise<CommitCheck[] | 
   } catch {
     return null;
   }
-  if (checks.length && checks.every((c) => c.status === "completed" && PASSED.has(c.conclusion ?? ""))) keep(keptChecks, key, checks);
+  if (checks.length && checks.every((c) => c.status === "completed" && PASSED.has(c.conclusion ?? "")) && await settledCi(ctx, sha)) keep(keptChecks, key, checks);
   return checks;
 }
 

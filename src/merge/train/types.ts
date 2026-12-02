@@ -125,6 +125,8 @@ export type Car = {
    */
   fixAt: string | null;
   fixTask: number | null;
+  /** The car CI fixes (car_fixes ids) it was built with, merged with their PRs' merges (build.ts). */
+  carFixes: number[];
   /** One public-safe line: why it waits, ended or failed. */
   summary: string | null;
   createdAt: string;
@@ -156,6 +158,8 @@ export type NewCar = {
   state?: "checking" | "open";
   silentRebuilt?: boolean;
   taskId?: number | null;
+  /** Car.carFixes. */
+  carFixes?: number[];
   buildState?: Car["buildState"];
   summary?: string | null;
 };
@@ -223,11 +227,14 @@ export type CloseDecision =
 
 /** AutoCraft's resolution commit for PR `number` at `head` onto `base`, or null when there is none. */
 export type ResolutionLookup = (number: number, head: string, base: string) => Promise<string | null>;
+/** The car CI fix (car_fixes id and commit) the car builder merges with PR `number` at `head` onto `base`, or null. */
+export type CarFixLookup = (number: number, head: string, base: string) => Promise<{ id: number; commit: string } | null>;
 
 /** A car built in the cache: one merge commit per PR (the PR head its second parent), and the PRs that need a resolution first. */
 export type BuiltCar = {
   tip: string;
-  merged: { number: number; head: string; commit: string; resolved: boolean }[];
+  /** `fix`: the car CI fix (car_fixes id) merged with the PR's merge. */
+  merged: { number: number; head: string; commit: string; resolved: boolean; fix?: number }[];
   /** PRs that conflict onto `base` with no resolution there; they are left out of this car. */
   unresolved: { number: number; head: string; base: string }[];
 };

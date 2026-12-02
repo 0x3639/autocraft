@@ -7,7 +7,7 @@ import { branchOf } from "../../github/fork.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import { ownerOf } from "../../owners.ts";
 import { queueAuthors } from "./authors.ts";
-import { buildCar } from "./build.ts";
+import { buildCar, fixesOf } from "./build.ts";
 import { carFixLookup, resolutionEvents, resolutionLookup } from "./resolve.ts";
 import type { Car, CarMember, MainMark, NewCar, PassCtx, Train } from "./types.ts";
 
@@ -134,7 +134,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     if (!built.merged.length) continue;
     cars.push({
       repo, base: tip, tip: built.tip, below: below?.id ?? null, root, parentId: l.parent.id, state: "checking", ...(o.silent ? { silentRebuilt: true } : {}),
-      members: built.merged.map((m) => ({ number: m.number, head: m.head, resolved: m.resolved })),
+      members: built.merged.map((m) => ({ number: m.number, head: m.head, resolved: m.resolved })), carFixes: fixesOf(built.merged),
     });
     tip = built.tip;
   }

@@ -117,6 +117,14 @@ export async function carFixesAt(db: Db, item: Key, head: string): Promise<CarFi
   return rows.map(carFixOf);
 }
 
+/** The car fixes with these ids, retired or not. 1 statement. */
+export async function carFixesByIds(db: Db, ids: readonly number[]): Promise<CarFix[]> {
+  if (!ids.length) return [];
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("car_fixes").selectAll().where(kx.inList(db, "id", [...ids], "bigint")).orderBy("id", "desc"), { label: "landing.car-fixes-ids" });
+  return rows.map(carFixOf);
+}
+
 /** Retires car fixes (CarFix.retiredAt). 1 statement. */
 export async function retireCarFixes(db: Db, ids: readonly number[], at: string): Promise<void> {
   if (!ids.length) return;

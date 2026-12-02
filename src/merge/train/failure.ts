@@ -19,7 +19,7 @@
 //
 // Every ejection is a merge_ejections row whose outcome is settled by the rebuilt cars: `held` when the failure left with the PR,
 // `wrong` when it stayed. decideFailure is pure; handleFailures reads the facts, decides and carries the verdict out.
-import { carFixesAt, retireCarFixes } from "../../data/landing/index.ts";
+import { carFixesByIds, retireCarFixes } from "../../data/landing/index.ts";
 import { loadTask, tasksOf } from "../../data/task/index.ts";
 import { CAR_FIX_WAIT_MIN_MS } from "../../stages/registry.ts";
 import { loadCars, loadEjections, loadPrHeadFailures, loadTrain, openBurst, recordEjections, settleEjections, updateCars, type CarUpdate } from "../../data/merge/index.ts";
@@ -32,7 +32,7 @@ import { optionalChecks } from "../../optional-checks.ts";
 import { readFailure, type CiFailure } from "../../task/ci-logs.ts";
 import { flakeConfig, knownFlakesIn, learnFlakes, passedSince } from "../flakes.ts";
 import { queueAuthors } from "./authors.ts";
-import { buildCar } from "./build.ts";
+import { buildCar, fixesOf } from "./build.ts";
 import { CAR_FIX_NOTE, failingOf as storedFailing, UNREPORTED_NOTE } from "./ci.ts";
 import { culpritAsk, culpritsOf, modelCulpritCalls, traceCulprits, type CulpritCalls } from "./culprit.ts";
 import { rebuildFrom, stackOf, type RebuildOptions } from "./outside.ts";
@@ -219,18 +219,13 @@ async function combinedFailure(ctx: PassCtx, car: Car, failing: readonly Failing
 }
 
 /**
- * Retires the car fixes this car was built with (built after the fix was made) whose jobs it fails again: the car builder no longer
- * merges them, and the car goes on as a red car with no fix.
+ * Retires the car fixes this car was built with (Car.carFixes) whose jobs it fails again: the car builder no longer merges them, and
+ * the car goes on as a red car with no fix.
  */
 async function retireFailedFixes(ctx: PassCtx, car: Car, failing: readonly FailingTest[]): Promise<void> {
   const jobs = new Set(failing.flatMap((f) => (f.check ? [checkFamily(f.check)] : [])));
   if (!jobs.size) return;
-  const ids: number[] = [];
-  for (const m of car.members) {
-    for (const f of await carFixesAt(ctx.db, { repo: ctx.repo, number: m.number }, m.head)) {
-      if (f.at <= car.createdAt && f.jobs.some((j) => jobs.has(j))) ids.push(f.id);
-    }
-  }
+  const ids = (await carFixesByIds(ctx.db, car.carFixes)).filter((f) => f.retiredAt === null && f.jobs.some((j) => jobs.has(j))).map((f) => f.id);
   if (!ids.length) return;
   await retireCarFixes(ctx.db, ids, ctx.now.toISOString());
   ctx.log(`  ${car.branch}: the car built with AutoCraft's CI fix fails the same job again; the fix is retired`);
@@ -344,7 +339,7 @@ export async function startLayers(ctx: PassCtx, input: StartInput): Promise<Car[
     if (!built.merged.length) continue;
     news.push({
       repo: ctx.repo, base: cur, tip: built.tip, below: news.length ? null : input.below?.id ?? null, root: input.root, state: "checking",
-      members: built.merged.map((m) => ({ number: m.number, head: m.head, resolved: m.resolved })), splitOf: input.splitOf, summary: input.why,
+      members: built.merged.map((m) => ({ number: m.number, head: m.head, resolved: m.resolved })), carFixes: fixesOf(built.merged), splitOf: input.splitOf, summary: input.why,
     });
     cur = built.tip;
   }

@@ -4,7 +4,7 @@ import type { Db } from "../../db/index.ts";
 import { carFixesOf, resolutionsAt, type CarFix } from "../../data/landing/index.ts";
 import type { BatchGit } from "../batch-git.ts";
 import type { MergeEvent } from "./events.ts";
-import type { BuiltCar, ResolutionLookup } from "./types.ts";
+import type { BuiltCar, CarFixLookup, ResolutionLookup } from "./types.ts";
 
 /**
  * AutoCraft's stored resolutions of the repo (resolutions, keyed by number, head and base), as the car builder reads them: the
@@ -28,14 +28,14 @@ export function resolutionLookup(db: Db, repo: string, git: BatchGit): Resolutio
  * fix was made with, and maybe more). The repo's fixes are read once per lookup; a fix commit the cache lost is fetched from
  * AutoCraft's branch that holds it, and one that is gone from there is passed over.
  */
-export function carFixLookup(db: Db, repo: string, git: BatchGit): ResolutionLookup {
+export function carFixLookup(db: Db, repo: string, git: BatchGit): CarFixLookup {
   let all: Promise<CarFix[]> | null = null;
   return async (number, head, base) => {
     const mine = (await (all ??= carFixesOf(db, repo))).filter((f) => f.number === number && f.head === head);
     if (!mine.length) return null;
     const onto = mine.filter((f) => f.base === base);
     for (const f of mine) if (f.base !== base && (await git.git(["merge-base", "--is-ancestor", f.base, base])).code === 0) onto.push(f);
-    for (const f of onto) if (await git.keptCommit(f.commit, f.remote ?? undefined, f.branch ?? undefined) === "kept") return f.commit;
+    for (const f of onto) if (await git.keptCommit(f.commit, f.remote ?? undefined, f.branch ?? undefined) === "kept") return { id: f.id, commit: f.commit };
     return null;
   };
 }
