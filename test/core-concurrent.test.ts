@@ -647,7 +647,7 @@ test("merge domain: an item step that releases an ejection runs again under the 
 // ---- the item domain: the mirror's sync writes ---------------------------------------------------------------------------
 
 const issueNode = (repo: string, number: number, title: string) => ({
-  __typename: "Issue", repository: { name: repo, owner: { login: "org" } }, number, title, body: "", url: `u${number}`, author: { login: "x" },
+  __typename: "Issue", repository: { name: repo }, number, title, body: "", url: `u${number}`, author: { login: "x" },
   authorAssociation: "NONE", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-12-01T10:00:00Z", closedAt: null, state: "OPEN",
   labels: { nodes: [] }, assignees: { nodes: [] }, commentCount: { totalCount: 0 }, stateReason: null, comments: { nodes: [] },
 });
