@@ -18,7 +18,7 @@ import { dbEnv } from "../db/open.ts";
 import { EXCLUSIVE_AT_ONCE, POOL_MAX } from "../db/postgres.ts";
 import { forwardListens, LISTEN_VIA_ENV } from "../db/ipc-listener.ts";
 import { envVar } from "../env.ts";
-import { BEAT_MS, isPoolMessage, POOL_KIND, type FromWorker, type ToWorker } from "./worker-main.ts";
+import { BEAT_MS, isPoolMessage, POOL_KIND, WORKER_LAG_MAX_MS, type FromWorker, type ToWorker } from "./worker-main.ts";
 
 const CLI = fileURLToPath(new URL("../cli.ts", import.meta.url));
 
@@ -58,8 +58,7 @@ export const workerJobs = (): number => Number(envVar("RUNNER_WORKER_JOBS")) || 
 export const workerMaxMb = (): number => Number(envVar("RUNNER_WORKER_MB")) || 3072;
 /** Jobs a worker gets before the next worker starts: below it jobs share a worker's memory, above it they spread over the workers. */
 export const WORKER_PACK = 8;
-/** A worker whose event-loop delay (p99 over a beat) is above this takes no new job: its jobs already wait for each other. */
-export const WORKER_LAG_MAX_MS = 500;
+export { WORKER_LAG_MAX_MS };
 /** A worker with no beat for this long is restarted: a job blocks its event loop (or it never got ready). */
 export const WORKER_HUNG_MS = 60_000;
 /** Worker crashes a job may be in before it runs in a process of its own. */
@@ -126,6 +125,15 @@ export class WorkerPool {
 
   #takes(w: Worker): boolean {
     return !w.retiring && w.killAt === null && w.jobs.size < workerJobs() && w.rssMb < workerMaxMb() && w.lagMs < WORKER_LAG_MAX_MS;
+  }
+
+  /**
+   * Keeps a worker running while the workers host workspace tool calls (setting workspace_tool_host `pool`): starts one when
+   * none runs that takes work, so the runner itself never serves them, whether or not jobs run in the pool.
+   */
+  host(): void {
+    if (this.#closing || [...this.#workers.values()].some((w) => !w.retiring && w.killAt === null)) return;
+    this.#spawn();
   }
 
   /**

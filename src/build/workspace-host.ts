@@ -1,6 +1,6 @@
 // The workspace tool host (setting workspace_tool_host `pool`): serves the tool calls of leased model calls' workspaces in a
-// long-lived process, a worker of the runner's pool (src/runner/worker-main.ts), else the runner itself, so the job waiting for
-// a model call need not run while the call does. Each workspace has one serve lease (workspaces.served_by, served_until), taken
+// long-lived process, a worker of the runner's pool (src/runner/worker-main.ts; the runner keeps one running while the setting
+// is `pool` and never serves them itself), so the job waiting for a model call need not run while the call does. Each workspace has one serve lease (workspaces.served_by, served_until), taken
 // and renewed by compare-and-set; its holder claims and runs every tool call of the workspace whichever job made the model call,
 // one WorkspaceSession per workspace as a job keeps one (src/build/workspace-relay.ts WorkspaceRows). A lease that ran out, or
 // whose holder process on this machine has exited, is taken over: the new holder re-attaches the shells the old one started

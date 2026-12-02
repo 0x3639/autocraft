@@ -25,6 +25,8 @@ export const isPoolMessage = (m: unknown): m is { k: typeof POOL_KIND; op: strin
 
 /** How often a worker reports its memory, event-loop delay and jobs. */
 export const BEAT_MS = 2000;
+/** A worker whose event-loop delay (p99 over a beat) is above this takes no new job or workspace: its jobs already wait for each other. */
+export const WORKER_LAG_MAX_MS = 500;
 /** How long an ended job's leftover work may run on before the worker reports it stuck, and the runner retires the worker. */
 export const SETTLE_MS = 30_000;
 
@@ -93,15 +95,18 @@ export async function workerMain(o: { settleMs?: number } = {}): Promise<void> {
 
   db = await openDb();
   const opened = db;
-  // Serves leased model calls' workspace tool calls under the setting workspace_tool_host `pool` (src/build/workspace-host.ts); a
-  // workspace this process held is taken over by another holder once the process has exited.
-  startWorkspaceHost(opened, new AbortController().signal, { accepting: async () => (await toolHostMode(opened)) === "pool" });
-  for (const m of waiting.splice(0)) handle(m);
   const lag = monitorEventLoopDelay({ resolution: 20 });
   lag.enable();
+  let lagMs = 0;
+  // Serves leased model calls' workspace tool calls under the setting workspace_tool_host `pool` (src/build/workspace-host.ts); a
+  // workspace this process held is taken over by another holder once the process has exited. A worker whose event loop lags
+  // takes no new workspace, as it takes no new job: another worker takes it.
+  startWorkspaceHost(opened, new AbortController().signal, { accepting: async () => lagMs < WORKER_LAG_MAX_MS && (await toolHostMode(opened)) === "pool" });
+  for (const m of waiting.splice(0)) handle(m);
   // Not unref'd: the beat keeps an idle worker alive, waiting for the runner's next start.
   setInterval(() => {
-    send({ k: POOL_KIND, op: "beat", rssMb: Math.round(process.memoryUsage().rss / 2 ** 20), lagMs: Math.round(lag.percentile(99) / 1e6), jobs: [...jobs.keys()] });
+    lagMs = Math.round(lag.percentile(99) / 1e6);
+    send({ k: POOL_KIND, op: "beat", rssMb: Math.round(process.memoryUsage().rss / 2 ** 20), lagMs, jobs: [...jobs.keys()] });
     lag.reset();
   }, BEAT_MS);
   // A timer that fires late means something held the event loop; the jobs running then are the suspects. Only logs.
