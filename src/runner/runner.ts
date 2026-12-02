@@ -656,7 +656,8 @@ export class Runner {
   }
 
   /**
-   * Starts queued jobs: security first (priority 2), then by id (`task` jobs in claim order); `task` jobs only while JOBS_OTHER processes stay free. A job whose step calls Claude starts only while a Task Runner
+   * Starts queued jobs: security first (priority 2), then the path to merge (priority 1: the item core's jobs, then `task` jobs in
+   * claim order), then the rest by id; `task` jobs only while JOBS_OTHER processes stay free. A job whose step calls Claude starts only while a Task Runner
    * user who would take its calls (its repo, its step's task and, for a lane job, its item; the people whose started work it is
    * first) has a slot left after the queued calls that user would take (src/remote/room.ts jobRoom), so processes do not sit
    * waiting for slots, unless no job of its step runs. Calls no free runner takes hold nobody's room. A job without a repo param
@@ -681,8 +682,12 @@ export class Runner {
         return typeof n === "number" ? [{ id: q.id, repo: q.repo, number: n }] : [];
       } catch { return []; }
     }), AUTO_RULE);
+    // Within a priority class the other jobs come before the task jobs, so the order is a total one (sort needs that) and the
+    // core's short jobs never queue behind task jobs, which leave the other share free anyway.
     const claim = (a: QueuedJob, b: QueuedJob): number => {
-      if (a.step !== "task" || b.step !== "task") return 0;
+      const ta = a.step === "task", tb = b.step === "task";
+      if (ta !== tb) return Number(ta) - Number(tb);
+      if (!ta) return 0;
       const x = items.get(a.id), y = items.get(b.id);
       return Number(b.resumes > 0) - Number(a.resumes > 0) || Number(y?.person ?? false) - Number(x?.person ?? false) || (y?.weight ?? 0) - (x?.weight ?? 0);
     };

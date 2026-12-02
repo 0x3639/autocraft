@@ -19,7 +19,7 @@ import { t } from "../i18n/index.ts";
 import { recheckItem, reduce, reduceItem } from "../item/reduce.ts";
 import { loadFacts, loadFactsMany, sessionEnvironments, workspaceSlotFree } from "../item/facts.ts";
 import { queuedHold } from "../item/next.ts";
-import { sweep } from "../item/sweep.ts";
+import { sweep, type SweepCursor } from "../item/sweep.ts";
 import { infraLayerOf } from "../effects/infra.ts";
 import { StoppedError } from "../agents/call.ts";
 import { withdrawCall } from "../remote/calls.ts";
@@ -35,7 +35,7 @@ import { dueEffects, insertEffects } from "../data/effects/index.ts";
 import { endedRunsOfRunningTasks, endRun, insertRun, liveRuns, loadTask, moveTask, pruneStages, takeOverRun } from "../data/task/index.ts";
 import { freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { activeBatchRepos } from "../data/merge/index.ts";
-import { loadLaneState, loadLiveJobs, saveLaneState, saveSweepMark } from "../data/jobs/index.ts";
+import { loadLaneState, loadLiveJobs, loadSweepCursor, saveLaneState, saveSweepCursor, saveSweepMark } from "../data/jobs/index.ts";
 import { MESSAGE_PREFIX, READ_STEP } from "../commands/request.ts";
 import { keepAhead, loadRouteView, primeAhead, queuedCands, routeRunnable } from "./core-route.ts";
 import { Client, type Querier } from "../mirror.ts";
@@ -575,7 +575,10 @@ export async function effectsWork(db: Db, now: string, check: { queues: boolean;
  */
 export async function sweepStep(db: Db, now: string, _deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
   if (!(await coreOn(db))) return OFF;
-  const r = await sweep(db, now);
+  // A deploy restarts the runner, and a sweep takes minutes: a resumed sweep job goes on after the last item its earlier run saved.
+  const job = o.job;
+  const from = job && job.resumes > 0 ? sweepCursorOf(await loadSweepCursor(db, job.id)) : null;
+  const r = await sweep(db, now, undefined, job ? { from, save: (c) => saveSweepCursor(db, job.id, JSON.stringify(c)) } : {});
   await saveSweepMark(db, {
     at: now, checked: r.checked,
     corrected: r.corrected.map((c) => ({ ref: itemId(c.item), waitKind: c.waitKind })),
@@ -598,6 +601,15 @@ export async function sweepStep(db: Db, now: string, _deps?: Partial<CoreDeps>, 
   for (const c of r.corrected) log(`sweep: ${itemId(c.item)} changed (a missed event${c.waitKind ? `, wait ${c.waitKind}` : ""})`);
   for (const v of r.violations) log(`sweep: ${itemId(v.item)} ${v.invariant}: ${v.detail}`);
   return { did: r.corrected.length + eligible, note: `${r.checked} items checked, ${r.corrected.length} corrected, ${r.violations.length} invariant faults, ${eligible} taken up by the automatic rule, ${notices} overdue notices, ${sessions} item sessions ended, ${lost} lost readings answered` };
+}
+
+/** A stored sweep cursor, or null when it is unreadable. */
+function sweepCursorOf(value: string | null): SweepCursor | null {
+  if (!value) return null;
+  try {
+    const c = JSON.parse(value) as SweepCursor;
+    return typeof c.after?.repo === "string" && typeof c.after.number === "number" && typeof c.checked === "number" && Array.isArray(c.corrected) ? c : null;
+  } catch { return null; }
 }
 
 /** A message's reading has this long to reply before the sweep looks at it (src/commands/request.ts readMessage). */
