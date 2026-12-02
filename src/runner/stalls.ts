@@ -1,6 +1,6 @@
-// Logs stalls of the runner's event loop. The leader renews its lease on this loop (src/db/leader.ts), and with two or
-// more replicas a stall past LOSS_MS loses the lease: each stall over a second is logged with the step the runner was
-// in when it began, so a lost lease names what held the loop.
+// Logs stalls of the runner's event loop. The leader renews its lease in a thread of its own (src/db/lease-thread.ts), so
+// a stall delays the pipeline but loses the lease only past STALL_MS (src/db/leader.ts): each stall over a second is logged
+// with the step the runner was in when it began, so a slow pipeline or a lost lease names what held the loop.
 const EVERY_MS = 100;
 const MIN_MS = 1_000;
 
