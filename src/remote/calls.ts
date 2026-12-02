@@ -46,6 +46,7 @@ import { fastLaneFits, judges, roleFits, runnerTakes, sameLogin } from "./rules.
 import { itemFilterIn, LOGIN_CUT_MIN_MS, LOGIN_ROOM_SLACK_MS, settingsOf, type RemoteView } from "./view.ts";
 import { runnerChanged } from "./core-events.ts";
 import type { Db } from "../db/index.ts";
+import { outsideJob } from "../runner/job-scope.ts";
 
 export { judges, roleFits, runnerTakes };
 export type { Cand };
@@ -969,7 +970,8 @@ class CallPoller {
 
   #schedule(): void {
     if (this.#timer || this.#running || !this.#waiting.size) return;
-    this.#timer = setTimeout(() => void this.#tick(), Math.max(0, this.#last + allocation.pollMs - Date.now()));
+    // The process's poller serves every job's calls: its ticks run as no job's (src/runner/job-scope.ts).
+    this.#timer = outsideJob(() => setTimeout(() => void this.#tick(), Math.max(0, this.#last + allocation.pollMs - Date.now())));
   }
 
   async #tick(): Promise<void> {

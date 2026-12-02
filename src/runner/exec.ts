@@ -49,6 +49,8 @@ export type ScopedJob = {
   stop(): Promise<number>;
   /** Resolves once the step's own work has returned or thrown. */
   settled: Promise<void>;
+  /** Whether it has. */
+  isSettled(): boolean;
 };
 
 /**
@@ -65,7 +67,8 @@ export function runJobScoped(id: number, o: { db: Db; scope: JobScope; deadlineM
   let stepEnded = (): void => {};
   const ended = new Promise<void>((r) => { stepEnded = r; });
   let settle = (): void => {};
-  const settled = new Promise<void>((r) => { settle = r; });
+  let isSettled = false;
+  const settled = new Promise<void>((r) => { settle = () => { isSettled = true; r(); }; });
 
   const body = scope.run(async (): Promise<number> => {
     try {
@@ -148,6 +151,7 @@ export function runJobScoped(id: number, o: { db: Db; scope: JobScope; deadlineM
     done,
     stop: () => { const p = stop(); stopAsked(); return p; },
     settled,
+    isSettled: () => isSettled,
   };
 }
 
@@ -164,7 +168,7 @@ export async function execJob(id: number): Promise<number> {
   process.once("SIGTERM", () => {
     stopping = true;
     void job.stop().then((code) => {
-      scope.end();
+      scope.end({ cut: true });
       process.on("SIGTERM", () => {});
       try { process.kill(-process.pid, "SIGTERM"); } catch { /* not a group leader (a command-line run) */ }
       process.exit(code);

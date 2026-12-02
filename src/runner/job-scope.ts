@@ -32,6 +32,7 @@ export class JobScope {
   readonly #ends = new Set<() => void>();
   readonly #write: (text: string) => void;
   #ended = false;
+  #cut = false;
 
   /** `write`: where the job's log output goes. */
   constructor(jobId: number, write: (text: string) => void) {
@@ -46,6 +47,11 @@ export class JobScope {
 
   get ended(): boolean {
     return this.#ended;
+  }
+
+  /** Ended while its step still ran (end with `cut`): its database and GitHub access throw JobEndedError. */
+  get cut(): boolean {
+    return this.#cut;
   }
 
   /** Appends to the job's log. */
@@ -75,18 +81,21 @@ export class JobScope {
   }
 
   /**
-   * Ends the job, as the exit of its process did: from now on its database and GitHub access throw JobEndedError, its signal
-   * aborts, the end callbacks run and its child processes are stopped. Called once its outcome is stored.
+   * Ends the job once its outcome is stored; the end callbacks run. With `cut` (its step still runs: the job was stopped) it ends
+   * as the exit of its process ended it: from now on its database and GitHub access throw JobEndedError, its signal aborts and
+   * its child processes are stopped. Without, what it left running goes on: work it started that other jobs share (a cache's
+   * read, a poller, a build others await) is not its own to stop.
    */
-  end(): void {
+  end(o: { cut: boolean }): void {
     if (this.#ended) return;
     this.#ended = true;
-    this.#abort.abort(new JobEndedError(this.jobId));
+    this.#cut = o.cut;
+    if (o.cut) this.#abort.abort(new JobEndedError(this.jobId));
     for (const fn of [...this.#ends]) {
       try { fn(); } catch { /* a callback's failure ends nothing else */ }
     }
     this.#ends.clear();
-    this.killChildren();
+    if (o.cut) this.killChildren();
   }
 
   /**
@@ -113,10 +122,10 @@ export const currentScope = (): JobScope | null => als.getStore() ?? null;
  */
 export const outsideJob = <T>(fn: () => T): T => als.exit(fn);
 
-/** Throws JobEndedError when the code calling it belongs to a job that has ended. */
+/** Throws JobEndedError when the code calling it belongs to a job that was stopped and has ended (JobScope.cut). */
 export function refuseEnded(): void {
   const s = als.getStore();
-  if (s?.ended) throw new JobEndedError(s.jobId);
+  if (s?.cut) throw new JobEndedError(s.jobId);
 }
 
 const root = new Map<symbol, unknown>();
@@ -142,7 +151,7 @@ subscribe("child_process", (m) => {
   if (!s || !child) return;
   s.children.add(child);
   child.once("exit", () => s.children.delete(child));
-  if (s.ended) queueMicrotask(() => s.killChildren(0));
+  if (s.cut) queueMicrotask(() => s.killChildren(0));
 });
 
 /** `pids` and every process under them (Linux /proc); just `pids` where /proc cannot be read. */

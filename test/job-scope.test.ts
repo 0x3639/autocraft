@@ -53,7 +53,7 @@ describe("job scope", () => {
     assert.match(logs.b, /line of b/);
 
     const aExit = new Promise((r) => kids.a.once("exit", r));
-    a.end();
+    a.end({ cut: true });
     assert.equal(a.signal.aborted, true);
     assert.equal(b.signal.aborted, false);
     assert.throws(() => a.run(() => refuseEnded()), JobEndedError);
@@ -61,7 +61,7 @@ describe("job scope", () => {
     await aExit;
     assert.equal(kids.b.exitCode, null, "the other job's child still runs");
     assert.equal(kids.b.signalCode, null);
-    b.end();
+    b.end({ cut: true });
   });
 });
 

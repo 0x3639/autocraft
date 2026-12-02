@@ -32,6 +32,8 @@ export function poolSize(dialect: "sqlite" | "postgres", n: number = cpus().leng
 export const workerJobs = (): number => Number(envVar("RUNNER_WORKER_JOBS")) || 24;
 /** A worker whose resident memory is above this (AUTOCRAFT_RUNNER_WORKER_MB, default 3072) takes no new job. */
 export const workerMaxMb = (): number => Number(envVar("RUNNER_WORKER_MB")) || 3072;
+/** Jobs a worker gets before the next worker starts: below it jobs share a worker's memory, above it they spread over the workers. */
+export const WORKER_PACK = 8;
 /** A worker whose event-loop delay (p99 over a beat) is above this takes no new job: its jobs already wait for each other. */
 export const WORKER_LAG_MAX_MS = 500;
 /** A worker with no beat for this long is restarted: a job blocks its event loop (or it never got ready). */
@@ -102,12 +104,18 @@ export class WorkerPool {
     return !w.retiring && w.killAt === null && w.jobs.size < workerJobs() && w.rssMb < workerMaxMb() && w.lagMs < WORKER_LAG_MAX_MS;
   }
 
-  /** Starts claimed job `id` on the worker with the fewest jobs; null when no worker takes one (room() is 0). `onEnd` is called once. */
+  /**
+   * Starts claimed job `id`: on the fullest worker with fewer than WORKER_PACK jobs, so a few jobs share one worker's memory;
+   * once every worker has that many, on a new worker while fewer than `size` run, then on the one with the fewest. Null when no
+   * worker takes one (room() is 0). `onEnd` is called once.
+   */
   start(id: number, logPath: string, deadlineMin: number, onEnd: (e: PoolEnd) => void): { pid: number | undefined } | null {
     if (this.#closing) return null;
-    let w = [...this.#workers.values()].filter((x) => this.#takes(x)).sort((a, b) => a.jobs.size - b.jobs.size)[0];
+    const taking = [...this.#workers.values()].filter((x) => this.#takes(x));
     const live = [...this.#workers.values()].filter((x) => !x.retiring && x.killAt === null).length;
-    if ((!w || w.jobs.size > 0) && live < this.size) w = this.#spawn();
+    let w = taking.filter((x) => x.jobs.size < WORKER_PACK).sort((a, b) => b.jobs.size - a.jobs.size)[0];
+    if (!w && live < this.size) w = this.#spawn();
+    w ??= taking.sort((a, b) => a.jobs.size - b.jobs.size)[0];
     if (!w) return null;
     w.jobs.set(id, { id, onEnd, killed: false });
     this.#send(w, { k: POOL_KIND, op: "start", id, logPath, deadlineMin });

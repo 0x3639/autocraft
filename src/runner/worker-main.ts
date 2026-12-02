@@ -47,12 +47,15 @@ export async function workerMain(o: { settleMs?: number } = {}): Promise<void> {
     const job = runJobScoped(m.id, { db, scope, deadlineMin: m.deadlineMin > 0 ? m.deadlineMin : null });
     jobs.set(m.id, { scope, job, log });
     void job.done.then(async (code) => {
-      scope.end();
+      // A job stopped mid-step ends as its process's exit ended it; one whose step returned leaves shared work running.
+      const cut = !job.isSettled();
+      scope.end({ cut });
       await new Promise<void>((r) => log.end(r));
       jobs.delete(m.id);
       send({ k: POOL_KIND, op: "ended", id: m.id, code });
       // The job's leftover work unwinds at its next database or GitHub access (JobEndedError); work that does not keeps memory
       // and timers in this process, which the runner then replaces once its other jobs have ended.
+      if (!cut) return;
       let timer: NodeJS.Timeout | undefined;
       const over = await Promise.race([job.settled.then(() => true), new Promise<boolean>((r) => { timer = setTimeout(() => r(false), settleMs).unref(); })]);
       clearTimeout(timer);
