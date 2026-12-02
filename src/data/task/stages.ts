@@ -44,18 +44,16 @@ export async function restartStage(db: Db, runId: number, stage: string, data: u
     .set({ data: text }).where("run_id", "=", runId).where("stage", "=", stage).where("ended_at", "is", null))));
 }
 
-/** How long a stage row stays when its run never ended through endRun. */
+/** How long a stage row of an ended or missing run stays when endRun did not delete it. */
 export const STAGE_KEEP_MS = 7 * 24 * 3600_000;
 
 /**
- * Deletes the journal rows whose run has ended or is gone, and every row older than STAGE_KEEP_MS (the sweep): endRun deletes a
- * run's rows, so these are rows a run left behind. Returns how many. 1 statement.
+ * Deletes the journal rows a run left behind (the sweep; endRun deletes a run's rows): those older than STAGE_KEEP_MS whose run
+ * ended or is gone. A live run's rows stay. Returns how many. 1 statement.
  */
 export async function pruneStages(db: Db, now: string): Promise<number> {
   const q = queryDb(db);
   const before = new Date(Date.parse(now) - STAGE_KEEP_MS).toISOString();
-  return Number((await retryRows(db, () => atomically(db, 1, async () => await q.run(q.k.deleteFrom("main.task_run_stages as s").where((eb) => eb.or([
-    eb("s.started_at", "<", before),
-    eb.not(eb.exists(eb.selectFrom("main.task_runs as r").select("r.id").whereRef("r.id", "=", "s.run_id").where("r.ended_at", "is", null))),
-  ])))))).changes);
+  return Number((await retryRows(db, () => atomically(db, 1, async () => await q.run(q.k.deleteFrom("main.task_run_stages as s").where("s.started_at", "<", before)
+    .where((eb) => eb.not(eb.exists(eb.selectFrom("main.task_runs as r").select("r.id").whereRef("r.id", "=", "s.run_id").where("r.ended_at", "is", null)))))))).changes);
 }

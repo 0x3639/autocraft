@@ -956,21 +956,25 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
   let resume = ask ?? (readOnly || c.fromStop ? null : session.lastCallId);
   let prompt = ask !== null ? LOST_REPLY_MESSAGE : c.prompt, n = 0, refusals = 0, reportAsks = 0, emptyAsks = 0, unusableAsks = 0, lintAsks = 0;
   const queued = async (callId: string): Promise<void> => await noteRun(db, run.id, { callId });
-  // The gate stage of a pushed report: recorded before the gate starts and given its result when it returns, so a park or a
-  // restart inside the gate goes on from here. Null when the try goes on to another turn (`prompt` is its message).
-  // The stage's result, first in the journal, then in the run's gate records. The record names the commit it judged: a later try
-  // pushes it again when the push failed in the github layer (implement's beforeRun).
+  // The stage's result, first in the journal, then in the run's gate records (addGateRecord keeps one record per turn and commit,
+  // so a replay that writes it again after a stop between the two adds none). The record names the commit it judged: a later
+  // try pushes it again when the push failed in the github layer (implement's beforeRun).
+  const recordGate = async (st: GateStageRow, g: GateResult): Promise<void> =>
+    await c.record(db, run.id, { at: c.now(), turn: st.data.turn, commit: st.data.input.commit, result: g });
   const settled = async (st: GateStageRow, g: GateResult): Promise<void> => {
     await endStage(db, run.id, st.stage, g, c.now());
-    await c.record(db, run.id, { at: c.now(), turn: st.data.turn, commit: st.data.input.commit, result: g });
+    await recordGate(st, g);
   };
   // An open stage a later job goes on from, as the gate can take it, or null when the session must be asked for its report again.
-  // A push of the stage's commit that landed is the gate's pass (the job stopped before the stage took its result). The change
+  // A push of the stage's commit that landed, or that the PR's mirrored head shows, is the gate's pass (the job stopped before the
+  // stage took its result). The change
   // is a commit in the clone of the pod that made it; in another pod it is made again from the workspace's tree, which must give
   // the same diff.
   const replayable = async (st: GateStageRow): Promise<GateStageRow | null> => {
     const { commit } = st.data.input;
-    if (task.kind !== "implement" && await ownPushLanded(db, { repo: task.item.repo, number: task.item.number, to: commit })) {
+    const pushed = task.kind !== "implement" && (await ownPushLanded(db, { repo: task.item.repo, number: task.item.number, to: commit })
+      || (await loadItems(db, [task.item], "pr")).get(refKey(task.item.repo, task.item.number))?.head_oid === commit);
+    if (pushed) {
       const g: GateResult = { pass: true, head: commit, steps: GATE_STEPS.map((step) => ({ step, ok: true as const })) };
       await settled(st, g);
       return { ...st, result: g };
@@ -982,6 +986,8 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     await restartStage(db, run.id, st.stage, data);
     return { ...st, data };
   };
+  // The gate stage of a pushed report: recorded before the gate starts and given its result when it returns, so a park or a
+  // restart inside the gate goes on from here. Null when the try goes on to another turn (`prompt` is its message).
   const atGate = async (st: GateStageRow, end: OutcomeEnd): Promise<RunEnd | null> => {
     const input: GateInput = { ...st.data.input, task };
     let g = st.result;
@@ -1023,6 +1029,8 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
       resume = st.data.call;
       const end = withModel(kind.end(task, st.data.report, c.input), st.data.model);
       if (end.end !== "outcome" || end.outcome !== "pushed") return end;
+      // A result the journal holds may have missed the run's gate record.
+      if (st.result) await recordGate(st, st.result);
       const ready = st.result ? st : await replayable(st);
       if (!ready) {
         prompt = LOST_REPLY_MESSAGE;

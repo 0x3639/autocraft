@@ -443,6 +443,8 @@ export async function addGateRecord(db: Db, runId: number, record: GateRecord): 
     const r = await q.get(q.k.selectFrom("task_runs").select("gate").where("id", "=", runId));
     if (!r) return;
     const gate = parse<GateRecord[]>(r.gate, []);
+    // One record per gate pass: a journaled stage's replay writes its record again when a stop came before it.
+    if (record.commit !== undefined && gate.some((g) => g.turn === record.turn && g.commit === record.commit)) return;
     gate.push(record);
     await q.run(q.k.updateTable("task_runs").set({ gate: json(gate) }).where("id", "=", runId));
   });
