@@ -160,10 +160,13 @@ test("a task waiting 5 minutes for a Task Runner that may take it and reports fr
     waiting(3, 6, [answer("ben", "task-kind"), answer("cy", "busy", { runners: [{ slots: 4, busy: 4, skip: null }] })]),
     // Max calls at once reached by leases alone is the user's own limit.
     waiting(4, 6, [answer("ana", "at-limit", { userLeased: 20 })]),
+    // A full multi-slot runner: 3 of 4 slots busy leaves only the fast lane, which routing does not count as room.
+    waiting(5, 6, [answer("cy", "busy", { runners: [{ slots: 4, busy: 3, skip: null }] })]),
   ];
   const facts: EvalFacts = { queuedCalls: [], runners: [], liveJobs: [], endedJobs: [], audit: [], merged: [], builds: [], taskRuns: [], firstCalls: [], podPhases: [] };
   const groups = detect({ facts, checks: [], nowMs: NOW, runnerFreshMs: 0, runnerWaits: waits }).filter((g) => g.detector === "task-waits-free-runner");
-  assert.deepEqual(groups.map((g) => [g.key, g.evidence.map((e) => e.id)]), [["runner-wait:reserved", ["task:1:dylan"]]]);
+  assert.deepEqual(groups.map((g) => [g.key, g.evidence.map((e) => e.id)]), [["runner-wait:reserved", ["task:1:0"]]]);
+  assert.ok(groups.every((g) => g.evidence.every((e) => !e.id.includes("dylan"))));
   assert.match(groups[0]!.evidence[0]!.note, /dylan \(shared Task Runner\): reserved/);
 
   const deps = (now: number): EvalDeps => ({
@@ -173,5 +176,5 @@ test("a task waiting 5 minutes for a Task Runner that may take it and reports fr
   await runEval(w.db, { repo: "app", by: { operator: OPERATOR } }, () => {}, deps(NOW));
   await runEval(w.db, { repo: "app", by: { operator: OPERATOR } }, () => {}, deps(NOW + 30_000));
   const cause = (await loadEvalCauses(w.db)).get("runner-wait:reserved");
-  assert.deepEqual([cause?.seen, cause?.evidence.map((e) => e.id)], [1, ["task:1:dylan"]]);
+  assert.deepEqual([cause?.seen, cause?.evidence.map((e) => e.id)], [1, ["task:1:0"]]);
 });

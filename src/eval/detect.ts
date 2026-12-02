@@ -332,13 +332,14 @@ function runnerWaits(out: Map<string, Group>, waits: readonly RunnerWaitFact[], 
   for (const w of waits) {
     const age = now - Date.parse(w.since);
     if (!(age >= EVAL_LIMITS.taskRunnerWaitMs)) continue;
-    for (const r of w.reasons) {
+    for (const [place, r] of w.reasons.entries()) {
       const room = r.takes || r.why === "busy" || r.why === "reserved" || (r.why === "at-limit" && r.numbers !== null && r.numbers.userLeased < r.numbers.maxCalls);
       if (!room) continue;
-      const free = r.runners.reduce((n, x) => n + (x.skip === null ? Math.max(0, (x.slots ?? 1) - (x.busy ?? 0)) : 0), 0);
+      // A runner's slots as routing counts them (freeSlotsOf): the fast lane is no room when it has two or more slots.
+      const free = r.runners.reduce((n, x) => n + (x.skip === null ? Math.max(0, (x.slots ?? 1) - ((x.slots ?? 1) >= 2 ? 1 : 0) - (x.busy ?? 0)) : 0), 0);
       if (free <= 0) continue;
       collect(out, `runner-wait:${r.takes ? "unbound" : r.why}`, "task-waits-free-runner", {
-        id: `task:${w.taskId}:${r.login}`, at: w.since, ref: w.item,
+        id: `task:${w.taskId}:${place}`, at: w.since, ref: w.item,
         note: `${w.kind} task ${w.taskId} waited ${mins(age)} min for a Task Runner while ${r.login}'s reported ${plural(free, "free slot")}: ${r.text}`.slice(0, 600),
       });
     }
