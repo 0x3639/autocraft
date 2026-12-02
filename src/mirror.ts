@@ -1096,9 +1096,11 @@ async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, trac
       if (reached > (orgHigh as string)) closing.push(async () => void await advanceOrgHighWater(db, reached));
       const last = plan.state.search_catchup_at;
       if (!last || now.getTime() - new Date(last).getTime() >= CATCHUP_EVERY_MS) {
+        // Recorded before it runs: a catch-up the process limit (deploy/periodic.sh) cuts short is not started again by every
+        // following run, which would keep each of them from reaching the chores after the poll.
+        await saveSyncState(db, { search_catchup_at: started });
         const c = await syncBySearch(db, client, tracked, iso(new Date(new Date(high).getTime() - CATCHUP_SPAN_MS)), iso(new Date(high)), closing);
         items += c.count;
-        state.search_catchup_at = started;
       }
       // One org-wide search covers every tracked repo, so each counts as synced now.
       // The search read every home-org repo, so errors of earlier runs other than not-found are stale; a failure of this run (at >= started) stays.
