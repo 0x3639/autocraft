@@ -115,7 +115,7 @@ export async function markEnded(db: Db, rows: { id: number; state: string; error
   return n;
 }
 
-/** markEnded's statements, one per 500 rows, for a caller that sends them in a batch. */
+/** markEnded's statements, one per 500 rows; a batch takes them only without an error text, which travels as a parameter. */
 export function markEndedStatements(db: Db, rows: { id: number; state: string; error: string | null; clearProgress: boolean }[]) {
   const q = queryDb(db);
   const t = nowIso();
@@ -164,7 +164,8 @@ export async function pulseJob(db: Db, id: number, patch: JobPatch): Promise<Job
 
 /**
  * The final writes of `exec.ts` as one update; stats add to the four count columns (integers: Postgres refuses a fraction) so resumed runs accumulate.
- * It takes only the job's row lock: the row is the job's own, and the update reads nothing else.
+ * It takes only the job's row lock: the row is the job's own, and the update reads nothing else. Its texts (summary, error, usage)
+ * travel as parameters, never in a batch's text.
  */
 export async function recordResult(db: Db, id: number, r: JobResult): Promise<void> {
   const q = queryDb(db);
@@ -182,7 +183,7 @@ export async function recordResult(db: Db, id: number, r: JobResult): Promise<vo
     set.effects = (eb: kx.AnyEb) => eb(eb.fn.coalesce("effects", eb.lit(0)), "+", s.effects);
   }
   if (!Object.keys(set).length) return;
-  await q.batch([q.k.updateTable("jobs").set(set as never).where("id", "=", id)], { rows: true });
+  await atomically(db, 1, () => q.run(q.k.updateTable("jobs").set(set as never).where("id", "=", id)));
 }
 
 /**

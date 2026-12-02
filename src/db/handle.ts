@@ -842,7 +842,11 @@ export class Handle implements QueryDb {
     return await this.#forgetting(() => this.#settingsWrite(settings, async () => {
       const cur = this.#current();
       // Inside an open transaction: #transaction checks that the locks fit, as for a nested write, and the statements join it.
-      if (cur) return await this.#transaction("write", async () => (send ? await send(compiled, cur, { commit: !!opts.commit }) : await this.#inTurn(compiled)), opts);
+      // A transaction that will roll back to run again (requireWriter, a caught conflict) is not committed here: #transaction ends it.
+      if (cur) {
+        const commit = !!opts.commit && cur.restart === undefined && cur.conflict === undefined;
+        return await this.#transaction("write", async () => (send ? await send(compiled, cur, { commit }) : await this.#inTurn(compiled)), opts);
+      }
       if (!send) return await this.write(() => this.#inTurn(compiled), opts);
       return await this.#sendBatch(send, compiled, opts);
     }));

@@ -1,9 +1,11 @@
-// The job lifecycle's writes (src/data/jobs) as batches (QueryDb.batch): a claim, a pid, a job's outcome, its end, a park
-// and a wake write the same rows on both backends; on Postgres each but the park goes out in one round trip in a fenced
-// process, a write of a process whose fence moved is refused, and a batch whose statement fails commits nothing. Postgres
-// parts run only against a server (AUTOCRAFT_TEST_PG_URL; scripts/pg-test.sh).
+// The job lifecycle's writes (src/data/jobs) and batches (QueryDb.batch): a claim, a pid, a job's outcome, its end, a park
+// and a wake write the same rows on both backends; on Postgres the claim, pid, a clean end and the wake go out in one round
+// trip in a fenced process, texts travel as parameters, a write of a process whose fence moved is refused, a batch whose
+// statement fails commits nothing, and observers never see a batch's values. Postgres parts run only against a server
+// (AUTOCRAFT_TEST_PG_URL; scripts/pg-test.sh).
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import pg from "pg";
 import { takeLease } from "../src/db/leader.ts";
 import { isFenced, setFence } from "../src/db/fence.ts";
 import { inlineParams } from "../src/db/postgres.ts";
@@ -13,7 +15,9 @@ import { endJob } from "../src/runner/lifecycle.ts";
 import { parkJob } from "../src/runner/park.ts";
 import { saveSettings } from "../src/data/control/settings.ts";
 import { insertTask, moveTask } from "../src/data/task/index.ts";
-import { needsPg, testDatabase } from "./test-db.ts";
+import { needsPg, TEST_PG_URL, testDatabase } from "./test-db.ts";
+import { JOBS_DOMAIN } from "../src/db/domains.ts";
+import type { DbEvent } from "../src/db/index.ts";
 
 const T0 = "2026-01-01T00:00:00Z";
 
@@ -46,6 +50,18 @@ test("the job lifecycle's writes: one round trip each on Postgres, the same rows
     const ended = (await db.get(db.k.selectFrom("jobs").select(["state", "summary", "db_round_trips", "pid", "progress", "log_path"]).where("id", "=", a)))!;
     assert.deepEqual([ended.state, ended.summary, Number(ended.db_round_trips), ended.pid, ended.progress, ended.log_path], ["done", "ok", 2, null, null, `/tmp/job-${a}.log`]);
     assert.equal((await db.all(db.k.selectFrom("work_leases").select("key").where("job_id", "=", a))).length, 0);
+    // A failed end binds its error text: it travels as a parameter, not in a batch's text.
+    const f = await job("queued", 4);
+    assert.ok(await claim(f));
+    await db.run(db.k.insertInto("work_leases").values({ key: "pr:o/r#4", job_id: f, step: "task", taken_at: T0 }));
+    const events: DbEvent[] = [];
+    const stop = db.observe((e) => events.push(e));
+    const failedEnd = await trips(() => endJob(db, f, 1, null, null));
+    stop();
+    const failed = (await db.get(db.k.selectFrom("jobs").select(["state", "error"]).where("id", "=", f)))!;
+    assert.deepEqual([failed.state, failed.error], ["failed", "The job's process exited with code 1."]);
+    assert.equal((await db.all(db.k.selectFrom("work_leases").select("key").where("job_id", "=", f))).length, 0);
+    assert.ok(!events.some((e) => e.kind === "query" && e.sql.includes("exited with code")), "the error text is in no statement's text");
     // A claim the queue's rules refuse changes nothing: the same task already runs.
     const twin = await job("queued", -1);
     assert.equal(await claim(twin), false);
@@ -72,8 +88,11 @@ test("the job lifecycle's writes: one round trip each on Postgres, the same rows
     const wake = await trips(async () => { woken = await wakeDue(db, { now: new Date().toISOString() }); });
     assert.deepEqual(woken, [b]);
     if (!pg) return;
-    console.log(`round trips: ${JSON.stringify({ ...rt, park, wake })}`);
-    assert.deepEqual(rt, { claim: 1, pid: 1, result: 1, end: 2 });
+    console.log(`round trips: ${JSON.stringify({ ...rt, failedEnd, park, wake })}`);
+    // The outcome carries texts, so it is a parameterised row write: BEGIN with the fence check, the update, COMMIT.
+    assert.deepEqual(rt, { claim: 1, pid: 1, result: 3, end: 2 });
+    // The read, BEGIN, the row with its error, then the leases' release with the COMMIT.
+    assert.equal(failedEnd, 4);
     assert.equal(wake, 1);
     // BEGIN, the wait's two reads, then the park with its COMMIT.
     assert.ok(park <= 4, `park took ${park} round trips`);
@@ -104,8 +123,61 @@ test("a batch whose statement fails commits none of it, and its connection serve
     // Inside a write the batch joins it; with `commit` it is the transaction's end, and a statement after it is refused.
     await assert.rejects(db.write(async () => { await db.batch([mark(4)], { commit: true }); await db.run(mark(5)); }), /after its transaction's batch committed it/);
     assert.deepEqual((await db.all<{ n: unknown }>(k.selectFrom("marks").select("n").orderBy("n"))).map((x) => Number(x.n)), [3, 4]);
+
+    // Observers see a batch's statements with `$n`, not its values, and the rows its statements returned.
+    await db.run(k.insertInto("marks").values(Array.from({ length: 30 }, (_, i) => ({ n: 100 + i }))));
+    const events: DbEvent[] = [];
+    const stop = db.observe((e) => events.push(e));
+    await db.batch([mark(6, "a secret note"), k.selectFrom("marks").select("n").where("n", ">=", 100)]);
+    stop();
+    const sent = events.filter((e): e is Extract<DbEvent, { kind: "query" }> => e.kind === "query");
+    assert.ok(sent.length === 1 && !sent[0]!.sql.includes("secret") && sent[0]!.sql.includes("$2"), sent[0]?.sql);
+    assert.ok(sent[0]!.rows >= 30, `observers saw ${sent[0]!.rows} rows`);
   } finally {
     await t.close();
+  }
+});
+
+test("a batch with `commit` in a transaction that must run again under the writer lock leaves the commit to that run", { skip: needsPg }, async () => {
+  const t = await testDatabase("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT); CREATE TABLE marks (n INTEGER PRIMARY KEY)");
+  try {
+    const db = queryDb(await t.open());
+    const k = db.k as any;
+    await db.run(k.insertInto("settings").values({ key: "writer_lock_domains", value: "jobs" }));
+    let runs = 0;
+    const got = await db.write(async () => {
+      runs++;
+      // State outside the domain, its throw caught on the way (as a park's look may).
+      try { db.requireWriter("a test"); } catch { /* runs again */ }
+      await db.batch([k.insertInto("marks").values({ n: 1 })], { commit: true });
+      return "parked";
+    }, { locks: [JOBS_DOMAIN] });
+    assert.deepEqual([got, runs], ["parked", 2]);
+    assert.deepEqual((await db.all<{ n: unknown }>(k.selectFrom("marks").select("n"))).map((x) => Number(x.n)), [1]);
+  } finally {
+    await t.close();
+  }
+});
+
+test("inlined values read back as sent, whatever standard_conforming_strings says", { skip: needsPg }, async () => {
+  const parts = ["'", "''", "\\", "\\'", "$1", "$2", "$$", "$a$", "--", "/*", "*/", "\n", "E'", '"', "x", " ", "é", "😀", ";", "?"];
+  let seed = 7;
+  const rand = (n: number) => { seed = (seed * 1103515245 + 12345) % 2 ** 31; return seed % n; };
+  const value = () => Array.from({ length: rand(16) }, () => parts[rand(parts.length)]).join("");
+  const c = new pg.Client({ connectionString: TEST_PG_URL });
+  await c.connect();
+  try {
+    for (const conforming of ["on", "off"]) {
+      await c.query(`SET standard_conforming_strings = ${conforming}`);
+      for (let i = 0; i < 500; i++) {
+        const v = [value(), value()];
+        const text = inlineParams("SELECT /* $1 */ $1::text AS a, '$2' AS b, $2::text AS c -- $1\n, 1 AS d", v);
+        const r = (await c.query(text)).rows[0] as { a: string; b: string; c: string };
+        assert.deepEqual([r.a, r.b, r.c], [v[0], "$2", v[1]], `${conforming}: ${text}`);
+      }
+    }
+  } finally {
+    await c.end();
   }
 });
 
@@ -115,4 +187,5 @@ test("a batch's parameters go in as literals, outside quotes, quoted names, comm
     `SELECT 'o''k', '$2', "a$2", -- $2\n /* $2 */ $x$ $2 $x$, E'\\'$2', '7'::int, NULL, 'true',  E'a\\\\b'`);
   assert.throws(() => inlineParams("SELECT $2", [1]), /no value for \$2/);
   assert.throws(() => inlineParams("SELECT $1", [new Date()]), /cannot be inlined/);
+  assert.throws(() => inlineParams("SELECT $1", ["a\0b"]), /NUL/);
 });

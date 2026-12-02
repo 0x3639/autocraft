@@ -274,6 +274,20 @@ const fromBrokenConnection = (e: unknown): boolean => {
 /** Heads the text of a batch (Engine.batch): its client answers with the results of all its statements (batchResults). */
 const BATCH_MARK = "/* batch */ ";
 
+/** The text observers see for a batch in flight, by the text sent: its statements with `$n` in place of the values, as for any statement. */
+const shownBatches = new Map<string, { shown: string; n: number }>();
+
+/** Registers `shown` as what observers see of `sent` until the returned function is called. */
+function showBatchAs(sent: string, shown: string): () => void {
+  const e = shownBatches.get(sent) ?? { shown, n: 0 };
+  e.n++;
+  shownBatches.set(sent, e);
+  return () => { if (--e.n === 0) shownBatches.delete(sent); };
+}
+
+/** What observers see of a statement text: a batch's without its values. */
+const observedText = (text: string): string => (text.startsWith(BATCH_MARK) ? shownBatches.get(text)?.shown ?? `${BATCH_MARK}(values hidden)` : text);
+
 /**
  * A batch's one round trip answers with one result per statement; Kysely keeps only a single result's rows, so a batch's
  * results come back as the rows of one result.
@@ -348,7 +362,10 @@ export function inlineParams(text: string, values: readonly unknown[]): string {
 function sqlLiteral(v: unknown): string {
   if (v === null || v === undefined) return "NULL";
   let text: string;
-  if (typeof v === "string") text = v;
+  if (typeof v === "string") {
+    if (v.includes("\0")) throw new Error("db.batch: a string with a NUL character cannot be inlined (Postgres text holds none)");
+    text = v;
+  }
   else if (typeof v === "number" || typeof v === "bigint" || typeof v === "boolean") text = String(v);
   else if (v instanceof Uint8Array) text = `\\x${Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString("hex")}`;
   // pg writes a Date in the process's time zone and an array as a Postgres array; the code passes neither.
@@ -396,7 +413,7 @@ function observeClient(client: Pg.PoolClient, ctx: EngineContext): void {
       if (!observed) return r;
       // A script with several statements answers with one result per statement.
       const rows = (Array.isArray(r) ? r : [r]).flatMap((x) => x.rows ?? []);
-      ctx.emit({ kind: "query", sql: text, rows: rows.length, bytes: rows.length ? Buffer.byteLength(JSON.stringify(rows)) : 0, ms, site });
+      ctx.emit({ kind: "query", sql: observedText(text), rows: rows.length, bytes: rows.length ? Buffer.byteLength(JSON.stringify(rows)) : 0, ms, site });
       return r;
     }, (e: unknown) => {
       if (m) m.ms += performance.now() - t0;
@@ -448,10 +465,11 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
   // An idle connection that fails (server restart, network) is dropped by the pool; without a listener it would crash the process.
   pool.on("error", (e) => console.warn(`db: idle Postgres connection failed: ${e.message}`));
   pool.on("connect", (client) => {
-    batchResults(client);
     answerWithin(client, answerMs);
     observeClient(client, ctx);
     dropWhenLost(client);
+    // Outermost, so the meter and observers see a batch's own results.
+    batchResults(client);
     // The pool listens only while a connection is idle. One the server ends while it is checked out (an idle transaction
     // past its limit, a terminated backend) must not crash the process: its next statement fails, and the pool drops it.
     client.on("error", () => {});
@@ -676,8 +694,17 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
     // One simple-query message: a failed statement skips the rest, COMMIT included, and leaves an open transaction aborted.
     batch: async (statements, tx, o) => {
       const body = statements.map((c) => inlineParams(c.sql, c.parameters));
-      const send = async (conn: K.DatabaseConnection, parts: readonly string[]): Promise<Pg.QueryResult[]> =>
-        (await conn.executeQuery(raw(BATCH_MARK + parts.join(";\n")))).rows as unknown as Pg.QueryResult[];
+      // Observers see the statements with their parameters, not their values (showBatchAs).
+      const send = async (conn: K.DatabaseConnection, parts: readonly string[]): Promise<Pg.QueryResult[]> => {
+        const text = BATCH_MARK + parts.join(";\n");
+        let i = 0;
+        const done = showBatchAs(text, BATCH_MARK + parts.map((p) => (p === body[i] ? statements[i++]!.sql : p)).join(";\n"));
+        try {
+          return (await conn.executeQuery(raw(text))).rows as unknown as Pg.QueryResult[];
+        } finally {
+          done();
+        }
+      };
       if (tx.state === "open") {
         if (!tx.conn) throw new Error("db: transaction has no connection");
         const all = await send(tx.conn, o.commit ? [...body, "COMMIT"] : body);

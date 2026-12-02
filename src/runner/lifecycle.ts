@@ -158,9 +158,16 @@ export async function endJob(db: Db, id: number, code: number | null, signal: No
     error ??= spawnError ?? (signal ? `The job's process ended on ${signal}.` : `The job's process exited with code ${code}.`);
   }
   const ended = { id, state, error: state === "failed" ? error : null, clearProgress: state === "done" };
-  // With nothing left behind, the end is one batch: the leases and the row.
-  if (!leftovers) await jobsBatch(db, [releaseJobLeases(db, [id]), ...markEndedStatements(db, [ended])]);
-  else {
+  // With nothing left behind, the end is one batch: the leases and the row. An error text travels as a parameter, so a failed end
+  // writes its row first and sends the leases' release with the COMMIT.
+  if (!leftovers && ended.error === null) await jobsBatch(db, [releaseJobLeases(db, [id]), ...markEndedStatements(db, [ended])]);
+  else if (!leftovers) {
+    const own = !db.inTransaction("write");
+    await jobsWrite(db, async () => {
+      await markEnded(db, [ended]);
+      await jobsBatch(db, [releaseJobLeases(db, [id])], { commit: own });
+    });
+  } else {
     await jobsWrite(db, async () => {
       // Replies an earlier run of the job left unread are not kept, but for a stop's: an open task run's call stays for the task's next job.
       await dropJobCalls(db, "The job ended during this call.", [id], state === "failed" && error === RUNNER_STOPPED);
