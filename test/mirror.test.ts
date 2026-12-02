@@ -68,7 +68,7 @@ test("search mode writes tracked results, ignores untracked, advances the high w
   const { db } = await scratch();
   const c = fakeClient([node("a", 1), node("zzz", 2), node("b", 3, "CLOSED")]);
   const r = await runSync(db, c, opts, new Date("2026-11-02T10:05:00Z"));
-  assert.deepEqual(r, { mode: "search", items: 2 });
+  assert.deepEqual(r, { mode: "search", items: 2, stopped: false });
   assert.equal(c.calls.length, 1);
   assert.match(String(c.calls[0].variables.q), /updated:2026-11-02T09:20:00Z\.\.2026-11-02T10:05:00Z/);
   const rows = await db.all(db.k.selectFrom("items").select(["repo", "number", "detail_level"]).orderBy("number"));
@@ -137,6 +137,34 @@ test("a search run stopped mid-way keeps the pages it stored, and the high water
   assert.ok(stored.size > 0 && stored.size < all.length);
   assert.ok(mark > "2026-11-02T09:30:00Z", "the high water moved with the stored pages");
   assert.ok(all.every((n) => stored.has(n.number) || n.updatedAt >= mark), "every item before the high water is stored");
+
+  const again = searchClient(all);
+  await runSync(db, again, opts, new Date("2026-11-02T10:31:00Z"));
+  assert.ok(again.windows[0].from > "2026-11-02T09:20:00Z", "the next run starts from the kept high water");
+  assert.equal((await db.all(db.k.selectFrom("items").select("number"))).length, all.length);
+});
+
+test("a poll slower than its time budget stops with its cursor saved, and the chores after it still run", async () => {
+  const { syncPass } = await import("../src/mirror.ts");
+  const { db } = await scratch();
+  const all: Indexed[] = Array.from({ length: 70 }, (_, i) => node(i % 2 ? "a" : "b", i + 1, "OPEN", at(i * 5)));
+  const c = searchClient(all);
+  const query = c.query;
+  let answered = 0;
+  c.query = async (q, v) => { const r = await query(q, v); answered++; return r; };
+  let depsRan = false;
+  await syncPass(db, c, { ...opts, pastBudget: () => answered > 0 }, {
+    reason: async () => "test", chores: [{ name: "deps", run: async () => { depsRan = true; } }], stuck: [],
+  });
+  assert.ok(depsRan, "the deps chore ran after the stopped poll");
+  const run = (await db.get(db.k.selectFrom("sync_runs").select(["ended_at", "mode", "error"])))!;
+  assert.ok(run.ended_at, "the run is finished");
+  assert.equal(run.error, null, "a stop is no error");
+  assert.match(String(run.mode), /stopped/);
+  const stored = (await db.all(db.k.selectFrom("items").select("number"))).length;
+  assert.ok(stored > 0 && stored < all.length, "the poll read part of the changes");
+  assert.ok((await hw(db))! > "2026-11-02T09:30:00Z", "the high water moved with the stored pages");
+  assert.equal((await loadSyncState(db)).polled_at, null, "a stopped poll does not count as a poll");
 
   const again = searchClient(all);
   await runSync(db, again, opts, new Date("2026-11-02T10:31:00Z"));
