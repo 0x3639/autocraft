@@ -12,7 +12,7 @@ import { bindParams, parseParams, rewriteForPostgres, rewriteScriptForPostgres, 
 import { plainSchema, SCOPED_SCHEMA } from "./scoped.ts";
 import { fenceSql } from "./fence.ts";
 import { DOMAINS_SETTING, DOMAINS_TTL_MS, classOf, domainLockSql, domainLocks, domainSettingGeneration, parseDomainClasses, type DomainClass } from "./domains.ts";
-import { AnswerTimeout, ConnectionLost, isConnectionLost, lostAfterWaiting, neverSent } from "./errors.ts";
+import { AnswerTimeout, ConnectionLost, isConflict, isConnectionLost, lostAfterWaiting, neverSent } from "./errors.ts";
 import { COLUMNS } from "./types.ts";
 
 /**
@@ -350,7 +350,7 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
   };
   /**
    * The domain classes `writer_lock_domains` enables, as this process last read it: read again on the transaction's own
-   * connection, before its BEGIN, once DOMAINS_TTL_MS passed or this process wrote the settings table. A failed read counts
+   * connection, before its BEGIN, once DOMAINS_TTL_MS passed (or forgetDomainSetting was called). A failed read counts
    * as none enabled (the writer lock exclusive) and is tried again at the next declared write.
    */
   let domainSetting: { at: number; generation: number; classes: ReadonlySet<DomainClass> } | undefined;
@@ -394,6 +394,7 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
         } catch (e) {
           // Kysely refuses a discarded connection itself, before the client sees the statement.
           markBroken(e);
+          if (inTx && isConflict(e)) { const tx = ctx.tx(); if (tx && tx.conflict === undefined) tx.conflict = e; }
           // A lone write in autocommit may have committed before the connection broke. Transaction control is never run
           // again: Kysely's ROLLBACK after a failed COMMIT comes once the connection has left `inTransaction`, and running its
           // transaction again would run the callback twice.

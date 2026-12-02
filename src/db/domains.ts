@@ -19,7 +19,7 @@ export const DOMAINS_TTL_MS = 5_000;
  * key as the second key: a space apart from the writer and migration locks (single 64-bit keys) and from the fence, named
  * and exclusive locks, whose first keys differ.
  */
-const DOMAIN_LOCKS = 0x61636430; // "acd0"
+export const DOMAIN_LOCKS = 0x61636430; // "acd0"
 
 /** The lock of one domain: the class's first key and the key's hash. */
 export type DomainLock = { key: string; cls: DomainClass; k1: number; k2: number };
@@ -70,7 +70,7 @@ export function parseDomainClasses(raw: string | null | undefined): ReadonlySet<
 /** Whether `inner` (a nested write's domains) is covered by `outer` (the open transaction's). */
 export const domainsCover = (outer: readonly string[], inner: readonly string[]): boolean => inner.every((k) => outer.includes(k));
 
-/** Bumped by every write to the settings table in this process: a cached setting read before it is read again. */
+/** Bumped by forgetDomainSetting: a cached setting read before it is read again at the next declared write, before its TTL ends. */
 let generation = 0;
 export const forgetDomainSetting = (): void => { generation++; };
 export const domainSettingGeneration = (): number => generation;

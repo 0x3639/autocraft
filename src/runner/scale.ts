@@ -95,7 +95,7 @@ export function scaleText(m: ScaleMark): string {
   const s = m.lock;
   if (s) {
     const holder = s.oldestHolder ? `, held by ${s.oldestHolder.app.replace(/^autocraft-/, "")} for ${ms(s.oldestHolder.ageMs)}` : "";
-    const shared = s.sharedHolders ? `, ${s.sharedHolders} holding it shared` : "";
+    const shared = `${s.sharedHolders ? `, ${s.sharedHolders} holding it shared` : ""}${s.domainWaiters ? `, ${s.domainWaiters} waiting for a domain lock` : ""}`;
     parts.push(`writer lock ${s.waiters} waiting${s.oldestWaitMs !== null ? ` (longest ${ms(s.oldestWaitMs)})` : ""}${holder}${shared}`);
   } else if (m.lockError) parts.push(`writer lock not sampled: ${m.lockError}`);
   const t = m.times;

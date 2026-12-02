@@ -8,7 +8,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Db } from "./helpers/raw-db.ts";
 import { isLockTimeout } from "../src/db/errors.ts";
-import { itemDomain } from "../src/db/domains.ts";
+import { forgetDomainSetting, itemDomain } from "../src/db/domains.ts";
 import { takeWriteLockTimes } from "../src/db/lock-stats.ts";
 import { tripStage, resumeTrips } from "../src/data/control/trips.ts";
 import { reduceItem, recheckItem, type ReduceDeps } from "../src/item/reduce.ts";
@@ -24,9 +24,13 @@ import { rng } from "./sim/generate.ts";
 import { needsPg, testDatabase } from "./test-db.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const setDomains = (db: Db, v: string | null) => (v === null
-  ? db.prepare("DELETE FROM settings WHERE key = 'writer_lock_domains'").run()
-  : db.prepare("INSERT INTO settings (key, value) VALUES ('writer_lock_domains', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(v));
+/** Stores the setting and drops this process's cached reading of it, which would otherwise last up to DOMAINS_TTL_MS. */
+async function setDomains(db: Db, v: string | null): Promise<void> {
+  await (v === null
+    ? db.prepare("DELETE FROM settings WHERE key = 'writer_lock_domains'").run()
+    : db.prepare("INSERT INTO settings (key, value) VALUES ('writer_lock_domains', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(v));
+  forgetDomainSetting();
+}
 
 /** Holds a write on `db` (under `locks`, or the writer lock) until `release` is called. */
 function hold(db: Db, locks?: string[]): { release: () => void; done: Promise<unknown> } {
@@ -62,6 +66,7 @@ test("writer_lock_domains unset keeps every write under the writer lock exclusiv
     await assert.rejects(quick([B]), isLockTimeout, "unset: another item's write waits");
     h.release();
     await h.done;
+    await a.write(() => a.write(async () => undefined, { locks: [B] }), { locks: [A] });
 
     await setDomains(b, "item");
     h = hold(a, [A]);
@@ -116,6 +121,25 @@ test("a declared write runs again after a deadlock; a nested write under other d
     await Promise.all([crosswise(a, "a", 1, 2, [A]), crosswise(b, "b", 2, 1, [B])]);
     assert.equal(tries.a + tries.b, 3, "one of the two ran again, once");
     assert.deepEqual((await a.prepare("SELECT v FROM r ORDER BY id").all()).map((r) => Number(r.v)), [2, 2], "both committed once");
+    assert.equal(takeWriteLockTimes().domainRetries, 1);
+
+    // The same, with the deadlock caught where it happens: the aborted transaction still runs again.
+    arrived = 0;
+    const met2 = new Promise<void>((r) => { both = r; });
+    const tries2 = { a: 0, b: 0 };
+    const caught = (db: Db, name: "a" | "b", first: number, second: number, locks: string[]) => db.write(async () => {
+      tries2[name]++;
+      await db.prepare("UPDATE r SET v = v + 1 WHERE id = ?").run(first);
+      if (tries2[name] === 1) {
+        if (++arrived === 2) both();
+        await met2;
+      }
+      try { await db.prepare("UPDATE r SET v = v + 1 WHERE id = ?").run(second); } catch { /* caught */ }
+      await db.prepare("INSERT INTO t (v) VALUES ('after')").run().catch(() => undefined);
+    }, { locks });
+    await Promise.all([caught(a, "a", 1, 2, [A]), caught(b, "b", 2, 1, [B])]);
+    assert.equal(tries2.a + tries2.b, 3);
+    assert.deepEqual((await a.prepare("SELECT v FROM r ORDER BY id").all()).map((r) => Number(r.v)), [4, 4], "both committed once, the caught deadlock's run again");
     assert.equal(takeWriteLockTimes().domainRetries, 1);
 
     await assert.rejects(a.write(() => a.write(async () => undefined, { locks: [B] }), { locks: [A] }), /inside a transaction under the domains/);
@@ -181,14 +205,14 @@ const deps: Partial<ReduceDeps> = {
   },
 };
 
-/** A task step's claim (src/runner/core-steps.ts claim) under the item's domain: the task running, its run, and the item working. */
+/** A task step's claim (src/runner/core-steps.ts claim), undeclared as there: the task running, its run, and the item working. */
 async function claim(db: Db, task: Task, at: string): Promise<boolean> {
   return await db.write(async () => {
     if (!(await moveTask(db, task.id, ["queued"], { state: "running", at }))) return false;
     const r = await insertRun(db, { taskId: task.id, try: task.tries + 1, runner: { login: "mira", helper: null }, callId: null, workspaceId: null, claimedAt: at });
     await reduceItem(db, { item: task.item, at, kind: "run-claimed", taskId: task.id, runId: r.id, runner: "mira" }, deps);
     return true;
-  }, { locks: [itemDomain(task.item)] });
+  });
 }
 
 /** A run's end applied with it (core-steps finish), under the item's domain. */
@@ -197,6 +221,8 @@ async function finish(db: Db, task: Task, runId: number, end: RunEnd, at: string
     ? { item: task.item, at, kind: "run-lost", taskId: task.id, runId, layer: end.layer, error: end.error }
     : { item: task.item, at, kind: "run-ended", taskId: task.id, runId };
   return await db.write(async () => {
+    // A pause before the writes, so transactions of different items overlap.
+    await sleep(Math.random() * 4);
     if (!(await endRun(db, runId, end, { at }))) return false;
     await reduceItem(db, event, deps);
     return true;
@@ -303,11 +329,20 @@ test("random histories on 4 connections keep the item invariants under item doma
     };
 
     for (let n = 1; n <= ITEMS; n++) await reduceItem(check, { item: key(n), at: now(), key: `comment:start-${n}`, kind: "command", by: by(T0), commands: [{ word: "review" }], text: "review" }, deps);
+    // The most sessions holding the writer lock shared at once, sampled while the moves run.
+    let peakShared = 0;
     for (let round = 1; round <= ROUNDS; round++) {
+      let running = true;
+      const sampler = (async () => {
+        while (running) peakShared = Math.max(peakShared, (await writerModes(check)).filter((m) => m === "ShareLock").length);
+      })();
       await Promise.all(workers.map(async (db) => { for (let i = 0; i < MOVES; i++) await move(db); }));
+      running = false;
+      await sampler;
       assert.deepEqual(errors, [], `round ${round}: moves failed`);
       assert.deepEqual(await violations(check), [], `round ${round}: invariants`);
     }
+    assert.ok(peakShared >= 2, `transactions of different items ran at once (at most ${peakShared} held the writer lock shared together)`);
 
     // Two task steps claim the same queued task at once: one run, the item working.
     const item = key(ITEMS + 1);
