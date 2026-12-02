@@ -287,6 +287,9 @@ function schemaCompiler(k: typeof K, mainSchema: string | undefined): K.QueryCom
   return new Compiler();
 }
 
+/** How many answer limits (answerMs) a request waits for a free pool connection before it fails; 0 (no limit) without a statement timeout. */
+const POOL_WAIT_ANSWERS = 6;
+
 /** What pg-pool calls a connection that did not open in time; isConnectionLost and lostAfterWaiting know it. */
 const CONNECT_TIMEOUT_TEXT = "Connection terminated due to connection timeout";
 
@@ -320,11 +323,11 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
   const pool = new pg.Pool({
     connectionString: pgConnectionString(opts.scope ? scopedUrl(url, opts.scope) : url),
     max: POOL_MAX[opts.role],
-    // No limit on the wait for a free connection: a waiter behind several holders waits for all of them, so one limit per
-    // waiter fails a queue of short holders. Each holder ends on its own: its statements and lock waits within the statement
-    // timeout (answerWithin closes a connection whose answer is late), its idle transaction after the idle-in-transaction
-    // timeout. Opening a connection keeps its limit (boundedClient).
-    connectionTimeoutMillis: 0,
+    // A large limit on the wait for a free connection, several times the answer limit: a waiter behind several holders waits
+    // for all of them, so a limit of one answer per waiter fails a queue of short holders. It stays a backstop for a holder
+    // that does not end (a transaction held across a network call, a load that waits for the connection its caller holds).
+    // Opening a connection keeps its own, shorter limit (boundedClient).
+    connectionTimeoutMillis: answerMs * POOL_WAIT_ANSWERS,
     Client: boundedClient(pg, answerMs),
     keepAlive: true,
     keepAliveInitialDelayMillis: CLIENT_KEEPALIVE_MS,

@@ -144,17 +144,17 @@ export async function checkPairs(db: Db, keys: PairKey[], deps: CheckDeps, o: Ch
    * more than one write: each waits on the job's one pool connection, and a queue of writes there outlasts any wait.
    */
   const writeQueued = async (): Promise<void> => {
-    while (queued.length) {
-      const batch = queued.splice(0);
-      const rows = batch.flatMap((b) => b.rows);
+    /** Writes `group` in one store and resolves its callers. When the store fails, a lone entry's caller is rejected; a larger group is left for the caller to retry. */
+    const writeGroup = async (group: typeof queued): Promise<boolean> => {
+      const rows = group.flatMap((b) => b.rows);
       const settled = new Set(rows.map((r) => pairRef(r.key.repo, r.key.a, r.key.b)));
-      const unsettled = [...new Set(batch.flatMap((b) => b.unsettled))].filter((ref) => !settled.has(ref));
+      const unsettled = [...new Set(group.flatMap((b) => b.unsettled))].filter((ref) => !settled.has(ref));
       const drop = [...settled].filter((ref) => keep.has(ref));
       try {
         await store(db, rows, at, { drop, keep: unsettled.map((ref) => ({ ref, hash: kept.hashOf.get(ref)!, answer: JSON.stringify(jevP.get(ref)), at })) });
       } catch (e) {
-        for (const b of batch) b.reject(e);
-        continue;
+        if (group.length === 1) group[0]!.reject(e);
+        return false;
       }
       for (const ref of drop) keep.delete(ref);
       for (const ref of unsettled) keep.add(ref);
@@ -162,7 +162,13 @@ export async function checkPairs(db: Db, keys: PairKey[], deps: CheckDeps, o: Ch
         c.checked++;
         c.verdicts[r.verdict] = (c.verdicts[r.verdict] ?? 0) + 1;
       }
-      for (const b of batch) b.resolve();
+      for (const b of group) b.resolve();
+      return true;
+    };
+    while (queued.length) {
+      const batch = queued.splice(0);
+      // A failed batch is written again one entry at a time, so one bad row rejects only its own caller.
+      if (!await writeGroup(batch)) for (const b of batch.length > 1 ? batch : []) await writeGroup([b]);
     }
     writing = null;
   };

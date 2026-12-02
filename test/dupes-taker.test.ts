@@ -155,6 +155,32 @@ test("Jev answers that come at once are stored one write at a time, and unsure o
   assert.equal((await loadUnsure(w.db, DUPES_JEV.id, unsure)).size, 0, "the kept answers go once Haiku settled their pairs");
 });
 
+test("a verdict that cannot be stored does not take the answers stored with it along", async () => {
+  const w = await (await world()).repo();
+  const width = 4;
+  for (let i = 1; i <= 2 * width; i++) await w.issue(i, { title: `crash ${i}` });
+  await fillEmbedHashes(w.db);
+  await runnerOf(w.db);
+  await saveSettings(w.db, [{ key: "jev_parallel", value: String(width) }], "test");
+  const keys: PairKey[] = [];
+  for (let k = 0; k < width; k++) keys.push({ repo: "app", a: 2 * k + 1, b: 2 * k + 2, a_hash: await hashOf(w.db, 2 * k + 1), b_hash: await hashOf(w.db, 2 * k + 2), similarity: 0.9 });
+  await w.db.run(w.db.k.insertInto("duplicate_pairs").values(keys.map((k) => ({ ...k, created_at: T0 }))));
+  // All answer together as sure duplicates; the item of the first pair is gone by the time its verdict is stored.
+  let waiting: (() => void)[] = [];
+  const check = {
+    jev: async (a: DupeAsk) => {
+      await new Promise<void>((r) => { waiting.push(r); if (waiting.length === width) for (const go of waiting.splice(0)) go(); });
+      await w.db.run(w.db.k.deleteFrom("items").where("repo", "=", "app").where("number", "=", 2));
+      return Object.fromEntries(a.candidates.map((c) => [c.ref, 0.97]));
+    },
+    haiku: async () => null,
+    now: () => new Date(T0),
+  };
+  await assert.rejects(checkPairs(w.db, keys, check), /is not in the database/);
+  const stored = await w.db.all(w.db.k.selectFrom("duplicate_pairs").select("a").where("checked_at", "is not", null));
+  assert.deepEqual(stored.map((s) => s.a).sort((x, y) => x - y), [3, 5, 7], "the other pairs' verdicts are stored");
+});
+
 test("pairs of two repos with the same numbers go in separate requests, each answer named for its own pair", () => {
   const item = (number: number): PairItem => ({ number, kind: "issue", state: "OPEN", title: `crash ${number}`, body: "" });
   const pairs: DupePair[] = [];
