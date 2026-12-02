@@ -193,7 +193,8 @@ test("with runner_park off the wait stays in the job's process", async () => {
  */
 async function startingWorkspace(db: Db, made: string[]): Promise<WorkspaceDeps> {
   const { workspaceFor, workspaceAsIs } = await import("../src/task/workspace.ts");
-  await db.run(db.k.insertInto("repos").values({ name: item.repo, owner: "acme", visibility: "public", default_branch: "main", synced_at: new Date().toISOString() }));
+  const { loadOwners } = await import("../src/owners.ts");
+  loadOwners(() => ({ rows: [{ name: item.repo, owner: "acme" }], home: "acme" }));
   await db.run(db.k.insertInto("build_envs").values({ id: "k8s", label: "cluster", kind: "kubernetes", enabled: 1, slots: 4, key_hash: "none", created_at: new Date().toISOString(),
     settings: JSON.stringify({ image: "x", toolchainImages: { "rust-stable": "y" }, workspaceSlots: 4 }) }));
   const env = (d: import("../src/db/index.ts").Db, stop?: () => Promise<void>) => ({ db: d, api: {} as never, log: (l: string) => void made.push(l), pollMs: 10, ...(stop && { stop }) });
