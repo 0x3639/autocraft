@@ -17,7 +17,7 @@ import { drainInbox, emit } from "../item/events.ts";
 import { inboxDue, releaseFailedInbox, unrepliedMessages } from "../data/item/index.ts";
 import { t } from "../i18n/index.ts";
 import { recheckItem, reduce, reduceItem } from "../item/reduce.ts";
-import { loadFacts, loadFactsMany, workspaceSlotFree } from "../item/facts.ts";
+import { loadFacts, loadFactsMany, sessionEnvironments, workspaceSlotFree } from "../item/facts.ts";
 import { queuedHold } from "../item/next.ts";
 import { sweep } from "../item/sweep.ts";
 import { infraLayerOf } from "../effects/infra.ts";
@@ -308,13 +308,14 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
  * item working, or none of it (I2). The workspace slot is checked inside that transaction, as claimable() read it before
  * other task jobs claimed: with none free the task stays queued, and the item is reduced again into its pod wait. The
  * transaction holds the item's domain and the workspace slots, which every claim of a slot takes, so claims of other items
- * wait only for each other's slot check and take.
+ * wait only for each other's slot check and take. The environments are read before it, as no claim changes them.
  */
 export async function claim(db: Db, task: Task, login: string, at: string): Promise<{ task: Task; run: TaskRun } | null> {
   let full = false;
+  const envs = await sessionEnvironments(db, Date.parse(at));
   const run = await db.write(async () => {
     full = false;
-    if (!(await workspaceSlotFree(db, task.item, Date.parse(at), task.pushes))) {
+    if (!(await workspaceSlotFree(db, task.item, Date.parse(at), task.pushes, envs))) {
       full = true;
       return null;
     }
