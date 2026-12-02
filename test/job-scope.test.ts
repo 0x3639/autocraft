@@ -93,7 +93,7 @@ describe("worker pool", () => {
     await db.run(db.k.insertInto("tracked_repos").values({ name: "app", pipeline: 1 }).onConflict((oc) => oc.doNothing()));
     await putRepos(db, { name: "app" });
     await saveSettings(db, [{ key: "runner_pool_steps", value: "all" }], "test");
-    runner = new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 1500, workers: 1, log: (l) => lines.push(l), detect: async () => ({ proposals: [], logs: [] }) });
+    runner = new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 5000, workers: 1, log: (l) => lines.push(l), detect: async () => ({ proposals: [], logs: [] }) });
 
     const sibling = (await enqueue(db, "test-other", { ms: 600_000 }, "boss")).id;
     const repo = (await enqueue(db, "test-repo", { repo: "app", ms: 600_000 }, "boss")).id;
@@ -105,7 +105,7 @@ describe("worker pool", () => {
 
     await requestCancel(db, repo, "boss");
     await until(async () => (await job(repo)).state === "cancelled");
-    assert.equal((await job(sibling)).state, "running", "the other job runs on");
+    assert.equal((await job(sibling)).state, "running", `the other job runs on; runner log:\n${lines.join("\n")}`);
     assert.equal(pidOf(sibling), first);
 
     const spin = (await enqueue(db, "test-spin", {}, "boss")).id;

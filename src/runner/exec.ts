@@ -171,9 +171,8 @@ export async function execJob(id: number): Promise<number> {
     });
   });
   const code = await job.done;
-  // Stopping: the handler exits once the outcome is stored.
+  // Stopping: the handler exits once the outcome is stored. Otherwise the process exits with the code, which ends the job.
   if (stopping) await new Promise<never>(() => {});
-  scope.end();
   return code;
 }
 

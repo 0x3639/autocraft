@@ -34,7 +34,7 @@ export const workerJobs = (): number => Number(envVar("RUNNER_WORKER_JOBS")) || 
 export const workerMaxMb = (): number => Number(envVar("RUNNER_WORKER_MB")) || 3072;
 /** A worker whose event-loop delay (p99 over a beat) is above this takes no new job: its jobs already wait for each other. */
 export const WORKER_LAG_MAX_MS = 500;
-/** A worker with no beat for this long is restarted: a job blocks its event loop. */
+/** A worker with no beat for this long is restarted: a job blocks its event loop (or it never got ready). */
 export const WORKER_HUNG_MS = 60_000;
 /** Worker crashes a job may be in before it runs in a process of its own. */
 export const QUARANTINE_CRASHES = 2;
@@ -146,7 +146,7 @@ export class WorkerPool {
     for (const w of this.#workers.values()) {
       if (w.killAt !== null) {
         if (nowMs >= w.killAt || !w.jobs.size) this.#killWorker(w);
-      } else if (w.ready && nowMs - w.beatAt > Math.max(WORKER_HUNG_MS, 3 * BEAT_MS)) this.#restart(w, `no beat for ${Math.round((nowMs - w.beatAt) / 1000)} s`);
+      } else if (nowMs - w.beatAt > Math.max(WORKER_HUNG_MS, 3 * BEAT_MS)) this.#restart(w, w.ready ? `no beat for ${Math.round((nowMs - w.beatAt) / 1000)} s` : "not ready in time");
       else if (w.retiring && !w.jobs.size) this.#killWorker(w, "SIGTERM");
     }
   }
