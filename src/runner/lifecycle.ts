@@ -56,13 +56,17 @@ async function stopBegun(db: Db, nowMs: number): Promise<boolean> {
   return Number.isFinite(at) && nowMs - at < STOPPING_FRESH_MS;
 }
 
-/** The calls, runs and replies a job leaves behind when it will not run again. The calls open task runs wait on stay (withdrawJobCalls). */
-export async function dropJobCalls(db: Db, reason: string, ids: number[]): Promise<void> {
+/**
+ * The calls, runs and replies a job leaves behind when it will not run again. With `keepOpenRuns` (the job ended for the runner's
+ * sake: a stop it may not resume from) the calls open task runs wait on stay for the task's next job (withdrawJobCalls); a cancel
+ * or a job's own end withdraws them, and the next job loses the run.
+ */
+export async function dropJobCalls(db: Db, reason: string, ids: number[], keepOpenRuns = false): Promise<void> {
   for (const id of ids) {
-    await withdrawJobCalls(db, reason, id);
+    await withdrawJobCalls(db, reason, id, { keepOpenRuns });
     await failRunning(db, reason, { jobId: id });
   }
-  await clearJobReplies(db, ids);
+  await clearJobReplies(db, ids, { keepOpenRuns });
 }
 
 /** A queued job is cancelled at once; a running one is marked and the runner stops it. Throws JobError 404 and 409. */
@@ -139,8 +143,8 @@ export async function endJob(db: Db, id: number, code: number | null, signal: No
     error ??= spawnError ?? (signal ? `The job's process ended on ${signal}.` : `The job's process exited with code ${code}.`);
   }
   await db.write(async () => {
-    // Replies an earlier run of the job left unread are not kept.
-    await dropJobCalls(db, "The job ended during this call.", [id]);
+    // Replies an earlier run of the job left unread are not kept, but for a stop's: an open task run's call stays for the task's next job.
+    await dropJobCalls(db, "The job ended during this call.", [id], state === "failed" && error === RUNNER_STOPPED);
     await releaseLeases(db, { jobIds: [id] });
     await markEnded(db, [{ id, state, error: state === "failed" ? error : null, clearProgress: state === "done" }]);
   });
@@ -162,10 +166,13 @@ export async function recoverJobs(db: Db, o: { skip: (id: number) => boolean; st
   const cancelled = new Set(mine.filter((r) => r.cancel_requested_at !== null).map((r) => r.id));
   const resumed = await resumeJobs(db, mine.filter((r) => !cancelled.has(r.id)).map((r) => ({ id: r.id, kind })), kind === "graceful" ? "the runner stopped for a restart" : "the runner restarted");
   const ended = mine.filter((r) => !resumed.has(r.id));
+  // Only a job the restart ended keeps the calls open task runs wait on (as in endJob); a cancelled one or one stopped at its deadline does not.
+  const stopped = new Set(ended.filter((r) => !cancelled.has(r.id) && !DEADLINE_ERROR.test(r.error ?? "")).map((r) => r.id));
   await db.write(async () => {
     await markEnded(db, ended.map((r) => ({ id: r.id, state: cancelled.has(r.id) ? "cancelled" : "failed", error: cancelled.has(r.id) ? r.error : r.error ?? RUNNER_STOPPED, clearProgress: false })));
+    await dropJobCalls(db, "The runner stopped during this call.", ended.filter((r) => !stopped.has(r.id)).map((r) => r.id));
     // Replies an earlier run of the job left unread are not kept (as in endJob).
-    await clearJobReplies(db, ended.map((r) => r.id));
+    await clearJobReplies(db, [...stopped], { keepOpenRuns: true });
   });
   for (const r of mine) {
     o.log(resumed.has(r.id) ? `job ${r.id}: left running by an earlier runner, queued to resume` : `job ${r.id}: left running by an earlier runner, marked ${cancelled.has(r.id) ? "cancelled" : "failed"}`);
@@ -173,7 +180,7 @@ export async function recoverJobs(db: Db, o: { skip: (id: number) => boolean; st
   // Model calls of a runner that is gone no longer hold an account slot.
   const orphans = await failRunning(db, "The runner stopped during this call.");
   if (orphans) o.log(`${orphans} agent runs left running by an earlier runner, marked failed`);
-  await withdrawJobCalls(db, "The runner stopped during this call.");
+  await withdrawJobCalls(db, "The runner stopped during this call.", undefined, { keepOpenRuns: true });
   await clearLeases(db);
   await noteStopped(db);
   return rows.length;

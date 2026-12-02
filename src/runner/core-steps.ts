@@ -23,6 +23,7 @@ import { sweep } from "../item/sweep.ts";
 import { infraLayerOf } from "../effects/infra.ts";
 import { StoppedError } from "../agents/call.ts";
 import { withdrawCall } from "../remote/calls.ts";
+import { takeReplies } from "../data/runners/index.ts";
 import { earlierCallOf, HarnessFault } from "../task/session.ts";
 import { codeVersion, loadCoreHealth, released, releaseFaults, storeLayerHealth } from "./core-health.ts";
 import { emitAutoEligible } from "../item/auto-rule.ts";
@@ -30,7 +31,7 @@ import { probedLayers, probeLayers } from "../effects/infra.ts";
 import { infraWaitLayers, itemsInStates, loadItemRows, mergeQueueRepos, waitsDue } from "../data/item/index.ts";
 import { overdueNotices } from "../item/notices.ts";
 import { dueEffects, insertEffects } from "../data/effects/index.ts";
-import { endedRunsOfRunningTasks, endRun, insertRun, liveRuns, loadTask, moveTask, queuedTasks } from "../data/task/index.ts";
+import { endedRunsOfRunningTasks, endRun, insertRun, liveRuns, loadTask, moveTask, queuedTasks, takeOverRun } from "../data/task/index.ts";
 import { freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { activeBatchRepos } from "../data/merge/index.ts";
 import { loadLaneState, loadLiveJobs, saveLaneState, saveSweepMark } from "../data/jobs/index.ts";
@@ -150,6 +151,9 @@ export async function itemWork(db: Db, now: string): Promise<boolean> {
 /** Runs this process executes now: the task step neither claims nor reaps them. */
 const executing = new Set<number>();
 
+/** How many jobs of a task may end with its run open, each leaving the run to the next job; the next job after that loses it. */
+export const RUN_TAKEOVERS_MAX = 3;
+
 /** For the simulator's restart: the runs the stopped process executed are no longer this process's. */
 export function forgetExecutingForTests(): void {
   executing.clear();
@@ -238,8 +242,9 @@ async function claimable(db: Db, now: string, only?: number): Promise<{ task: Ta
  * A task's jobs never overlap (src/runner/core-schedule.ts), so the Task Runner run a job finds open was begun by a job whose
  * process is gone: this job itself before the runner restarted, or an earlier job of the task that ended. It goes on from its
  * last model call (src/task/session.ts cutOff) instead of being lost: always in a resumed job, and in any other job when that
- * call is still open (a Task Runner works on it, or its reply waits unread). A job's end and a runner restart leave such a
- * call (openRunCall), so a restart never fails the work a Task Runner does meanwhile.
+ * call is still open (a Task Runner works on it, or its reply waits unread), at most RUN_TAKEOVERS_MAX times per run. A stop
+ * the job may not resume from leaves such a call (openRunCall), so a restart never fails the work a Task Runner does meanwhile;
+ * a cancel or the job's own end withdraws it, and the next job loses the run.
  */
 export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
   if (!(await coreOn(db))) return OFF;
@@ -263,8 +268,8 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
     if (!task) continue;
     const resumed = o.taskId !== undefined && (o.job?.resumes ?? 0) > 0;
     const harness = run.runner === null && HARNESS_KINDS.includes(task.kind) && (o.job?.resumes ?? 0) === 0;
-    const goesOn = run.runner !== null && !HARNESS_KINDS.includes(task.kind)
-      && (resumed || (run.callId !== null && await (deps?.session?.earlierCall ?? earlierCallOf)(db, run.callId) === "open"));
+    const goesOn = run.runner !== null && !HARNESS_KINDS.includes(task.kind) && task.state === "running" && (resumed
+      || (run.callId !== null && await (deps?.session?.earlierCall ?? earlierCallOf)(db, run.callId) === "open" && await takeOverRun(db, run.id, RUN_TAKEOVERS_MAX)));
     if ((harness || goesOn) && task.state === "running") work.push({ task, run });
     else if (await lose(db, task, run, clock(), "the job that ran it ended")) lost++;
   }
@@ -341,11 +346,15 @@ async function execute(db: Db, task: Task, run: TaskRun, deps: Partial<CoreDeps>
 
 /**
  * A run whose executor is gone ends as infra on the runner layer; false when it had ended meanwhile. Its last model call is
- * withdrawn when still open, so it holds no Task Runner slot and no workspace the next try needs, and the gate build tasks it
- * left are cancelled: its next try runs the gate again on build tasks of its own.
+ * withdrawn when still open, so it holds no Task Runner slot and no workspace the next try needs, and its unread reply is
+ * cleared; the gate build tasks it left are cancelled: its next try runs the gate again on build tasks of its own.
  */
 async function lose(db: Db, task: Task, run: TaskRun, at: string, why: string): Promise<boolean> {
-  if (run.callId !== null) await withdrawCall(db, Number(run.callId), `its task's run ended: ${why}`).catch(() => false);
+  const callId = run.callId === null ? NaN : Number(run.callId);
+  if (Number.isSafeInteger(callId)) {
+    await withdrawCall(db, callId, `its task's run ended: ${why}`).catch(() => false);
+    await takeReplies(db, [callId], Date.parse(at)).catch(() => undefined);
+  }
   await cancelGateBuildTasks(db, task).catch((e: unknown) => console.error(`core: gate build tasks of task ${task.id} not cancelled: ${e instanceof Error ? e.message : String(e)}`));
   return await finish(db, task, run.id, { end: "infra", layer: "runner", error: why }, at);
 }
