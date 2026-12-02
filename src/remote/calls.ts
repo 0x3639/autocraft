@@ -1035,7 +1035,7 @@ class CallPoller {
 
   /** Answers the waiters of `ids`; the reply of a done call is taken (runners.takeReplies) before it is handed out. */
   async #hand(batch: ReadonlyMap<number, { reject: (e: unknown) => void }[]>, ids: number[], polls: ReadonlyMap<number, runners.CallPoll>, now: number, resolve: (id: number, p: runners.CallPoll) => void): Promise<void> {
-    const taken = ids.filter((id) => { const c = polls.get(id)!.call; return c?.state === "done" && c.consumedAt === null; });
+    const taken = ids.filter((id) => { const c = polls.get(id)!.call; return (c?.state === "done" || c?.state === "failed") && c.consumedAt === null; });
     for (const id of ids) if (!taken.includes(id)) resolve(id, polls.get(id)!);
     try {
       await runners.takeReplies(this.#db, taken, now);
@@ -1106,8 +1106,8 @@ export async function peekCall(db: Db, id: number, nowMs: number = Date.now()): 
   const r = (await runners.loadCallPolls(db, [id], nowMs)).get(id)?.call ?? null;
   if (!r) return { state: "failed", error: "the call is gone", tokens: null, runId: null };
   if (r.state === "queued" || r.state === "leased") return { state: "waiting" };
+  await runners.takeReplies(db, [id], nowMs);
   if (r.state === "done") {
-    await runners.takeReplies(db, [id], nowMs);
     const stored = parseJson(r.usage) as { byModel?: Record<string, { input: number; output: number; cacheRead: number; cacheWrite: number }>; costUsd?: number };
     const costUsd = typeof stored.costUsd === "number" ? stored.costUsd : null;
     return { state: "done", text: r.reply ?? "", usage: { ...storedTokens(stored), cost: costUsd }, byModel: stored.byModel ?? null, costUsd, turns: r.turns, sessionId: r.sessionId, runId: r.runId };

@@ -647,7 +647,7 @@ Jobs of the steps the setting `runner_pool_steps` names run side by side in a fe
 | `none` (default) | none: every job has a process of its own |
 | `core` | the item core's short steps: `item`, `effects`, `sweep`, `read` |
 | `task` | `core` and `task` |
-| `all` | every step but those flagged `isolate` (`embed`) |
+| `all` | every step but those flagged `isolate`: `embed` and the steps that read or rewrite the whole corpus (`prioritize`, `rank`, `dupes`, `dupes-compare`, `labels-ensure`, `labels-apply`) |
 
 `autocraft-server runner pool [none|core|task|all|<step>,...]` shows or sets it (recorded as `cli`). The runner reads it at each job start, so `none` is the rollback: the next jobs start in processes of their own, and running jobs finish where they are.
 
@@ -655,6 +655,7 @@ Jobs of the steps the setting `runner_pool_steps` names run side by side in a fe
 - Deadlines, the no-progress stop and cancels stay the runner's. A stopped job finishes its GitHub writes in flight and stores what it did, as a job process did on SIGTERM. Once its end is stored, the work it left running cannot reach the database or GitHub, and its child processes are stopped. Work a job starts that other jobs share (the call poller, process-wide caches, a checkout others wait for) runs as no job's, so a job's end does not stop it.
 - A job that does not end within the kill time after its stop restarts its worker. The worker's other jobs stop and resume, as after a runner stop. A worker that exits by itself also takes its jobs with it, and they resume. A job that was in 2 worker crashes runs in a process of its own from then on (kept until the runner restarts).
 - A worker that sends no beat for 60 seconds, because a job blocks its event loop, is restarted the same way. A worker that reports an ended job's work still running after 30 seconds takes no new job and is replaced once its jobs have ended.
+- A worker logs each stall of its event loop over 1 second with the ids and steps of the jobs it runs, so a step that blocks the loop shows in `worker-<n>.log`; it does not stop anything.
 - A worker takes no new job while its memory is above `AUTOCRAFT_RUNNER_WORKER_MB` or its event-loop delay (p99 over 2 seconds) is above 500 ms. The `runner` health check and `pipeline status` show the workers, their memory and delay with the job capacity.
 - Database connections on Postgres: each worker has a pool of 8 (role `worker`, `autocraft-worker`) and up to 2 more for `Db.exclusive` locks, and listens through the runner. The workers stay within `AUTOCRAFT_DB_CONNECTIONS_RUNNER` (default 56, so 5 workers and 50 connections), whatever the number of jobs.
 - A worker gets 8 jobs before the next worker starts, so a few jobs share one worker's memory; past that the jobs spread over the workers, at most `AUTOCRAFT_RUNNER_WORKER_JOBS` each.

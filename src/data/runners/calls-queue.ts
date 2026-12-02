@@ -293,11 +293,11 @@ export async function openCallsOf(db: Db, ids: number[]): Promise<number[]> {
   return rows.filter((r) => r.state === "queued" || r.state === "leased").map((r) => Number(r.id));
 }
 
-/** How many calls of job `jobId` ended at or after `sinceMs` and were not read: failed, or done with the reply unread. */
+/** How many calls of job `jobId` ended at or after `sinceMs` and were not read: failed or done with no read mark. */
 export async function callsEndedSince(db: Db, jobId: number, sinceMs: number): Promise<number> {
   const q = queryDb(db);
   const r = await q.get(q.k.selectFrom("main.remote_calls").select((eb) => eb.fn.countAll<number>().as("n")).where("job_id", "=", jobId).where("ended_at", ">=", sinceMs)
-    .where((eb) => eb.or([eb("state", "=", "failed"), eb.and([eb("state", "=", "done"), eb("consumed_at", "is", null)])])));
+    .where("state", "in", ["done", "failed"]).where("consumed_at", "is", null));
   return Number(r?.n ?? 0);
 }
 

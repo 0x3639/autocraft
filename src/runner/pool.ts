@@ -133,7 +133,7 @@ export class WorkerPool {
    * once every worker has that many, on a new worker while fewer than `size` run, then on the one with the fewest. Null when no
    * worker takes one (room() is 0). `onEnd` is called once.
    */
-  start(id: number, logPath: string, deadlineMin: number, onEnd: (e: PoolEnd) => void): { pid: number | undefined } | null {
+  start(id: number, logPath: string, deadlineMin: number, onEnd: (e: PoolEnd) => void, step?: string): { pid: number | undefined } | null {
     if (this.#closing) return null;
     const taking = [...this.#workers.values()].filter((x) => this.#takes(x));
     const live = [...this.#workers.values()].filter((x) => !x.retiring && x.killAt === null).length;
@@ -142,7 +142,7 @@ export class WorkerPool {
     w ??= taking.sort((a, b) => a.jobs.size - b.jobs.size)[0];
     if (!w) return null;
     w.jobs.set(id, { id, onEnd, killed: false });
-    this.#send(w, { k: POOL_KIND, op: "start", id, logPath, deadlineMin });
+    this.#send(w, { k: POOL_KIND, op: "start", id, logPath, deadlineMin, ...(step !== undefined && { step }) });
     return { pid: w.child.pid };
   }
 
