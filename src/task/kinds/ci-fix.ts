@@ -232,12 +232,14 @@ export function triageOf(raw: unknown, prs: readonly number[] | undefined): CarT
 }
 
 /**
- * The end of a car triage session's report (`trigger.carFix`). `pushed` is the fix; `nothing-to-do` (or a reply) carries the verdict
+ * The end of a car triage session's report (`trigger.carFix`). `pushed` is the fix, unless the verdict says otherwise; `nothing-to-do` (or a reply) carries the verdict
  * for the train (TaskResult.carTriage), or none when the report has none, and pushes nothing. A decision asks nobody: it ends
  * nothing-to-do as unclear, its question in the summary. A failed try keeps a verdict it gave.
  */
 export function carTriageEnd(task: Task, r: SessionReport): OutcomeEnd | FailedEnd {
   const said = triageOf(r.car, task.trigger.carFix?.prs);
+  // A push whose verdict is not a fix is that verdict: the tree's change is never pushed.
+  if (r.outcome === "pushed" && said && said.verdict !== "fix") return { end: "outcome", outcome: "nothing-to-do", result: { summary: r.summary, carTriage: said } };
   if (r.outcome === "pushed") {
     return pushingEnd(r, task.item.repo, { carTriage: { verdict: "fix", culprits: [], why: said?.why ?? "", ran: said?.ran ?? null } });
   }

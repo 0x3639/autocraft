@@ -257,21 +257,20 @@ test("a red car whose log names no PR goes to the triage at once and pauses the 
     await handleFailures(late.w.ctx, await loadTrain(late.db, REPO), new Map([[late.red.id, failed()], [late.above.id, failed()]]), late.o);
     assert.ok(late.w.events.some((e) => e.kind === "car-fix-ended" && e.car === late.red.id), "the running triage is cancelled");
     assert.equal(late.asked.length, 1, "the culprit call decides instead");
+    assert.ok((await loadTrain(late.db, REPO)).cars.some((c) => c.parentId === late.above.id), "the paused car runs again once the wait ran out, though the red car still reads red");
   } finally {
     for (const db of dbs) await db.close();
   }
 });
 
-test("cars paused for a red car whose triage judged a flake run again once the rerun starts", async () => {
+test("cars paused for a red car's triage run again as soon as it judges a flake, and the flaky car is rerun", async () => {
   const dbs: Db[] = [];
   try {
     const t = await triageWorld(dbs, "d");
     await t.end("nothing-to-do", { verdict: "flake", culprits: [], why: "the runner ran out of disk", ran: null });
     await handleFailures(t.w.ctx, await loadTrain(t.db, REPO), new Map([[t.red.id, failed()], [t.above.id, failed()]]), t.o);
     assert.equal(t.w.reran.length, 1, "the red car's failed jobs are rerun once");
-    assert.ok(!(await loadTrain(t.db, REPO)).cars.some((c) => c.parentId === t.above.id), "the paused car waits while the red car still reads red");
-    const rerunning: CarCiReading = { state: "pending", runs: [], first: null, at: LATER, ended: false };
-    const after = await handleFailures(t.w.ctx, await loadTrain(t.db, REPO), new Map([[t.red.id, rerunning], [t.above.id, failed()]]), t.o);
+    const after = await loadTrain(t.db, REPO);
     const back = after.cars.find((c) => c.parentId === t.above.id);
     assert.ok(back && back.base === t.red.tip && after.cars.some((c) => c.id === t.red.id), "the paused car is rebuilt on the red car, which stays");
   } finally {

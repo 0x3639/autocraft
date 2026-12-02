@@ -1753,7 +1753,7 @@ CREATE TABLE IF NOT EXISTS merge_ejections (
   head TEXT NOT NULL,
   batch_id INTEGER,                   -- the car it left (for a hold from before the train, its failed batch)
   at TEXT NOT NULL,
-  source TEXT NOT NULL,               -- trace | model | split
+  source TEXT NOT NULL,               -- trace | triage | model | split
   reason TEXT,                        -- one line, public-safe
   outcome TEXT
 );
