@@ -4,7 +4,7 @@
 // times (src/db/lock-stats.ts), the connections per role, the task runs and jobs, and the job processes' memory.
 import { readFile } from "node:fs/promises";
 import type { Db } from "../db/index.ts";
-import { queryDb } from "../db/query-db.ts";
+import { loadScaleCounts } from "../data/jobs/index.ts";
 import { sampleLocks, type LockSample } from "../db/lock-sample.ts";
 import { takeWriteLockTimes, type LockTimes, type LockWindow } from "../db/lock-stats.ts";
 
@@ -47,15 +47,10 @@ async function rssMb(pid: number): Promise<number | null> {
  * server sample leaves `lock` null and says why; the counts are read apart from it.
  */
 export async function readScale(db: Db, jobs: ReadonlyMap<number, number | undefined>, highSince: string | null, nowMs = Date.now()): Promise<ScaleMark> {
-  const q = queryDb(db);
   const at = new Date(nowMs).toISOString();
   const [lock, counts, perJob] = await Promise.all([
     sampleLocks(db).then((s) => ({ s, error: undefined }), (e: unknown) => ({ s: null, error: (e as Error)?.message ?? String(e) })),
-    db.together(() => Promise.all([
-      q.get(q.k.selectFrom("task_runs").select((eb) => eb.fn.countAll<number>().as("n")).where("ended_at", "is", null)),
-      q.get(q.k.selectFrom("jobs").select((eb) => eb.fn.countAll<number>().as("n")).where("state", "=", "queued").where("step", "=", "task")),
-      q.get(q.k.selectFrom("jobs").select((eb) => eb.fn.countAll<number>().as("n")).where("state", "=", "running")),
-    ])),
+    loadScaleCounts(db),
     Promise.all([...jobs].map(async ([id, pid]) => ({ id, mb: pid ? await rssMb(pid) : null }))),
   ]);
   const read = perJob.filter((j): j is { id: number; mb: number } => j.mb !== null).sort((a, b) => b.mb - a.mb);
@@ -64,7 +59,7 @@ export async function readScale(db: Db, jobs: ReadonlyMap<number, number | undef
     at, lock: lock.s, ...(lock.error && { lockError: lock.error }),
     waitersHighSince: high ? highSince ?? at : null,
     times: takeWriteLockTimes(),
-    taskRuns: Number(counts[0]?.n ?? 0), queuedTasks: Number(counts[1]?.n ?? 0), runningJobs: Number(counts[2]?.n ?? 0),
+    ...counts,
     rss: { runnerMb: Math.round(process.memoryUsage().rss / 2 ** 20), jobsMb: read.reduce((s, j) => s + j.mb, 0), jobs: read },
   };
 }

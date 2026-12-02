@@ -40,7 +40,7 @@ import { keepAhead, loadRouteView, primeAhead, queuedCands, routeRunnable } from
 import { Client, type Querier } from "../mirror.ts";
 import { ciReadWork, readCi } from "../item/ci-poll.ts";
 import { clearPassFaults, loadPassFaults, recordPassFault, type PassKind } from "./core-pass-faults.ts";
-import { itemDomain } from "../db/domains.ts";
+import { itemDomain, WORKSPACE_SLOTS } from "../db/domains.ts";
 
 export type StepReport = { did: number; note?: string };
 
@@ -300,11 +300,14 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
 /**
  * Binds a queued task to a runner in one transaction with the claim's event: the task is running, its run claimed and the
  * item working, or none of it (I2). The workspace slot is checked inside that transaction, as claimable() read it before
- * other task jobs claimed: with none free the task stays queued, and the item is reduced again into its pod wait.
+ * other task jobs claimed: with none free the task stays queued, and the item is reduced again into its pod wait. The
+ * transaction holds the item's domain and the workspace slots, which every claim of a slot takes, so claims of other items
+ * wait only for each other's slot check and take.
  */
-async function claim(db: Db, task: Task, login: string, at: string): Promise<{ task: Task; run: TaskRun } | null> {
+export async function claim(db: Db, task: Task, login: string, at: string): Promise<{ task: Task; run: TaskRun } | null> {
   let full = false;
   const run = await db.write(async () => {
+    full = false;
     if (!(await workspaceSlotFree(db, task.item, Date.parse(at), task.pushes))) {
       full = true;
       return null;
@@ -313,7 +316,7 @@ async function claim(db: Db, task: Task, login: string, at: string): Promise<{ t
     const r = await insertRun(db, { taskId: task.id, try: task.tries + 1, runner: { login, helper: null }, callId: null, workspaceId: null, claimedAt: at });
     await reduceItem(db, { item: task.item, at, kind: "run-claimed", taskId: task.id, runId: r.id, runner: login });
     return r;
-  });
+  }, { locks: [itemDomain(task.item), WORKSPACE_SLOTS] });
   if (full) await recheckItem(db, task.item, at, "recheck");
   if (!run) return null;
   return { task: { ...task, state: "running" }, run };

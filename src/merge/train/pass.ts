@@ -202,7 +202,7 @@ async function cutOver(ctx: PassCtx, train: Train): Promise<Train> {
   for (const c of old) {
     try { await ctx.ci.close(c, CUTOVER_NOTE); } catch (e) { ctx.log(`  ${c.branch}: not closed: ${errorOf(e)}; the sweep closes it`); }
   }
-  await updateCars(ctx.db, old.map((c) => ({ id: c.id, at, set: { state: "superseded", summary: CUTOVER_NOTE }, onlyIf: ACTIVE_BATCH })));
+  await updateCars(ctx.db, ctx.repo, old.map((c) => ({ id: c.id, at, set: { state: "superseded", summary: CUTOVER_NOTE }, onlyIf: ACTIVE_BATCH })));
   for (const c of old) for (const m of c.members) await ctx.emit({ kind: "left-car", item: key(ctx.repo, m.number), car: c.id, reason: CUTOVER_NOTE });
   ctx.log(`merge ${ctx.repo}: ${old.length} car${old.length === 1 ? "" : "s"} from before the train superseded`);
   return { ...train, cars: train.cars.filter((c) => c.burstId !== null) };
@@ -229,7 +229,7 @@ async function startPending(ctx: PassCtx, train: Train, rebuild: RebuildOptions)
     const at = ctx.now.toISOString();
     const r = await ctx.ci.start(car);
     if (r.ok) {
-      await updateCars(ctx.db, [{ id: car.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at, summary: null }, onlyIf: ACTIVE_BATCH }]);
+      await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at, summary: null }, onlyIf: ACTIVE_BATCH }]);
       train = { ...train, cars: train.cars.map((c) => (c.id === car.id ? { ...c, state: "open", pr: r.pr, fork: r.fork, prAt: r.at, summary: null } : c)) };
       continue;
     }
@@ -237,12 +237,12 @@ async function startPending(ctx: PassCtx, train: Train, rebuild: RebuildOptions)
     const why = r.error === MEMBER_LEFT || r.error === NOT_GRANTED ? r.error : oneLine(r.error);
     if (tries + 1 >= CAR_PUBLISH_TRIES) {
       const summary = `${PUBLISH_FAILED_NOTE} ${tries + 1} tries: ${why}`.slice(0, 400);
-      await updateCars(ctx.db, [{ id: car.id, at, set: { state: "failed", summary }, onlyIf: ACTIVE_BATCH }]);
+      await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { state: "failed", summary }, onlyIf: ACTIVE_BATCH }]);
       for (const m of car.members) await ctx.emit({ kind: "left-car", item: key(ctx.repo, m.number), car: car.id, reason: summary });
       ctx.log(`  ${car.branch}: ${summary}`);
       return await rebuildFrom(ctx, { ...train, cars: train.cars.filter((c) => c.id !== car.id) }, idx, car.base, `the car below ended: ${summary}`, rebuild);
     }
-    await updateCars(ctx.db, [{ id: car.id, at, set: { summary: `CI not started (start try ${tries + 1}): ${why}`.slice(0, 400) }, onlyIf: ACTIVE_BATCH }]);
+    await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { summary: `CI not started (start try ${tries + 1}): ${why}`.slice(0, 400) }, onlyIf: ACTIVE_BATCH }]);
     ctx.log(`  ${car.branch}: its CI did not start (try ${tries + 1}): ${why}`);
   }
   return train;
@@ -275,7 +275,7 @@ async function readCars(ctx: PassCtx, train: Train, rebuild: RebuildOptions): Pr
       if (v.kind === "wait") { await note(ctx, car, v.note); continue; }
       if (v.kind === "rebuild") return { train: await rebuildFrom(ctx, train, idx, car.base, v.note, { ...rebuild, silent: true }), readings };
       const first = { runId: 0, job: v.note, at: ctx.now.toISOString() };
-      await updateCars(ctx.db, [{ id: car.id, at: first.at, set: { summary: v.note, firstFailedAt: car.firstFailedAt ?? first.at, failedJob: v.note }, onlyIf: ACTIVE_BATCH }]);
+      await updateCars(ctx.db, ctx.repo, [{ id: car.id, at: first.at, set: { summary: v.note, firstFailedAt: car.firstFailedAt ?? first.at, failedJob: v.note }, onlyIf: ACTIVE_BATCH }]);
       r = { ...r, state: "failed", first, ended: true };
       train = { ...train, cars: train.cars.map((c) => (c.id === car.id ? { ...c, failedJob: v.note, firstFailedAt: c.firstFailedAt ?? first.at } : c)) };
     }
@@ -288,7 +288,7 @@ export { UNREPORTED_NOTE } from "./ci.ts";
 
 async function note(ctx: PassCtx, car: Car, summary: string): Promise<void> {
   if (car.summary === summary) return;
-  await updateCars(ctx.db, [{ id: car.id, at: ctx.now.toISOString(), set: { summary }, onlyIf: ACTIVE_BATCH }]);
+  await updateCars(ctx.db, ctx.repo, [{ id: car.id, at: ctx.now.toISOString(), set: { summary }, onlyIf: ACTIVE_BATCH }]);
   ctx.log(`  ${car.branch}: ${summary}`);
 }
 
@@ -396,11 +396,11 @@ async function buildAndStart(ctx: PassCtx, train: Train, layers: Waiting[][], ma
   for (const car of opened) {
     const r = await ctx.ci.start(car);
     if (r.ok) {
-      await updateCars(ctx.db, [{ id: car.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at }, onlyIf: ACTIVE_BATCH }]);
+      await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at }, onlyIf: ACTIVE_BATCH }]);
       cars.push({ ...car, state: "open", pr: r.pr, fork: r.fork, prAt: r.at });
     } else {
       const summary = `CI not started (start try 1): ${r.error === MEMBER_LEFT || r.error === NOT_GRANTED ? r.error : oneLine(r.error)}`.slice(0, 400);
-      await updateCars(ctx.db, [{ id: car.id, at, set: { summary }, onlyIf: ACTIVE_BATCH }]);
+      await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { summary }, onlyIf: ACTIVE_BATCH }]);
       ctx.log(`  ${car.branch}: ${summary}`);
       cars.push({ ...car, summary });
     }

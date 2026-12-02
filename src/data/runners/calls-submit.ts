@@ -4,13 +4,16 @@ import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import { finishRuns, saveTools, setReportedModel } from "../inference/index.ts";
 import { noteFailure, noteSuccess } from "./cooloffs.ts";
-import { ITEM_WITHDRAWN_PREFIX, REFUSED_PREFIX, dropQueueCache, sha256hex } from "./calls-shared.ts";
+import { ITEM_WITHDRAWN_PREFIX, REFUSED_PREFIX, callDomain, callsWrite, dropQueueCache, runnerDomain, sha256hex } from "./calls-shared.ts";
 import { itemsGoneExpr } from "./cross.ts";
 import { bury, requeue, unlease } from "./calls-unlease.ts";
 import { moreTurns } from "../../remote/turn-limit.ts";
 import type { LiveLease, ParsedSubmit, RefusalRetry, SubmitResult } from "./types.ts";
 
 type Tokens = { input: number; output: number; cacheRead: number; cacheWrite: number };
+
+/** The domains of a lease's end: its call, and with `runner` its credential's failure count, which the end resets or raises. */
+const leaseEnd = (lease: LiveLease, runner = false): string[] => [callDomain(lease.id), ...(runner && lease.tokenId !== null ? [runnerDomain(lease.tokenId)] : [])];
 
 /** Whether the call with this lease secret is done: a repeated submit of an accepted reply (its answer was lost) is accepted again. */
 export async function loadSubmitted(db: Db, secret: string): Promise<boolean> {
@@ -24,7 +27,7 @@ export async function loadSubmitted(db: Db, secret: string): Promise<boolean> {
  */
 export async function submitLease(db: Db, lease: LiveLease, s: ParsedSubmit, now: number = Date.now()): Promise<SubmitResult> {
   const q = queryDb(db);
-  return await db.write(async () => {
+  return await callsWrite(db, leaseEnd(lease, true), async () => {
     const up = await q.run(q.k.updateTable("main.remote_calls").set({ state: "done", reply: s.reply, usage: JSON.stringify(s.usage), turns: s.turns, session_id: s.sessionId, duration_ms: s.durationMs, ended_at: now, progress: null })
       .where("id", "=", lease.id).where("state", "=", "leased").where("lease_secret_hash", "=", lease.secretHash));
     if (Number(up.changes) !== 1) return { accepted: false };
@@ -46,7 +49,7 @@ export async function submitLease(db: Db, lease: LiveLease, s: ParsedSubmit, now
  */
 export async function failLease(db: Db, lease: LiveLease, f: { error: string; skipRunner: boolean; usage: Tokens | null; duration: number; summary?: string; output?: Uint8Array; turnLimit?: { promptBudget: number | undefined } }, now: number): Promise<boolean> {
   const q = queryDb(db);
-  return await db.write(async () => {
+  return await callsWrite(db, leaseEnd(lease, true), async () => {
     const retry = f.turnLimit && lease.attempt < lease.maxAttempts;
     const more = retry ? moreTurns(JSON.parse((await q.get(q.k.selectFrom("main.remote_calls").select("bundle").where("id", "=", lease.id)))!.bundle), f.turnLimit!.promptBudget) : null;
     const summary = f.summary ?? "helper failed";
@@ -69,7 +72,7 @@ export async function failLease(db: Db, lease: LiveLease, f: { error: string; sk
  */
 export async function stopLease(db: Db, lease: LiveLease, a: { error: string; stop: string; usage: Tokens | null; duration: number; output?: Uint8Array }, now: number): Promise<boolean> {
   const q = queryDb(db);
-  const ok = await db.write(async () => {
+  const ok = await callsWrite(db, leaseEnd(lease), async () => {
     const up = await q.run(q.k.updateTable("main.remote_calls").set({
       state: "failed", error: a.error, stop: a.stop, ended_at: now, lease_secret_hash: null, token_id: null, claim_id: null, lease_timeout_ms: null, progress: null,
       usage: a.usage ? JSON.stringify(a.usage) : null, duration_ms: a.duration,
@@ -91,7 +94,7 @@ export async function refuseLease(db: Db, lease: LiveLease, to: RefusalRetry, a:
   const q = queryDb(db);
   const by = `${lease.model ?? lease.askedModel} on ${lease.login}'s Task Runner`;
   const leaseWhere = (b: any) => b.where("id", "=", lease.id).where("state", "=", "leased").where("lease_secret_hash", "=", lease.secretHash);
-  const ok = await db.write(async () => {
+  const ok = await callsWrite(db, leaseEnd(lease), async () => {
     if (to) {
       const bundle = "tier" in to ? JSON.stringify({ ...JSON.parse((await q.get(q.k.selectFrom("main.remote_calls").select("bundle").where("id", "=", lease.id)))!.bundle), tier: to.tier }) : null;
       const up = await q.run(leaseWhere(q.k.updateTable("main.remote_calls").set((eb) => ({
@@ -126,7 +129,7 @@ export async function refuseLease(db: Db, lease: LiveLease, to: RefusalRetry, a:
  * which keeps the tokens the attempt used. False when the lease was not the one named.
  */
 export async function returnLease(db: Db, lease: LiveLease, reason: string, a: { usage: Tokens | null; output?: Uint8Array }, now: number): Promise<boolean> {
-  return await db.write(async () => {
+  return await callsWrite(db, leaseEnd(lease), async () => {
     if (!(await unlease(db, { id: lease.id, runId: null, hash: lease.secretHash }, reason, now))) return false;
     if (lease.runId !== null) await finishRuns(db, [{ id: lease.runId, state: "failed", error: reason, summary: "returned to the queue", ...(a.usage && { tokens: a.usage }), ...(a.output && { output: a.output }) }]);
     return true;
@@ -142,7 +145,7 @@ export async function returnLease(db: Db, lease: LiveLease, reason: string, a: {
 export async function discardGoneLease(db: Db, lease: LiveLease, a: { usage: Tokens | null; duration: number }, now: number): Promise<boolean> {
   const q = queryDb(db);
   const reason = `${ITEM_WITHDRAWN_PREFIX}every item it names was merged or closed while it ran; its result was discarded`;
-  return await db.write(async () => {
+  return await callsWrite(db, leaseEnd(lease), async () => {
     const up = await q.run(q.k.updateTable("main.remote_calls").set({ state: "failed", error: reason, ended_at: now, progress: null, usage: a.usage ? JSON.stringify(a.usage) : null, duration_ms: a.duration })
       .where("id", "=", lease.id).where("state", "=", "leased").where("lease_secret_hash", "=", lease.secretHash)
       .where((eb) => itemsGoneExpr(eb, "remote_calls.id", { lane: "remote_calls.lane", promptId: "remote_calls.prompt_id", forLogin: "remote_calls.for_login" })));

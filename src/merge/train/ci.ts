@@ -343,7 +343,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     }
     const tc = await repoToolchain(db, car.repo);
     if (!task && !await hasKnownBuild(git, car.tip, tc.toolchain)) {
-      await updateBatch(db, car.id, at(), { build_state: "skipped" });
+      await updateBatch(db, car.repo, car.id, at(), { build_state: "skipped" });
       return reading("green");
     }
     const queue = async (again: number | null): Promise<CarCiReading> => {
@@ -352,7 +352,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
           step: "merge-batch", repo: car.repo, headSha: car.tip, baseSha: car.root, requires: { os: "linux", toolchains: [tc.toolchain] },
           plan: buildTestPlanOf(tc), warm: { key: warmKeyOf(car.repo), role: "use" },
         });
-        await updateBatch(db, car.id, at(), { task_id: id, build_state: "pending", build_tries: again !== null ? tries + 1 : 1 });
+        await updateBatch(db, car.repo, car.id, at(), { task_id: id, build_state: "pending", build_tries: again !== null ? tries + 1 : 1 });
         log(`  ${car.branch}: the repo has no CI; building and testing the car's tip in task #${id}`);
       } catch (e) {
         log(`  ${car.branch}: the build of the car's tip could not be queued: ${oneLine(String((e as Error).message ?? e), 120)}; waits`);
@@ -367,13 +367,13 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     }
     const out = outcomeOf(task);
     if (out.kind === "pass") {
-      await updateBatch(db, car.id, at(), { build_state: "passed" });
+      await updateBatch(db, car.repo, car.id, at(), { build_state: "passed" });
       return reading("green");
     }
     const failed = async (step: string): Promise<CarCiReading> => {
       const first = { runId: task.id, job: `${TIP_BUILD_JOB}: ${step}`, at: task.endedAt ?? at() };
-      await updateBatch(db, car.id, at(), { build_state: "failed" });
-      await updateCars(db, [{ id: car.id, at: at(), set: { firstFailedAt: car.firstFailedAt ?? first.at, failedJob: first.job } }]);
+      await updateBatch(db, car.repo, car.id, at(), { build_state: "failed" });
+      await updateCars(db, car.repo, [{ id: car.id, at: at(), set: { firstFailedAt: car.firstFailedAt ?? first.at, failedJob: first.job } }]);
       return reading("failed", first);
     };
     if (out.kind === "fail") return failed(out.step);
@@ -424,7 +424,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
         const git = new BatchGit(deps.exec, deps.root, repo);
         const push = await pushOwnBranch(w, g, git, "batch-push", { repo, remote: fork, branch: car.branch, sha: car.tip }, { run, fork });
         if (push.code !== 0) return { ok: false, error: `push failed: ${oneLine(push.stderr)}` };
-        await updateCars(db, [{ id: car.id, at: at(), set: { fork } }]);
+        await updateCars(db, car.repo, [{ id: car.id, at: at(), set: { fork } }]);
         const base = await branchOf(db, repo);
         const below = car.below !== null ? (await loadCars(db, [car.below])).get(car.below) ?? null : null;
         const on = below ? `Builds on ${below.pr ? `[${repo}#${below.pr.number}](${below.pr.url})` : `\`${below.branch}\``}; lands after it.\n\n` : "";
@@ -442,12 +442,12 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
         if (pr.code !== 0 || !m) return { ok: false, error: `the car's PR was not opened: ${oneLine(pr.stderr || pr.stdout)}` };
         const opened = { number: Number(m[1]), url };
         const prAt = at();
-        const changed = await updateCars(db, [{ id: car.id, at: prAt, set: { state: "open", pr: opened, prAt }, onlyIf: ["checking"] }]);
+        const changed = await updateCars(db, car.repo, [{ id: car.id, at: prAt, set: { state: "open", pr: opened, prAt }, onlyIf: ["checking"] }]);
         if (!changed.length) {
           // Ended while the PR was being opened: close it again; one that stays open is kept on the row so the sweep closes it.
           const c = await closeOwnGrant(repo);
           const closed = c ? await ghClosePr(w, c, deps.exec, { repo, number: opened.number }, { by: "fixed" }, `Closing: ${CAR_ENDED}.`, { run, batch: car.branch }) : null;
-          if (closed?.code !== 0) await updateCars(db, [{ id: car.id, at: at(), set: { pr: opened } }]);
+          if (closed?.code !== 0) await updateCars(db, car.repo, [{ id: car.id, at: at(), set: { pr: opened } }]);
           return { ok: false, error: CAR_ENDED };
         }
         log(`  ${car.branch}: opened ${url}`);
@@ -473,7 +473,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       if (judged.first && car.firstFailedAt === null) { set.firstFailedAt = judged.first.at; set.failedJob = judged.first.job; }
       // A note about a check that did not report is true until one does: the first check that reports takes it off.
       if (judged.state !== "none" && !judged.unreported && (car.summary?.startsWith(SILENT_NOTE) || car.summary?.startsWith(UNREPORTED_NOTE))) set.summary = null;
-      if (Object.keys(set).length) await updateCars(db, [{ id: car.id, at: at(), set }]);
+      if (Object.keys(set).length) await updateCars(db, car.repo, [{ id: car.id, at: at(), set }]);
       return { state: judged.state, runs, first: judged.first, at: at(), ended: judged.ended, ...(judged.unreported ? { unreported: judged.unreported } : {}) };
     },
 
@@ -507,11 +507,11 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       if (!runIds.length) return false;
       const stamp = at();
       // Recorded before the calls: one rerun per tip, also when this process dies in the middle of them.
-      await updateCars(db, [{ id: car.id, at: stamp, set: { ciReruns: car.ciReruns + 1, ciRerunAt: stamp, firstFailedAt: null, failedJob: null } }]);
+      await updateCars(db, car.repo, [{ id: car.id, at: stamp, set: { ciReruns: car.ciReruns + 1, ciRerunAt: stamp, firstFailedAt: null, failedJob: null } }]);
       if (car.buildState === "failed" && car.taskId !== null) {
         try {
           const id = await cloneTask(db, car.taskId);
-          await updateBatch(db, car.id, at(), { task_id: id, build_state: "pending", build_tries: 1 });
+          await updateBatch(db, car.repo, car.id, at(), { task_id: id, build_state: "pending", build_tries: 1 });
           log(`  ${car.branch}: the tip build failed; queued it again in task #${id}`);
           return true;
         } catch (e) {

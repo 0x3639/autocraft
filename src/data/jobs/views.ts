@@ -290,3 +290,14 @@ export async function isRunning(db: Db, probes: { step: string; repo: string }[]
     .whereRef("j.step", "=", "v.step").whereRef("j.repo", "=", "v.repo").where("j.state", "=", "running"))));
   return new Set(rows.map((r) => `${r.step}\0${r.repo}`));
 }
+
+/** Open task runs, queued task jobs and running jobs, for the runner's scale reading. */
+export async function loadScaleCounts(db: Db): Promise<{ taskRuns: number; queuedTasks: number; runningJobs: number }> {
+  const q = queryDb(db);
+  const [runs, queued, running] = await db.together(() => Promise.all([
+    q.get(q.k.selectFrom("task_runs").select((eb) => eb.fn.countAll<number>().as("n")).where("ended_at", "is", null)),
+    q.get(q.k.selectFrom("jobs").select((eb) => eb.fn.countAll<number>().as("n")).where("state", "=", "queued").where("step", "=", "task")),
+    q.get(q.k.selectFrom("jobs").select((eb) => eb.fn.countAll<number>().as("n")).where("state", "=", "running")),
+  ]));
+  return { taskRuns: Number(runs?.n ?? 0), queuedTasks: Number(queued?.n ?? 0), runningJobs: Number(running?.n ?? 0) };
+}
