@@ -1,6 +1,7 @@
 // Artifacts and logs (`build_artifacts`, `build_task_logs`) (package build-a).
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { byteLen, idsIn, lastLogSteps } from "./rows.ts";
 import type { ArtifactRow, IdSource, LogTail } from "./types.ts";
@@ -35,7 +36,10 @@ export async function loadArtifactFiles(db: Db, keys: { taskId: number; name: st
  */
 export async function addArtifact(db: Db, a: { taskId: number; name: string; bytes: number; contentType: string; file: string }, limits: { maxCount: number; maxBytes: number }): Promise<{ ok: true } | { refused: "count" | "size" | "missing" }> {
   const q = queryDb(db);
-  return await db.write(async () => {
+  // A row write: the task's row is locked first and held to the commit, so the uploads of one task check its limits one after
+  // another; the limits are read in a statement of their own, after the lock, so they include an upload that committed meanwhile.
+  return await retryRows(db, () => atomically(db, 4, async () => {
+    if (db.dialect === "postgres") await q.get(q.k.selectFrom("build_tasks").select("id").where("id", "=", a.taskId).forUpdate());
     const t = await q.get(q.k.selectFrom("build_tasks as t").select((eb) => [
       "t.artifact_bytes",
       eb.selectFrom("build_artifacts as c").select((c) => c.fn.countAll<number>().as("n")).whereRef("c.task_id", "=", "t.id").as("count"),
@@ -49,7 +53,7 @@ export async function addArtifact(db: Db, a: { taskId: number; name: string; byt
       .onConflict((oc) => oc.columns(["task_id", "name"]).doUpdateSet(kx.excluded(["bytes", "content_type", "file"]))));
     await q.run(q.k.updateTable("build_tasks").set((eb) => ({ artifact_bytes: eb(eb("artifact_bytes", "-", old ?? 0), "+", a.bytes) })).where("id", "=", a.taskId));
     return { ok: true as const };
-  });
+  }));
 }
 
 /** Deletes the artifact rows of tasks and zeroes `artifact_bytes`; returns the ids so the caller removes the directories after the commit. 2 statements. */

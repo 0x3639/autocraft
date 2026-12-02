@@ -2,6 +2,7 @@
 import { envDomain } from "../../db/domains.ts";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "../control/index.ts";
 import { removeArtifactRows } from "./artifacts.ts";
@@ -196,7 +197,9 @@ export async function appendTaskLogs(db: Db, envId: string, id: number, step: st
   const q = queryDb(db);
   const sizes = chunks.map((c) => Buffer.byteLength(c));
   const total = sizes.reduce((a, b) => a + b, 0);
-  return await db.write(async () => {
+  // A row write: the update of the task's row comes first and holds it to the commit, so appends to one task take their
+  // sequence numbers one after another and commit in that order.
+  return await retryRows(db, () => atomically(db, 3, async () => {
     const claim = await q.get(q.k.updateTable("build_tasks").set((eb) => ({ log_bytes: eb("log_bytes", "+", total), heartbeat_at: new Date().toISOString() }))
       .where("id", "=", id).where("env_id", "=", envId).where("state", "in", OPEN).where("log_bytes", "<", MAX_LOG_BYTES).returning("log_bytes"));
     if (!claim) {
@@ -225,7 +228,7 @@ export async function appendTaskLogs(db: Db, envId: string, id: number, step: st
     }
     if (truncated) await q.run(q.k.updateTable("build_tasks").set({ log_bytes: MAX_LOG_BYTES }).where("id", "=", id).where("log_bytes", ">", MAX_LOG_BYTES));
     return { truncated, logBytes: truncated ? MAX_LOG_BYTES : Number(claim.log_bytes) };
-  });
+  }));
 }
 
 /**
