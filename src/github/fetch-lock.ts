@@ -8,64 +8,142 @@
 // pods on one volume). A lock whose heartbeat stopped is taken over; a holder whose event loop stalled past that point
 // only lets a second fetch run beside its own, which git tolerates.
 import { randomBytes } from "node:crypto";
-import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 
 /** The fetch lock's file name inside a clone. */
 export const FETCH_LOCK = "autocraft-fetch.lock";
 
-export type FetchLockOpts = { pollMs?: number; heartbeatMs?: number; staleMs?: number };
+export type FetchLockOpts = { pollMs?: number; heartbeatMs?: number; staleMs?: number; maxWaitMs?: number };
 
 const sleep = (ms: number) => new Promise((ok) => setTimeout(ok, ms));
 
-/** Runs `fn` while holding the lock file `path`, waiting for any other holder first. */
+/**
+ * Runs `fn` while holding the lock file `path`, waiting for any other holder first. The lock only saves work, so `fn` runs
+ * without it when it could not be taken: after `maxWaitMs` (60 s) of waiting, or when the file system refuses the lock file.
+ */
 export async function withFileLock<T>(path: string, fn: () => Promise<T>, o: FetchLockOpts = {}): Promise<T> {
-  const release = await acquire(path, o);
+  let release: (() => void) | null = null;
+  try {
+    release = await acquire(path, o);
+  } catch (e) {
+    warnOnce(path, e);
+  }
   try {
     return await fn();
   } finally {
-    release();
+    release?.();
   }
 }
 
-async function acquire(path: string, o: FetchLockOpts): Promise<() => void> {
+let warned = false;
+function warnOnce(path: string, e: unknown): void {
+  if (warned) return;
+  warned = true;
+  console.warn(`fetch lock ${path} unavailable, fetching without it: ${(e as Error).message ?? e}`);
+}
+
+/** When this process last released each lock, for the hand-over to waiters. */
+const released = new Map<string, number>();
+
+async function acquire(path: string, o: FetchLockOpts): Promise<(() => void) | null> {
   const poll = o.pollMs ?? 200, beat = o.heartbeatMs ?? 5_000, stale = o.staleMs ?? 30_000;
+  const until = Date.now() + (o.maxWaitMs ?? 60_000);
+  // Waiters mark this file each time they look; a process that just released the lock while others wait lets one of
+  // them take it before trying again, so a loop of fetches cannot keep it from them.
+  const waiting = `${path}.waiting`;
   mkdirSync(dirname(path), { recursive: true });
   const token = randomBytes(8).toString("hex");
+  if (Date.now() - (released.get(path) ?? 0) < 1_000 && Date.now() - mtimeOf(waiting) < 1_000) await sleep(2 * poll + Math.floor(Math.random() * poll));
   for (;;) {
+    const release = create(path, token, beat);
+    if (release) return release;
+    if (takeOver(path, stale)) continue;
+    if (Date.now() >= until) return null;
     try {
-      const fd = openSync(path, "wx");
-      writeSync(fd, token);
-      closeSync(fd);
-      const timer = setInterval(() => {
-        try {
-          const now = new Date();
-          utimesSync(path, now, now);
-        } catch {
-          // taken over or removed: the release below finds out
-        }
-      }, beat);
-      timer.unref();
-      return () => {
-        clearInterval(timer);
-        try {
-          if (readFileSync(path, "utf8") === token) unlinkSync(path);
-        } catch {
-          // already gone
-        }
-      };
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-    }
-    try {
-      if (Date.now() - statSync(path).mtimeMs > stale) {
-        unlinkSync(path);
-        continue;
-      }
+      writeFileSync(waiting, "");
     } catch {
-      continue; // released between the open and the stat
+      // only the hand-over is lost
     }
     await sleep(poll + Math.floor(Math.random() * poll));
+  }
+}
+
+/** The lock file made with `token`, and its release; null when another holder has it. */
+function create(path: string, token: string, beat: number): (() => void) | null {
+  let fd: number;
+  try {
+    fd = openSync(path, "wx");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "EEXIST") return null;
+    throw e;
+  }
+  try {
+    writeSync(fd, token);
+    // The heartbeat's clock, not the file server's: a skewed server clock must not make a new lock look stale.
+    const now = new Date();
+    utimesSync(path, now, now);
+  } catch (e) {
+    closeSync(fd);
+    try {
+      unlinkSync(path);
+    } catch {
+      // gone already
+    }
+    throw e;
+  }
+  closeSync(fd);
+  const timer = setInterval(() => {
+    try {
+      const now = new Date();
+      utimesSync(path, now, now);
+    } catch {
+      // taken over or removed: the release below finds out
+    }
+  }, beat);
+  timer.unref();
+  return () => {
+    clearInterval(timer);
+    released.set(path, Date.now());
+    try {
+      if (readFileSync(path, "utf8") === token) unlinkSync(path);
+    } catch {
+      // already gone
+    }
+  };
+}
+
+/**
+ * Removes the lock when its heartbeat stopped. It is first renamed to a name of this process's own, so of two waiters
+ * that both found it stale only one gets it; that one checks the file it got is still the stale one, and puts back a
+ * lock made in between.
+ */
+function takeOver(path: string, stale: number): boolean {
+  if (Date.now() - mtimeOf(path) <= stale) return false;
+  const mine = `${path}.stale-${randomBytes(4).toString("hex")}`;
+  try {
+    renameSync(path, mine);
+  } catch {
+    return !existsSync(path); // released or taken over by another waiter: try again at once
+  }
+  try {
+    if (Date.now() - statSync(mine).mtimeMs <= stale) linkSync(mine, path);
+  } catch {
+    // a newer lock is already in place
+  }
+  try {
+    unlinkSync(mine);
+  } catch {
+    // gone already
+  }
+  return true;
+}
+
+function mtimeOf(path: string): number {
+  try {
+    return statSync(path).mtimeMs;
+  } catch {
+    return Number.NEGATIVE_INFINITY;
   }
 }
 
