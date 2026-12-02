@@ -674,6 +674,27 @@ test("item domain: a sync write of an item runs beside another item's held write
   }
 });
 
+test("item domain: a sync write that binds a new author id runs again under the writer lock exclusive, after another item's held write", { skip: needsPg, timeout: 60_000 }, async () => {
+  const t = await testDatabase();
+  const holds: { release: () => void }[] = [];
+  try {
+    const [a, b] = [await t.open({ app: true }), await t.open({ app: true })];
+    await setDomains(a, "item");
+    const held = holdOpenWrite(a, [itemDomain({ repo: "app", number: 99 })]);
+    holds.push(held);
+    await sleep(100);
+    const write = writeItemNode(b, "app", { ...issueNode("app", 3, "three"), author: { login: "newcomer", __typename: "User", databaseId: 42 } });
+    assert.equal(await settlesWithin(write, 300), false, "the binding waits for the held write");
+    held.release();
+    await Promise.all([held.done, write]);
+    const bound = await a.prepare("SELECT id FROM author_ids WHERE login = 'newcomer'").get() as { id: number } | undefined;
+    assert.equal(Number(bound?.id), 42);
+  } finally {
+    for (const h of holds) h.release();
+    await t.close();
+  }
+});
+
 test("claims of many items over the workspace slots take only the free slots, beside other items' writes; build claims of one environment take a task once", { skip: needsPg, timeout: 60_000 }, async () => {
   const t = await testDatabase();
   try {

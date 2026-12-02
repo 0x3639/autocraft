@@ -5,7 +5,7 @@ import * as kx from "../../db/kx.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "../control/index.ts";
-import { removeArtifactRows } from "./artifacts.ts";
+import { lockTaskRows, removeArtifactRows } from "./artifacts.ts";
 import { taskEnded } from "./ended.ts";
 import { idsIn } from "./rows.ts";
 import { loadCancelIds, loadCloneSources, loadTasks } from "./tasks-load.ts";
@@ -141,6 +141,9 @@ export async function releaseClaims(db: Db, envId: string, ids: number[]): Promi
   if (ids.length === 0) return 0;
   const q = queryDb(db);
   return await db.write(async () => {
+    // The task rows first, as a log append's row write takes them: an append in flight commits before the logs go, a later one
+    // finds the task queued.
+    await lockTaskRows(db, ids);
     const mine = (eb: kx.Eb) => eb.and([idsIn(db, eb, "id", ids), eb("env_id", "=", envId), eb("state", "in", OPEN)]);
     await q.run(q.k.deleteFrom("build_task_logs").where("task_id", "in", (eb) => eb.selectFrom("build_tasks").select("id").where(mine(eb))));
     return (await q.run(q.k.updateTable("build_tasks").set((eb) => ({
@@ -241,6 +244,9 @@ export async function loseTasks(db: Db, rows: { id: number; reason: string; canc
   const q = queryDb(db);
   let ended: number[] = [];
   const out = await db.write(async () => {
+    // The task rows first, as the row writes that add logs and artifacts take them: those in flight commit before the removals,
+    // later ones find the task's new state.
+    await lockTaskRows(db, rows.map((r) => r.id));
     const live = await q.all(q.k.selectFrom("build_tasks").select(["id", "attempts", "cancel_requested_at"]).where(kx.inList(db, "id", rows.map((r) => r.id), "bigint")).where("state", "in", OPEN));
     if (live.length === 0) return { lost: 0, files: [] };
     const files = await removeArtifactRows(db, live.map((t) => t.id));

@@ -390,7 +390,8 @@ async function writeNodes(db: Db, nodes: readonly NodeWrite[], opts: { force?: b
   });
   // What the write changed, compared and handed to the item core in its own transaction: the events commit with the items.
   // Under the page's item domains, which hold its mirror rows, so pages of other items and the item core's steps for them run
-  // alongside; what reaches past them (author bindings, withdrawn calls, other items' links) runs again under the writer lock.
+  // alongside. A new author binding or another item's links run it again under the writer lock; the queued calls of items it
+  // ends are withdrawn in it, by compare-and-sets on their state, as the item core's steps withdraw theirs.
   const write = async (): Promise<void> => {
     const before = await mirrorBefore(db, keys, entries.filter((e) => e.detail === "full").map((e) => ({ repo: e.repo, number: e.row.number })));
     if (entries.length) await saveItems(db, entries, { readAt, force: opts.force });

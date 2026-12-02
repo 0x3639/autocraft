@@ -4,6 +4,7 @@ import type { Db } from "../../db/index.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 import type { DB } from "../../db/types.ts";
 import * as kx from "../../db/kx.ts";
+import { streamDomain } from "../../db/domains.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { retiredColumns } from "../../db/retired-names.ts";
 import { resolveKeys, type KeySource } from "../keys.ts";
@@ -193,10 +194,12 @@ export async function saveDupeGroups(db: Db, repo: string, groups: DupeGroupPut[
   const q = queryDb(db), k = q.k as any;
   const uniqueGroups = [...new Map(groups.map((g) => [g.id, g])).values()];
   const items = uniqueGroups.flatMap((g) => [...new Map(g.items.map((i) => [i.number, i])).values()].map((i) => ({ g, i })));
-  // The repo's groups replaced whole by values computed before the write, and no other code writes these rows: a row write.
-  // Two replacements of one repo at once leave one of them, or both, until the next.
+  // The repo's groups replaced whole by values computed before the write, and no other code writes these rows: a row write. The
+  // repo's insert lock (Db.lockStreams) makes two replacements of one repo run one after the other, so the later one's delete sees
+  // the earlier one's groups and the last replacement is what stays.
   const [groupParts, itemParts] = [kx.batches(uniqueGroups), kx.batches(items)];
   await retryRows(db, () => atomically(db, 2 + groupParts.length + itemParts.length, async () => {
+    await db.lockStreams([streamDomain("dupe_groups", repo)]);
     await q.run(k.deleteFrom("dupe_group_items").where("repo", "=", repo));
     await q.run(k.deleteFrom("dupe_groups").where("repo", "=", repo));
     for (const chunk of groupParts) {
