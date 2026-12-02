@@ -80,7 +80,7 @@ export type ReduceDeps = {
   /** Sets aside the failed batch a PR failed alone in, when it still holds the head (Intent.release). */
   /** Sets aside the train's ejection of the PR at its head (Intent.release), when no batch-era batch holds it. */
   releaseEjection: typeof releaseEjection;
-  /** Ends what the tasks this step cancelled hold outside their rows: calls, a read-only session, gate build tasks (src/task/stop.ts). */
+  /** Ends what the tasks this step cancelled hold outside their rows: calls, a read-only session, gate build tasks; of tasks it ended done, their gate build tasks (src/task/stop.ts). */
   stopTasks: typeof stopTasks;
   /** Ends the sessions and workspaces of an item that stopped (parked, merged, closed). */
   endItemSessions: typeof endItemSessions;
@@ -1175,8 +1175,10 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
     const live = liveList(facts0);
     const cancelIds = it.cancel === "all" ? live.filter((t) => !(t.kind === "review" && t.scope === "post-merge")).map((t) => t.id) : it.cancel;
     const cancelled: number[] = [];
+    // Tasks this step ended done: their gate build tasks are cancelled with the cancelled tasks' work (stopTasks).
+    const endedDone: number[] = [];
     for (const id of cancelIds) if (await d.moveTask(db, id, LIVE, { state: "cancelled", at })) { wrote = true; cancelled.push(id); }
-    for (const m of it.moves) if (await d.moveTask(db, m.id, m.from, m.patch)) { wrote = true; if (m.patch.state === "cancelled") cancelled.push(m.id); }
+    for (const m of it.moves) if (await d.moveTask(db, m.id, m.from, m.patch)) { wrote = true; if (m.patch.state === "cancelled") cancelled.push(m.id); else if (m.patch.state === "done") endedDone.push(m.id); }
     row1 = withDropped(row1, intentDrops(original, row1, it, event, liveList(facts0), task, cancelled, at));
     if (event?.kind === "withdraw") {
       // A Task Runner claimed a queued task between the facts and the move: that task runs on, and a withdraw that ended nothing is refused.
@@ -1342,7 +1344,7 @@ async function step(db: Db, item: ItemKey, at: string, event: ItemEvent | null, 
         started = true;
       }
     }
-    if (cancelled.length) await d.stopTasks(db, cancelled, at);
+    if (cancelled.length || endedDone.length) await d.stopTasks(db, [...cancelled, ...endedDone], at);
     if (entering("parked") || entering("merged") || entering("closed")) await d.endItemSessions(db, item, at, `${itemId(item)} is ${state}`);
     // The pipeline's account follows whether AutoCraft works the item or it waits on a person.
     const assign = assignmentEffect(item, created ? null : { state: original.state, wait: original.wait, goal: original.goal }, { state, wait, goal: row2.goal }, at);

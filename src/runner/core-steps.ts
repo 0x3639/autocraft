@@ -359,7 +359,7 @@ async function execute(db: Db, task: Task, run: TaskRun, deps: Partial<CoreDeps>
  * A run whose executor is gone ends as infra on the runner layer; false when it had ended meanwhile. Its last model call is
  * withdrawn when still open, so it holds no Task Runner slot and no workspace the next try needs, and its unread reply is
  * cleared. The gate build tasks it left stay while the task runs: its next try gates the same change on them
- * (src/task/build-check.ts queue). Of a task that no longer runs they are cancelled.
+ * (src/task/build-check.ts queue); they are cancelled when the task ends (src/task/stop.ts stopTasks) or no longer runs.
  */
 async function lose(db: Db, task: Task, run: TaskRun, at: string, why: string): Promise<boolean> {
   const callId = run.callId === null ? NaN : Number(run.callId);

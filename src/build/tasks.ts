@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { currentJobId } from "../agents/call.ts";
 import type { BuildSummary, BuildTask, BuildTaskDetail, Capabilities, Requires, SandboxEnv, TaskFilter, TaskPage, TaskResult, TaskStep } from "../../web/src/api/types.ts";
 import {
-  appendTaskLogs, cancelTasks, claimTasks, cloneTasks as cloneTaskRows, createTaskOnce as createTaskRowOnce, createTasks, failQueuedTasks, finishTask as saveFinish, loadCancelIds, loadClaimInputs, loadConfidentialReadyAt, loadEnvs, loadLogTails, loadMemorySummary, loadTaskDetail, loadTaskPage,
+  appendTaskLogs, cancelTasks, claimTasks, cloneTasks as cloneTaskRows, createTaskOnce as createTaskRowOnce, createTasks, loadInputTasks, failQueuedTasks, finishTask as saveFinish, loadCancelIds, loadClaimInputs, loadConfidentialReadyAt, loadEnvs, loadLogTails, loadMemorySummary, loadTaskDetail, loadTaskPage,
   loadTaskStates, loadTasks, loadWorkerTask, pruneTaskBatch, QueueFullError, reapStaleTasks, startTasks, StatusError, TaskAccessError, touchTasks, loseTasks,
   LOG_TAIL_BYTES, LOST_AFTER_MS, loadTaskSummary, MAX_CHUNK_BYTES, warmKeyOfRepo,
 } from "../data/build/index.ts";
@@ -156,13 +156,18 @@ export function inputKeyOf(t: NewTask): string {
 }
 
 /**
- * Queues a task unless one of the same input (inputKeyOf) is open, or ended within REUSE_ENDED_MS with a result `reuse` accepts:
- * then that task's id, so a run that starts again after a restart waits for the task it queued before. A full queue refuses
- * (429) only a new task.
+ * Queues a task unless one of the same input (inputKeyOf) is open, which the running job then waits for, or finished its steps
+ * within REUSE_ENDED_MS and `passed` reads it as a clear pass: then that task's id, so a run that starts again after a restart
+ * waits for the task it queued before. A failed, lost or cancelled task is never reused. A full queue refuses (429) only a new task.
  */
-export async function createTaskOnce(db: Db, t: NewTask, reuse: (t: TaskRecord) => boolean): Promise<{ id: number; reused: boolean }> {
+export async function createTaskOnce(db: Db, t: NewTask, passed: (id: number) => Promise<boolean>): Promise<{ id: number; reused: boolean }> {
   const row = checked(t);
-  return await createTaskRowOnce(db, { ...row, inputKey: inputKeyOf(row) }, new Date(Date.now() - REUSE_ENDED_MS).toISOString(), reuse).catch(mapped);
+  const inputKey = inputKeyOf(row);
+  const earlier = await loadInputTasks(db, inputKey, new Date(Date.now() - REUSE_ENDED_MS).toISOString());
+  if (!earlier.some((e) => e.open)) {
+    for (const e of earlier) if (await passed(e.id)) return { id: e.id, reused: true };
+  }
+  return await createTaskRowOnce(db, { ...row, inputKey }).catch(mapped);
 }
 
 /** Queues a copy of each task under the running job; the whole set is refused (429) when the queue is full. Returns the new id per source id. */
