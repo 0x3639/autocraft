@@ -10,7 +10,7 @@
 //   yes but drop 3                    a yes, then the commands that change it
 //   close as duplicate of #12         a close with its reason: completed, not planned, or duplicate of an item
 //   ask author [<words>]              the person's words for the author run to the end
-//   autorepin <pr> [via <branch>], ignore <pr>
+//   autorepin <pr> [via <branch>], ignore <pr> | [owner/]<repo>@<commit>
 //   merge: photocraft#12 #15          a list of items after a colon; a bare number takes the repo before it
 //   review photocraft#12 urgent       items written inline: repo#n, owner/repo#n, a GitHub link, or #n after one (or in an item's context)
 //   fix-up and merge: <words>         an entry word's colon: everything after it is the instructions, as written, command words
@@ -24,7 +24,7 @@
 //
 // Quoted lines and code blocks are someone else's words and are not read.
 import { commentLines } from "../github/comment-lines.ts";
-import { parsePrRef } from "../task/kinds/repin-manifest.ts";
+import { parsePinRef, parsePrRef } from "../task/kinds/repin-manifest.ts";
 import { parseBranch } from "../github/branch-name.ts";
 import { COMMAND_TEXT_MAX, WEIGHT_MAX, WEIGHT_MIN, WEIGHT_WORDS, type CloseReason, type CommandPart, type ItemRef, type Parsed, type WeightWord } from "./parsed.ts";
 import { CONDITION, codeCondition, colonEnd, GUARD, HEDGE, MEANING_WORDS } from "./doubt.ts";
@@ -314,7 +314,7 @@ function readSegment(seg: string, parts: CommandPart[], push: (p: CommandPart) =
   }
   const ignore = /^ignore\s+(\S+)$/i.exec(seg);
   if (ignore) {
-    if (!parsePrRef(ignore[1]!)) return false;
+    if (!parsePrRef(ignore[1]!) && !parsePinRef(ignore[1]!)) return false;
     push({ word: "ignore", args: ignore[1]! });
     return true;
   }

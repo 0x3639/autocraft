@@ -295,7 +295,7 @@ export async function loadWaitGraph(db: Db): Promise<WaitEdge[]> {
 }
 
 /** A person's `ignore` as the item row stores it (ItemRow.ignored). */
-type Ignore = { item: Key; head: string | null };
+type Ignore = { item?: Key; head: string | null };
 
 /**
  * Whether a person's `ignore` drops a link: a text link to that item for good, a manifest link while it was read at the head
@@ -303,7 +303,7 @@ type Ignore = { item: Key; head: string | null };
  */
 export function linkIgnored(ignored: readonly Ignore[], l: { on: Key; source: LinkSource; head: string | null }): boolean {
   if (l.source === "command") return false;
-  return ignored.some((x) => x.item.repo === l.on.repo && x.item.number === l.on.number && (l.source === "body" || x.head === l.head));
+  return ignored.some((x) => !!x.item && x.item.repo === l.on.repo && x.item.number === l.on.number && (l.source === "body" || x.head === l.head));
 }
 
 /**
