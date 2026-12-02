@@ -129,7 +129,9 @@ const STORE: RequestStore = {
     if (!why) return null;
     return { code: why === "no-login" ? "not-signed-in" : "no-write-access", line: refusalLines[why]!(login, repo) };
   },
-  reduce: reduceItem,
+  // The person waits for the answer, not for what the commit started (re-checks of the items waiting on freed workspaces,
+  // a stopped gate's build cancel): that runs after the step returns. Inside a caller's write it runs after that one commits.
+  reduce: (db, event) => reduceItem(db, event, undefined, { afterCommit: "background" }),
   view,
   ownRunner: async (db, login, item, form, quiet) => ownRunner(await loadRouteView(db, Date.now()), login, item.repo, "do", form, { quiet, row: item.row }),
   talk: talkFor,
