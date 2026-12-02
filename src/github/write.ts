@@ -29,7 +29,7 @@ import { filterSeq, forEachSeq } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
 import { getBatch } from "../data/merge/index.ts";
 import { abandonWrites, addOwnCommits, addOwnPush, beginPacedWrite, beginWrite, finishWrite, landOwnPush, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries } from "../data/control/index.ts";
-import { SECONDARY_LIMIT } from "../data/control/audit.ts";
+import { BULK_ACTIONS, CONTENT_ACTIONS, SECONDARY_LIMIT } from "../data/control/audit.ts";
 import { effect } from "../db/effects.ts";
 
 export { GITHUB_ACTIONS } from "./actions.ts";
@@ -138,12 +138,11 @@ async function laneQuery(w: Writer, g: Guarded | Grant, q: Querier, kind: WriteK
 // ---- write pacing -----------------------------------------------------------
 // GitHub limits content-creating requests per account (about 80 a minute, 500 an hour). Content-creating writes are paced
 // per (identity, repo owner) under a margin, inside begin(), so every write path is covered. Operator presses (`user:`
-// identities) and the writes in UNPACED_ACTIONS, which create no content, are neither held back nor counted; a failure of
-// an unpaced write that names a secondary rate limit still pauses the key.
+// identities) and every write outside CONTENT_ACTIONS (edits, assignments, label changes, closes, merges, check runs, pushes,
+// CI run controls), which create no content, are neither held back nor counted; a failure of an unpaced write that names a
+// secondary rate limit still pauses the key.
 export const PACE_PER_MINUTE = 80;
-/** Bulk writes (the label writes of the labels-apply step, the PR status comments) start only while the key has used less than a share of each limit, so they leave room for the writes that move PRs. */
-const BULK_ACTIONS = new Set(["labels-apply", "pr-status-comment", "pr-status-comment-edit", "merge-check-update", "ci-check-update"]);
-const UNPACED_ACTIONS = new Set(["webhook-redeliver", "ci-run-approve", "ci-cancel", "ci-rerun", "car-branch-delete"]);
+// Bulk writes (the PR status comments) start only while the key has used less than a share of each limit, so they leave room for the comments and reviews that move PRs.
 /** The longest a write waits for the budget; past it the write is refused as paced and the caller retries later. */
 export const PACE_MAX_WAIT_MS = 15_000;
 
@@ -176,6 +175,7 @@ function paceOwner(identity: string, target: string, owner?: string | null): str
  */
 export async function pipelineWriteWaits(db: Db, action: string, repos: readonly string[], now: number = Date.now()): Promise<Map<string, number>> {
   if (!repos.length) return new Map();
+  if (!CONTENT_ACTIONS.has(action)) return new Map(repos.map((r) => [r, 0]));
   const identity = await githubIdentity(db) === "box" ? "legacy" : "app";
   const owners = new Map(repos.map((r) => [r, paceOwner(identity, r)] as const));
   const waits = await loadPaceWaits(db, [...new Set(owners.values())].map((owner) => ({ action, identity, owner })), now);
@@ -190,7 +190,7 @@ export const pacedAt = (e: WritePacedError, now: number = Date.now()): number =>
 async function tryBegin(w: Writer, action: string, target: string, details: Details, now: number, ownerArg?: string | null): Promise<{ id: number; paceOwner: string | null; unpaced?: boolean } | { wait: number }> {
   const identity = String(details.identity ?? "");
   const owner = paceOwner(identity, target, ownerArg);
-  const unpaced = UNPACED_ACTIONS.has(action);
+  const unpaced = !CONTENT_ACTIONS.has(action);
   const pace = identity.startsWith("user:") || unpaced ? null : { identity, owner, bulk: BULK_ACTIONS.has(action) };
   const r = await beginWrite(w.db, { at: new Date(now).toISOString(), login: w.login, action, target, details, pace });
   // An unpaced write keeps its key so a secondary-limit failure can still pause it (finish).
@@ -450,7 +450,7 @@ async function unaudited(w: Writer, identity: string, action: string, target: st
   const clock = w.now ?? Date.now;
   const sleep = w.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const owner = paceOwner(identity, target);
-  const unpaced = UNPACED_ACTIONS.has(action);
+  const unpaced = !CONTENT_ACTIONS.has(action);
   const pace = identity.startsWith("user:") || unpaced ? null : { identity, owner, bulk: BULK_ACTIONS.has(action) };
   const t0 = clock();
   refuseEnded();
