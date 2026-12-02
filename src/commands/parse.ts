@@ -236,10 +236,18 @@ function colonForm(head: string, tail: string, whole: string, repo: string | und
   // A close with no work beside it: the words after the colon are the closing comment, unless they read as a condition or a
   // clause about the process.
   const closes = r.parts.some((p) => p.word === "close") && !r.parts.some((p) => ENTRY.has(p.word));
-  if (closes && !r.items.length && !r.yes && instructionTail(tail, { plans: false, final: true }) && colonEnd(tail) === null) {
-    const comment = tail.slice(0, COMMAND_TEXT_MAX);
-    const parts = r.parts.map((p): CommandPart => (p.word === "close" ? { ...p, comment } : p));
-    return { kind: "commands", items: [], parts: withWeight(parts, r.weight) };
+  if (closes && !r.items.length && !r.yes) {
+    // `close: duplicate of #12` names the reason after the colon, as `close duplicate of #12` does; any words after it are the comment.
+    const bare = r.parts.some((p) => p.word === "close" && !p.reason);
+    const whole = bare ? readClose(`close ${tail}`) : null;
+    const split = bare && !whole ? /^([^:]*?)\s*:\s*([\s\S]+)$/.exec(tail) : null;
+    const named = whole ?? (split ? readClose(`close ${split[1]!}`) : null);
+    const said = whole ? "" : named ? split![2]!.trim() : tail;
+    if (said ? instructionTail(said, { plans: false, final: true }) && colonEnd(said) === null : named !== null) {
+      const comment = said.slice(0, COMMAND_TEXT_MAX);
+      const parts = r.parts.map((p): CommandPart => (p.word === "close" ? { ...p, ...(named ? { reason: named } : {}), ...(comment ? { comment } : {}) } : p));
+      return { kind: "commands", items: [], parts: withWeight(parts, r.weight) };
+    }
   }
   const plans = r.parts.length > 0 && r.parts.every((p) => p.word === "plan" || p.word === "review");
   if (r.items.length || r.yes || !r.parts.some((p) => ENTRY.has(p.word)) || !instructionTail(tail, { plans, final })) {

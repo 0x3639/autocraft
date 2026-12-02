@@ -161,7 +161,7 @@ test("close: <words> closes the item with the person's words as its closing comm
     return applyCommands(rowOf({ kind: "issue" }), commands, by, { question: null, head: null, live: { pushing: null, readOnly: [] } }).effects.find((e) => e.kind === "close");
   };
   const said = closeEffect("close: fixed by #121 (the loader rewrite)");
-  assert.ok(said?.kind === "close" && said.comment === "fixed by #121 (the loader rewrite)");
+  assert.ok(said?.kind === "close" && said.comment === "mira: fixed by #121 (the loader rewrite)");
   const bare = closeEffect("close");
   assert.ok(bare?.kind === "close" && bare.comment === undefined);
 });
