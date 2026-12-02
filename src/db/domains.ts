@@ -42,6 +42,15 @@ export const mergeDomain = (repo: string): string => `merge:${repo}`;
  */
 export const JOBS_DOMAIN = "jobs:queue";
 
+/** The domain of every workspace slot: a claim that checks the session environment's free slots and takes one. */
+export const WORKSPACE_SLOTS = "workspace:slots";
+
+/** The domain of one build environment's claims of queued build tasks (class workspace). */
+export const envDomain = (envId: string): string => `workspace:env:${envId}`;
+
+/** The domain of one GitHub write budget (src/data/control/audit.ts paceWait): its identity and the owner it is kept for. */
+export const paceDomain = (pace: { identity: string; owner: string }): string => `gh-pace:${pace.identity}\t${pace.owner}`;
+
 /** FNV-1a over the key's UTF-8 bytes, as a signed 32-bit integer (advisory lock keys are int4). */
 function hash32(s: string): number {
   let h = 0x811c9dc5;
