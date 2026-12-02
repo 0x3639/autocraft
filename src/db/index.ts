@@ -38,6 +38,12 @@ export interface RunResult {
   lastInsertRowid: number;
 }
 
+/** What one statement of `batch` (src/db/query-db.ts) returned: its rows, and the rows an INSERT, UPDATE or DELETE changed. */
+export interface BatchResult {
+  rows: Row[];
+  changes: number;
+}
+
 /** A statement from `db.prepare(text)`: node:sqlite's API, async. Rows are plain objects. */
 export interface Statement {
   get<T = Row>(...params: Param[]): Promise<T | undefined>;

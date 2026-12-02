@@ -109,19 +109,21 @@ export async function markResumed(db: Db, rows: { id: number; kind: "graceful" |
 
 /** Sets the end of running jobs (a job that left `running` meanwhile is untouched): state, error as given, pid cleared, progress cleared where asked; one statement per 500 rows. */
 export async function markEnded(db: Db, rows: { id: number; state: string; error: string | null; clearProgress: boolean }[]): Promise<number> {
-  if (!rows.length) return 0;
+  const q = queryDb(db);
+  let n = 0;
+  for (const s of markEndedStatements(db, rows)) n += (await q.run(s)).changes;
+  return n;
+}
+
+/** markEnded's statements, one per 500 rows, for a caller that sends them in a batch. */
+export function markEndedStatements(db: Db, rows: { id: number; state: string; error: string | null; clearProgress: boolean }[]) {
   const q = queryDb(db);
   const t = nowIso();
-  let n = 0;
-  for (const part of kx.batches(rows)) {
-    const ids = part.map((r) => r.id);
-    n += (await q.run(q.k.updateTable("jobs").set({
-      state: kx.caseOf("id", part.map((r) => [r.id, r.state] as const)), ended_at: t, pid: null,
-      error: kx.caseOf<string | null>("id", part.map((r) => [r.id, r.error] as const)),
-      progress: (eb) => eb.case().when(kx.inList(db, "id", part.filter((r) => r.clearProgress).map((r) => r.id), "bigint")).then(eb.lit(null)).else(eb.ref("progress")).end(),
-    }).where(kx.inList(db, "id", ids, "bigint")).where("state", "=", "running"))).changes;
-  }
-  return n;
+  return kx.batches(rows).map((part) => q.k.updateTable("jobs").set({
+    state: kx.caseOf("id", part.map((r) => [r.id, r.state] as const)), ended_at: t, pid: null,
+    error: kx.caseOf<string | null>("id", part.map((r) => [r.id, r.error] as const)),
+    progress: (eb) => eb.case().when(kx.inList(db, "id", part.filter((r) => r.clearProgress).map((r) => r.id), "bigint")).then(eb.lit(null)).else(eb.ref("progress")).end(),
+  }).where(kx.inList(db, "id", part.map((r) => r.id), "bigint")).where("state", "=", "running"));
 }
 
 /** Sets the stop error of running jobs the runner flagged for their deadline or lack of progress. */
@@ -160,7 +162,10 @@ export async function pulseJob(db: Db, id: number, patch: JobPatch): Promise<Job
   return row ?? { cancel_requested_at: null, error: null, started_at: null };
 }
 
-/** The final writes of `exec.ts` as one update; stats add to the four count columns (integers: Postgres refuses a fraction) so resumed runs accumulate. */
+/**
+ * The final writes of `exec.ts` as one update; stats add to the four count columns (integers: Postgres refuses a fraction) so resumed runs accumulate.
+ * It takes only the job's row lock: the row is the job's own, and the update reads nothing else.
+ */
 export async function recordResult(db: Db, id: number, r: JobResult): Promise<void> {
   const q = queryDb(db);
   const s = r.stats;
@@ -177,7 +182,7 @@ export async function recordResult(db: Db, id: number, r: JobResult): Promise<vo
     set.effects = (eb: kx.AnyEb) => eb(eb.fn.coalesce("effects", eb.lit(0)), "+", s.effects);
   }
   if (!Object.keys(set).length) return;
-  await q.run(q.k.updateTable("jobs").set(set as never).where("id", "=", id));
+  await q.batch([q.k.updateTable("jobs").set(set as never).where("id", "=", id)], { rows: true });
 }
 
 /**

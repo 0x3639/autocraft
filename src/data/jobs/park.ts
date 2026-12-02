@@ -44,17 +44,29 @@ const WOKEN = { state: "queued", wake_key: null, wake_at: null } as const;
  */
 export async function parkJob(db: Db, id: number, o: { wakeAt: number; maxWaits: number; look: () => Promise<{ ready: boolean; keys: readonly string[]; calls: number[] }>; stampCalls?: (ids: number[], atMs: number) => Promise<void> }): Promise<"waiting" | "queued" | null> {
   const q = queryDb(db);
+  // The park commits its own transaction with its last statement; one it joins commits later.
+  const own = !db.inTransaction("write");
   return await jobsWrite(db, async () => {
     const { ready, keys, calls } = await o.look();
     const text = wakeKeyText(keys);
-    const r = await q.get(q.k.updateTable("jobs").set((eb) => ({
+    const park = (k: typeof q.k) => k.updateTable("jobs").set((eb) => ({
       ...(ready ? WOKEN : { state: "waiting", wake_key: text, wake_at: new Date(o.wakeAt).toISOString() }),
       waits: eb("waits", "+", 1), resumes: eb("resumes", "+", 1), pid: null, progress: null,
     })).where("id", "=", id).where("state", "=", "running").where("cancel_requested_at", "is", null).where("error", "is", null).where("waits", "<", o.maxWaits)
-      .returning("state"));
-    if (!r) return null;
-    await releaseLeases(db, { jobIds: [id] });
-    if (!ready && calls.length) await o.stampCalls?.(calls, o.wakeAt);
+      .returning("state");
+    const stamp = !ready && calls.length > 0 && o.stampCalls ? o.stampCalls : null;
+    let parked: boolean;
+    if (db.dialect === "postgres") {
+      // One statement: the park, and the release of the job's work leases once it parked; sent with the COMMIT when nothing follows.
+      const both = q.k.with("parked", (k) => park(k as typeof q.k)).with("released", (k) => k.deleteFrom("work_leases").where("job_id", "=", id)
+        .where((eb) => eb.exists(eb.selectFrom("parked").select(eb.lit(1).as("one")))).returning("key")).selectFrom("parked").select("state");
+      parked = (await q.batch([both], { commit: own && !stamp }))[0]!.rows.length > 0;
+    } else {
+      parked = !!await q.get(park(q.k));
+      if (parked) await releaseLeases(db, { jobIds: [id] });
+    }
+    if (!parked) return null;
+    if (stamp) await stamp(calls, o.wakeAt);
     return ready ? "queued" : "waiting";
   });
 }
@@ -82,9 +94,9 @@ export async function wakeJobs(db: Db, keys: readonly string[]): Promise<number>
 /** Wakes the parked jobs whose `wake_at` has come (the runner tick), or with `all` every parked job (`runner unpark`); returns their ids. */
 export async function wakeDue(db: Db, o: { now: string } | { all: true }): Promise<number[]> {
   const q = queryDb(db);
-  const rows = await atomically(db, 1, () => q.all(q.k.updateTable("jobs").set(WOKEN).where("state", "=", "waiting")
-    .$if("now" in o, (b) => b.where("wake_at", "<=", (o as { now: string }).now)).returning("id")));
-  return rows.map((r) => Number(r.id));
+  const [r] = await q.batch([q.k.updateTable("jobs").set(WOKEN).where("state", "=", "waiting")
+    .$if("now" in o, (b) => b.where("wake_at", "<=", (o as { now: string }).now)).returning("id")], { rows: true });
+  return r!.rows.map((x) => Number(x.id));
 }
 
 /** Parked jobs, oldest first: what each waits for and until when. */

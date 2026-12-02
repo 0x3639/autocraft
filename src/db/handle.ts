@@ -7,7 +7,7 @@ import { bytesRead } from "./bytes-read.ts";
 import { domainLockSql, domainLocks, domainsCover, RestartUnderWriter } from "./domains.ts";
 import { isConflict } from "./errors.ts";
 import { noteDomainRestart, noteDomainRetry, noteWriteLock, type LockKind } from "./lock-stats.ts";
-import type { DB, DbEvent, DbStats, Dialect, ListenOptions, NamedParams, ObserveOpts, Param, QueryOpts, Row, RunResult, Statement, Subscription, WriteOptions } from "./index.ts";
+import type { BatchResult, DB, DbEvent, DbStats, Dialect, ListenOptions, NamedParams, ObserveOpts, Param, QueryOpts, Row, RunResult, Statement, Subscription, WriteOptions } from "./index.ts";
 import type { QueryDb } from "./query-db.ts";
 import { refuseEnded } from "../runner/job-scope.ts";
 
@@ -41,6 +41,10 @@ export interface Tx {
   afterCommit?: (() => void | Promise<void>)[];
   /** Set by an engine that times its write BEGIN: ms from sending it until its locks were granted. */
   lockWaitMs?: number;
+  /** Set by an engine that sends a whole transaction in one round trip (Engine.batch): ms its locks were held, as the server measured. */
+  holdMs?: number;
+  /** Set by Engine.batch once it sent the transaction's COMMIT with its last statements: nothing more runs in it. */
+  committed?: boolean;
 }
 
 /** What a handle gives its engine. */
@@ -80,6 +84,12 @@ export interface Engine {
   scope(): Promise<Engine>;
   /** The transaction settings for `mode` (the driver turns them into its BEGIN). */
   configure(b: TransactionBuilder<DB>, mode: Tx["mode"]): TransactionBuilder<DB>;
+  /**
+   * Sends `statements` in one round trip: inside `tx` when it is open (and its COMMIT after them with `commit`), or, while `tx`
+   * is opening, as a write transaction of their own under `tx`'s locks, which the engine opens and commits in the same round
+   * trip and times (Tx.lockWaitMs, Tx.holdMs). Absent where a statement costs no round trip (SQLite), which runs them in turn.
+   */
+  batch?(statements: readonly CompiledQuery[], tx: Tx, o: { commit: boolean }): Promise<BatchResult[]>;
   /** A new listener on a connection of its own; absent where the backend has no notifications (SQLite). */
   listener?(): Listener;
   /**
@@ -800,24 +810,75 @@ export class Handle implements QueryDb {
     } finally {
       tx.state = "closed";
       if (settingsWriteHook && this.#settingsTx.has(tx)) settingsWriteHook(this);
-      if (site && lockedAt !== undefined) {
-        const holdMs = performance.now() - lockedAt;
-        // Without the engine's timing of BEGIN, the wait also counts the wait for a pooled connection.
-        const waitMs = tx.lockWaitMs ?? lockedAt - openedAt;
-        const kind: LockKind = tx.lock ? "named" : tx.rows ? "rows" : tx.shared ? "shared" : "writer";
-        noteWriteLock(kind, waitMs, holdMs);
-        if (holdMs > SLOW_HOLD_MS || waitMs > SLOW_WAIT_MS) {
-          const where = callSite(site);
-          noteSlowWrite(where, holdMs, waitMs);
-          const what = tx.lock ? `lock "${tx.lock}"` : tx.rows ? "row write" : tx.shared ? `shared write lock (${tx.locks!.join(", ")})` : "write lock";
-          console.warn(`db: ${what} waited ${Math.round(waitMs)} ms, held ${Math.round(holdMs)} ms by ${where}`);
-        }
-        if (this.#observers.size) this.#emit({ kind: "write-lock", holdMs, waitMs, site: this.#siteObservers ? callSite(site) : "", lock: kind });
-      }
+      // Without the engine's timing of BEGIN, the wait also counts the wait for a pooled connection.
+      if (site && lockedAt !== undefined) this.#noteLock(tx, site, tx.lockWaitMs ?? lockedAt - openedAt, performance.now() - lockedAt);
     }
     // Committed: outside the transaction and its lock now.
     for (const fn of tx.afterCommit ?? []) await runAfterCommit(fn);
     return value;
+  }
+
+  /** Counts a write transaction's lock wait and hold, logs a slow one with its site, and tells the observers. */
+  #noteLock(tx: Tx, site: Error, waitMs: number, holdMs: number): void {
+    const kind: LockKind = tx.lock ? "named" : tx.rows ? "rows" : tx.shared ? "shared" : "writer";
+    noteWriteLock(kind, waitMs, holdMs);
+    if (holdMs > SLOW_HOLD_MS || waitMs > SLOW_WAIT_MS) {
+      const where = callSite(site);
+      noteSlowWrite(where, holdMs, waitMs);
+      const what = tx.lock ? `lock "${tx.lock}"` : tx.rows ? "row write" : tx.shared ? `shared write lock (${tx.locks!.join(", ")})` : "write lock";
+      console.warn(`db: ${what} waited ${Math.round(waitMs)} ms, held ${Math.round(holdMs)} ms by ${where}`);
+    }
+    if (this.#observers.size) this.#emit({ kind: "write-lock", holdMs, waitMs, site: this.#siteObservers ? callSite(site) : "", lock: kind });
+  }
+
+  async batch(qs: readonly Compilable<unknown>[], opts: WriteOptions & { commit?: boolean } = {}): Promise<BatchResult[]> {
+    refuseEnded();
+    const compiled = qs.map((q) => q.compile());
+    if (!compiled.length) return [];
+    const m = this.#meters.getStore();
+    if (m) m.statements += compiled.length;
+    const send = this.#engine.batch?.bind(this.#engine);
+    const settings = compiled.find((c) => SETTINGS_WRITE.test(c.sql))?.sql ?? "";
+    return await this.#forgetting(() => this.#settingsWrite(settings, async () => {
+      const cur = this.#current();
+      // Inside an open transaction: #transaction checks that the locks fit, as for a nested write, and the statements join it.
+      if (cur) return await this.#transaction("write", async () => (send ? await send(compiled, cur, { commit: !!opts.commit }) : await this.#inTurn(compiled)), opts);
+      if (!send) return await this.write(() => this.#inTurn(compiled), opts);
+      return await this.#sendBatch(send, compiled, opts);
+    }));
+  }
+
+  /** A batch's statements one after another, in the open transaction (SQLite). */
+  async #inTurn(compiled: readonly CompiledQuery[]): Promise<BatchResult[]> {
+    const out: BatchResult[] = [];
+    for (const c of compiled) {
+      const r = await this.k.executeQuery(c);
+      out.push({ rows: [...r.rows] as Row[], changes: Number(r.numAffectedRows ?? 0n) });
+    }
+    return out;
+  }
+
+  /** A batch as a write transaction of its own, sent in one round trip; under domains, run again after a deadlock (as #declaredWrite). */
+  async #sendBatch(send: NonNullable<Engine["batch"]>, compiled: readonly CompiledQuery[], opts: WriteOptions): Promise<BatchResult[]> {
+    const locks = opts.locks?.length ? [...new Set(opts.locks)] : undefined;
+    if (locks && (opts.lock || opts.rows)) throw new Error("db.batch: `locks` goes with neither `lock` nor `rows`");
+    // Refuses a key of no known class before anything is sent.
+    if (locks) domainLocks(locks);
+    const site = siteError();
+    for (let attempt = 1; ; attempt++) {
+      const tx: Tx = { mode: "write", state: "opening", lockTimeoutMs: opts.lockTimeoutMs, lock: opts.lock, rows: opts.rows && !opts.lock, ...(locks ? { locks } : {}) };
+      try {
+        const out = await whileBusy(this, () => this.#als.run(tx, () => send(compiled, tx, { commit: true })));
+        this.#noteLock(tx, site, tx.lockWaitMs ?? 0, tx.holdMs ?? 0);
+        return out;
+      } catch (e) {
+        if (!tx.shared || attempt > DOMAIN_RETRIES || !(isConflict(e) || tx.conflict !== undefined)) throw e;
+        noteDomainRetry();
+        await new Promise((r) => setTimeout(r, domainBackoffMs(attempt)));
+      } finally {
+        tx.state = "closed";
+      }
+    }
   }
 
   observe(fn: (e: DbEvent) => void, o?: ObserveOpts): () => void {
