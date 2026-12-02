@@ -6,6 +6,8 @@
 // It is used only where a home org is meant: the sync lists its repos, and a bare ref (`craft-libs#12`) a person or model
 // wrote names a repo of it. It is never a repo's owner by default.
 import { envVar } from "./env.ts";
+import type { ItemKey } from "./item/contract.ts";
+import type { PrRef } from "./task/kinds/repin-manifest.ts";
 import { outsideJob } from "./runner/job-scope.ts";
 import { markUnsent } from "./github/unsent.ts";
 
@@ -132,6 +134,13 @@ export function ownerOf(repo: string): string {
 
 /** Whether `repo` is known and `owner` (any case) owns it. */
 export const ownedBy = (repo: string, owner: string): boolean => knownOwner(repo)?.toLowerCase() === owner.toLowerCase();
+
+/** The tracked repository a command's pull request names (case-insensitive name; the owner, when written, must match). */
+export function trackedDep(tracked: readonly string[], ref: PrRef): ItemKey | null {
+  const name = tracked.find((n) => n.toLowerCase() === ref.name.toLowerCase());
+  if (!name || (ref.owner !== null && !ownedBy(name, ref.owner))) return null;
+  return { repo: name, number: ref.number };
+}
 
 /** The instance's home owner, or null when none is set. */
 export function homeOwner(): string | null {
