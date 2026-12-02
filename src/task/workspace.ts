@@ -12,7 +12,7 @@ import type { WorkspaceRow } from "../data/build/index.ts";
 import { updateSession } from "../data/task/index.ts";
 import { envSettings, listEnvs, sessionEnvProblem } from "../build/envs.ts";
 import { guardedApi, inClusterApi, type KubeApi } from "../build/kube-api.ts";
-import { startSeedFetch } from "../build/workspace-fetch.ts";
+import { seedFetchSettled, startSeedFetch } from "../build/workspace-fetch.ts";
 import { availableToolchains, isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { cargoLocksDiffer, READY_LIMIT_MS, SEED_LIMIT_MS, sourceArchive } from "../build/workspace-launch.ts";
 import {
@@ -75,7 +75,8 @@ export async function sessionEnv(db: Db): Promise<string> {
 /**
  * A workspace ready at `seed.ref` for the session, recorded on the session as its workspace and head. The session's live one is
  * resumed when parked and reseeded at the seed, so every task starts from a clean tree (follow-up turns of a task keep theirs,
- * as they call this once); a lost one, or one whose reseed failed, is ended and made again once. A workspace that does not get
+ * as they call this once); the reseed first waits for a seed fetch still running on the workspace (seedFetchSettled). A lost
+ * one, or one whose reseed failed, is ended and made again once. A workspace that does not get
  * ready within the ready limit, or fails, is an infra failure of layer workspace.
  */
 export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env?: WorkspaceEnv): Promise<WorkspaceRef> {
@@ -108,6 +109,13 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
   const usable = !!cur && cur.repo === repo && cur.toolchain === toolchain && LIVE_STATES.includes(cur.state as WorkspaceStateName) && !(cur.state === "parked" && cur.resume_tries >= RESUME_TRIES);
   let id = usable ? cur!.id : await make(!cur ? null : cur.toolchain !== toolchain && cur.repo === repo ? `workspace ${cur.id} was made in ${cur.toolchain}, the repo builds in ${toolchain}` : `workspace ${cur.id} was ${cur.state}`);
   let seeded: { dependencies: DependencyFetch; upstreams?: UpstreamClones };
+  // A seed fetch an earlier task left running on the workspace, in this process or another, ends before the reseed swaps its tree.
+  if (usable) {
+    await seedFetchSettled(db, id, {
+      stop, now, ...(e.pollMs !== undefined && { pollMs: e.pollMs }),
+      onWait: () => e.log(`item session ${session.id}: workspace ${id} waits for its seed fetch to end before the reseed`),
+    });
+  }
   for (;;) {
     const ready = await readyRow(e, id);
     // A workspace a stop ended reads as lost: the stop, never a new workspace.
