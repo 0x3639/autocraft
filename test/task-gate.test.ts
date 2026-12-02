@@ -279,7 +279,7 @@ test("a change too large for a build task is a problem of the change, with no bu
   const lint = await lintOnPod(db, i, tree);
   assert.deepEqual(lint.map((p) => [p.step, p.code]), [["lint", "too-large"]]);
   const licences = await licencesOnPod(db, i, ["serde"], tree, () => true);
-  assert.ok(!(licences instanceof Map) && licences.failed.length > 0, JSON.stringify(licences));
+  assert.ok(!(licences instanceof Map) && licences.failed.length > 0 && licences.tooLarge === true, JSON.stringify(licences));
   const queued = (await (db as unknown as RawDb).prepare("SELECT count(*) AS n FROM build_tasks").get() as { n: number }).n;
   assert.equal(queued, 0);
 });

@@ -4,7 +4,7 @@
 // In a repo with no CI (design Q5) AutoCraft's build and test is the check: the gate runs it on every push, and a PR head no
 // gated push made gets its own build task (`queueBuildCheck`, sent as a `build-check` effect), whose end the facts read.
 import type { Db } from "../db/index.ts";
-import type { CannotBlock, GateInput, GateProblem, InfraLayer } from "./contract.ts";
+import type { CannotBlock, GateInput, GateProblem, InfraLayer, LicenceFailure } from "./contract.ts";
 import type { TreeReader } from "./protected.ts";
 import { BuildError } from "../build/envs.ts";
 import { createTask, MAX_PATCH_BYTES, warmKeyOf } from "../build/tasks.ts";
@@ -82,11 +82,12 @@ class ChangeTooLarge extends Error {
   }
 }
 
-const mib = (bytes: number): string => (bytes / (1024 * 1024)).toFixed(1);
+/** A size in exact bytes, with MiB in brackets, so a change just over the limit does not read as the limit's own size. */
+const sizeOf = (bytes: number): string => `${bytes.toLocaleString("en-US")} bytes (${(bytes / (1024 * 1024)).toFixed(1)} MiB)`;
 
 function tooLargeDetail(input: GateInput, bytes: number): string {
   const merge = input.parents?.[0] ? " (for a merge, the pull request's own change against its default-branch parent counts too)" : "";
-  return `The change is ${mib(bytes)} MiB as one patch on ${podBaseOf(input).slice(0, 8)}${merge}, and a build task takes at most ${mib(MAX_PATCH_BYTES)} MiB, so AutoCraft could not lint, build or check it. Make the change smaller: leave out generated, vendored or build-output files and large data files.`;
+  return `The change is ${sizeOf(bytes)} as one patch on ${podBaseOf(input).slice(0, 8)}${merge}, and a build task takes at most ${sizeOf(MAX_PATCH_BYTES)}, so AutoCraft could not lint, build or check it. Make the change smaller: leave out generated, vendored or build-output files and large data files.`;
 }
 
 /**
@@ -119,9 +120,9 @@ const tooLargeProblem = (e: unknown): GateProblem[] => {
   throw e;
 };
 
-/** A too-large change (ChangeTooLarge) as a licence lookup's `failed`; any other error is thrown again. */
-const tooLargeFailed = (e: unknown): { failed: string } => {
-  if (e instanceof ChangeTooLarge) return { failed: e.detail };
+/** A too-large change (ChangeTooLarge) as a licence lookup's `failed`, marked `tooLarge`; any other error is thrown again. */
+const tooLargeFailed = (e: unknown): LicenceFailure => {
+  if (e instanceof ChangeTooLarge) return { failed: e.detail, tooLarge: true };
   throw e;
 };
 
@@ -434,11 +435,11 @@ type Package = { name?: unknown; license?: unknown };
  * allowed list counts (`allowed`). `failed` when Cargo could not resolve the dependencies or the change is too large for a build
  * task: a problem of the change.
  */
-export async function licencesOnPod(db: Db, input: GateInput, crates: string[], tree: TreeReader, allowed: (spdx: string) => boolean): Promise<Map<string, string | null> | { failed: string }> {
+export async function licencesOnPod(db: Db, input: GateInput, crates: string[], tree: TreeReader, allowed: (spdx: string) => boolean): Promise<Map<string, string | null> | LicenceFailure> {
   return await licences(db, input, crates, tree, allowed).catch(tooLargeFailed);
 }
 
-async function licences(db: Db, input: GateInput, crates: string[], tree: TreeReader, allowed: (spdx: string) => boolean): Promise<Map<string, string | null> | { failed: string }> {
+async function licences(db: Db, input: GateInput, crates: string[], tree: TreeReader, allowed: (spdx: string) => boolean): Promise<Map<string, string | null> | LicenceFailure> {
   const plan = [{ name: "metadata", cmd: ["sh", "-c", METADATA_SCRIPT], network: "fetch" as const, timeoutSec: 900, artifacts: [METADATA_ARTIFACT, METADATA_ERR_ARTIFACT] }];
   const id = await queue(db, input, LICENCES_STEP, plan, tree, rustToolchainOf(await repoToolchain(db, input.repo)));
   await awaitBuildTask(db, id);
@@ -473,11 +474,11 @@ async function licences(db: Db, input: GateInput, crates: string[], tree: TreeRe
  * lockfile could not be installed, a package is not in node_modules after the install or the change is too large for a build
  * task: a problem of the change.
  */
-export async function npmLicencesOnPod(db: Db, input: GateInput, packages: NpmLicenceTarget[], tree: TreeReader, allowed: (spdx: string) => boolean): Promise<Map<string, string | null> | { failed: string }> {
+export async function npmLicencesOnPod(db: Db, input: GateInput, packages: NpmLicenceTarget[], tree: TreeReader, allowed: (spdx: string) => boolean): Promise<Map<string, string | null> | LicenceFailure> {
   return await npmLicences(db, input, packages, tree, allowed).catch(tooLargeFailed);
 }
 
-async function npmLicences(db: Db, input: GateInput, packages: NpmLicenceTarget[], tree: TreeReader, allowed: (spdx: string) => boolean): Promise<Map<string, string | null> | { failed: string }> {
+async function npmLicences(db: Db, input: GateInput, packages: NpmLicenceTarget[], tree: TreeReader, allowed: (spdx: string) => boolean): Promise<Map<string, string | null> | LicenceFailure> {
   const tc = await repoToolchain(db, input.repo);
   if (!isNodeToolchain(tc.toolchain)) return { failed: `the change adds npm packages, but ${input.repo} builds in ${tc.toolchain}, so their licences could not be read` };
   const id = await queue(db, input, LICENCES_STEP, nodeLicencePlan(packages), tree, tc.toolchain);
