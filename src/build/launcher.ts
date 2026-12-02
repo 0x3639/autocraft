@@ -43,6 +43,7 @@ import { WARM_TOOLCHAINS, appendTaskLogs, claimRun, failQueuedTasks, loadClaimIn
 import type { ClaimInputs, EnvRecord, PodRun, PodRunPatch } from "../data/build/index.ts";
 import type { Db } from "../db/index.ts";
 import { effect } from "../db/effects.ts";
+import { atomically, retryRows } from "../db/rows.ts";
 
 export const PASS_MS = 5000;
 /** Beyond a deadline Kubernetes should have enforced, the runner gives up on the pod itself. */
@@ -643,7 +644,8 @@ async function podLog(c: EnvCtx, run: Run, container: string, step: string, live
       }
       took = takeLog(text, pos, true);
     }
-    const done = await db.write(async () => {
+    // The task's log rows and its pod run's row only: a row write, so a log read never waits for the writer lock.
+    const wrote = await retryRows(db, () => atomically(db, 4, async () => {
       // A quarter of the chunk cap in characters stays under it in bytes.
       const pieces: string[] = [];
       for (let i = 0; i < took.text.length; i += MAX_CHUNK_BYTES / 4) pieces.push(took.text.slice(i, i + MAX_CHUNK_BYTES / 4));
@@ -652,12 +654,13 @@ async function podLog(c: EnvCtx, run: Run, container: string, step: string, live
       // Positions are kept only for the run's current pod.
       const kept = Object.fromEntries(Object.entries(positions).filter(([k]) => k !== id && k.startsWith(`${run.pod}/`)));
       if (!finished && took.pos) kept[id] = took.pos;
-      run.log_positions = JSON.stringify(kept);
-      if (finished) run.logged = JSON.stringify([...json<string[]>(run.logged, []), id]);
-      await patchRun(db, run.task_id, { logged: run.logged, log_positions: run.log_positions });
-      return finished;
-    });
-    if (done || live) return;
+      const patch = { log_positions: JSON.stringify(kept), logged: finished ? JSON.stringify([...json<string[]>(run.logged, []), id]) : run.logged };
+      await patchRun(db, run.task_id, patch);
+      return { finished, patch };
+    }));
+    run.log_positions = wrote.patch.log_positions;
+    run.logged = wrote.patch.logged;
+    if (wrote.finished || live) return;
   }
 }
 

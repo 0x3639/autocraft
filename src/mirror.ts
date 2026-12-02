@@ -19,6 +19,8 @@ import { classifyFailure, clearRepoFailure, recordRepoFailure } from "./sync-err
 import { exclusive } from "./async-seq.ts";
 import { isFenced } from "./db/fence.ts";
 import { emitMirrorChanges, mirrorBefore } from "./mirror-events.ts";
+import { itemDomain } from "./db/domains.ts";
+import { domainWrite } from "./db/domain-write.ts";
 import { formalReviews, gateRow, writerReviews } from "./merge/writer-reviews.ts";
 import { readGate } from "./merge/changes-requested.ts";
 import type { Db } from "./db/index.ts";
@@ -387,13 +389,18 @@ async function writeNodes(db: Db, nodes: readonly NodeWrite[], opts: { force?: b
     return [gateRow(w.repo, w.n.number, writerReviews(o.nodes), w.readAt ?? readAt)];
   });
   // What the write changed, compared and handed to the item core in its own transaction: the events commit with the items.
-  await db.write(async () => {
+  // Under the page's item domains, which hold its mirror rows, so pages of other items and the item core's steps for them run
+  // alongside. A new author binding or another item's links run it again under the writer lock; the queued calls of items it
+  // ends are withdrawn in it, by compare-and-sets on their state, as the item core's steps withdraw theirs.
+  const write = async (): Promise<void> => {
     const before = await mirrorBefore(db, keys, entries.filter((e) => e.detail === "full").map((e) => ({ repo: e.repo, number: e.row.number })));
     if (entries.length) await saveItems(db, entries, { readAt, force: opts.force });
     if (gates.length) await saveGates(db, gates);
     if (opts.inside) await opts.inside();
     await emitMirrorChanges(db, keys, before);
-  });
+  };
+  if (keys.length) await domainWrite(db, keys.map(itemDomain), "the mirror rows of other items", write);
+  else await db.write(write);
   if (opts.client) for (const t of truncated) await readTruncatedGate(db, opts.client, t.repo, t.number);
 }
 

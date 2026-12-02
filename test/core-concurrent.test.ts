@@ -13,6 +13,7 @@ import type { Db } from "./helpers/raw-db.ts";
 import { isLockTimeout } from "../src/db/errors.ts";
 import { envDomain, forgetDomainSetting, itemDomain, JOBS_DOMAIN, mergeDomain, paceDomain, streamDomain, WORKSPACE_SLOTS } from "../src/db/domains.ts";
 import { openBurst, recordCarLanded, releaseEjection } from "../src/data/merge/train.ts";
+import { writeItemNode } from "../src/mirror.ts";
 import { claimCliJob, claimJob, enqueueJobs, loadJobs, type NewJob } from "../src/data/jobs/index.ts";
 import { takeWriteLockTimes } from "../src/db/lock-stats.ts";
 import { tripStage, resumeTrips } from "../src/data/control/trips.ts";
@@ -642,6 +643,57 @@ test("merge domain: an item step that releases an ejection runs again under the 
 });
 
 // ---- workspace and gh-pace domains ----------------------------------------------------------------------------------------
+
+// ---- the item domain: the mirror's sync writes ---------------------------------------------------------------------------
+
+const issueNode = (repo: string, number: number, title: string) => ({
+  __typename: "Issue", repository: { name: repo }, number, title, body: "", url: `u${number}`, author: { login: "x" },
+  authorAssociation: "NONE", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-12-01T10:00:00Z", closedAt: null, state: "OPEN",
+  labels: { nodes: [] }, assignees: { nodes: [] }, commentCount: { totalCount: 0 }, stateReason: null, comments: { nodes: [] },
+});
+
+test("item domain: a sync write of an item runs beside another item's held write and waits for its own item's", { skip: needsPg, timeout: 60_000 }, async () => {
+  const t = await testDatabase();
+  const holds: { release: () => void }[] = [];
+  try {
+    const [a, b] = [await t.open({ app: true }), await t.open({ app: true })];
+    await setDomains(a, "item");
+    const held = holdOpenWrite(a, [itemDomain({ repo: "app", number: 1 })]);
+    holds.push(held);
+    await sleep(100);
+    assert.ok(await settlesWithin(writeItemNode(b, "app", issueNode("app", 2, "two")), 5_000), "another item's sync write does not wait");
+    const own = writeItemNode(b, "app", issueNode("app", 1, "one"));
+    assert.equal(await settlesWithin(own, 300), false, "the item's own sync write waits for its held write");
+    held.release();
+    await Promise.all([held.done, own]);
+    const titles = (await a.prepare("SELECT number, title FROM items WHERE repo = 'app' ORDER BY number").all() as { number: number; title: string }[]).map((r) => `${r.number}:${r.title}`);
+    assert.deepEqual(titles, ["1:one", "2:two"]);
+  } finally {
+    for (const h of holds) h.release();
+    await t.close();
+  }
+});
+
+test("item domain: a sync write that binds a new author id runs again under the writer lock exclusive, after another item's held write", { skip: needsPg, timeout: 60_000 }, async () => {
+  const t = await testDatabase();
+  const holds: { release: () => void }[] = [];
+  try {
+    const [a, b] = [await t.open({ app: true }), await t.open({ app: true })];
+    await setDomains(a, "item");
+    const held = holdOpenWrite(a, [itemDomain({ repo: "app", number: 99 })]);
+    holds.push(held);
+    await sleep(100);
+    const write = writeItemNode(b, "app", { ...issueNode("app", 3, "three"), author: { login: "newcomer", __typename: "User", databaseId: 42 } });
+    assert.equal(await settlesWithin(write, 300), false, "the binding waits for the held write");
+    held.release();
+    await Promise.all([held.done, write]);
+    const bound = await a.prepare("SELECT id FROM author_ids WHERE login = 'newcomer'").get() as { id: number } | undefined;
+    assert.equal(Number(bound?.id), 42);
+  } finally {
+    for (const h of holds) h.release();
+    await t.close();
+  }
+});
 
 test("claims of many items over the workspace slots take only the free slots, beside other items' writes; build claims of one environment take a task once", { skip: needsPg, timeout: 60_000 }, async () => {
   const t = await testDatabase();

@@ -27,6 +27,7 @@ import { loadTakerSignature } from "../data/runners/index.ts";
 import { trackedNames } from "../repos.ts";
 import { refreshOutsideHolds } from "../outside.ts";
 import type { Db } from "../db/index.ts";
+import { atomically, retryRows } from "../db/rows.ts";
 
 /** Fallback only: the planner normally runs on a content change, a finished job or a wait coming due. */
 export const PLAN_EVERY_MS = 5 * 60_000;
@@ -734,10 +735,11 @@ export async function planDue(db: Db, nowMs: number = Date.now(), read?: PlanDue
   if (!changed && plannedAt !== null && nowMs - planned < PLAN_EVERY_MS && !woken) return false;
   // The pass about to run sets the next wake time when it is applied. With the switch off nothing is applied, so a
   // wake time that has passed would stay and make every tick plan again.
-  await db.write(async () => {
+  // The planner's marks only, each replaced whole: a row write (as saveLaneState's marks alone are).
+  await retryRows(db, () => atomically(db, 2, async () => {
     await saveLaneState(db, [{ kind: "mark", step: MARK_SEQS_SEEN, value: sig }, { kind: "mark", step: MARK_PLANNED_AT, value: new Date(nowMs).toISOString() }]);
     if (woken) await removeLaneState(db, [{ kind: "mark", step: MARK_WAKE_AT }]);
-  });
+  }));
   return true;
 }
 

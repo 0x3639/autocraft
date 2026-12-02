@@ -1,6 +1,7 @@
 // Sync bookkeeping: `sync_state`, runs, requests and repo failures (M02 mirror-b).
 // reads: control.tracked_repos
 import type { Db } from "../../db/index.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import { COLUMNS } from "../../db/types.ts";
@@ -112,11 +113,13 @@ export async function loadSyncRequests(db: Db, limit: number): Promise<SyncReque
 export async function removeSyncRequests(db: Db, rows: { repo: string; number: number; requestedAt: string }[]): Promise<void> {
   if (!rows.length) return;
   const q = queryDb(db);
-  await db.write(async () => {
-    for (const part of kx.chunks(rows)) {
+  // Each request named with its time, so one queued again since stays: a row write.
+  const parts = kx.chunks(rows);
+  await retryRows(db, () => atomically(db, parts.length, async () => {
+    for (const part of parts) {
       await q.run(q.k.deleteFrom("main.sync_requests").where(kx.tupleIn(db, ["repo", "number", "requested_at"], part.map((r) => [r.repo, r.number, r.requestedAt]), ["text", "bigint", "text"])));
     }
-  });
+  }));
 }
 
 /** Whether any request is queued, or with `of` one for that item. */
