@@ -14,6 +14,8 @@ import { fenceSql } from "./fence.ts";
 import { CHANNEL, listensViaParent, parentListener } from "./ipc-listener.ts";
 import { DOMAINS_SETTING, DOMAINS_TTL_MS, classOf, domainLockSql, domainLocks, domainSettingGeneration, parseDomainClasses, type DomainClass } from "./domains.ts";
 import { AnswerTimeout, ConnectionLost, isConflict, isConnectionLost, lostAfterWaiting, neverSent } from "./errors.ts";
+import { noteSerialFailure, noteSerialRetry } from "./lock-stats.ts";
+import { defaultWriteMode, gateSql, parseWriteMode, SERIAL_TRIES, serialBackoffMs, SerializationGaveUp, WRITE_GATE, WRITE_MODE_SETTING, type WriteMode } from "./write-mode.ts";
 import { COLUMNS } from "./types.ts";
 
 /**
@@ -484,47 +486,72 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
     lockWrites(conn);
     await setSession((text) => conn.executeQuery(raw(text)), sessionSettings, "pool connections", (l) => console.warn(l));
   };
-  // Locks are taken in one order: domains, writer, named, fence, streams. A write takes the writer lock exclusive unless it
-  // names a lock or writes rows only (WriteOptions.rows); those take it only while `row_writes` is "off" (a named one only in
-  // a fenced process, where it took it before the fence lock existed). A write with domains (WriteOptions.locks) whose
+  // Locks are taken in one order: domains, gate, writer, named, fence, streams. A write takes the writer lock exclusive unless
+  // it names a lock or writes rows only (WriteOptions.rows); those take it only while `row_writes` is "off" (a named one only
+  // in a fenced process, where it took it before the fence lock existed). A write with domains (WriteOptions.locks) whose
   // classes are all enabled (`tx.shared`) takes it shared: first its domains' locks, in their one order (src/db/domains.ts),
   // so its wait for a domain holds no writer lock and keeps no exclusive writer waiting, nor the shared requests queued
-  // behind one; then the writer lock, the fence and its declared stream locks. Nothing that holds the writer lock waits for a
-  // domain lock (a nested write under other domains throws or runs again under the writer lock exclusive), so no cycle forms;
-  // every writer takes stream locks after the writer lock (Db.lockStreams). It is all one round trip, whose statements the
-  // server runs in this order. A fenced process (src/db/fence.ts) checks its epoch under its fence lock.
-  const beginWrite = (tx: Tx | undefined) => {
+  // behind one; then the gate, the writer lock, the fence and its declared stream locks. Nothing that holds the writer lock
+  // waits for a domain lock (a nested write under other domains throws or runs again under the writer lock exclusive), so no
+  // cycle forms; every writer takes stream locks after the writer lock (Db.lockStreams). A serializable write
+  // (`tx.serializable`, src/db/write-mode.ts) takes the gate ROW EXCLUSIVE and no writer or domain lock, then the fence and
+  // its stream locks. A write under the writer lock takes the gate SHARE (shared) or EXCLUSIVE (exclusive) before it. It is
+  // all one round trip, whose statements the server runs in this order. A fenced process (src/db/fence.ts) checks its epoch
+  // under its fence lock.
+  const beginWrite = (tx: Tx | undefined, gate: boolean) => {
     const fence = fenceSql();
+    const head = (level: string): string => `BEGIN ISOLATION LEVEL ${level}; SET LOCAL lock_timeout = ${lockTimeout(tx)}`;
+    const sql = (ls: ReturnType<typeof domainLocks>) => domainLockSql(ls).map((l) => `; ${l}`).join("");
+    const streamsOf = (locks: ReturnType<typeof domainLocks>) => sql(locks.filter((l) => l.cls === "stream"));
+    const gated = (mode: Parameters<typeof gateSql>[0]): string => (gate ? `; ${gateSql(mode)}` : "");
+    if (tx?.serializable) return `${head("SERIALIZABLE")}${gated("ROW EXCLUSIVE")}${fence}${tx.locks ? streamsOf(domainLocks(tx.locks)) : ""}`;
     if (tx?.shared && tx.locks) {
       const locks = domainLocks(tx.locks);
-      const sql = (ls: typeof locks) => domainLockSql(ls).map((l) => `; ${l}`).join("");
-      const domains = sql(locks.filter((l) => l.cls !== "stream")), streams = sql(locks.filter((l) => l.cls === "stream"));
-      return `BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = ${lockTimeout(tx)}${domains}; SELECT pg_advisory_xact_lock_shared(${WRITER_LOCK})${fence}${streams}`;
+      const domains = sql(locks.filter((l) => l.cls !== "stream"));
+      return `${head("READ COMMITTED")}${domains}${gated("SHARE")}; SELECT pg_advisory_xact_lock_shared(${WRITER_LOCK})${fence}${streamsOf(locks)}`;
     }
-    const writer = `SELECT pg_advisory_xact_lock(${WRITER_LOCK})`;
+    const writer = [...(gate ? [gateSql("EXCLUSIVE")] : []), `SELECT pg_advisory_xact_lock(${WRITER_LOCK})`];
     const locks = [
-      ...(!tx?.lock && !tx?.rows ? [writer] : tx?.rows || fence ? [ROWS_GATE] : []),
+      ...(!tx?.lock && !tx?.rows ? writer : tx?.rows || fence ? [ROWS_GATE] : []),
       ...(tx?.lock ? [`SELECT pg_advisory_xact_lock(${NAMED_LOCKS}, hashtext(${quoteLiteral(tx.lock)}))`] : []),
     ];
-    return `BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = ${lockTimeout(tx)}${locks.map((l) => `; ${l}`).join("")}${fence}`;
+    return `${head("READ COMMITTED")}${locks.map((l) => `; ${l}`).join("")}${fence}`;
   };
   /**
-   * The domain classes `writer_lock_domains` enables, as this process last read it: read again on the transaction's own
-   * connection, before its BEGIN, once DOMAINS_TTL_MS passed (or forgetDomainSetting was called). A failed read counts
-   * as none enabled (the writer lock exclusive) and is tried again at the next declared write.
+   * The settings that shape a write's BEGIN, as this process last read them: the domain classes `writer_lock_domains`
+   * enables and the mode `pg_write_mode` picks, with whether the database has the write gate (a database made from a
+   * schema of its own, as some tests make, has none: its writes take no gate). Read again on the transaction's own
+   * connection, before its BEGIN, once DOMAINS_TTL_MS passed (or forgetDomainSetting was called). A failed read keeps what
+   * was read before, or counts as no class enabled, `lock` (the writer lock exclusive) and no gate, and is tried again at
+   * the next write.
    */
-  let domainSetting: { at: number; generation: number; classes: ReadonlySet<DomainClass> } | undefined;
-  const enabledClasses = async (conn: K.DatabaseConnection): Promise<ReadonlySet<DomainClass>> => {
+  type WriteSettings = { classes: ReadonlySet<DomainClass>; mode: WriteMode; gate: boolean };
+  let writeSetting: (WriteSettings & { at: number; generation: number }) | undefined;
+  const writeSettings = async (read: (q: K.CompiledQuery) => Promise<K.QueryResult<unknown>>): Promise<WriteSettings> => {
     const now = performance.now();
     const generation = domainSettingGeneration();
-    if (domainSetting && domainSetting.generation === generation && now - domainSetting.at < DOMAINS_TTL_MS) return domainSetting.classes;
+    if (writeSetting && writeSetting.generation === generation && now - writeSetting.at < DOMAINS_TTL_MS) return writeSetting;
     try {
-      const r = await conn.executeQuery<{ value: string | null }>(raw(`SELECT value FROM settings WHERE key = ${quoteLiteral(DOMAINS_SETTING)}`));
-      domainSetting = { at: now, generation, classes: parseDomainClasses(r.rows[0]?.value) };
-      return domainSetting.classes;
+      const r = await read(raw(`SELECT key, value FROM settings WHERE key IN (${quoteLiteral(DOMAINS_SETTING)}, ${quoteLiteral(WRITE_MODE_SETTING)})
+        UNION ALL SELECT '', to_regclass(${quoteLiteral(WRITE_GATE)})::text`));
+      const value = (key: string) => (r.rows as { key: string; value: string | null }[]).find((x) => x.key === key)?.value;
+      const mode = value(WRITE_MODE_SETTING);
+      writeSetting = { at: now, generation, classes: parseDomainClasses(value(DOMAINS_SETTING)), mode: mode == null ? defaultWriteMode() : parseWriteMode(mode), gate: !!value("") };
+      return writeSetting;
     } catch {
-      return new Set();
+      return writeSetting ?? { classes: new Set(), mode: defaultWriteMode(), gate: false };
     }
+  };
+  /**
+   * Sets how a write transaction `tx` begins from the settings (serializable, or under the writer lock shared or exclusive)
+   * and returns whether it takes the gate.
+   */
+  const shapeWrite = async (tx: Tx, read: (q: K.CompiledQuery) => Promise<K.QueryResult<unknown>>): Promise<boolean> => {
+    if (tx.rows || tx.lock) return false;
+    const s = await writeSettings(read);
+    tx.serializable = s.mode === "serializable" && !tx.global;
+    tx.shared = !tx.serializable && !tx.global && !!tx.locks?.length && tx.locks.every((k) => s.classes.has(classOf(k) as DomainClass));
+    return s.gate;
   };
   /** Connections between their BEGIN and its COMMIT or ROLLBACK. */
   const inTransaction = new WeakSet<K.DatabaseConnection>();
@@ -563,18 +590,32 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
           throw safeIf(e, !inTx && !TX_CONTROL.test(q.sql) && (readsOnly(q.sql) || neverSent(e)));
         }
       }
-      let committing = false;
-      try {
-        await run(raw(beginWrite(undefined)));
-        const r = await run<R>(q);
-        committing = true;
-        await run(raw("COMMIT"));
-        return r;
-      } catch (e) {
-        markBroken(e);
-        await run(raw("ROLLBACK")).catch(() => undefined);
-        // The server rolls back the open transaction of a connection that broke; only a COMMIT that went out may have committed.
-        throw safeIf(e, !committing || neverSent(e));
+      // A serializable statement that fails on a conflict committed nothing: it runs again, as a write transaction would.
+      const lone: Tx = { mode: "write", state: "opening" };
+      const gate = await shapeWrite(lone, run);
+      for (let attempt = 1; ; attempt++) {
+        let committing = false;
+        try {
+          await run(raw(beginWrite(lone, gate)));
+          const r = await run<R>(q);
+          committing = true;
+          await run(raw("COMMIT"));
+          return r;
+        } catch (e) {
+          markBroken(e);
+          await run(raw("ROLLBACK")).catch(() => undefined);
+          if (lone.serializable && isConflict(e) && !fromBrokenConnection(e)) {
+            if (attempt >= SERIAL_TRIES) {
+              noteSerialFailure();
+              throw new SerializationGaveUp(attempt, e);
+            }
+            noteSerialRetry();
+            await new Promise((r) => setTimeout(r, serialBackoffMs(attempt)));
+            continue;
+          }
+          // The server rolls back the open transaction of a connection that broke; only a COMMIT that went out may have committed.
+          throw safeIf(e, !committing || neverSent(e));
+        }
       }
     };
   };
@@ -590,18 +631,15 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
       }
     }
 
-    // One round trip opens the transaction: BEGIN, its settings and, for a write, the writer lock. A write runs READ
-    // COMMITTED under the one writer lock, so writes see each other's commits in order as on SQLite; a read is one
-    // REPEATABLE READ snapshot that refuses writes.
+    // One round trip opens the transaction: BEGIN, its settings and, for a write, its locks. A write runs READ COMMITTED
+    // under the one writer lock, so writes see each other's commits in order as on SQLite, or SERIALIZABLE
+    // (src/db/write-mode.ts); a read is one REPEATABLE READ snapshot that refuses writes.
     override async beginTransaction(conn: K.DatabaseConnection, settings: K.TransactionSettings): Promise<void> {
       const tx = ctx.tx();
       if (tx) tx.conn = conn;
-      if (tx?.mode === "write" && tx.locks?.length && settings.accessMode !== "read only") {
-        const enabled = await enabledClasses(conn);
-        tx.shared = tx.locks.every((k) => enabled.has(classOf(k) as DomainClass));
-      }
+      const gate = tx?.mode === "write" && settings.accessMode !== "read only" ? await shapeWrite(tx, (q) => conn.executeQuery(q)) : false;
       inTransaction.add(conn);
-      const text = settings.accessMode === "read only" ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : beginWrite(tx);
+      const text = settings.accessMode === "read only" ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : beginWrite(tx, gate);
       try {
         const sent = performance.now();
         await conn.executeQuery(raw(text));
@@ -718,14 +756,11 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
         return all.slice(0, statements.length).map(batchResult);
       }
       return await on(undefined, async (conn) => {
-        if (tx.locks?.length) {
-          const enabled = await enabledClasses(conn);
-          tx.shared = tx.locks.every((k) => enabled.has(classOf(k) as DomainClass));
-        }
+        const gate = await shapeWrite(tx, (q) => conn.executeQuery(q));
         tx.conn = conn;
         inTransaction.add(conn);
         try {
-          const all = await send(conn, [beginWrite(tx), BATCH_CLOCK, ...body, BATCH_CLOCK, "COMMIT"]);
+          const all = await send(conn, [beginWrite(tx, gate), BATCH_CLOCK, ...body, BATCH_CLOCK, "COMMIT"]);
           // BEGIN's text holds several statements: the batch's own results are counted from the end.
           const end = all.length - 2, start = end - statements.length;
           const ms = (r: Pg.QueryResult | undefined): number => Number((r?.rows[0] as { ms?: unknown } | undefined)?.ms ?? 0);

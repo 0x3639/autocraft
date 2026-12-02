@@ -3338,6 +3338,10 @@ export interface Workspaces {
   served_until: string | null;
 }
 
+export interface WriteGate {
+  id: Generated<number>;
+}
+
 export interface WritePace {
   at: string;
   identity: string;
@@ -3600,6 +3604,7 @@ export interface DB {
   workspace_calls: WorkspaceCalls;
   workspace_sessions: WorkspaceSessions;
   workspaces: Workspaces;
+  write_gate: WriteGate;
   write_pace: WritePace;
   "main.access": Access;
   "main.account_usage_samples": AccountUsageSamples;
@@ -3856,6 +3861,7 @@ export interface DB {
   "main.workspace_calls": WorkspaceCalls;
   "main.workspace_sessions": WorkspaceSessions;
   "main.workspaces": Workspaces;
+  "main.write_gate": WriteGate;
   "main.write_pace": WritePace;
 }
 
@@ -4116,6 +4122,7 @@ export const COLUMNS = {
   workspace_calls: ["id", "workspace_id", "n", "tool", "args", "state", "result", "created_at", "started_at", "deadline_at", "finished_at", "run_id", "agent_login", "progress", "parent_id", "held_by"],
   workspace_sessions: ["id", "kind", "repo", "base_sha", "item", "prompt", "env_id", "keep", "deadline_sec", "state", "outcome", "workspace_id", "remote_call_id", "job_id", "requested_by", "for_login", "created_at", "updated_at", "ended_at"],
   workspaces: ["id", "repo", "base_sha", "base_commit", "app", "env_id", "state", "state_at", "pod", "pod_created_at", "create_tries", "pvc", "node", "limits", "checkpoint", "checkpoint_at", "last_call_at", "next_call", "error", "owner", "created_at", "updated_at", "ended_at", "remote_call_id", "volume_fresh", "resume_tries", "checkpoint_error", "restored", "restored_at", "layout", "prepared", "warm", "warm_commit", "fail_kind", "toolchain", "served_by", "served_until"],
+  write_gate: ["id"],
   write_pace: ["at", "identity", "owner"],
 } as const;
 

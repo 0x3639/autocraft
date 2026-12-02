@@ -779,8 +779,8 @@ test("20 writers on one GitHub pace key book exactly its budget; another key's w
     const at = new Date().toISOString();
     const pace = { identity: "app", owner: "org", bulk: false };
     const write = (db: Db, p = pace) => beginWrite(db, { at, login: "autocraft", action: "comment", target: `${p.owner}/app#1`, details: { identity: p.identity }, pace: p });
-    // The minute's budget is 60: 52 writes leave room for 8.
-    for (let i = 0; i < 52; i++) assert.ok("id" in await write(check));
+    // The minute's budget is 80: 72 writes leave room for 8.
+    for (let i = 0; i < 72; i++) assert.ok("id" in await write(check));
     const results = await Promise.all(Array.from({ length: 20 }, (_, i) => write(workers[i % workers.length]!)));
     assert.equal(results.filter((r) => "id" in r).length, 8, "the writers booked the room left and no more");
     assert.ok(results.filter((r) => "wait" in r).every((r) => "wait" in r && r.wait > 0));
@@ -795,6 +795,53 @@ test("20 writers on one GitHub pace key book exactly its budget; another key's w
     held.release();
     await held.done;
     assert.ok("wait" in await same, "the full key refuses it");
+  } finally {
+    await t.close();
+  }
+});
+
+// `pg_write_mode` serializable (src/db/write-mode.ts): read-then-write increments of one row from 4 connections conflict,
+// run again and all land, each queued effect running once; a global write waits for a serializable write under way, and a
+// serializable write that waited for a global one reads what it committed (the write gate).
+test("serializable writes of one row run again on a conflict and all land, with each afterCommit effect once; the write gate keeps global writes apart", { skip: needsPg, timeout: 60_000 }, async () => {
+  const t = await testDatabase(`${SCHEMA}; CREATE TABLE write_gate (id INTEGER PRIMARY KEY)`);
+  try {
+    const dbs: Db[] = [];
+    for (let i = 0; i < 4; i++) dbs.push(await t.open());
+    const [a, b] = dbs as [Db, Db];
+    await a.prepare("INSERT INTO settings (key, value) VALUES ('pg_write_mode', 'serializable')").run();
+    await a.prepare("INSERT INTO r (id, v) VALUES (1, 0)").run();
+    forgetDomainSetting();
+    takeWriteLockTimes();
+    let effects = 0;
+    const bump = (db: Db) => db.write(async () => {
+      const { v } = await db.prepare("SELECT v FROM r WHERE id = 1").get() as { v: number };
+      await sleep(5);
+      await db.prepare("UPDATE r SET v = ? WHERE id = 1").run(v + 1);
+      db.afterCommit(() => { effects++; });
+    });
+    await Promise.all(dbs.map(async (db) => { for (let i = 0; i < 5; i++) await bump(db); }));
+    assert.equal((await a.prepare("SELECT v FROM r WHERE id = 1").get() as { v: number }).v, 20, "every increment landed once");
+    assert.equal(effects, 20, "each write's effect ran once, after its commit");
+    assert.ok((takeWriteLockTimes().serialRetries ?? 0) > 0, "the clashing writes ran again");
+
+    let release!: () => void;
+    const held = new Promise<void>((r) => { release = r; setTimeout(r, 30_000).unref(); });
+    const open = a.write(async () => { await a.prepare("SELECT v FROM r WHERE id = 1").get(); await held; });
+    await sleep(100);
+    await assert.rejects(b.write(() => b.prepare("UPDATE r SET v = 0 WHERE id = 2").run(), { global: true, lockTimeoutMs: 300 }), isLockTimeout, "a global write waits for a serializable one");
+    release();
+    await open;
+
+    let go!: () => void;
+    const hold = new Promise<void>((r) => { go = r; setTimeout(r, 30_000).unref(); });
+    const global = a.write(async () => { await a.prepare("UPDATE r SET v = 100 WHERE id = 1").run(); await hold; }, { global: true });
+    await sleep(100);
+    const read = b.write(async () => (await b.prepare("SELECT v FROM r WHERE id = 1").get() as { v: number }).v);
+    await sleep(100);
+    go();
+    await global;
+    assert.equal(await read, 100, "the serializable write waited for the global one and read its commit");
   } finally {
     await t.close();
   }

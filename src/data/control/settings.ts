@@ -5,6 +5,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { Db } from "../../db/index.ts";
 import { onSettingsWrite } from "../../db/handle.ts";
 import { parseDomainClasses } from "../../db/domains.ts";
+import { parseWriteMode, type WriteMode } from "../../db/write-mode.ts";
 import { parsePoolSteps, poolStepsText } from "../../runner/pool-steps.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
@@ -89,6 +90,11 @@ export const SETTINGS = {
    */
   workspaceToolHost: reg<"job" | "pool">("workspace_tool_host", "text", "job", { live: true, owner: "jobs", shown: false }, (r) => (r === "pool" ? "pool" : "job")),
   writerLockDomains: reg("writer_lock_domains", "text", "none", { live: true, owner: "control", shown: false }, (r) => [...parseDomainClasses(r)].join(",") || "none"),
+  /**
+   * How Postgres write transactions keep apart (src/db/write-mode.ts): `lock`, the writer lock, or `serializable`,
+   * SERIALIZABLE transactions run again on a conflict. Each process reads it at a write's BEGIN, at most DOMAINS_TTL_MS old.
+   */
+  pgWriteMode: reg<WriteMode>("pg_write_mode", "text", "lock", { live: true, owner: "control", shown: false }, parseWriteMode),
   /**
    * Whether a task run that only waits (a model call no Task Runner took yet, a workspace pod starting) parks its job: the job
    * gives up its process as `waiting` and an event or the runner tick wakes it (src/runner/park.ts). Read when a job starts;

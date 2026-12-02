@@ -92,6 +92,14 @@ export interface WriteOptions {
    * (SQLite, and a rowWrites handle without a fence) it runs as that statement alone, with no transaction around it.
    */
   lone?: boolean;
+  /**
+   * Postgres: a truly global write, which no other write may run beside (the leader takeover): READ COMMITTED under the
+   * writer lock exclusive in either `pg_write_mode` (src/db/write-mode.ts), with the gate taken EXCLUSIVE, so it waits for
+   * every serializable and lock-mode write under way and they wait for it. Row writes and named-lock writes still run
+   * beside it, as beside any exclusive write. Inside an open transaction it joins only one under the writer lock
+   * exclusive. SQLite ignores it.
+   */
+  global?: boolean;
 }
 
 /** One event for `db.observe`. */
@@ -213,7 +221,8 @@ export interface Db {
   meter<T>(fn: () => Promise<T>): Promise<{ value: T; stats: DbStats }>;
   /**
    * Inside a write transaction (a joined nested write included): queues `fn` to run once that transaction has committed,
-   * in the order queued, before `db.write` returns; a rollback drops the queue. Anywhere else it runs `fn` at once,
+   * in the order queued, before `db.write` returns; a rollback drops the queue, also that of a serializable try that runs
+   * again (src/db/write-mode.ts), whose next try queues its own. Anywhere else it runs `fn` at once,
    * synchronously. An error from `fn`, thrown or rejected, is logged and never reaches the caller.
    */
   afterCommit(fn: () => void | Promise<void>): void;
