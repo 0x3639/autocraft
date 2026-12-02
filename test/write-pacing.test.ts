@@ -65,8 +65,8 @@ test("after a secondary-limit failure the key waits until 60 s after it", async 
 
 test("bulk label writes stop at half the hourly budget while other writes continue", async () => {
   const s = await setup("app");
-  for (let i = 0; i < 200; i++) {
-    s.advance(17_000);
+  for (let i = 0; i < 250; i++) {
+    s.advance(14_000);
     await s.post();
   }
   const g = { scope: "item", repo: "app1", number: 1, as: "app" } as never;

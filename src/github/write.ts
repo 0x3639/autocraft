@@ -140,7 +140,7 @@ async function laneQuery(w: Writer, g: Guarded | Grant, q: Querier, kind: WriteK
 // per (identity, repo owner) under a margin, inside begin(), so every write path is covered. Operator presses (`user:`
 // identities) and the writes in UNPACED_ACTIONS, which create no content, are neither held back nor counted; a failure of
 // an unpaced write that names a secondary rate limit still pauses the key.
-export const PACE_PER_MINUTE = 60;
+export const PACE_PER_MINUTE = 80;
 /** Bulk writes (the label writes of the labels-apply step, the PR status comments) start only while the key has used less than a share of each limit, so they leave room for the writes that move PRs. */
 const BULK_ACTIONS = new Set(["labels-apply", "pr-status-comment", "pr-status-comment-edit", "merge-check-update", "ci-check-update"]);
 const UNPACED_ACTIONS = new Set(["webhook-redeliver", "ci-run-approve", "ci-cancel", "ci-rerun", "car-branch-delete"]);
