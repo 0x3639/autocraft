@@ -3,7 +3,7 @@ import type { Expression, SqlBool } from "kysely";
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { batches, greatest, inList, least, schemaEb, tupleIn, valuesTable, ref, type Eb } from "../../db/kx.ts";
-import { approvedLaneJob, resumingJobs } from "../jobs/fragments.ts";
+import { approvedLaneJob, openRunCall, resumingJobs } from "../jobs/fragments.ts";
 import { loadJobs } from "../jobs/index.ts";
 import { adoptableCall } from "./fragments.ts";
 import { finishCalls } from "./calls-unlease.ts";
@@ -176,10 +176,14 @@ export async function withdrawCalls(db: Db, rows: { id: number; reason: string }
   return ended.map((r) => r.id);
 }
 
-/** Withdraws the open calls of a job, or of every job except resuming ones, and finishes their runs. */
-export async function withdrawJobCalls(db: Db, reason: string, jobId?: number): Promise<number> {
+/**
+ * Withdraws the open calls of a job, or of every job except resuming ones, and finishes their runs. With `keepOpenRuns` (the job
+ * ended for the runner's sake, not its own) the calls open task runs wait on stay (openRunCall): the task's next job takes them.
+ */
+export async function withdrawJobCalls(db: Db, reason: string, jobId?: number, o: { keepOpenRuns?: boolean } = {}): Promise<number> {
   return (await withdrawWhere(db, reason, Date.now(), (eb) => eb.and([eb("state", "in", ["queued", "leased"]),
-    jobId === undefined ? eb("job_id", "is not", null) : eb("job_id", "=", jobId), eb("job_id", "not in", resumingJobs(db))]))).length;
+    jobId === undefined ? eb("job_id", "is not", null) : eb("job_id", "=", jobId), eb("job_id", "not in", resumingJobs(db)),
+    ...(o.keepOpenRuns ? [eb.not(openRunCall(db, eb, "remote_calls.id"))] : [])]))).length;
 }
 
 const splitRef = (r: string): { repo: string; number: number } => ({ repo: r.slice(0, r.lastIndexOf("#")), number: Number(r.slice(r.lastIndexOf("#") + 1)) });
@@ -265,9 +269,10 @@ export async function markCallersSeen(db: Db, ids: number[], now: number): Promi
   await q.run(q.k.updateTable("main.remote_calls").set({ seen_at: now }).where(inList(db, "id", ids, "bigint")));
 }
 
-/** Clears `reply` on the done calls of the jobs. */
-export async function clearJobReplies(db: Db, jobIds: number[]): Promise<number> {
+/** Clears `reply` on the done calls of the jobs; with `keepOpenRuns` (as withdrawJobCalls) not an unread reply an open task run waits on. */
+export async function clearJobReplies(db: Db, jobIds: number[], o: { keepOpenRuns?: boolean } = {}): Promise<number> {
   if (!jobIds.length) return 0;
   const q = queryDb(db);
-  return Number((await q.run(q.k.updateTable("main.remote_calls").set({ reply: null }).where(inList(db, "job_id", jobIds, "bigint")).where("state", "=", "done").where("reply", "is not", null))).changes);
+  return Number((await q.run(q.k.updateTable("main.remote_calls").set({ reply: null }).where(inList(db, "job_id", jobIds, "bigint")).where("state", "=", "done").where("reply", "is not", null)
+    .$if(!!o.keepOpenRuns, (b) => b.where((eb) => eb.or([eb("consumed_at", "is not", null), eb.not(openRunCall(db, eb, "remote_calls.id"))]))))).changes);
 }

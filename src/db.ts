@@ -621,6 +621,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // Each writer's latest review of a PR, from the mirror's sync or the landing's live read, and the last failed live read.
   ["review_gates", "reviews", "TEXT"],
   ["review_gates", "failed_at", "TEXT"],
+  // The jobs of its task that ended while a run was open and left it to the task's next job (takeOverRun): past RUN_TAKEOVERS_MAX the next job loses it.
+  ["task_runs", "job_ends", "INTEGER NOT NULL DEFAULT 0"],
 ];
 
 const STATE_INDEXES = [

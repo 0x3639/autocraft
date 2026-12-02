@@ -15,6 +15,7 @@ import { PICK_MINUTES_KEY, pickMinutes, setPickMinutes } from "../remote/picks.t
 import { ParallelError, setStepParallel, stepParallelSetting } from "./concurrency.ts";
 import { DEFAULT_MAX_JOBS, JOB_CAPACITY_MARK, Runner, runnerLockPath } from "./runner.ts";
 import { capacityOf, capacityText } from "./capacity.ts";
+import { scaleOf, scaleText, SCALE_MARK } from "./scale.ts";
 import { loadLaneState } from "../data/jobs/index.ts";
 import { loadSteps } from "./steps.ts";
 import { dbReady, startHealthServer } from "../health.ts";
@@ -322,8 +323,11 @@ async function pipeline(args: string[]): Promise<void> {
   } else if (sub !== "status") die(PIPELINE_USAGE);
   const s = await pipelineState(db);
   console.log(`pipeline ${s.enabled ? "ON" : s.draining ? "DRAINING" : "OFF"}${s.changedAt ? ` (set by ${s.changedBy} at ${s.changedAt.slice(0, 16)})` : ""}`);
-  const cap = capacityOf((await loadLaneState(db, ["mark"])).get(`mark|${JOB_CAPACITY_MARK}|`)?.value);
+  const marks = await loadLaneState(db, ["mark"]);
+  const cap = capacityOf(marks.get(`mark|${JOB_CAPACITY_MARK}|`)?.value);
   if (cap) console.log(capacityText(cap));
+  const scale = scaleOf(marks.get(`mark|${SCALE_MARK}|`)?.value);
+  if (scale) console.log(`scale at ${scale.at.slice(11, 19)}: ${scaleText(scale)}`);
   for (const l of s.limits) {
     console.log(`${l.step.padEnd(14)} ${String(l.usedToday).padStart(5)} / ${l.perDay === null ? "no limit" : l.perDay}${l.pausedReason ? `  ${l.pausedReason}` : ""}`);
   }

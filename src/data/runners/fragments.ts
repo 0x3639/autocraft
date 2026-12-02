@@ -4,7 +4,7 @@ import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { exprOf, inList, ref, schemaEb, type AnyEb, type Eb, type Ex } from "../../db/kx.ts";
 
-import { earlierRunCall as jobsEarlierRunCall, resumingJobs } from "../jobs/fragments.ts";
+import { earlierRunCall as jobsEarlierRunCall, openRunCall, resumingJobs } from "../jobs/fragments.ts";
 
 const MANUAL_ONLY_KEY = "manual_only";
 
@@ -31,10 +31,13 @@ export function adoptableCall(eb: Eb): Expression<SqlBool> {
 /** A `remote_calls` row (unaliased) of an earlier run of a resumed job that has not ended: it waits for adoption with no caller. */
 export const earlierRunCall = jobsEarlierRunCall;
 
-/** Agent run ids of adoptable calls of resuming jobs: they stay running until the resumed run reads the reply or the job ends. */
+/**
+ * Agent run ids of adoptable calls of resuming jobs and of open task runs (openRunCall): they stay running until the resumed run or
+ * the task's next job reads the reply, or the job or the task run ends.
+ */
 export function keptRuns(db: Db): SelectQueryBuilder<any, any, { run_id: number | null }> {
   return queryDb(db).k.selectFrom("remote_calls").select("run_id").where("run_id", "is not", null)
-    .where((eb) => adoptableCall(eb)).where("job_id", "in", resumingJobs(db));
+    .where((eb) => adoptableCall(eb)).where((eb) => eb.or([eb("job_id", "in", resumingJobs(db)), openRunCall(db, eb, "remote_calls.id")]));
 }
 
 /** Scalar subquery: when the call was queued (`since`, ms). */

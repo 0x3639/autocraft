@@ -3,7 +3,7 @@
 // file is written after it commits.
 import { appendFileSync } from "node:fs";
 import type { Db } from "../db/index.ts";
-import { clearLeases, loadJobs, loadRunning, markCancelQueued, markCancelRequested, markEnded, markResumed, releaseLeases, RUNNER_STOPPED } from "../data/jobs/index.ts";
+import { clearLeases, loadJobs, loadLaneState, loadRunning, markCancelQueued, markCancelRequested, markEnded, markResumed, releaseLeases, removeLaneState, RUNNER_STOPPED, saveLaneState } from "../data/jobs/index.ts";
 import { failRunning } from "../data/inference/index.ts";
 import { clearJobReplies, withdrawJobCalls } from "../data/runners/index.ts";
 import { MAX_RESUMES } from "./resuming.ts";
@@ -31,13 +31,42 @@ export class JobError extends Error {
   }
 }
 
-/** The calls, runs and replies a job leaves behind when it will not run again. */
-export async function dropJobCalls(db: Db, reason: string, ids: number[]): Promise<void> {
+/**
+ * The lane_state mark a runner sets when its stop begins (a deploy's SIGTERM) and removes once it has recorded every job's end. A
+ * runner that recovers jobs while it is set took over from a stop that did not finish (the old pod was killed at the end of its
+ * grace, or its lease ran out first): those jobs resume as after a stop, not a crash, so a deploy never counts against MAX_RESUMES.
+ */
+export const RUNNER_STOPPING_MARK = "runner_stopping";
+/** How long a stop's mark counts: a handover (the pod's grace, then the lease's expiry) ends well within it. */
+export const STOPPING_FRESH_MS = 10 * 60_000;
+
+/** Sets RUNNER_STOPPING_MARK at the start of a runner's stop. */
+export async function noteStopping(db: Db): Promise<void> {
+  await saveLaneState(db, [{ kind: "mark", step: RUNNER_STOPPING_MARK, value: now() }]);
+}
+
+/** Removes RUNNER_STOPPING_MARK once the stop has recorded every job's end, or the jobs it left are recovered. */
+export async function noteStopped(db: Db): Promise<void> {
+  await removeLaneState(db, [{ kind: "mark", step: RUNNER_STOPPING_MARK }]);
+}
+
+/** Whether an earlier runner's stop began within STOPPING_FRESH_MS and did not finish (RUNNER_STOPPING_MARK). */
+async function stopBegun(db: Db, nowMs: number): Promise<boolean> {
+  const at = Date.parse((await loadLaneState(db, ["mark"])).get(`mark|${RUNNER_STOPPING_MARK}|`)?.value ?? "");
+  return Number.isFinite(at) && nowMs - at < STOPPING_FRESH_MS;
+}
+
+/**
+ * The calls, runs and replies a job leaves behind when it will not run again. With `keepOpenRuns` (the job ended for the runner's
+ * sake: a stop it may not resume from) the calls open task runs wait on stay for the task's next job (withdrawJobCalls); a cancel
+ * or a job's own end withdraws them, and the next job loses the run.
+ */
+export async function dropJobCalls(db: Db, reason: string, ids: number[], keepOpenRuns = false): Promise<void> {
   for (const id of ids) {
-    await withdrawJobCalls(db, reason, id);
+    await withdrawJobCalls(db, reason, id, { keepOpenRuns });
     await failRunning(db, reason, { jobId: id });
   }
-  await clearJobReplies(db, ids);
+  await clearJobReplies(db, ids, { keepOpenRuns });
 }
 
 /** A queued job is cancelled at once; a running one is marked and the runner stops it. Throws JobError 404 and 409. */
@@ -114,8 +143,8 @@ export async function endJob(db: Db, id: number, code: number | null, signal: No
     error ??= spawnError ?? (signal ? `The job's process ended on ${signal}.` : `The job's process exited with code ${code}.`);
   }
   await db.write(async () => {
-    // Replies an earlier run of the job left unread are not kept.
-    await dropJobCalls(db, "The job ended during this call.", [id]);
+    // Replies an earlier run of the job left unread are not kept, but for a stop's: an open task run's call stays for the task's next job.
+    await dropJobCalls(db, "The job ended during this call.", [id], state === "failed" && error === RUNNER_STOPPED);
     await releaseLeases(db, { jobIds: [id] });
     await markEnded(db, [{ id, state, error: state === "failed" ? error : null, clearProgress: state === "done" }]);
   });
@@ -124,20 +153,26 @@ export async function endJob(db: Db, id: number, code: number | null, signal: No
 
 /**
  * Jobs left `running` belong to a runner that is gone: each resumes (resumeJob), or ends cancelled (a cancel was asked) or
- * failed (it may not resume). Their agent runs and remote calls end except those of resuming jobs, and every work lease ends.
- * `skip` are jobs this process runs; `stop` ends what is left of the process of each other job before the job is resumed or ended.
+ * failed (it may not resume). They resume as after a stop when that runner's stop had begun (RUNNER_STOPPING_MARK), else as
+ * after a crash. Their agent runs and remote calls end except those of resuming jobs and those open task runs wait on, and
+ * every work lease ends. `skip` are jobs this process runs; `stop` ends what is left of the process of each other job before the
+ * job is resumed or ended.
  */
 export async function recoverJobs(db: Db, o: { skip: (id: number) => boolean; stop: (job: { id: number; pid: number | null }) => void; log: (line: string) => void }): Promise<number> {
   const rows = await loadRunning(db);
   const mine = rows.filter((r) => !o.skip(r.id));
   for (const r of mine) o.stop(r);
+  const kind = await stopBegun(db, Date.now()) ? "graceful" as const : "crash" as const;
   const cancelled = new Set(mine.filter((r) => r.cancel_requested_at !== null).map((r) => r.id));
-  const resumed = await resumeJobs(db, mine.filter((r) => !cancelled.has(r.id)).map((r) => ({ id: r.id, kind: "crash" as const })), "the runner restarted");
+  const resumed = await resumeJobs(db, mine.filter((r) => !cancelled.has(r.id)).map((r) => ({ id: r.id, kind })), kind === "graceful" ? "the runner stopped for a restart" : "the runner restarted");
   const ended = mine.filter((r) => !resumed.has(r.id));
+  // Only a job the restart ended keeps the calls open task runs wait on (as in endJob); a cancelled one or one stopped at its deadline does not.
+  const stopped = new Set(ended.filter((r) => !cancelled.has(r.id) && !DEADLINE_ERROR.test(r.error ?? "")).map((r) => r.id));
   await db.write(async () => {
     await markEnded(db, ended.map((r) => ({ id: r.id, state: cancelled.has(r.id) ? "cancelled" : "failed", error: cancelled.has(r.id) ? r.error : r.error ?? RUNNER_STOPPED, clearProgress: false })));
+    await dropJobCalls(db, "The runner stopped during this call.", ended.filter((r) => !stopped.has(r.id)).map((r) => r.id));
     // Replies an earlier run of the job left unread are not kept (as in endJob).
-    await clearJobReplies(db, ended.map((r) => r.id));
+    await clearJobReplies(db, [...stopped], { keepOpenRuns: true });
   });
   for (const r of mine) {
     o.log(resumed.has(r.id) ? `job ${r.id}: left running by an earlier runner, queued to resume` : `job ${r.id}: left running by an earlier runner, marked ${cancelled.has(r.id) ? "cancelled" : "failed"}`);
@@ -145,7 +180,8 @@ export async function recoverJobs(db: Db, o: { skip: (id: number) => boolean; st
   // Model calls of a runner that is gone no longer hold an account slot.
   const orphans = await failRunning(db, "The runner stopped during this call.");
   if (orphans) o.log(`${orphans} agent runs left running by an earlier runner, marked failed`);
-  await withdrawJobCalls(db, "The runner stopped during this call.");
+  await withdrawJobCalls(db, "The runner stopped during this call.", undefined, { keepOpenRuns: true });
   await clearLeases(db);
+  await noteStopped(db);
   return rows.length;
 }
