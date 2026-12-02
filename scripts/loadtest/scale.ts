@@ -11,7 +11,7 @@
 // --domains seeds the setting `writer_lock_domains` (a comma list of classes, src/db/domains.ts) before the processes start.
 // --pool seeds `runner_pool_steps` (none, core, task, all or step names, src/runner/pool-steps.ts): those steps' jobs run in the worker pool.
 // --tool-host seeds `workspace_tool_host` (src/build/workspace-host.ts): `pool` serves workspace tool calls from the serve lease holders.
-// --park seeds `runner_park` on (src/runner/park.ts): task runs that only wait park their jobs.
+// --park seeds `runner_park` on (src/runner/park.ts; needs --tool-host pool): task runs that only wait park their jobs.
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createWriteStream, mkdirSync, readFileSync, writeFileSync, chmodSync, existsSync, symlinkSync } from "node:fs";
 import { createServer } from "node:http";
@@ -47,6 +47,7 @@ const cfg = {
   park: a.park,
 };
 if (cfg.toolHost !== null && cfg.toolHost !== "job" && cfg.toolHost !== "pool") throw new Error("--tool-host is job or pool");
+if (cfg.park && cfg.toolHost !== "pool") throw new Error("--park needs --tool-host pool: jobs park only while the pool serves workspace tool calls");
 const S = cfg.scale;
 /** Real ms of a production-time duration. */
 const sc = (ms: number) => Math.max(1, Math.round(ms * S));

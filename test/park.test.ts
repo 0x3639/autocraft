@@ -38,12 +38,12 @@ mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "park-test-"));
 after(() => rmSync(dir, { recursive: true, force: true }));
 
-/** A running review task with its claimed run and a running task job; `park` stores runner_park. */
+/** A running review task with its claimed run and a running task job; `park` stores runner_park (with the pool's tool host it needs). */
 async function setup(park: boolean) {
   const t = await testDatabase();
   const db = await t.open({ app: true });
   allocation.pollMs = 10;
-  await saveSettings(db, [{ key: "core_v2", value: "1" }, ...(park ? [{ key: "runner_park", value: "1" }] : [])], "test");
+  await saveSettings(db, [{ key: "core_v2", value: "1" }, ...(park ? [{ key: "runner_park", value: "1" }, { key: "workspace_tool_host", value: "pool" }] : [])], "test");
   await db.run(db.k.insertInto("access").values({ login: "bob", role: "maintainer" }));
   const bob = { tokenId: (await createToken(db, "bob", "helper", { kind: "runner" })).row.id, login: "bob", role: "maintainer" as const };
   const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, CLAIMED);

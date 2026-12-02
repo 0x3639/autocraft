@@ -49,8 +49,16 @@ const scopes = new AsyncLocalStorage<Scope>();
 /** The job's parking scopes now open, and whether its host is stopping it: a scope opened after the stop starts stopping. */
 const jobParking = scoped(() => ({ open: new Set<Scope>(), stopping: false }));
 
+/**
+ * Whether parking is on under `settings`: `runner_park` on and workspace tool calls served by the pool-wide host
+ * (`workspace_tool_host` pool, src/build/workspace-host.ts). A job that serves its own calls' tools must hold its process: a woken
+ * job may wait behind the job ceiling while a Task Runner already runs its call.
+ */
+export const parkingOn = (settings: SettingsSnapshot): boolean => SETTINGS.runnerPark.read(settings.get(SETTINGS.runnerPark.name) ?? undefined)
+  && SETTINGS.workspaceToolHost.read(settings.get(SETTINGS.workspaceToolHost.name) ?? undefined) === "pool";
+
 /** Whether job `step` parks under `settings` (the job's settings snapshot). */
-export const parksIn = (step: string, settings: SettingsSnapshot): boolean => PARKING_STEPS.has(step) && SETTINGS.runnerPark.read(settings.get(SETTINGS.runnerPark.name) ?? undefined);
+export const parksIn = (step: string, settings: SettingsSnapshot): boolean => PARKING_STEPS.has(step) && parkingOn(settings);
 
 /** Runs a job's step with its waits parkable. `waits`: the times the job parked before. */
 export async function withParking<T>(o: { db: Db; jobId: number; waits: number }, fn: () => Promise<T>): Promise<T> {

@@ -39,6 +39,7 @@ import { CALLER_STALE_MS, jobRoom, roomState, type JobCalls, type RoomState } fr
 import { readScale, SCALE_EVERY_MS, SCALE_MARK } from "./scale.ts";
 import { CAPACITY_EVERY_MS, capacityText, JOBS_OTHER, readJobCapacity, type JobCapacity } from "./capacity.ts";
 import { wakeDueJobs } from "./park.ts";
+import { jobsWithLeasedCalls } from "../data/runners/index.ts";
 import { claimJob, failQueued, loadLiveJobs, loadRunnerTick, markDeadlineStops, saveLaneState, setPids, type LogCursor, type QueuedJob, type RunningState } from "../data/jobs/index.ts";
 import { loadSyncState, hasSyncRequests } from "../data/mirror/index.ts";
 import { exclusive } from "../async-seq.ts";
@@ -662,7 +663,10 @@ export class Runner {
   private async startJobs(read: TickReads): Promise<void> {
     const steps = await loadSteps();
     const { jobs: tick, live, on, draining, cap, room: state, limits, poolSteps } = read.stale || !read.wave ? await this.loadStart(Date.now()) : read.wave;
-    const queued = tick.queued.sort((a, b) => (steps.get(b.step)?.priority ?? 0) - (steps.get(a.step)?.priority ?? 0) || a.id - b.id);
+    // A resumed task job whose call a Task Runner holds (woken from a park by the lease) serves that call's workspace tools once it
+    // runs: it starts first, past the job ceiling and the task share.
+    const leased = await jobsWithLeasedCalls(this.db, tick.queued.filter((q) => q.step === "task" && q.resumes > 0).map((q) => q.id));
+    const queued = tick.queued.sort((a, b) => Number(leased.has(b.id)) - Number(leased.has(a.id)) || (steps.get(b.step)?.priority ?? 0) - (steps.get(a.step)?.priority ?? 0) || a.id - b.id);
     this.jobsWaited = queued.length > 0;
     if (!queued.length) return;
     const running = live.filter((j) => j.state === "running");
@@ -688,10 +692,11 @@ export class Runner {
         if (draining || (q.requested_by === AUTOPILOT_USER && !on)) continue;
         // Woken right after it parked: its earlier process has not been reaped yet.
         if (this.running.has(q.id)) continue;
-        if (this.running.size >= maxJobs) return;
+        const serving = leased.has(q.id);
+        if (this.running.size >= maxJobs && !serving) return;
         // A task job holds its process for its whole run (pod waits and builds included): the capacity's other-work share stays
         // free for readings, commands and the core's other short jobs.
-        if (q.step === "task" && this.running.size >= Math.max(1, maxJobs - JOBS_OTHER)) continue;
+        if (q.step === "task" && !serving && this.running.size >= Math.max(1, maxJobs - JOBS_OTHER)) continue;
         const step = steps.get(q.step);
         if (!step) {
           failed.push({ id: q.id, error: "This step does not exist in this build." });

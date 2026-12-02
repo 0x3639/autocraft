@@ -34,6 +34,7 @@ import { watchStalls } from "./stalls.ts";
 const USAGE = `usage: autocraft-server runner serve
        autocraft-server runner pool [none|core|task|all|<step>,...]
        autocraft-server runner tool-host [job|pool]
+       autocraft-server runner park [on|off]
        autocraft-server runner steps
        autocraft-server runner enqueue <step> [--<param> <value> ...]
        autocraft-server runner jobs [--state queued|running|waiting|done|failed|cancelled] [--limit N]
@@ -224,8 +225,21 @@ async function toolHost(args: string[]): Promise<void> {
   const { SETTINGS, readConfig, saveSettings } = await import("../data/control/index.ts");
   const db = await openDb();
   const key = SETTINGS.workspaceToolHost.name;
+  if (to === "job" && (await readConfig(db, [SETTINGS.runnerPark.name])).runnerPark) die("runner_park is on: jobs park only while the pool serves workspace tool calls; run `runner park off` and `runner unpark` first");
   if (to !== undefined) await saveSettings(db, [{ key, value: to === "job" ? null : to }], "cli", { action: "runner-tool-host", target: key, details: { host: to } });
   console.log(`workspace_tool_host is ${(await readConfig(db, [key])).workspaceToolHost}`);
+}
+
+/** `runner park [on|off]`: the setting runner_park (src/runner/park.ts), on only while workspace_tool_host is `pool`. */
+async function park(args: string[]): Promise<void> {
+  const [to, ...more] = args;
+  if (more.length || (to !== undefined && to !== "on" && to !== "off")) die(USAGE);
+  const { SETTINGS, readConfig, saveSettings } = await import("../data/control/index.ts");
+  const db = await openDb();
+  const key = SETTINGS.runnerPark.name;
+  if (to === "on" && (await readConfig(db, [SETTINGS.workspaceToolHost.name])).workspaceToolHost !== "pool") die("workspace_tool_host is not pool: a job serving its own calls' tools cannot park; run `runner tool-host pool` first");
+  if (to !== undefined) await saveSettings(db, [{ key, value: to === "on" ? "1" : null }], "cli", { action: "runner-park", target: key, details: { park: to } });
+  console.log(`runner_park is ${(await readConfig(db, [key])).runnerPark ? "on" : "off"}${to === "off" ? "; `runner unpark` wakes the jobs parked now" : ""}`);
 }
 
 async function steps(): Promise<void> {
@@ -288,12 +302,12 @@ async function unpark(args: string[]): Promise<void> {
   console.log(ids.length ? `woke ${ids.length} parked job${ids.length === 1 ? "" : "s"}: ${ids.join(", ")}` : "no parked jobs");
 }
 
-const SUB: Record<string, (args: string[]) => Promise<void> | void> = { serve, exec, worker, pool, "tool-host": toolHost, steps, enqueue: enqueueCmd, jobs, cancel, unpark };
+const SUB: Record<string, (args: string[]) => Promise<void> | void> = { serve, exec, worker, pool, "tool-host": toolHost, park, steps, enqueue: enqueueCmd, jobs, cancel, unpark };
 
 export const commands = {
   pipeline: { summary: "pipeline switch and limits: on | off | drain | status | limit <step> --per-day N | resume <stage>[:<repo>]", run: (args: string[]) => pipeline(args) },
   runner: {
-    summary: "pipeline runner: serve | pool | tool-host | steps | enqueue | jobs | cancel | unpark",
+    summary: "pipeline runner: serve | pool | tool-host | park | steps | enqueue | jobs | cancel | unpark",
     run: async (args: string[]) => {
       const f = args[0] ? SUB[args[0]] : undefined;
       if (!f) die(USAGE);

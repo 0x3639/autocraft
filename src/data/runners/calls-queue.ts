@@ -301,6 +301,14 @@ export async function openCallsOfJob(db: Db, jobId: number): Promise<{ id: numbe
   return (await q.all(db.dialect === "postgres" && db.inTransaction("write") ? sel.forShare() : sel)).map((r) => ({ id: Number(r.id), state: r.state }));
 }
 
+/** Of jobs `ids`, those with a call a Task Runner holds. */
+export async function jobsWithLeasedCalls(db: Db, ids: number[]): Promise<Set<number>> {
+  if (!ids.length) return new Set();
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.remote_calls").select("job_id").distinct().where(inList(db, "job_id", ids, "bigint")).where("state", "=", "leased"));
+  return new Set(rows.map((r) => Number(r.job_id)));
+}
+
 /** Whether job `jobId` has a call a Task Runner holds: its process serves that call's workspace tools, so it does not park. */
 export async function jobHasLeasedCall(db: Db, jobId: number): Promise<boolean> {
   const q = queryDb(db);
