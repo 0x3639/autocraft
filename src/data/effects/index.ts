@@ -1,6 +1,5 @@
 // Reads and writes of the effects outbox (design 3.6), on SQLite and Postgres. T1.7.
 import type { Db } from "../../db/index.ts";
-import { sql } from "kysely";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
@@ -40,10 +39,10 @@ export async function insertEffects(db: Db, effects: Effect[], at: string): Prom
       }
     }
     const k = q.k as any;
-    for (const part of kx.chunks([...newest.values()])) {
-      const v = kx.valuesTable(db, part, { repo: "text", number: "bigint", kind: "text", id: "bigint" }, "v");
+    for (const part of kx.chunks([...newest.values()].map((n) => ({ ...n, result: JSON.stringify({ superseded: n.id }) })))) {
+      const v = kx.valuesTable(db, part, { repo: "text", number: "bigint", kind: "text", id: "bigint", result: "text" }, "v");
       await q.run(k.updateTable("main.effects").from(v)
-        .set((eb: any) => ({ state: "done", done_at: at, result: sql<string>`'{"superseded":' || ${eb.ref("v.id")} || '}'` }))
+        .set((eb: any) => ({ state: "done", done_at: at, result: eb.ref("v.result") }))
         .where((eb: any) => eb.and([eb("effects.repo", "=", eb.ref("v.repo")), eb("effects.number", "=", eb.ref("v.number")), eb("effects.kind", "=", eb.ref("v.kind")),
           eb("effects.state", "=", "pending"), eb("effects.id", "<", eb.ref("v.id"))])));
     }
