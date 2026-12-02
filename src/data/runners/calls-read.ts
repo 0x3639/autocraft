@@ -72,13 +72,13 @@ export async function loadCallPolls(db: Db, ids: number[], nowMs: number): Promi
     q.get(q.k.selectFrom("main.remote_liveness").select(["alive_at", "since"]).where("id", "=", 1)),
     q.all(q.k.selectFrom("main.remote_calls").select("id").where(inList(db, "id", ids, "bigint")).where((eb) => lostLeaseExpr(db, eb, nowMs))),
     q.all(q.k.selectFrom("main.remote_calls").select("id").where(inList(db, "id", ids, "bigint")).where((eb) => goneCallExpr(db, eb, nowMs))),
-    // A queued follow-up: the helper that ran its parent holds a lease that heartbeats, or reported its status lately (connected,
-    // between calls or catching up after a restart).
+    // A queued follow-up: the helper that ran its parent holds a lease that heartbeats, or reported a ready status lately (connected,
+    // between calls or catching up after a restart; a paused, held or failing runner does not claim).
     q.all(q.k.selectFrom("main.remote_calls as c").innerJoin("main.remote_calls as p", "p.id", "c.parent_id").select("c.id").where(inList(db, "c.id", ids, "bigint")).where("c.state", "=", "queued")
       .where((eb) => eb.or([
         eb.exists(schemaEb(eb).selectFrom(indexedBy(db, "main.remote_calls", "remote_calls_leased", "l")).select(eb.lit(1).as("one")).where("l.state", "=", literal("leased")).where("l.heartbeat_at", ">=", nowMs - STICKY_LIVE_MS)
           .where("l.token_id", "=", ref<number>("p.token_id"))),
-        eb.exists(schemaEb(eb).selectFrom("main.remote_helpers as h").select(eb.lit(1).as("one")).where("h.token_id", "=", ref<number>("p.token_id")).where("h.reported_at", ">=", nowMs - STATUS_FRESH_MS)),
+        eb.exists(schemaEb(eb).selectFrom("main.remote_helpers as h").select(eb.lit(1).as("one")).where("h.token_id", "=", ref<number>("p.token_id")).where("h.readiness", "=", "ready").where("h.reported_at", ">=", nowMs - STATUS_FRESH_MS)),
       ]))),
   ]));
   const liveness = aliveOf(stamp, nowMs);

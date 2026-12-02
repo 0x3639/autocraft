@@ -194,10 +194,14 @@ for (const dialect of dialects) {
       const [followUp] = await enqueueCalls(db, [call(1, { parentId: parent! })], NOW);
       const live = async () => (await loadCallPolls(db, [followUp!], NOW)).get(followUp!)!.parentLive;
       assert.equal(await live(), false, "no lease and no status");
-      const status = async (at: number) => await q.run(q.k.insertInto("main.remote_helpers").values({ token_id: a!.tokenId, login: a!.login, readiness: "ready", harness: "claude", models: "{}", reserve: "{}", reported_at: at })
-        .onConflict((oc) => oc.column("token_id").doUpdateSet({ reported_at: at })));
+      const status = async (at: number, readiness = "ready") => await q.run(q.k.insertInto("main.remote_helpers").values({ token_id: a!.tokenId, login: a!.login, readiness, harness: "claude", models: "{}", reserve: "{}", reported_at: at })
+        .onConflict((oc) => oc.column("token_id").doUpdateSet({ reported_at: at, readiness })));
       await status(NOW - 30_000);
       assert.equal(await live(), true, "connected between calls, holding no lease");
+      for (const readiness of ["paused", "quota-held", "cooled-off", "failing"]) {
+        await status(NOW - 30_000, readiness);
+        assert.equal(await live(), false, `reporting, but ${readiness}: it does not claim`);
+      }
       await status(NOW - STATUS_FRESH_MS - 1000);
       assert.equal(await live(), false, "its status went stale");
 
