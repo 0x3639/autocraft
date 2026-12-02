@@ -608,6 +608,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["item_state", "dropped_work", "TEXT"],
   // 1 while the row's weight is the automatic rule's default, not a number a person gave (src/item/contract.ts ItemRow.weightAuto).
   ["item_state", "weight_auto", "INTEGER NOT NULL DEFAULT 0"],
+  // 1 when a person's `weight` command set the row's weight, so the automatic rule keeps it (src/item/contract.ts ItemRow.weightGiven).
+  ["item_state", "weight_given", "INTEGER NOT NULL DEFAULT 0"],
   // Whose fault a run's failure was: 'own' for AutoCraft's own (FaultEnd, FailedEnd.own), null otherwise.
   ["task_runs", "fault", "TEXT"],
   // The lane a call runs on: 'interactive' on its user's Interactive slots (CallLane), null in the ordinary slots.

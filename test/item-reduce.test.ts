@@ -265,6 +265,18 @@ test("a goal set on an idle row is stored, and the automatic rule needs an opted
     assert.equal(applyCommands(row!, [{ word: "merge", fullReview: false }], person, o).row.weight, 5, "a person's merge lifts it to the person default");
     const low = applyCommands(row!, [{ word: "weight", weight: 2 }], person, o).row;
     assert.equal(applyCommands(low, [{ word: "merge", fullReview: false }], person, o).row.weight, 2, "a weight a person gave is kept");
+    assert.ok(!applyCommands(row!, [{ word: "merge", fullReview: false }], person, o).row.weightGiven, "the person default a command without a weight leaves is not a given weight");
+
+    // A weight a person gave that equals the person default is kept when the rule starts the item, too.
+    const personDefault = (await loadItemRow(db, key(1)))!.weight;
+    const given: ItemEvent = { item: key(4), at: at(1), key: "comment:w4", kind: "command", by: { login: "mira", at: at(1), via: "github" }, commands: [{ word: "weight", weight: personDefault }], text: `weight ${personDefault}` };
+    await reduceItem(db, given, realDeps({ optedIn: true, runs }));
+    assert.notEqual((await reduceItem(db, auto(4), realDeps({ optedIn: true, runs }))).after, "idle");
+    const kept = await loadItemRow(db, key(4));
+    assert.equal(kept?.goal, "merge", "the rule started the item");
+    assert.equal(kept?.weight, personDefault, "the weight the person gave stays");
+    assert.ok(kept!.weight > row!.weight, "it ranks above the rule's own start");
+    assert.equal(kept?.weightAuto, false);
   } finally {
     await db.close();
   }
