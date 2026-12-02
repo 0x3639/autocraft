@@ -81,7 +81,8 @@ export const gateDeps: GateDeps = {
     const noCi = await repoHasNoCi(db, input.repo);
     // In a Node repo with no CI the build and test leaves the lint scripts to the lint step, which compares them with the base.
     const [lint, built] = await Promise.all([lintOnPod(db, input, tree), noCi ? buildTestOnPod(db, input, tree) : []]);
-    return [...lint, ...built];
+    // A change too large for a build task is one problem, not one per step that could not queue it.
+    return [...lint, ...(lint.some((p) => p.code === "too-large") ? built.filter((p) => p.code !== "too-large") : built)];
   },
   pushCheck: async (input, db) => await pushCheck(input, db),
   push: async (input, db) => input.task.kind === "implement" ? await openImplementationPr(db, input) : await pushPrHead(db, input),
