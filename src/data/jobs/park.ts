@@ -111,8 +111,9 @@ function parkStatement(db: Db, id: number, o: { wakeAt: number; keys: readonly s
   rows("tk", "main.tasks", w.tasks, sql`state = 'running'`);
   rows("bt", "build_tasks", w.builds, sql`state NOT IN (${lits(TERMINAL)})`);
   if (w.since !== undefined) {
+    // As callsEndedSince: done or failed, with no read mark.
     ended.push(sql`EXISTS (SELECT 1 FROM ${T("main.remote_calls")} WHERE job_id = ${sql.lit(id)} AND ended_at >= ${sql.lit(w.since)}
-      AND (state = 'failed' OR (state = 'done' AND consumed_at IS NULL)))`);
+      AND state IN ('done', 'failed') AND consumed_at IS NULL)`);
   }
   const others = w.calls.length ? sql`WHERE ${inList(w.calls, true)}` : sql``;
   ctes.push(sql`look AS (SELECT ${ended.length ? sql.join(ended, sql` OR `) : sql`false`} AS ready,
