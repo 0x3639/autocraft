@@ -963,6 +963,7 @@ export interface Effects {
   done_at: string | null;
   error: string | null;
   result: string | null;
+  leased_until: string | null;
 }
 
 export interface EvalCauses {
@@ -3931,7 +3932,7 @@ export const COLUMNS = {
   dupe_groups: ["decision_id", "repo", "source", "applied_answer", "id"],
   duplicate_pairs: ["repo", "a", "b", "a_hash", "b_hash", "similarity", "jev_p", "haiku", "verdict", "canonical", "by_operator", "created_at", "checked_at"],
   duplicate_scans: ["repo", "number", "hash", "at"],
-  effects: ["id", "repo", "number", "kind", "effect_key", "payload", "by_login", "state", "tries", "next_at", "created_at", "done_at", "error", "result"],
+  effects: ["id", "repo", "number", "kind", "effect_key", "payload", "by_login", "state", "tries", "next_at", "created_at", "done_at", "error", "result", "leased_until"],
   eval_causes: ["cause_key", "detector", "summary", "state", "first_seen", "last_seen", "evidence", "seen", "investigated_at", "investigated_seen", "verdict", "failures", "finding", "model", "run_id", "issue_number", "filed_at", "reported_seen", "commented_at", "attempts", "note"],
   ever_tracked_repos: ["name"],
   fast_track: ["id", "repo", "number", "added_by", "added_at", "weight"],

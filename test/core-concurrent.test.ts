@@ -28,6 +28,8 @@ import { loadCoreHealth } from "../src/runner/core-health.ts";
 import type { Facts, ItemEvent, ItemKey } from "../src/item/contract.ts";
 import type { Command } from "../src/commands/contract.ts";
 import type { RunEnd, Task } from "../src/task/contract.ts";
+import { enqueue, runOutbox, type EffectSender } from "../src/effects/outbox.ts";
+import type { Effect } from "../src/effects/contract.ts";
 import { rowViolations } from "./sim/property.ts";
 import { rng } from "./sim/generate.ts";
 import { needsPg, testDatabase } from "./test-db.ts";
@@ -791,13 +793,123 @@ test("stream inserts commit in id order: a reader paging one workspace's calls, 
   }
 });
 
+// ---- effects outbox ---------------------------------------------------------------------------------------------------
+
+/** One outbox send as the fake sender saw it. */
+type Sent = { id: number; item: string; start: number; end: number };
+
+/** A sender that records each send and takes a few milliseconds over it, as a GitHub call takes its time. */
+function recorder(sent: Sent[], ms: () => number = () => 2 + Math.floor(Math.random() * 8)): EffectSender {
+  return async (_db, row) => {
+    const start = performance.now();
+    await sleep(ms());
+    sent.push({ id: row.id, item: `${row.effect.item.repo}#${row.effect.item.number}`, start, end: performance.now() });
+    return { ok: true, result: null };
+  };
+}
+
+/** Problems with the sends: an effect sent other than once, or an item's effects sent out of id order or two at a time. */
+function sendProblems(sent: readonly Sent[], ids: readonly number[]): string[] {
+  const out: string[] = [];
+  const times = new Map<number, number>();
+  for (const s of sent) times.set(s.id, (times.get(s.id) ?? 0) + 1);
+  for (const id of ids) if (times.get(id) !== 1) out.push(`effect ${id} sent ${times.get(id) ?? 0} times`);
+  const byItem = new Map<string, Sent[]>();
+  for (const s of sent) (byItem.get(s.item) ?? byItem.set(s.item, []).get(s.item)!).push(s);
+  for (const [item, list] of byItem) {
+    list.sort((a, b) => a.start - b.start);
+    for (let i = 1; i < list.length; i++) {
+      if (list[i]!.id < list[i - 1]!.id) out.push(`${item}: effect ${list[i]!.id} sent after ${list[i - 1]!.id}`);
+      if (list[i]!.start < list[i - 1]!.end) out.push(`${item}: effects ${list[i - 1]!.id} and ${list[i]!.id} sent at the same time`);
+    }
+  }
+  return out;
+}
+
+const outboxEffects = (round: string, items: number, perItem: number): Effect[] =>
+  Array.from({ length: items * perItem }, (_, i) => {
+    const item = { repo: REPO, number: 1 + (i % items) };
+    // An ordered kind among plain comments: the outbox checks an ordered kind against older ones of its kind.
+    return i % 3 === 2 ? { item, as: null, key: `${round}:${i}`, kind: "comment-edit", commentId: String(i), body: "b" } : { item, as: null, key: `${round}:${i}`, kind: "comment", body: "b" };
+  });
+
+test("concurrent outbox runs send each effect once and an item's effects in order, one at a time, while another write holds the writer lock", { skip: needsPg, timeout: 60_000 }, async () => {
+  const t = await testDatabase();
+  try {
+    const db = await t.open({ app: true });
+    const runners = [await t.open(), await t.open(), await t.open()];
+    await db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1') ON CONFLICT (key) DO UPDATE SET value = excluded.value").run();
+    const now = () => new Date().toISOString();
+
+    // The outbox's own writes (claims, settles, give-backs) take only their row locks: the runs end while an undeclared
+    // write holds the writer lock exclusive.
+    const first = await enqueue(db, outboxEffects("a", 6, 5), now());
+    let release!: () => void;
+    let holding = true;
+    const held = db.write(async () => {
+      await db.prepare("INSERT INTO settings (key, value) VALUES ('outbox_test_hold', '1') ON CONFLICT (key) DO UPDATE SET value = excluded.value").run();
+      await new Promise<void>((r) => { release = r; setTimeout(r, 20_000).unref(); });
+      holding = false;
+    });
+    await sleep(100);
+    const sent: Sent[] = [];
+    await Promise.all(runners.map((r) => runOutbox(r, now(), { send: recorder(sent), limit: 7 })));
+    assert.ok(holding, "the runs ended only after the writer lock was free");
+    release();
+    await held;
+    assert.deepEqual(sendProblems(sent, first), []);
+
+    // Effects added while the runs go: an item's newer effect waits while another run holds its older one.
+    sent.length = 0;
+    const second = await enqueue(db, outboxEffects("b", 4, 4), now());
+    const added: number[] = [];
+    await Promise.all([
+      ...runners.map((r) => runOutbox(r, now(), { send: recorder(sent), limit: 5 })),
+      (async () => { for (let i = 0; i < 4; i++) { await sleep(15); added.push(...await enqueue(db, outboxEffects(`c${i}`, 4, 2), now())); } })(),
+    ]);
+    await runOutbox(runners[0]!, now(), { send: recorder(sent) });
+    assert.deepEqual(sendProblems(sent, [...second, ...added]), []);
+
+    // A run past its time gives back what it did not send; the next run sends the rest, nothing twice.
+    sent.length = 0;
+    const third = await enqueue(db, outboxEffects("d", 3, 4), now());
+    await runOutbox(runners[1]!, now(), { send: recorder(sent, () => 30), budgetMs: 40, atOnce: 1 });
+    assert.ok(sent.length > 0 && sent.length < third.length, `sent ${sent.length} of ${third.length} before the time was over`);
+    await runOutbox(runners[2]!, now(), { send: recorder(sent, () => 1) });
+    assert.deepEqual(sendProblems(sent, third), []);
+
+    // A plain comment's statements: a claim per item, a settle per effect and a read per page, nothing per effect beyond.
+    const fourth = await enqueue(db, outboxEffects("e", 5, 6), now());
+    const { stats } = await runners[0]!.meter(() => runOutbox(runners[0]!, now(), { send: recorder([], () => 0) }));
+    assert.ok(stats.statements < 2 * fourth.length, `${stats.statements} statements for ${fourth.length} effects`);
+
+    // A final failure writes its history line under its item's domain, beside a write of another item.
+    await setDomains(db, "item");
+    const [failing] = await enqueue(db, [{ item: key(1), as: null, key: "f", kind: "comment", body: "b" }], now());
+    let releaseOther!: () => void;
+    const other = db.write(async () => {
+      await db.prepare("SELECT 1").get();
+      await new Promise<void>((r) => { releaseOther = r; setTimeout(r, 30_000).unref(); });
+    }, { locks: [itemDomain(key(2))] });
+    await sleep(100);
+    const r = await runOutbox(runners[1]!, now(), { send: async () => ({ ok: false, error: "refused", retry: false }) });
+    releaseOther();
+    await other;
+    assert.equal(r.failed, 1);
+    assert.ok(await db.prepare("SELECT id FROM item_events WHERE event_key = ?").get(`effect-failed:${failing}`));
+  } finally {
+    await t.close();
+  }
+});
+
 // ---- every class at once ------------------------------------------------------------------------------------------------
 
-test("with every class enabled, writes of one class nested in another's join or run again under the writer lock: the item history, slot claims, job ends that withdraw calls", { skip: needsPg, timeout: 180_000 }, async () => {
+test("with every class enabled, writes of one class nested in another's join or run again under the writer lock: the item history, slot claims, job ends that withdraw calls, outbox runs", { skip: needsPg, timeout: 180_000 }, async () => {
   const t = await testDatabase();
   try {
     const setup = await t.open({ app: true });
     await createEnv(setup, { id: "pods", label: "Pods", kind: "kubernetes", slots: 2, settings: { workspaceSlots: 50 } }, "op");
+    const outboxes = [await t.open(), await t.open(), await t.open()];
     const job = (n: number): NewJob => ({ step: "review", params: { repo: REPO, n }, repo: REPO, by: "test" });
     let jobs = 0;
     await randomHistory(t, {
@@ -820,8 +932,12 @@ test("with every class enabled, writes of one class nested in another's join or 
         else await db.lockStreams([streamDomain("workspace_calls", item.number)]);
       }, { locks: [itemDomain(item)] }),
       extraShare: 0.2,
-      // A job of the queue claimed and ended while it has an open call: the end withdraws the call.
+      // A job of the queue claimed and ended while it has an open call: the end withdraws the call. Three outbox runs at once
+      // send these effects and those the history's steps added.
       alongside: async (db, round) => {
+        const sent: Sent[] = [];
+        const ids = await enqueue(db, outboxEffects(`all-${round}`, ITEMS, 3), new Date().toISOString());
+        const outbox = Promise.all(outboxes.map((r) => runOutbox(r, new Date().toISOString(), { send: recorder(sent) })));
         for (let i = 0; i < 3; i++) {
           const id = (await enqueueJobs(db, [job(++jobs)])).queued.get(0)!;
           assert.ok(await claimJob(db, { id, step: "review", repo: REPO, number: null, lane: null, cap: null, mutexSteps: [], logPath: `/tmp/job-${id}.log` }), `round ${round}: job ${id} claimed`);
@@ -831,6 +947,10 @@ test("with every class enabled, writes of one class nested in another's join or 
           const state = String(((await db.prepare("SELECT state FROM remote_calls WHERE id = ?").get(call)) as { state: string }).state);
           assert.equal(state, "failed", `round ${round}: the job's end withdrew its call`);
         }
+        await outbox;
+        // Rows a run gave back or that came due late go in one more run.
+        await runOutbox(outboxes[0]!, new Date(Date.now() + 60_000).toISOString(), { send: recorder(sent) });
+        assert.deepEqual(sendProblems(sent, ids), [], `round ${round}: outbox sends`);
       },
     });
 
