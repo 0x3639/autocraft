@@ -922,14 +922,16 @@ test("with every class enabled, writes of one class nested in another's join or 
         await reduceItem(db, { item: task.item, at, kind: "run-claimed", taskId: task.id, runId: r.id, runner: "mira" }, deps);
         return true;
       }, { locks: [itemDomain(task.item), WORKSPACE_SLOTS] }),
-      // An item step that reaches another class: a merge train ejection, a GitHub write's booking, a call withdrawal, a stream insert lock.
+      // An item step that reaches another class: a merge train ejection, a GitHub write's booking, a call withdrawal, a stream
+      // insert lock, a queued job.
       extra: async (db, item, at, id) => await db.write(async () => {
         await recheckItem(db, item, at, "recheck", { deps });
-        const k = id % 4;
+        const k = id % 5;
         if (k === 0) await releaseEjection(db, "mira", { ...item, head: "h1" }, id, "a test");
         else if (k === 1) await beginWrite(db, { at, login: "autocraft", action: "comment", target: `${REPO}#${item.number}`, details: { identity: "app" }, pace: { identity: "app", owner: "org", bulk: false } });
         else if (k === 2) await withdrawItemCalls(db, `${REPO}#${item.number}`, "withdrawn: test");
-        else await db.lockStreams([streamDomain("workspace_calls", item.number)]);
+        else if (k === 3) await db.lockStreams([streamDomain("workspace_calls", item.number)]);
+        else await enqueueJobs(db, [job(10_000 + id)]);
       }, { locks: [itemDomain(item)] }),
       extraShare: 0.2,
       // A job of the queue claimed and ended while it has an open call: the end withdraws the call. Three outbox runs at once

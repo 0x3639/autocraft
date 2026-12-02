@@ -12,9 +12,8 @@ import { cliGate, jobLimit } from "./autopilot.ts";
 import { checkRequest, endJob, JobError } from "./jobs.ts";
 import { logsDir } from "./runner.ts";
 import { loadSteps, type StepDef } from "./steps.ts";
-import { claimCliJob, setPids } from "../data/jobs/index.ts";
+import { claimCliJob, jobsWrite, setPids } from "../data/jobs/index.ts";
 import type { Db } from "../db/index.ts";
-import { JOBS_DOMAIN } from "../db/domains.ts";
 
 /** How a command maps to a step. `apply`: a job only with --apply (a dry run without it stays read-only); `dry-run`: a job unless --dry-run; `always`: always. */
 export type CliStep = { step: string; when: "apply" | "dry-run" | "always" };
@@ -54,7 +53,7 @@ export async function runCliJob(db: Db, req: CliRequest): Promise<number> {
     const { step, params } = await checkRequest(db, req.step, req.params);
     // The gate and the insert are one write transaction under the job queue's domain, so neither another CLI run nor a runner's
     // claim (claimJob) can pass its gate in between.
-    job = await db.write(async () => {
+    job = await jobsWrite(db, async () => {
       const why = await cliGate(db, step, steps, params);
       if (why) throw new JobError(409, why);
       const lim = await jobLimit(db, step, Date.now(), typeof params.limit === "number" ? params.limit : undefined);
@@ -63,7 +62,7 @@ export async function runCliJob(db: Db, req: CliRequest): Promise<number> {
       mkdirSync(logsDir(), { recursive: true });
       const repo = typeof full.repo === "string" ? full.repo : null;
       return await claimCliJob(db, { step: step.name, params: full, repo, logDir: logsDir() });
-    }, { locks: [JOBS_DOMAIN] });
+    });
   } catch (e) {
     if (e instanceof JobError) { console.error(`${req.step}: ${e.message}`); return 1; }
     throw e;

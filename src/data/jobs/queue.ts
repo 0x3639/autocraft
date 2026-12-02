@@ -4,6 +4,7 @@ import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 import { JOBS_DOMAIN } from "../../db/domains.ts";
+import { domainWrite } from "../../db/domain-write.ts";
 import { lastLeaseOf, remoteQueuedOf } from "../runners/fragments.ts";
 import { resumingJobs } from "./fragments.ts";
 import { hasFilter, nowIso, numberOf, octets, perItemOf, repoVisible } from "./sql.ts";
@@ -11,6 +12,12 @@ import type { CliJob, HiddenRepos, JobRow, JobState, LiveJob, LogCursor, NewJob,
 
 /** Longest a Task Runner caller may go unseen and still count as polling; the runner passes `CALLER_STALE_MS` of the remote protocol. */
 const CALLER_STALE_MS = 75_000;
+
+/**
+ * A write under the job queue's domain (JOBS_DOMAIN). Inside an open write it joins; the job rows lie outside another class's
+ * domains, so a transaction holding the writer lock shared under them runs again under it exclusive (domainWrite).
+ */
+export const jobsWrite = <T>(db: Db, fn: () => Promise<T>): Promise<T> => domainWrite(db, [JOBS_DOMAIN], "the job queue", fn);
 
 /**
  * One `INSERT ... SELECT ... WHERE NOT EXISTS` (a queued job with the same step and params) `RETURNING id`; maps input index to job id, refused indexes are duplicates. Validation stays in feature code.
@@ -44,11 +51,11 @@ export async function enqueueJobs(db: Db, jobs: NewJob[]): Promise<{ queued: Map
   };
   const parts = kx.chunks(rows);
   // A fresh map per try: the write runs again after a deadlock.
-  const queued = await db.write(async () => {
+  const queued = await jobsWrite(db, async () => {
     const out = new Map<number, number>();
     for (const p of parts) await insert(p, out);
     return out;
-  }, { locks: [JOBS_DOMAIN] });
+  });
   return { queued, refused: jobs.map((_, i) => i).filter((i) => !queued.has(i)) };
 }
 
@@ -136,7 +143,7 @@ function limitOf(params: string): number | null {
 export async function claimJob(db: Db, c: { id: number; step: string; repo: string | null; number: number | null; task?: number | null; lane?: string | null; cap: number | null; mutexSteps: string[]; logPath: string }): Promise<boolean> {
   const q = queryDb(db);
   const running = (eb: kx.AnyEb, alias: string): any => (kx.schemaEb(eb) as any).selectFrom(`jobs as ${alias}`).where(`${alias}.state`, "=", "running");
-  const res = await db.write(() => q.run(q.k.updateTable("jobs").set({ state: "running", started_at: nowIso(), log_path: c.logPath })
+  const res = await jobsWrite(db, () => q.run(q.k.updateTable("jobs").set({ state: "running", started_at: nowIso(), log_path: c.logPath })
     .where("id", "=", c.id).where("state", "=", "queued")
     .where((eb) => {
       const same = running(eb, "s").where("s.step", "=", c.step).select(eb.lit(1).as("one"));
@@ -163,7 +170,7 @@ export async function claimJob(db: Db, c: { id: number; step: string; repo: stri
       }
       if (c.mutexSteps.length) conds.push(eb.not(eb.exists(running(eb, "m").where("m.step", "in", c.mutexSteps).select(eb.lit(1).as("one")))));
       return eb.and(conds);
-    })), { locks: [JOBS_DOMAIN] });
+    })));
   return res.changes > 0;
 }
 
@@ -180,14 +187,14 @@ export async function failQueued(db: Db, rows: { id: number; error: string }[]):
   if (!rows.length) return 0;
   const q = queryDb(db);
   const at = nowIso();
-  return await db.write(async () => {
+  return await jobsWrite(db, async () => {
     let n = 0;
     for (const part of kx.batches(rows)) {
       n += (await q.run(q.k.updateTable("jobs").set({ state: "failed", ended_at: at, error: kx.caseOf("id", part.map((r) => [r.id, r.error] as const)) })
         .where(kx.inList(q, "id", part.map((r) => r.id), "bigint")).where("state", "=", "queued"))).changes;
     }
     return n;
-  }, { locks: [JOBS_DOMAIN] });
+  });
 }
 
 /**
@@ -197,10 +204,10 @@ export async function failQueued(db: Db, rows: { id: number; error: string }[]):
 export async function claimCliJob(db: Db, o: { step: string; params: Record<string, unknown>; repo: string | null; logDir: string }): Promise<CliJob> {
   const q = queryDb(db);
   const t = nowIso();
-  return await db.write(async () => {
+  return await jobsWrite(db, async () => {
     const id = Number((await q.get(q.k.insertInto("jobs").values({ step: o.step, params: JSON.stringify(o.params), repo: o.repo, requested_by: "cli", requested_at: t, state: "running", started_at: t }).returning("id")))!.id);
     const logPath = `${o.logDir}/job-${id}.log`;
     await q.run(q.k.updateTable("jobs").set({ log_path: logPath }).where("id", "=", id));
     return { id, logPath };
-  }, { locks: [JOBS_DOMAIN] });
+  });
 }

@@ -1,6 +1,7 @@
 // The audit table: writers, the GitHub write log and typed readers (M06 control-b).
 import type { Expression, SqlBool } from "kysely";
 import { paceDomain } from "../../db/domains.ts";
+import { domainWrite } from "../../db/domain-write.ts";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
@@ -168,16 +169,8 @@ export async function beginWrite(db: Db, o: { at: string; login: string; action:
   });
 }
 
-/**
- * A write that reads and books one key's budget, under the key's domain. Inside an open write transaction (a caller that
- * books from within its own write) it joins that transaction instead of throwing for an uncovered nested domain; the budget
- * lies outside a declared transaction's domains, so one holding the writer lock shared runs again under it exclusive.
- */
-async function paceWrite<T>(db: Db, pace: { identity: string; owner: string }, fn: () => Promise<T>): Promise<T> {
-  if (!db.inTransaction("write")) return await db.write(fn, { locks: [paceDomain(pace)] });
-  db.requireWriter("a GitHub write's budget");
-  return await db.write(fn);
-}
+/** A write that reads and books one key's budget, under the key's domain (domainWrite: inside an open write it joins). */
+const paceWrite = <T>(db: Db, pace: { identity: string; owner: string }, fn: () => Promise<T>): Promise<T> => domainWrite(db, [paceDomain(pace)], "a GitHub write's budget", fn);
 
 /**
  * Records a paced write that leaves no audit row of its own (a check run's live output): checks the pacing window under the

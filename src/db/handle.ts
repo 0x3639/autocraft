@@ -695,9 +695,9 @@ export class Handle implements QueryDb {
     return this.#forgetting(() => this.#declaredWrite(fn, opts));
   }
 
-  requireWriter(why: string): void {
+  requireWriter(why: string, keys?: readonly string[]): void {
     const tx = this.#als.getStore();
-    if (tx?.mode !== "write" || tx.state !== "open" || !tx.shared) return;
+    if (tx?.mode !== "write" || tx.state !== "open" || !tx.shared || (keys && domainsCover(tx.locks!, keys))) return;
     tx.restart ??= why;
     throw new RestartUnderWriter(`db: a transaction under the domains ${tx.locks!.join(", ")} reached ${why}: it runs again under the writer lock`);
   }

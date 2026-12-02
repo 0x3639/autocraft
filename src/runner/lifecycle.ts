@@ -4,12 +4,11 @@
 // calls or agent runs, which lie outside it, runs again under the writer lock (outsideJobs).
 import { appendFileSync } from "node:fs";
 import type { Db } from "../db/index.ts";
-import { clearLeases, loadJobs, loadLaneState, loadRunning, markCancelQueued, markCancelRequested, markEnded, markResumed, releaseLeases, removeLaneState, RUNNER_STOPPED, saveLaneState } from "../data/jobs/index.ts";
+import { clearLeases, jobsWrite, loadJobs, loadLaneState, loadRunning, markCancelQueued, markCancelRequested, markEnded, markResumed, releaseLeases, removeLaneState, RUNNER_STOPPED, saveLaneState } from "../data/jobs/index.ts";
 import { failRunning } from "../data/inference/index.ts";
 import { clearJobReplies, withdrawJobCalls } from "../data/runners/index.ts";
 import { MAX_RESUMES } from "./resuming.ts";
 import { hasConnectionLost } from "../db/errors.ts";
-import { JOBS_DOMAIN } from "../db/domains.ts";
 
 /** Error text of jobs a runner stop or restart ended without resuming them (resumeJob); the autopilot does not count them as failures. */
 export { RUNNER_STOPPED } from "../data/jobs/index.ts";
@@ -85,15 +84,15 @@ export async function cancelJob(db: Db, id: number, by: string): Promise<void> {
   const r = (await loadJobs(db, [id])).get(id);
   if (!r) throw new JobError(404, `no job ${id}`);
   if (r.state === "queued") {
-    const done = await db.write(async () => {
+    const done = await jobsWrite(db, async () => {
       const cancelled = await markCancelQueued(db, { ids: [id] }, by);
       // A job waiting to resume leaves its earlier run's remote calls behind.
       if (cancelled[0] && Number(cancelled[0].resumes) > 0) await dropJobCalls(db, "The job was cancelled.", [id]);
       return cancelled.length > 0;
-    }, { locks: [JOBS_DOMAIN] });
+    });
     if (done) return;
   }
-  if (!await db.write(() => markCancelRequested(db, [id], by), { locks: [JOBS_DOMAIN] })) throw new JobError(409, `job ${id} has already ended`);
+  if (!await jobsWrite(db, () => markCancelRequested(db, [id], by))) throw new JobError(409, `job ${id} has already ended`);
 }
 
 /**
@@ -107,14 +106,14 @@ export async function cancelJob(db: Db, id: number, by: string): Promise<void> {
 export async function resumeJobs(db: Db, rows: { id: number; kind: "graceful" | "crash" }[], why: string): Promise<Set<number>> {
   if (!rows.length) return new Set();
   const kinds = new Map(rows.map((r) => [r.id, r.kind]));
-  const resumed = await db.write(async () => {
+  const resumed = await jobsWrite(db, async () => {
     const got = await markResumed(db, rows);
     if (got.length) {
       for (const r of got) outsideJobs(db, await failRunning(db, "The runner stopped during this call.", { jobId: r.id }));
       await releaseLeases(db, { jobIds: got.map((r) => r.id) });
     }
     return got;
-  }, { locks: [JOBS_DOMAIN] });
+  });
   for (const r of resumed) {
     if (!r.log_path) continue;
     const crash = kinds.get(r.id) === "crash";
@@ -153,12 +152,12 @@ export async function endJob(db: Db, id: number, code: number | null, signal: No
     else if (lost && !/database connection was lost/i.test(error ?? "")) error = `The database connection was lost${error ? `: ${error}` : "."}`;
     error ??= spawnError ?? (signal ? `The job's process ended on ${signal}.` : `The job's process exited with code ${code}.`);
   }
-  await db.write(async () => {
+  await jobsWrite(db, async () => {
     // Replies an earlier run of the job left unread are not kept, but for a stop's: an open task run's call stays for the task's next job.
     await dropJobCalls(db, "The job ended during this call.", [id], state === "failed" && error === RUNNER_STOPPED);
     await releaseLeases(db, { jobIds: [id] });
     await markEnded(db, [{ id, state, error: state === "failed" ? error : null, clearProgress: state === "done" }]);
-  }, { locks: [JOBS_DOMAIN] });
+  });
   return { state, error: state === "failed" ? error : null };
 }
 
@@ -179,12 +178,12 @@ export async function recoverJobs(db: Db, o: { skip: (id: number) => boolean; st
   const ended = mine.filter((r) => !resumed.has(r.id));
   // Only a job the restart ended keeps the calls open task runs wait on (as in endJob); a cancelled one or one stopped at its deadline does not.
   const stopped = new Set(ended.filter((r) => !cancelled.has(r.id) && !DEADLINE_ERROR.test(r.error ?? "")).map((r) => r.id));
-  await db.write(async () => {
+  await jobsWrite(db, async () => {
     await markEnded(db, ended.map((r) => ({ id: r.id, state: cancelled.has(r.id) ? "cancelled" : "failed", error: cancelled.has(r.id) ? r.error : r.error ?? RUNNER_STOPPED, clearProgress: false })));
     await dropJobCalls(db, "The runner stopped during this call.", ended.filter((r) => !stopped.has(r.id)).map((r) => r.id));
     // Replies an earlier run of the job left unread are not kept (as in endJob).
     outsideJobs(db, await clearJobReplies(db, [...stopped], { keepOpenRuns: true }));
-  }, { locks: [JOBS_DOMAIN] });
+  });
   for (const r of mine) {
     o.log(resumed.has(r.id) ? `job ${r.id}: left running by an earlier runner, queued to resume` : `job ${r.id}: left running by an earlier runner, marked ${cancelled.has(r.id) ? "cancelled" : "failed"}`);
   }

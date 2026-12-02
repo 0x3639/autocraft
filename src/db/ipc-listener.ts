@@ -28,6 +28,14 @@ export function forwardsListens(db: Db): boolean {
   return db.dialect === "postgres" && envVar("LISTEN_VIA") !== "self";
 }
 
+/** Subscriptions that keep the process alive, over every handle's parentListener: the IPC channel is one for all of them. */
+let channelHolds = 0;
+const holdChannel = (delta: number): void => {
+  channelHolds += delta;
+  if (channelHolds > 0) process.channel?.ref();
+  else process.channel?.unref();
+};
+
 /**
  * The listener of a job process that listens through its parent (listensViaParent), with pgListener's semantics: a channel
  * is listening once the parent's LISTEN for it is in effect, a null payload means the parent's connection was opened again
@@ -44,10 +52,10 @@ export function parentListener(own: () => Listener): Listener {
   let mine: Listener | null = null;
   let closed = false, waits = 0;
 
-  const hold = (): void => {
-    if (mine) return;
-    if (waits) process.channel?.ref();
-    else process.channel?.unref();
+  /** Moves this listener's count of waiting subscriptions by `delta`, and the process's hold on the channel with it. */
+  const hold = (delta: number): void => {
+    waits += delta;
+    if (!mine) holdChannel(delta);
   };
   const send = (op: ToParent["op"], channel: string): void => {
     if (mine || !process.connected) return;
@@ -98,7 +106,7 @@ export function parentListener(own: () => Listener): Listener {
   }
   process.on("message", onMessage);
   process.on("disconnect", onDisconnect);
-  hold();
+  hold(0);
 
   return {
     listen(channel, fn, o) {
@@ -110,16 +118,14 @@ export function parentListener(own: () => Listener): Listener {
       if (!set) fns.set(channel, set = new Set());
       set.add(e);
       const waiting = !o?.background;
-      if (waiting) waits++;
-      hold();
+      if (waiting) hold(1);
       if (first) send("listen", channel);
       return {
         listening: () => (mine ? e.sub?.listening() ?? false : active.has(channel)),
         off: () => {
           if (!set.delete(e)) return;
           e.sub?.off();
-          if (waiting) waits--;
-          hold();
+          if (waiting) hold(-1);
           if (set.size || fns.get(channel) !== set) return;
           fns.delete(channel);
           active.delete(channel);
@@ -133,8 +139,7 @@ export function parentListener(own: () => Listener): Listener {
       for (const ch of fns.keys()) send("unlisten", ch);
       fns.clear();
       active.clear();
-      waits = 0;
-      hold();
+      hold(-waits);
       await mine?.close();
     },
   };
@@ -143,22 +148,31 @@ export function parentListener(own: () => Listener): Listener {
 /**
  * Serves the LISTENs of `child`, started with an 'ipc' stdio entry and LISTEN_VIA_ENV=parent, from `db`'s listener until the
  * child's channel closes: each channel the child listens on is one background subscription here, whose notifications, null
- * payloads (this listener's connection opened again) and listening changes are sent to the child.
+ * payloads (this listener's connection opened again) and listening changes are sent to the child. Every handle of the child
+ * listens and unlistens a channel on its own, so the subscription lasts while any of them listens.
  */
 export function forwardListens(db: Db, child: ChildProcess): void {
-  const subs = new Map<string, Subscription>();
+  const subs = new Map<string, { sub: Subscription; handles: number }>();
   const send = (m: ToChild): void => {
     if (child.connected) child.send(m, undefined, undefined, () => undefined);
   };
   const onMessage = (m: unknown): void => {
     if (!isMessage(m)) return;
     const channel = m.channel, op = (m as ToParent).op;
+    const cur = subs.get(channel);
     if (op === "unlisten") {
-      subs.get(channel)?.off();
+      if (!cur || --cur.handles > 0) return;
+      cur.sub.off();
       subs.delete(channel);
       return;
     }
-    if (op !== "listen" || subs.has(channel)) return;
+    if (op !== "listen") return;
+    if (cur) {
+      cur.handles++;
+      // The new handle learns the state the others already have.
+      if (cur.sub.listening()) send({ k: KIND, op: "state", channel, on: true });
+      return;
+    }
     let sub: Subscription | null;
     try {
       sub = db.listen(channel, (payload) => send({ k: KIND, op: "note", channel, payload }), { background: true, onListening: (on) => send({ k: KIND, op: "state", channel, on }) });
@@ -167,12 +181,12 @@ export function forwardListens(db: Db, child: ChildProcess): void {
       return;
     }
     if (!sub) return;
-    subs.set(channel, sub);
+    subs.set(channel, { sub, handles: 1 });
     if (sub.listening()) send({ k: KIND, op: "state", channel, on: true });
   };
   const end = (): void => {
     child.off("message", onMessage);
-    for (const s of subs.values()) s.off();
+    for (const s of subs.values()) s.sub.off();
     subs.clear();
   };
   child.on("message", onMessage);

@@ -22,12 +22,11 @@ import { loadSteps, type Params, type StepDef } from "./steps.ts";
 import { scopeRepos, type ScopeFor } from "./scope.ts";
 import { dropJobCalls } from "./lifecycle.ts";
 import { ackDeadlines, addAudit, freshConfig, loadLiveConfig, loadStageLimits, readSettingsSnapshot, resetLimitCounts, saveSettings, setStageLimit, switchesChanged, withSettingsSnapshot, limitsSignature } from "../data/control/index.ts";
-import { enqueueJobs, loadDeadlineStops, loadLastJobPerStep, loadLaneInputs, loadLaneState, markCancelQueued, removeLaneState, saveLaneState, type DeadlineStop, type EndedJob, type LaneInputs, type LaneStatePut } from "../data/jobs/index.ts";
+import { enqueueJobs, jobsWrite, loadDeadlineStops, loadLastJobPerStep, loadLaneInputs, loadLaneState, markCancelQueued, removeLaneState, saveLaneState, type DeadlineStop, type EndedJob, type LaneInputs, type LaneStatePut } from "../data/jobs/index.ts";
 import { loadTakerSignature } from "../data/runners/index.ts";
 import { trackedNames } from "../repos.ts";
 import { refreshOutsideHolds } from "../outside.ts";
 import type { Db } from "../db/index.ts";
-import { JOBS_DOMAIN } from "../db/domains.ts";
 
 /** Fallback only: the planner normally runs on a content change, a finished job or a wait coming due. */
 export const PLAN_EVERY_MS = 5 * 60_000;
@@ -649,13 +648,13 @@ export async function applyProposals(db: Db, proposals: Proposal[], opts: PlanOp
     ...(opts.wakeAt ? [{ kind: "mark" as const, step: MARK_WAKE_AT, value: new Date(opts.wakeAt).toISOString() }] : []),
     ...(opts.status ? [{ kind: "mark" as const, step: MARK_STATUS, value: JSON.stringify(opts.status) }] : []),
   ];
-  const ids = await db.write(async () => {
+  const ids = await jobsWrite(db, async () => {
     const { queued } = await enqueueJobs(db, accepted.map(({ p, params }) => ({ step: p.step, params, repo: repoOf(p), by: AUTOPILOT_USER })));
     const fps = accepted.flatMap(({ p }, i): LaneStatePut[] => (p.fp !== undefined && queued.has(i) ? [{ kind: "fp", step: p.step, repo: repoOf(p) ?? "", value: p.fp, job_id: queued.get(i)! }] : []));
     await saveLaneState(db, [...marks, ...fps]);
     if (!opts.wakeAt) await removeLaneState(db, [{ kind: "mark", step: MARK_WAKE_AT }]);
     return queued;
-  }, { locks: [JOBS_DOMAIN] });
+  });
   for (const [i, { p, params }] of accepted.entries()) {
     log(ids.has(i) ? `autopilot: job ${ids.get(i)}: ${p.step} ${JSON.stringify(params)}` : `autopilot: ${p.step}: not queued: ${p.step} with these settings is already queued`);
   }

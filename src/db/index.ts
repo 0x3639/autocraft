@@ -176,8 +176,9 @@ export interface Db {
    * For code that reads or writes state outside the domains of the open transaction (WriteOptions.locks): when that
    * transaction holds the writer lock shared, it throws, and the outermost db.write rolls back and runs `fn` again under the
    * writer lock exclusive (also when the throw was caught on the way). Does nothing anywhere else. `why` names the state.
+   * With `keys`, only when the transaction's domains do not cover them.
    */
-  requireWriter(why: string): void;
+  requireWriter(why: string, keys?: readonly string[]): void;
   /**
    * Postgres: takes the insert locks of streams (`stream:<table>:<key>`, src/db/domains.ts streamDomain) until the open
    * write transaction ends, in the domains' one order. A transaction that inserts into a stream takes its lock before the
