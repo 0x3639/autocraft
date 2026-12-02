@@ -408,6 +408,7 @@ export async function loadEjectionsAt(db: Db, heads: readonly { repo: string; nu
  * car again. Written as the `batch-again` audit row the item core reads for both cars and batch-era batches. 1 statement.
  */
 export async function releaseEjection(db: Db, by: string, key: { repo: string; number: number; head: string }, car: number, why: string): Promise<void> {
+  db.requireWriter("the merge train's ejections");
   await db.write(() => addAudit(db, [{ login: by, action: "batch-again", target: refOf(key.repo, key.number), at: new Date().toISOString(), details: { head: key.head, batch: car, summary: null, why } }]));
 }
 

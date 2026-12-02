@@ -40,6 +40,7 @@ import { keepAhead, loadRouteView, primeAhead, queuedCands, routeRunnable } from
 import { Client, type Querier } from "../mirror.ts";
 import { ciReadWork, readCi } from "../item/ci-poll.ts";
 import { clearPassFaults, loadPassFaults, recordPassFault, type PassKind } from "./core-pass-faults.ts";
+import { itemDomain } from "../db/domains.ts";
 
 export type StepReport = { did: number; note?: string };
 
@@ -372,7 +373,7 @@ async function finish(db: Db, task: Task, runId: number, end: RunEnd, at: string
       if (!(await endRun(db, runId, end, { at }))) return false;
       await reduceItem(db, event);
       return true;
-    });
+    }, { locks: [itemDomain(task.item)] });
   } catch (e) {
     console.error(`core: event ${event.kind} on ${itemId(task.item)} not applied with its run's end: ${e instanceof Error ? e.message : String(e)}`);
     if (!(await endRun(db, runId, end, { at }))) return false;

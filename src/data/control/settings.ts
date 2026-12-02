@@ -4,6 +4,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Db } from "../../db/index.ts";
 import { onSettingsWrite } from "../../db/handle.ts";
+import { parseDomainClasses } from "../../db/domains.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "./audit.ts";
@@ -69,6 +70,12 @@ export const SETTINGS = {
    * does not reach lone statements on the dashboard's rowWrites handle (the Task Runner routes), which take no writer lock either way.
    */
   rowWrites: reg("row_writes", "bool", true, { live: true, owner: "control", shown: false }, (r) => r !== "off"),
+  /**
+   * The writer-lock domain classes in effect (src/db/domains.ts), as a comma list such as `item`, or `none`. Each process reads
+   * it at a declared write's BEGIN, at most DOMAINS_TTL_MS old (src/db/postgres.ts), so `none` takes every write back to the
+   * writer lock exclusive within seconds.
+   */
+  writerLockDomains: reg("writer_lock_domains", "text", "none", { live: true, owner: "control", shown: false }, (r) => [...parseDomainClasses(r)].join(",") || "none"),
   /** The `now` of the core's last time-due re-check (src/runner/core-steps.ts itemStep): the next one re-checks the waits due after it. */
   coreDueAt: reg<string | null>("core_due_at", "text", null, { live: true, owner: "core", shown: false }, (r) => r ?? null),
   /** AutoCraft's own faults in item core tasks (src/runner/core-health.ts). */

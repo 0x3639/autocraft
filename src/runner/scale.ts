@@ -95,9 +95,12 @@ export function scaleText(m: ScaleMark): string {
   const s = m.lock;
   if (s) {
     const holder = s.oldestHolder ? `, held by ${s.oldestHolder.app.replace(/^autocraft-/, "")} for ${ms(s.oldestHolder.ageMs)}` : "";
-    parts.push(`writer lock ${s.waiters} waiting${s.oldestWaitMs !== null ? ` (longest ${ms(s.oldestWaitMs)})` : ""}${holder}`);
+    const shared = `${s.sharedHolders ? `, ${s.sharedHolders} holding it shared` : ""}${s.domainWaiters ? `, ${s.domainWaiters} waiting for a domain lock` : ""}`;
+    parts.push(`writer lock ${s.waiters} waiting${s.oldestWaitMs !== null ? ` (longest ${ms(s.oldestWaitMs)})` : ""}${holder}${shared}`);
   } else if (m.lockError) parts.push(`writer lock not sampled: ${m.lockError}`);
-  parts.push(`${m.times.role} since ${m.times.since.slice(11, 19)}: ${timesText("writer", m.times.writer)}${m.times.named ? `; ${timesText("named", m.times.named)}` : ""}${m.times.rows ? `; ${timesText("rows", m.times.rows)}` : ""}`);
+  const t = m.times;
+  const domains = t.domainRetries || t.domainRestarts ? `; domains ${t.domainRetries ?? 0} retried, ${t.domainRestarts ?? 0} run again under the writer lock` : "";
+  parts.push(`${t.role} since ${t.since.slice(11, 19)}: ${timesText("writer", t.writer)}${t.shared ? `; ${timesText("shared", t.shared)}` : ""}${t.named ? `; ${timesText("named", t.named)}` : ""}${t.rows ? `; ${timesText("rows", t.rows)}` : ""}${domains}`);
   if (s) parts.push(connectionsText(s));
   parts.push(`${m.taskRuns} task runs, ${m.queuedTasks} task jobs queued, ${m.runningJobs} jobs running`);
   const top = m.rss.jobs[0];
