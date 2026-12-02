@@ -11,9 +11,9 @@ import type { AuditFilter, AuditPageFilter, AuditRow, AuditWhere, Details, NewAu
 
 const AUDIT = "main.audit";
 
-/** The pacing budget of GitHub writes per identity and owner key (a user token is limited per account). */
-const PACE_PER_MINUTE = 60;
-const PACE_PER_HOUR = 400;
+/** The pacing budget of GitHub writes per identity and owner key (a user token is limited per account): GitHub's own limits on content-creating requests. */
+const PACE_PER_MINUTE = 80;
+const PACE_PER_HOUR = 500;
 /** Bulk actions (labels, status comments) may use this share of the budget. */
 const BULK_SHARE = 0.5;
 const BULK_ACTIONS = new Set(["labels-apply", "pr-status-comment", "pr-status-comment-edit", "merge-check-update", "ci-check-update"]);
