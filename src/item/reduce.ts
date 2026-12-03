@@ -20,6 +20,7 @@ import { resetTries, retryRule } from "../task/retry.ts";
 import { enqueue } from "../effects/outbox.ts";
 import { assignmentEffect } from "../effects/assignment.ts";
 import { onMainCi } from "./red-main.ts";
+import { dismissMessage, reviewersOf } from "../task/takeover-text.ts";
 import { ruleTakesUp } from "../runner/core-route.ts";
 import { followUpEffects, postMergeEffects, postMergeReviewDue } from "../effects/followups.ts";
 import { endItemSessions, stopTasks } from "../task/stop.ts";
@@ -667,6 +668,7 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
       if (fixed.size) row.parts = row.parts.map((p) => (fixed.has(p.n) && p.state !== "dropped" ? { ...p, state: "fixed", fixedAt: head ?? undefined } : p));
       if (result.openedPr !== undefined && row.kind === "issue") row.prNumber = result.openedPr;
       if (result.reply) postReply(it, task, result, result.reply);
+      takeoverEnds(it, task, result, head);
       break;
     }
     case "replied": {
@@ -693,10 +695,12 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
       // A fix that found its parts already made at this head marks them fixed there, as a push would.
       const fixed = result.fixedParts?.length ? fixedBy(task, result) : new Set<number>();
       if (fixed.size) row.parts = row.parts.map((p) => (fixed.has(p.n) && p.state !== "dropped" ? { ...p, state: "fixed", fixedAt: task.headAtStart ?? undefined } : p));
-      // A person's do or ask that changed nothing still answers them: its reply, or else its summary.
+      // A person's do or ask that changed nothing still answers them: its reply, or else its summary. A review takeover answers
+      // nobody: its dismissal or its question says what it found.
       reviewEnds(row, task, result, false);
-      const body = result.reply ?? (task.kind === "do" ? result.summary : null);
+      const body = result.reply ?? (task.kind === "do" && task.trigger.preset !== "takeover" ? result.summary : null);
       if (body) postReply(it, task, result, body);
+      takeoverEnds(it, task, result, task.headAtStart);
       // A person's update (its key: an answer that runs it again keeps it) is carried or answered. A conflict next() started, run
       // again with a person's answer, stays AutoCraft's: its landing refusal sends the PR to a merge batch, as before the answer.
       if (task.kind === "conflict" && task.trigger.update !== undefined && task.requestedBy && result.landing) {
@@ -712,9 +716,11 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
       reviewEnds(row, task, result, true);
       const q = result.question;
       const text = q?.text ?? result.summary;
+      // A review takeover that read the reviews as an objection to the scope or design asks until they no longer hold the PR.
+      const objection = result.takeover?.classification === "objection" ? { rule: "review-objection" as const, detail: result.takeover.reviews.map((r) => r.id).join(",") } : {};
       const cause = q?.kind === "author-work"
         ? { kind: "author-work" as const, head: task.headAtStart ?? "", from: task.trigger.from ?? row.acceptedHead ?? "", taskId: task.id }
-        : { kind: "decision" as const, head: task.headAtStart, taskId: task.id };
+        : { kind: "decision" as const, head: task.headAtStart, taskId: task.id, ...objection };
       it.asks.push({ kind: q?.kind ?? "decision", text, recommendation: q?.recommendation ?? [], options: q?.options, cause });
       if (result.reply) postReply(it, task, result, result.reply);
       break;
@@ -722,6 +728,37 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
   }
   // A fix that made no progress while its parts stay planned counts as a failed try, and step() asks at the second.
   if (task.kind === "fix" && taskData.endsWithoutProgress(task, end.outcome, result) && fns.retryRule(tries, { end: "trigger-holds" }, at).type === "failed-twice") fixStops(row, task, { kind: "stalled" });
+}
+
+/**
+ * The end of a review takeover's session (src/task/takeover.ts) that pushed the requested changes, or found them made already:
+ * with every point proven at `commit`, each review it took over is dismissed with a message that names the points, where they
+ * were made and the commit, and mentions the reviewer; the merge approval stays, and the hold ends once GitHub no longer lists the
+ * review. Any point unproven dismisses nothing and asks the maintainers (rule `takeover-unproven`), until the reviews no longer hold.
+ */
+function takeoverEnds(it: Intent, task: Task, result: TaskResult, head: string | null): void {
+  const tk = result.takeover;
+  if (task.trigger.preset !== "takeover" || !tk || tk.classification !== "changes") return;
+  const item = it.row.item;
+  const commit = tk.commit ?? head;
+  if (commit && tk.points.length && tk.points.every((p) => p.proven)) {
+    for (const r of tk.reviews) {
+      it.effects.push({ item, as: null, key: `dismiss-review:${itemId(item)}:${r.id}:${commit}`, kind: "dismiss-review", reviewId: r.id, reviewer: r.login, head: commit, body: dismissMessage(r.login, tk.points, commit) });
+    }
+    return;
+  }
+  const unproven = tk.points.map((p, i) => ({ p, n: i + 1 })).filter(({ p }) => !p.proven);
+  const list = unproven.map(({ p, n }) => `${n}. ${p.text}${p.why ? ` (${p.why})` : ""}`).join(" ");
+  const why = tk.error ? t("the proof could not run: {error}", { error: tk.error }) : t("these points are not proven: {list}", { list });
+  it.asks.push({
+    kind: "decision",
+    text: t("AutoCraft worked on the changes {reviewers} requested{at}, but {why}. The review was not dismissed: check the changes and dismiss it on GitHub, ask the author, or answer with instructions.", {
+      reviewers: reviewersOf(tk.reviews), at: commit ? t(" (at {commit})", { commit: commit.slice(0, 7) }) : "", why,
+    }),
+    recommendation: [],
+    options: [{ label: t("Ask the author"), commands: [{ word: "ask-author" }] }, { label: t("Hold"), commands: [{ word: "hold" }] }],
+    cause: { kind: "decision", head: commit, taskId: task.id, rule: "takeover-unproven", detail: tk.reviews.map((r) => r.id).join(",") },
+  });
 }
 
 /**

@@ -6,7 +6,7 @@ import { currentPlan } from "../task/plan.ts";
 import { MERGE_LIMIT_DEFAULTS } from "../merge/day-limit.ts";
 import type { Db } from "../db/index.ts";
 import {
-  AUTO_RULE, automatic, BUILD_CHECK_NAME, itemId, refs, runsAs, type AfterUpdate, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
+  AUTO_RULE, automatic, startedByPerson, BUILD_CHECK_NAME, itemId, refs, runsAs, type AfterUpdate, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
   type Ignored, type Landing, type LinkFacts, type OffDefaultPin, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Wait,
 } from "./contract.ts";
 import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
@@ -39,7 +39,8 @@ import { SHARED_NAME } from "../sandbox/command.ts";
 import { readTested, type TestedRead } from "../task/kinds/ci-fix.ts";
 import { sensitiveReader, type SensitiveRead } from "../core/sensitive-read.ts";
 import { mergeCallLive } from "../merge/adapter.ts";
-import { heldBy, instructionsOf, instructs, REVIEW_READ_FAILURES, type WriterReview } from "../merge/changes-requested.ts";
+import { heldBy, instructionsOf, instructs, REVIEW_READ_FAILURES, standingReviews, takeoverClock, type WriterReview } from "../merge/changes-requested.ts";
+import { takeoverAtOf, takeoverRan } from "../task/takeover-text.ts";
 import { roundOwnDiffs, type OwnDiffReader } from "../task/review/own-diffs.ts";
 import { headReadKey, knownHeadRead, noNewFailures, readHead, type HeadRead } from "../mainci/no-new.ts";
 import { infraOnly, unrelatedTests } from "../task/ci-triage.ts";
@@ -1169,7 +1170,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   // Wave 1: the rows and what every item reads.
   const [rows, tracked, repoRows, latestMain, live, optionalOf, noCi, trips, limits, cfg, links, repoDeps] = await db.together(() => Promise.all([
     loadItemRows(db, uniq), loadTrackedRepos(db, repoNames), loadRepos(db, { names: repoNames }), loadLatestMainHeads(db, repoNames),
-    liveTasksMany(db, uniq), optionalChecksOf(db), reposWithNoCi(db, repoNames), loadTrips(db, { active: true }), loadStageLimits(db, MERGE_LIMIT_DEFAULTS), readConfig(db, ["pipeline_enabled", "pipeline_login", ...repoNames.map((r) => settingKey(REPO_SETTINGS.mergeDryRun.name, r))]),
+    liveTasksMany(db, uniq), optionalChecksOf(db), reposWithNoCi(db, repoNames), loadTrips(db, { active: true }), loadStageLimits(db, MERGE_LIMIT_DEFAULTS), readConfig(db, ["pipeline_enabled", "pipeline_login", ...repoNames.flatMap((r) => [settingKey(REPO_SETTINGS.mergeDryRun.name, r), settingKey(REPO_SETTINGS.reviewTakeoverDays.name, r)])]),
     loadLinks(db, uniq), loadRepoDeps(db, { repos: repoNames }),
   ]));
   const depRepos = new Set(repoDeps.map((d) => d.repo));
@@ -1300,9 +1301,18 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   };
   const crKeys = prKeys.filter((k) => reviewsOf(k).some((r) => r.state === "CHANGES_REQUESTED"));
   const instructions = crKeys.length ? await latestInstructions(db, crKeys, instructs) : new Map<string, never>();
-  const changesRequestedOf = (k: ItemKey, row: ItemRow): MergeFacts["changesRequested"] => {
-    const by = heldBy(reviewsOf(k), instructionsOf(instructions.get(keyOf(k)), row));
-    return by.length ? { by } : null;
+  // The review takeover (src/task/takeover.ts) of the standing reviews: due review_takeover_days after the latest of them and the
+  // author's last activity, for an item in the workflow (a person started or approved it, or the automatic rule took it up in a repo
+  // whose switch is on).
+  const changesRequestedOf = (k: ItemKey, row: ItemRow, authorActiveAt: string | null, tasks: readonly Task[]): MergeFacts["changesRequested"] => {
+    const instructed = instructionsOf(instructions.get(keyOf(k)), row);
+    const by = heldBy(reviewsOf(k), instructed);
+    if (!by.length) return null;
+    const reviews = standingReviews(reviewsOf(k), instructed);
+    const clock = takeoverClock(reviews, authorActiveAt);
+    const inWorkflow = startedByPerson(row) || (automatic(row) && (tracked.get(k.repo)?.on ?? false));
+    const takeoverAt = inWorkflow && reviews.length === by.length ? takeoverAtOf(clock, cfg.repo(k.repo).reviewTakeoverDays) : null;
+    return { by, reviews, clock, takeoverAt, takeover: takeoverRan(tasks, reviews, clock) };
   };
   const reviewsUnreadOf = (k: ItemKey): MergeFacts["reviewsUnread"] => {
     const g = gates.get(keyOf(k));
@@ -1409,7 +1419,8 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       }
     const isRedMain = redHeads.has(key);
     const runner: Partial<Record<TaskKind, RunnerFacts>> = {};
-    // A `do` next() starts is the automatic autorepin of a found link (a person's own `do` reads ownRunners).
+    // A `do` next() starts is the automatic autorepin of a found link or a review takeover, both routed as fix-ups (a person's own
+    // `do` reads ownRunners).
     for (const kind of MODEL_KINDS) runner[kind] = runnerRoute(snapshot, { row, repo: k.repo, kind, redMain: isRedMain, asker: askers[kind] ?? null, ...(kind === "do" && AUTOREPIN_TRIGGER.routeAs ? { routeAs: AUTOREPIN_TRIGGER.routeAs } : {}) });
     const paused = pausesOf({ row, repo: k.repo, repoOn: tracked.get(k.repo)?.on ?? false, pipelineOn: cfg.pipelineEnabled, outside: outside.has(key), trips: tripSet, mergeLimit: mergeLimitHit, endsBreaker: endsBreaker(k, isRedMain) });
     const defaultBranch = repoRows.get(k.repo)?.default_branch ?? "";
@@ -1504,6 +1515,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       // A refusal of a car's landing holds only while the PR is in that car.
       && (row.mergeRefused.batch === undefined || row.mergeRefused.batch === membership?.batchId) ? row.mergeRefused : null;
     const mergeable = atHead?.mergeable ?? it.mergeable;
+    const pushedAt = maxIso(...(commits.get(key) ?? []).filter((c) => c.author === author).map((c) => c.first_seen_at ?? c.committed_at));
     const batchRow = membership ? batchRows.get(membership.batchId) : undefined;
     const merge: MergeFacts = {
       batch: membership ? {
@@ -1520,10 +1532,9 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       ejected: ejectedOf.get(key) ?? null,
       carFix: r?.carFix && !tasks.some((t) => t.kind === "ci-fix" && t.trigger.carFix?.car === r.carFix!.car) ? r.carFix : null,
       ...(cfg.repo(k.repo).mergeDryRun ? { dryRun: true } : {}),
-      changesRequested: changesRequestedOf(k, row),
+      changesRequested: changesRequestedOf(k, row, maxIso(pushedAt, commented), tasks),
       reviewsUnread: reviewsUnreadOf(k),
     };
-    const pushedAt = maxIso(...(commits.get(key) ?? []).filter((c) => c.author === author).map((c) => c.first_seen_at ?? c.committed_at));
     const afterUpdate = afterUpdateOf(row, tasks, edges, head, readAt, question?.state === "open" ? question.taskId ?? null : null);
     const facts: PrFacts = {
       ...base, kind: "pr",

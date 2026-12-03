@@ -38,6 +38,7 @@ export const GITHUB_ACTIONS: Record<string, string> = {
   "core-close-comment": "Commented before closing",
   "core-followup": "Opened issue",
   "core-ask-author": "Asked the author",
+  "core-dismiss-review": "Dismissed review",
   "batch-push": "Pushed",
   "fixissue-push": "Pushed",
   "batch-pr": "Opened PR",

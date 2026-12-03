@@ -490,7 +490,8 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
         record({ item: e.item, kind: e.kind, as, detail: e.reason });
         if (it && it.state === "open") await ended(it, "closed", as ?? SIM_APP, null);
         return { ok: true, result: null };
-      case "delete-branch": case "notify": case "assignment":
+      // The simulated world has no writer reviews, so no review takeover dismisses one.
+      case "delete-branch": case "notify": case "assignment": case "dismiss-review":
         record({ item: e.item, kind: e.kind, as });
         return { ok: true, result: null };
       case "open-issue": {

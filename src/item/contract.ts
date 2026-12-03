@@ -216,14 +216,15 @@ export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId
  * and `reason` the last reading; the registered poll re-reads it. `what: "deps"`: the head's dependency manifests (src/deps)
  * are not read yet; the same poll reads them. `what: "carry"`: AutoCraft opens the pull request that carries this one
  * (ItemRow.carry) and closes this one; `reason` says why it cannot push here. `what: "changes-requested"`: `reviewer` names the
- * writers whose review holds the PR (MergeFacts.changesRequested); a mirror event on the item re-checks it. `what: "dep-default"`:
+ * writers whose review holds the PR (MergeFacts.changesRequested); a mirror event on the item re-checks it, and `takeoverAt`, when
+ * AutoCraft takes the review over unless the author acts (src/task/takeover.ts), re-plans it then (waitsDue). `what: "dep-default"`:
  * the head pins `pin`, which is not on its repo's default branch nor on `branches` (its other integration branches); the sync
  * checks again when the default branch moves and each OFF_DEFAULT_RECHECK_MS (src/deps/links.ts recheckOffDefault) and tells the
  * item; `unchecked`: GitHub could not say through the infra retry series, so it is held as off.
  * `what: "dep-check"`: GitHub has not said yet whether pin `pin` is on its repo's default branch; the sync asks again on the infra
  * retry series and tells the item when it answers or the series runs out.
  */
-export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "upstream" | "deps" | "dep-default" | "dep-check" | "carry"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; item?: ItemKey; branch?: string; head?: string; pin?: PinRef; hidden?: true; unchecked?: true; branches?: string[] }>;
+export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "upstream" | "deps" | "dep-default" | "dep-check" | "carry"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; takeoverAt?: string; item?: ItemKey; branch?: string; head?: string; pin?: PinRef; hidden?: true; unchecked?: true; branches?: string[] }>;
 /** A commit of tracked repo `repo` (its name) that a PR head pins. */
 export type PinRef = { repo: string; commit: string };
 export type AuthorWait = WaitBase<"author", { what: "push" | "reply" | "ready"; asked?: string; askedBy?: string }>;
@@ -377,9 +378,12 @@ export type Cause =
    * `taskId` null: carried over at the cut-over, a later head of a rule-approved PR has sensitive content (2.7), or `rule`
    * names a decision about the PR's dependency links. `rule` `uncovered`: the newest review (`taskId`) of a rule-approved head
    * did not read every changed file (ReviewFacts.uncovered); a later review ends it. `dropped-work`: work a person asked for did
-   * not run on the approved item (ItemRow.droppedWork); a person's merge, new work or answer ends it.
+   * not run on the approved item (ItemRow.droppedWork); a person's merge, new work or answer ends it. `review-objection`: a review
+   * takeover (src/task/takeover.ts) read the standing review as an objection to the scope or design, which AutoCraft does not settle;
+   * `takeover-unproven`: the takeover's proof left a requested change unproven, so nothing was dismissed. Both name the reviews'
+   * node ids in `detail` (comma-separated) and end once none of them holds the PR any more.
    */
-  | { kind: "decision"; head: string | null; taskId: number | null; rule?: LinkRule | "uncovered" | "dropped-work"; detail?: string }
+  | { kind: "decision"; head: string | null; taskId: number | null; rule?: LinkRule | "uncovered" | "dropped-work" | TakeoverRule; detail?: string }
   | { kind: "author-work"; head: string; from: string; taskId: number }
   | { kind: "failed-twice"; head: string | null; task: TaskKind; taskId: number; trigger?: string }
   /**
@@ -390,6 +394,27 @@ export type Cause =
   | { kind: "cannot"; head: string | null; rule: CannotRule | "too-large"; detail?: string; taskId?: number; defaultHead?: string };
 
 export type QuestionOption = { label: string; commands: Command[] };
+
+/** The rules of the decisions a review takeover asks (Cause `decision`). */
+export type TakeoverRule = "review-objection" | "takeover-unproven";
+
+/** A writer's changes-requested review that holds a PR: its node id, the reviewer, and when it was submitted. */
+export type StandingReview = { id: string; login: string; at: string };
+
+/**
+ * The writers whose changes-requested review holds a PR (MergeFacts.changesRequested). The rest is the review takeover's
+ * (src/task/takeover.ts), absent on facts that do not read it: `reviews`, the standing reviews with their node ids (empty while a
+ * stored reading has none); `clock`, the latest of those reviews and the author's last activity; `takeoverAt`, when AutoCraft takes
+ * them over, null when it does not (an item outside the workflow, the repo's review_takeover_days at 0, a review with no id); and
+ * `takeover`, what ran for these reviews at this clock: the takeover's update of the branch, and the takeover task itself.
+ */
+export type ChangesRequested = {
+  by: string[];
+  reviews?: StandingReview[];
+  clock?: string | null;
+  takeoverAt?: string | null;
+  takeover?: { updated: boolean; ran: boolean };
+};
 export type QuestionState = "open" | "answered" | "withdrawn";
 
 export type Question = {
@@ -818,7 +843,7 @@ export type MergeFacts = {
    * from the newest reading of each writer's latest review: the mirror's sync or the landing's live read. A reviewer's own later
    * instruction that starts or approves work ends theirs. Absent or null: none.
    */
-  changesRequested?: { by: string[] } | null;
+  changesRequested?: ChangesRequested | null;
   /**
    * The landing's live read of the PR's reviews failed REVIEW_READ_FAILURES times in a row, the last at `at`, and the PR left its
    * car: its merge waits the review-read backoff. A successful read (the mirror's sync, or the landing's) ends it. Absent or null: none.
