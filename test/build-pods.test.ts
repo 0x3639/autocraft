@@ -374,6 +374,35 @@ test("a task pod recreated after a disruption stays on its volume's node; an evi
   assert.match(t.summary ?? "", /exceeds the limit/);
 });
 
+test("a step pod its volume's node has no room for starts the task again from its first pod on a new volume; a first pod waits", async () => {
+  const id = await simple();
+  await pass();
+  kube.end(kube.only(id));
+  await pass();
+  kube.end(kube.only(id), { source: { exitCode: 0, message: SOURCE_OK } });
+  await pass();
+  const step = kube.only(id);
+  const volume = step.spec.volumes[0].persistentVolumeClaim.claimName;
+  step.status = structuredClone(UNSCHEDULABLE);
+  clock += 6 * 60_000;
+  await pass();
+  const again = kube.only(id);
+  assert.equal(again.metadata.labels!["craft.build/stage"], "0", "back to the task pod");
+  assert.notEqual(again.spec.volumes[0].persistentVolumeClaim.claimName, volume, "on a new volume");
+  assert.ok(!kube.pvcs.has(volume) && kube.pvcs.has(again.spec.volumes[0].persistentVolumeClaim.claimName));
+  assert.deepEqual({ ...await queued(id) }, { state: "running", attempts: 1 }, "not a failed attempt");
+  const log = (await db.all(db.k.selectFrom("build_task_logs").select("chunk").where("task_id", "=", id))).map((r) => String(r.chunk)).join("");
+  assert.match(log, /Restarted on another node/);
+
+  again.status = structuredClone(UNSCHEDULABLE);
+  clock += 6 * 60_000;
+  await pass();
+  assert.equal(kube.only(id).metadata.name, again.metadata.name, "a first pod can go to any node: it waits");
+  await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", id));
+  await pass();
+  assert.equal(kube.pods.size, 0);
+});
+
 test("with a compile cache, offline build steps read it at the CI runners' paths; fetch and bare steps never reach it", () => {
   const s = { ...DEFAULT_SETTINGS, sccacheUrl: "http://cache.test:8080" };
   const plan = [
