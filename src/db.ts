@@ -466,6 +466,8 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["pr_commits", "seen_at", "TEXT"],
   // The AutoCraft image every pod of a build pod run uses, fixed when its first pod is created (src/build/launcher.ts).
   ["build_pod_runs", "image", "TEXT"],
+  // Restarts of a build pod run from its first stage on a new volume when its volume's node stayed full (src/build/launcher.ts).
+  ["build_pod_runs", "restarts", "INTEGER NOT NULL DEFAULT 0"],
 ];
 
 // Indexes on added columns: they can only be created once the column exists.

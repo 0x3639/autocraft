@@ -10,7 +10,8 @@
 // once per pass when a task waits, and claims while the next task fits node room left by our own runs' reservations
 // and the quota; the slots are the ceiling. It sees no other pod, so the scheduler is the feedback: while one of our
 // pods is Unschedulable, nothing new is claimed. A pod the cluster takes away (preemption, eviction) runs again on the
-// same volume without using one of the task's attempts.
+// same volume without using one of the task's attempts. A later stage's pod that its volume's node has no room for starts
+// the task again from its first stage on a new volume, also without using an attempt (restart).
 import { podsFailing, podsReady } from "./core-events.ts";
 import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -63,6 +64,10 @@ const WARM_COPY_SEC = 15 * 60;
 const QUOTA_RETRY_MS = 60_000;
 /** A first pod no node had room for is placed again at most this often; after that it is lost as before. */
 const MAX_REPLACES = 2;
+/** A later stage's pod its volume's node has not taken for this long starts the task again from its first stage, elsewhere. */
+export const STUCK_STAGE_MS = 5 * 60_000;
+/** Restarts of one run from its first stage (restart below); after them it waits for room on its node. */
+export const MAX_RESTARTS = 3;
 
 type Run = PodRun;
 type TaskRow = { id: number; step: string; state: string; env_id: string | null; repo: string; plan: string; requires: string; log_bytes: number; warm_key: string | null };
@@ -153,6 +158,7 @@ const keptOf = (s: string | null): Kept | null => {
  * environment's current one.
  */
 const runImage = (c: { image: string | null }, run: Run): string => run.image ?? c.image!;
+const pvcName = (taskId: number) => `acb-${taskId}-${randomBytes(3).toString("hex")}`;
 const minutes = (ms: number) => `${Math.max(1, Math.round(ms / 60_000))} min`;
 const statusOf = (pod: KPod, name: string): ContainerStatus | undefined =>
   [...(pod.status?.initContainerStatuses ?? []), ...(pod.status?.containerStatuses ?? [])].find((c) => c.name === name);
@@ -306,7 +312,7 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
       if (!pick) break;
       const key = newPodKey(pick.id);
       const claimed = await claimRun(db, {
-        envId: env.id, taskId: pick.id, keyHash: hashKey(key), pvc: `acb-${pick.id}-${randomBytes(3).toString("hex")}`, stage: STAGE_TASK, at: new Date(now()).toISOString(), image,
+        envId: env.id, taskId: pick.id, keyHash: hashKey(key), pvc: pvcName(pick.id), stage: STAGE_TASK, at: new Date(now()).toISOString(), image,
         ...(pick.head ? { heads: { head: pick.head, base: pick.base ?? null, plan: pick.plan } } : {}),
       });
       // Another process claimed it first.
@@ -760,8 +766,10 @@ async function advance(c: EnvCtx, run: Run): Promise<void> {
         // Later stages are pinned to the node that holds the task's volume, and so is a task pod recreated after a
         // disruption; only a first pod that never ran has an unbound volume.
         const kind = pendingKind(pod, age, run.stage !== STAGE_TASK || run.disruptions > 0);
+        if (run.stage !== STAGE_TASK && sched?.reason === "Unschedulable" && age > STUCK_STAGE_MS && run.restarts < MAX_RESTARTS) return restart(c, run, t, pod, why);
         if (kind === "capacity-wait") {
-          c.pending.push(`Task ${t.id} waits for room on node ${pod.spec?.nodeName ?? run.node ?? "of its volume"} until its deadline: ${why}`.slice(0, 300));
+          const restarted = run.restarts >= MAX_RESTARTS ? ` after ${MAX_RESTARTS} restarts on other nodes` : "";
+          c.pending.push(`Task ${t.id} waits for room on node ${pod.spec?.nodeName ?? run.node ?? "of its volume"} until its deadline${restarted}: ${why}`.slice(0, 300));
           return;
         }
         if (kind === "replace" && run.replaces < MAX_REPLACES) return replace(c, run, t, why);
@@ -815,6 +823,44 @@ async function disrupted(c: EnvCtx, run: Run, t: TaskRow, pod: KPod | null, why:
 async function replace(c: EnvCtx, run: Run, t: TaskRow, why: string): Promise<void> {
   c.d.log(`pod launcher: task ${run.task_id}: no node took its first pod (${why}); placing it again`);
   if (run.pod) await c.api!.deletePod(c.s.namespace, run.pod).catch(() => {});
+  const replaces = run.replaces + 1;
+  await patchRun(c.d.db, run.task_id, { replaces });
+  run.replaces = replaces;
+  await placeAgain(c, run, t);
+  return next(c, run, t, STAGE_TASK);
+}
+
+/**
+ * A later stage's pod that its volume's node had no room for within STUCK_STAGE_MS: the volume holds only what this task's
+ * earlier stages made, so the pod and volume are deleted and the task starts again from its first stage on a new volume,
+ * which any node may take. Not a failed attempt; after MAX_RESTARTS the run waits for room on its node instead.
+ */
+async function restart(c: EnvCtx, run: Run, t: TaskRow, pod: KPod, why: string): Promise<void> {
+  const { db } = c.d;
+  const restarts = run.restarts + 1;
+  const where = run.node ? `node ${run.node}` : "the node of its volume";
+  const last = restarts >= MAX_RESTARTS ? "; if no node has room again, it waits for room on its node until its deadline" : "";
+  c.d.log(`pod launcher: task ${run.task_id}: ${where} had no room for stage ${run.stage} (${why}); starting it again elsewhere`);
+  await appendLog(db, c.env.id, run.task_id, "environment",
+    `Restarted on another node: ${where} had no room for stage ${run.stage} for ${minutes(STUCK_STAGE_MS)} (${clean(why)}). The task runs again from its first stage on a new volume (restart ${restarts} of ${MAX_RESTARTS}${last}).\n`);
+  // A warm producer's pod that never started never ran the day's gc it took.
+  if ([...pod.spec?.initContainers ?? [], ...pod.spec?.containers ?? []].some((x) => x.name === WARM_GC_CONTAINER)) await releaseGc(db, c.now());
+  await c.api!.deletePod(c.s.namespace, pod.metadata.name).catch(() => {});
+  await c.api!.deletePvc(c.s.namespace, run.pvc).catch(() => {});
+  const fresh = { pvc: pvcName(run.task_id), pod: null, restarts, replaces: 0, prepared: null, results: "[]", failed: null, ran: 0 };
+  await patchRun(db, run.task_id, fresh);
+  Object.assign(run, fresh);
+  await placeAgain(c, run, t);
+  try {
+    await c.api!.createPvc(c.s.namespace, pvcSpec(c.s, c.env.id, run.task_id, run.pvc));
+  } catch (e) {
+    return lose(c, run, `The task's new volume could not be created: ${(e as Error).message}`.slice(0, 300));
+  }
+  return next(c, run, t, STAGE_TASK);
+}
+
+/** Places a run again, on another node than its current one when another fits, after its pod was deleted. */
+async function placeAgain(c: EnvCtx, run: Run, t: TaskRow): Promise<void> {
   const avoid = run.node;
   const view = c.cluster ? await capacityView(c) : null;
   // The view counts this run's reservation and its pod's quota share; both go with the deleted pod.
@@ -823,11 +869,7 @@ async function replace(c: EnvCtx, run: Run, t: TaskRow, why: string): Promise<vo
     view.cap.release({ ...res, cpu: run.reserved_cpu_m ?? res.cpu, mem: run.reserved_mem_bytes ?? res.mem }, avoid);
     if (avoid && view.runs.has(avoid)) view.runs.set(avoid, Math.max(0, view.runs.get(avoid)! - 1));
   }
-  const replaces = run.replaces + 1;
-  await patchRun(c.d.db, run.task_id, { replaces });
-  run.replaces = replaces;
   await place(c, run, t, view, avoid);
-  return next(c, run, t, STAGE_TASK);
 }
 
 async function endStage(c: EnvCtx, run: Run, t: TaskRow, pod: KPod): Promise<void> {
