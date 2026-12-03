@@ -75,7 +75,7 @@ export async function readIdle(db: Db, o: { nowMs: number; prev: IdleReading | n
     try {
       const wsEnvs: WorkspaceEnv[] = e.filter((x) => x.kind === "kubernetes" && !envSettings(x).warmWriter && envSettings(x).workspaceSlots > 0)
         .map((x) => ({ id: x.id, enabled: x.enabled, slots: envSettings(x).workspaceSlots, health: x.health?.state === "fail" ? x.health.text : null }));
-      const claimActive = session && claimRoom > 0 && claims.length ? (await workspacePool(db, e.filter((x) => x.enabled))).active : null;
+      const claimActive = session && claimRoom > 0 && claims.length ? (await workspacePool(db, e.filter((x) => x.enabled), nowMs)).active : null;
       const ws = workspaceEntry({ nowMs, envs: wsEnvs, rows: r.workspaces, session: session?.id ?? null, claims, claimActive });
       out.idle.workspace = ws.idle;
       kept("workspace", ws.kept);
