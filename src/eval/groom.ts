@@ -345,6 +345,9 @@ async function perform(db: Db, a: KeptAction, x: Ctx, log: (l: string) => void):
   const texts = groomTexts(a, x.facts, x.ctx);
   if (a.action === "new-issue") return 0;
   if (a.action === "comment") {
+    // A live read first: an issue a person closed since the last sync takes no cause, and the filing handles the cause as it
+    // would without grooming.
+    if (!await liveOpen(x, a.issue)) { log(`  grooming: issue ${a.issue} is not open any more; ${a.cause} is left to the filing`); return 0; }
     // The cause as stored now: the filing claims it the same way, so it is never both linked and filed.
     const c = (await loadEvalCauses(db, [a.cause])).get(a.cause);
     if (!c || !isNewCause(c) || !await claimEvalFiling(db, c.key, "investigated", c.attempts, x.nowIso)) return 0;
@@ -357,16 +360,23 @@ async function perform(db: Db, a: KeptAction, x: Ctx, log: (l: string) => void):
   if (a.action === "consolidate") {
     const kept = await liveOpen(x, a.canonical);
     if (!kept) { log(`  grooming: issue ${a.canonical} is not open any more; no duplicate closes`); return 0; }
+    // Each duplicate is read live first: one a person closed since the last sync keeps its causes, and is not listed.
+    const open = new Map<number, string>();
+    for (const d of a.duplicates) {
+      const id = await liveOpen(x, d);
+      if (id) open.set(d, id);
+    }
+    if (!open.size) { log(`  grooming: no duplicate of issue ${a.canonical} is open any more`); return 0; }
+    const dups = a.duplicates.filter((d) => open.has(d));
     // The causes move first, so a stop before the closes can never end them as declined.
-    const moved = a.duplicates.flatMap((d) => x.facts.issues.get(d)!.causes.map((c) => c.key));
+    const moved = dups.flatMap((d) => x.facts.issues.get(d)!.causes.map((c) => c.key));
     const now = await loadEvalCauses(db, moved);
-    await saveEvalCauses(db, [...now.values()].filter((c) => c.state === "filed" && a.duplicates.includes(c.issueNumber ?? -1)).map((c) => ({ ...c, issueNumber: a.canonical })));
-    const [onKept, ...onDups] = texts as { issue: number; text: string }[];
-    await x.comment(a.canonical, onKept!.text, { causes: moved, duplicates: a.duplicates });
+    await saveEvalCauses(db, [...now.values()].filter((c) => c.state === "filed" && dups.includes(c.issueNumber ?? -1)).map((c) => ({ ...c, issueNumber: a.canonical })));
+    const [onKept, ...onDups] = groomTexts({ ...a, duplicates: dups }, x.facts, x.ctx) as { issue: number; text: string }[];
+    await x.comment(a.canonical, onKept!.text, { causes: moved, duplicates: dups });
     let closed = 0;
     for (const t of onDups) {
-      const id = await liveOpen(x, t.issue);
-      if (!id) continue;
+      const id = open.get(t.issue)!;
       const keys = x.facts.issues.get(t.issue)!.causes.map((c) => c.key);
       await x.comment(t.issue, t.text, { causes: keys, kept: a.canonical });
       await closeItem(x.w, x.g, x.q!, { repo: x.repo, number: t.issue, id, pr: false }, { causes: keys, rule: "eval-groom", why: a.reason }, duplicateClose({ id: kept, pr: false }, `${x.repo}#${a.canonical}`));
@@ -382,6 +392,8 @@ async function perform(db: Db, a: KeptAction, x: Ctx, log: (l: string) => void):
     await closeItem(x.w, x.g, x.q!, { repo: x.repo, number: a.issue, id, pr: false }, { causes: keys, rule: "eval-groom", why: a.reason, ...(a.pr !== null && { pr: a.pr }), deploy: a.by.deployAt }, "COMPLETED");
     return 1;
   }
+  // A live read first: an issue closed since the last sync keeps its title and text.
+  if (!await liveOpen(x, a.issue)) { log(`  grooming: issue ${a.issue} is not open any more; no update`); return 0; }
   const t = texts as { title: string; body: string };
   const r = await ghEditIssue(x.w, x.g, x.exec, "eval-edit", { repo: x.repo, number: a.issue, title: t.title, body: t.body }, { by: "model", kind: "issue", model: x.model }, { causes: x.facts.issues.get(a.issue)!.causes.map((c) => c.key), why: a.reason });
   if (r.code !== 0) throw new Error(oneLine(r.stderr || r.stdout) || `exit code ${r.code}`);

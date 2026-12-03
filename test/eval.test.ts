@@ -168,7 +168,7 @@ test("grooming consolidates a duplicate pair, closes a quiet fixed cause, links 
   await writeSetting(db, "core_health", JSON.stringify({ releasedFor: ["a", "b"], layers: {}, releases: [{ version: "a", at: iso(NOW - 5 * D) }, { version: "b", at: iso(NOW - 2 * D) }] }));
   const issue = (number: number, title: string) => ({ repo: "app", number, kind: "issue", state: "OPEN", title, body: "b", author: BOT, created_at: iso(NOW - 10 * D), updated_at: iso(NOW - D), labels: JSON.stringify(["autocraft-eval"]) });
   await db.run(db.k.insertInto("items").values([
-    issue(10, "Fix-up calls wait while a Task Runner idles"), issue(11, "Review calls wait while a Task Runner idles"), issue(12, "Main CI poll fails"), issue(13, "Fix tasks retry"),
+    issue(10, "Fix-up calls wait while a Task Runner idles"), issue(11, "Review calls wait while a Task Runner idles"), issue(12, "Main CI poll fails"), issue(13, "Fix tasks retry"), issue(15, "Quiet poll fails"),
     // A person's eval-labelled issue is not AutoCraft's: never touched.
     { ...issue(14, "Someone's own issue"), author: "dana" },
     // PR 30 closes issue 12 and was merged before the second deploy; PR 31 mentions issue 13.
@@ -181,6 +181,8 @@ test("grooming consolidates a duplicate pair, closes a quiet fixed cause, links 
     groomCause("job-failed:main-ci:3f2a", NOW - 4 * D, 12),
     // Evidence a day ago, after the deploy that holds PR 31.
     groomCause("retries:fix", NOW - D, 13),
+    // Quiet since 4 days, with the deploy of 2 days ago since: closes with no pull request.
+    groomCause("quiet:poll", NOW - 4 * D, 15),
     groomCause("running-jobs-wait-on-calls", NOW - H, null),
   ]);
 
@@ -190,6 +192,7 @@ test("grooming consolidates a duplicate pair, closes a quiet fixed cause, links 
     { action: "comment", cause: "running-jobs-wait-on-calls", issue: 10, reason: "The jobs wait on the same refused claims." },
     { action: "close-fixed", issue: 13, pr: 31, reason: "Pull request 31 should have fixed it." },
     { action: "close-fixed", issue: 14, pr: null, reason: "Quiet." },
+    { action: "close-fixed", issue: 15, pr: null, reason: "No evidence for days, and a deploy since." },
   ];
   const asked: number[][] = [];
   const gh: { args: string[]; input: string }[] = [];
@@ -214,7 +217,7 @@ test("grooming consolidates a duplicate pair, closes a quiet fixed cause, links 
   };
   const s = await runEval(db, { repo: "app", by: { operator: OPERATOR } }, () => {}, deps);
 
-  assert.deepEqual(asked, [[10, 11, 12, 13]], "the call sees only AutoCraft's own open eval issues");
+  assert.deepEqual(asked, [[10, 11, 12, 13, 15]], "the call sees only AutoCraft's own open eval issues");
   const causes = await loadEvalCauses(db);
   const commentsOn = (n: number) => gh.filter((c) => c.args[0] === "issue" && c.args[1] === "comment" && c.args[2] === String(n)).map((c) => c.input);
 
@@ -228,6 +231,10 @@ test("grooming consolidates a duplicate pair, closes a quiet fixed cause, links 
   assert.ok(closes.some((c) => c.id === "I_12" && c.reason === "COMPLETED"));
   assert.ok(commentsOn(12).some((t) => t.includes("pull request 30")));
 
+  // The quiet issue closes as completed with no pull request, on the 3 quiet days and the deploy since.
+  assert.ok(closes.some((c) => c.id === "I_15" && c.reason === "COMPLETED"));
+  assert.ok(commentsOn(15).length === 1);
+
   // The new cause is linked to the open issue by one comment and never filed on its own.
   const linked = causes.get("running-jobs-wait-on-calls")!;
   assert.deepEqual([linked.state, linked.issueNumber], ["filed", 10]);
@@ -237,5 +244,5 @@ test("grooming consolidates a duplicate pair, closes a quiet fixed cause, links 
   // Fresh evidence after the deploy refuses the close, and the person's issue is out of scope.
   assert.ok(!closes.some((c) => c.id === "I_13" || c.id === "I_14"));
   assert.deepEqual([commentsOn(13).length, commentsOn(14).length], [0, 0]);
-  assert.ok(s.grooming && s.grooming.refused >= 2 && s.grooming.closed === 1 && s.grooming.consolidated === 1 && s.grooming.linked === 1);
+  assert.ok(s.grooming && s.grooming.refused >= 2 && s.grooming.closed === 2 && s.grooming.consolidated === 1 && s.grooming.linked === 1);
 });
