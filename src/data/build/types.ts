@@ -141,7 +141,7 @@ export type ClaimPick = { id: number; head?: string; base?: string; plan?: TaskS
 export type ClaimFit = (task: TaskRecord) => boolean;
 export type ClaimInputs = {
   env: EnvRecord | null; running: number; candidates: TaskRecord[]; otherEnvs: EnvRecord[]; sizings: Map<string, RepoSizing>; warm: Map<string, WarmFacts>;
-  startedRefs: Set<Ref>; batches: Map<number, BatchByTask>; tracked: Map<string, TrackedRepo>;
+  startedRefs: Set<Ref>; batches: Map<number, BatchByTask>; repinMovers: Map<number, number[]>; tracked: Map<string, TrackedRepo>;
   pendingUpdate: UpdateSpec | null;
 };
 export type EnvPassState = { envs: EnvRecord[]; tasks: Map<string, EnvTasks>; reservations: { node: string; cpuM: number; memBytes: number }[] };
@@ -183,7 +183,7 @@ export type WorkspaceSource = { ids: number[] } | { env: string; states: Workspa
 /** `running`: calls in `running` state within their deadline. `background`: the done shell, shell_status and shell_kill calls since the pod was created, with the bookkeeping of `result.acct`. */
 export type CallActivity = {
   running: { id: number; tool: string; deadlineAt: string }[];
-  background: { id: number; tool: string; startedAt: string | null; bg: number | null; limit: number | null; ref: number | null; ended: number | null }[];
+  background: { id: number; tool: string; startedAt: string | null; finishedAt: string | null; bg: number | null; limit: number | null; ref: number | null; ended: number | null }[];
 };
 /** `queuedSince`: per workspace whose bound calls are all queued, when the latest of them went into the queue (ms). */
 export type WorkspacePass = { rows: WorkspaceRow[]; calls: Map<number, CallActivity>; bound: Map<number, "queued" | "leased">; queuedSince: Map<number, number> };

@@ -350,7 +350,11 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  * `diff-unread`: neither GitHub nor git gave the PR's diff at the head DIFF_UNREAD_MAX times in a row (src/task/contract.ts), for
  * the review (its UnreadEnd) or the automatic rule's sensitive-content check.
  */
-export type CannotRule = "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-unrun" | "diff-unread" | "package-sources";
+/**
+ * `repin-failed`: the merge train's repin of a car holding the PR failed a second time for the same target commit (MergeRefused
+ * `repin`); a yes tries the merge, and so the repin, again.
+ */
+export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-unrun" | "diff-unread" | "package-sources";
 
 /**
  * A decision about the PR's dependency links (design 5.2). `upstream-closed`: a PR it waits on (LinkFacts.waitsOn) was closed
@@ -449,9 +453,11 @@ export type MergeStarted = { head: string; at: string; call: MergeCall };
  * `main`: a refusal for CI, judged against the default branch as src/merge/ci-state.ts mainMark read it then. `conflict`: the head,
  * or its conflict resolution `commit` (`Landing.resolution`; null for none), does not merge onto `conflict.main`, so the core makes
  * a resolution onto it. `batch`: the car whose landing was refused. `carFix`: car `batch` failed with no culprit in its log
- * (`needs-car-fix`), and the core starts its triage on the car's `tip`, whose clear fix is kept for the head onto `base`.
+ * (`needs-car-fix`), and the core starts its triage on the car's `tip`, whose clear fix is kept for the head onto `base`. `repin`: the
+ * merge train's repin of the PR's pins failed again (src/merge/train/repin.ts): only a person can say how to go on (CannotRule
+ * repin-failed).
  */
-export type MergeRefused = { head: string; at: string; reason: string; canClear: boolean; retryAt?: string; main?: string; conflict?: ResolutionConflict; batch?: number; carFix?: CarFixAsk };
+export type MergeRefused = { head: string; at: string; reason: string; canClear: boolean; retryAt?: string; main?: string; conflict?: ResolutionConflict; batch?: number; carFix?: CarFixAsk; repin?: true };
 /**
  * A merge train car's ask for its triage (MergeEvent `needs-car-fix`): the car, its tip, the commit a fix is kept onto, the car's PRs
  * (absent on older asks), and what failed.
@@ -482,7 +488,7 @@ export type Carry = {
   off?: string;
 };
 /** What the carrying pull request takes over from the carried one, as it was when the carry was sent. */
-export type Carried = Pick<ItemRow, "goal" | "fullReview" | "afterReview" | "started" | "approved" | "acceptedHead" | "seenHead" | "weight" | "weightAuto" | "parts" | "requests" | "updateFirst" | "droppedWork">;
+export type Carried = Pick<ItemRow, "goal" | "fullReview" | "afterReview" | "started" | "approved" | "acceptedHead" | "seenHead" | "weight" | "weightAuto" | "weightGiven" | "parts" | "requests" | "updateFirst" | "droppedWork">;
 /**
  * The PR a carrying PR carries, and its author, whom AutoCraft addresses on the carrying PR in place of itself (facts.ts prAuthor);
  * null when GitHub named none, so AutoCraft addresses no author there.
@@ -513,6 +519,11 @@ export type ItemRow = {
    * command without a weight replaces it with WEIGHT_DEFAULT; a weight a person gave clears the flag and is never replaced.
    */
   weightAuto?: boolean;
+  /**
+   * A person's `weight` command set the weight, so the automatic rule keeps it even when it equals WEIGHT_DEFAULT. False while
+   * the weight is a default, the automatic one or the person default a command without a weight left.
+   */
+  weightGiven?: boolean;
   parts: Part[];
   /** Set by an `ask author`; cleared by the reducer when the author pushes or comments after it. */
   authorAsk: AuthorAsk | null;
@@ -783,7 +794,7 @@ export type MergeFacts = {
    * PR's checks changing clears it (reduce.ts), and so does the branch's next head or state, which its `main-ci` event re-checks. A
    * refused landing of a car (`batch`) counts only while the PR is in that car.
    */
-  refused: { reason: string; canClear: boolean; at: string; retryAt?: string; main?: string; conflict?: ResolutionConflict; batch?: number } | null;
+  refused: { reason: string; canClear: boolean; at: string; retryAt?: string; main?: string; conflict?: ResolutionConflict; batch?: number; repin?: true } | null;
   /** From the access tables: the person the merge runs as still has write access; true when it runs as the app. */
   approverCanWrite: boolean;
   /** A rule only a person can satisfy refuses the merge (human-review, base-not-default), from the mirror's rules or `refused`. */

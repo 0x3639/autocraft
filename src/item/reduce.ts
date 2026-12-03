@@ -359,7 +359,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       if (!startedByPerson(row)) {
         Object.assign(row, {
           goal: m.goal, fullReview: m.fullReview, afterReview: m.afterReview, started: m.started, approved: m.approved, acceptedHead: m.acceptedHead, seenHead: m.seenHead,
-          weight: m.weight, weightAuto: m.weightAuto ?? false, parts: m.parts, updateFirst: first, droppedWork: m.droppedWork ?? null,
+          weight: m.weight, weightAuto: m.weightAuto ?? false, weightGiven: m.weightGiven ?? false, parts: m.parts, updateFirst: first, droppedWork: m.droppedWork ?? null,
         });
       }
       Object.assign(row, { requests: [...requests, ...row.requests], triesSince: event.at });
@@ -388,7 +388,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       const requests = m.requests.map(({ taskId: _, ...spec }): TaskSpec => ({ ...spec, item: row.item, headAtStart: null }));
       Object.assign(row, {
         goal: m.goal, fullReview: m.fullReview, afterReview: m.afterReview, started: m.started, approved: m.approved, acceptedHead: m.acceptedHead, seenHead: m.seenHead,
-        weight: m.weight, weightAuto: m.weightAuto ?? false, parts: m.parts, updateFirst: null, requests: [...requests, ...row.requests], triesSince: event.at,
+        weight: m.weight, weightAuto: m.weightAuto ?? false, weightGiven: m.weightGiven ?? false, parts: m.parts, updateFirst: null, requests: [...requests, ...row.requests], triesSince: event.at,
       });
       it.line = `${itemId(event.to)} was closed; the work goes on here`;
       break;
@@ -409,8 +409,8 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       if (row.kind === "pr" && head !== null && ruleTakesUp(f?.runner.review) && row.state === "idle" && row.goal === null && row.parked === null) {
         const by = { login: AUTO_RULE, at: event.at, via: "auto" as const };
         Object.assign(row, { goal: "merge", fullReview: false, started: by, approved: by, acceptedHead: head });
-        // Automatic work ranks below a person's; a weight a person gave before stays.
-        if (row.weightAuto || row.weight === WEIGHT_DEFAULT) Object.assign(row, { weight: WEIGHT_AUTO, weightAuto: true });
+        // Automatic work ranks below a person's; a weight a person gave before stays, even one equal to the person default.
+        if (row.weightAuto || (row.weight === WEIGHT_DEFAULT && !row.weightGiven)) Object.assign(row, { weight: WEIGHT_AUTO, weightAuto: true });
       }
       break;
     }
@@ -456,7 +456,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       const batch = q.kind === "failed-twice" && q.cause.kind === "failed-twice" && q.cause.task === "ci-fix" && ctx.causeTask?.id === q.cause.taskId ? ctx.causeTask.trigger.failedBatch : undefined;
       const yes = event.commands.every((c) => c.word === "yes" || c.word === "merge");
       // A yes on a merge refusal only a person can clear: they cleared it, so the merge is tried again.
-      if (yes && q.cause.kind === "cannot" && q.cause.rule === "human-review" && out.row.mergeRefused && !out.row.mergeRefused.canClear) out.row = { ...out.row, mergeRefused: null };
+      if (yes && q.cause.kind === "cannot" && (q.cause.rule === "human-review" || q.cause.rule === "repin-failed") && out.row.mergeRefused && !out.row.mergeRefused.canClear) out.row = { ...out.row, mergeRefused: null };
       if (batch && yes && f?.kind === "pr" && f.merge.ejected?.car === batch.id) {
         out.release = { batch: batch.id, head: f.github.head, by: event.by.login, why: `${event.by.login} answered: ${event.text}` };
       }
@@ -502,6 +502,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
           row.mergeRefused = {
             head: m.head, at: event.at, reason: m.reason, canClear: m.canClear,
             ...(m.retryAt ? { retryAt: m.retryAt } : {}), ...(m.main !== undefined ? { main: m.main } : {}), ...(m.batch !== undefined ? { batch: m.batch } : {}),
+            ...(m.repin ? { repin: true as const } : {}),
           };
           break;
         }
@@ -573,7 +574,7 @@ function commandIntent(it: Intent, applied: ReturnType<typeof applyCommands>, at
 }
 
 /** The row's intent a command can change, without the weight and the head the person saw. */
-const intentOf = ({ weight: _w, weightAuto: _a, seenHead: _s, ...rest }: ItemRow): string => JSON.stringify(rest);
+const intentOf = ({ weight: _w, weightAuto: _a, weightGiven: _g, seenHead: _s, ...rest }: ItemRow): string => JSON.stringify(rest);
 
 /**
  * applyCommands at the head the commands work from. While our push is ahead of the mirror (next() waits for the mirror) that

@@ -2,7 +2,7 @@
 // the push check call, then the push through src/github/write.ts. A refusal names every problem.
 import type { Db } from "../db/index.ts";
 import { AUTO_RULE, startedByPerson } from "../item/contract.ts";
-import { GATE_STEPS, type GateInput, type GateProblem, type GateProblemCode, type GateResult, type GateStep, type TaskKind } from "./contract.ts";
+import { GATE_STEPS, type GateInput, type GateProblem, type GateProblemCode, type GateResult, type GateStep, type LicenceFailure, type TaskKind } from "./contract.ts";
 import { loadItems, refKey } from "../data/mirror/index.ts";
 import { loadItemRow, openQuestion } from "../data/item/index.ts";
 import { loadTask } from "../data/task/index.ts";
@@ -51,16 +51,16 @@ export type GateDeps = {
   push(input: GateInput, db: Db): Promise<{ ok: true; head: string; pr?: number } | { ok: false; detail: string; denied?: true; workflows?: true }>;
   /**
    * The licence (an SPDX expression) of each named crate as Cargo resolves it on a fresh build pod; null when it has none.
-   * `failed`: Cargo could not resolve the change's dependencies.
+   * `failed`: Cargo could not resolve the change's dependencies, or (`tooLarge`) the change is over the build task's patch limit.
    */
-  licences(input: GateInput, crates: string[], db: Db): Promise<Map<string, string | null> | { failed: string }>;
+  licences(input: GateInput, crates: string[], db: Db): Promise<Map<string, string | null> | LicenceFailure>;
   /**
    * The licence (an SPDX expression, from its package.json) of each named npm package, a direct dependency of an importer of
    * the pnpm-lock.yaml in its directory, as the change's lockfiles install it on a fresh build pod, by name; null when it has
    * none, absent when it was skipped (an optional dependency for another platform). `failed`: the change's lockfile or
-   * package.json could not be installed.
+   * package.json could not be installed, or (`tooLarge`) the change is over the build task's patch limit.
    */
-  npmLicences(input: GateInput, packages: NpmLicenceTarget[], db: Db): Promise<Map<string, string | null> | { failed: string }>;
+  npmLicences(input: GateInput, packages: NpmLicenceTarget[], db: Db): Promise<Map<string, string | null> | LicenceFailure>;
 };
 
 const cloneOf = async (input: GateInput): Promise<Git> => {
@@ -81,7 +81,8 @@ export const gateDeps: GateDeps = {
     const noCi = await repoHasNoCi(db, input.repo);
     // In a Node repo with no CI the build and test leaves the lint scripts to the lint step, which compares them with the base.
     const [lint, built] = await Promise.all([lintOnPod(db, input, tree), noCi ? buildTestOnPod(db, input, tree) : []]);
-    return [...lint, ...built];
+    // A change too large for a build task is one problem, not one per step that could not queue it.
+    return [...lint, ...(lint.some((p) => p.code === "too-large") ? built.filter((p) => p.code !== "too-large") : built)];
   },
   pushCheck: async (input, db) => await pushCheck(input, db),
   push: async (input, db) => input.task.kind === "implement" ? await openImplementationPr(db, input) : await pushPrHead(db, input),
@@ -573,6 +574,9 @@ function changedLines(patch: string): ChangedLine[] {
 /** Task kinds that may change dependencies (design 3.2 step 3, open question 2); the others may change only Cargo.lock. */
 const DEPENDENCY_KINDS: readonly TaskKind[] = ["do", "implement"];
 
+/** The problem code of a licence lookup that could not run: a change over the build layer's patch limit is `too-large`, as in the lint step. */
+const failedCode = (f: LicenceFailure): GateProblemCode => f.tooLarge ? "too-large" : "dependency-licence";
+
 /**
  * Step 3: a changed dependency only for do and implement, and only with an allowed licence. A Rust dependency is an entry of a
  * Cargo.toml; a Node one a direct dependency of an importer of pnpm-lock.yaml. Read from both sides of each manifest or lockfile, and for a merge only the changes against every parent; one the mechanical step could not read or parse is refused
@@ -609,7 +613,7 @@ export async function dependencies(input: GateInput, deps: Pick<GateDeps, "licen
   const kept = [...new Set(changes.filter((c) => c.kept).map((c) => c.crate))];
   if (kept.length) {
     const licences = await deps.licences(input, kept, db);
-    if (!(licences instanceof Map)) return [problem("dependencies", "dependency-licence", licences.failed)];
+    if (!(licences instanceof Map)) return [problem("dependencies", failedCode(licences), licences.failed)];
     for (const crate of kept) judge(crate, licences.get(crate) ?? null);
   }
   // A workspace package (`link:`) is the repository's own code, under its own licence.
@@ -617,7 +621,7 @@ export async function dependencies(input: GateInput, deps: Pick<GateDeps, "licen
     .map((c) => ({ dir: c.path.slice(0, -"pnpm-lock.yaml".length).replace(/\/$/, "") || ".", importer: c.importer, name: c.name, version: c.version!, optional: c.optional }));
   if (added.length) {
     const licences = await deps.npmLicences(input, added, db);
-    if (!(licences instanceof Map)) return [...out, problem("dependencies", "dependency-licence", licences.failed)];
+    if (!(licences instanceof Map)) return [...out, problem("dependencies", failedCode(licences), licences.failed)];
     for (const name of new Set(added.map((p) => p.name))) if (licences.has(name)) judge(name, licences.get(name) ?? null);
   }
   return out;
