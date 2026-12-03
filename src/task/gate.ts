@@ -96,6 +96,8 @@ const oneLine = (s: string, max = 300): string => s.replace(/\s+/g, " ").trim().
 
 /** AutoCraft's own branch for a PR's conflict resolution, beside the batch branches; each new resolution of the PR replaces it. */
 export const resolutionBranch = (number: number): string => `autocraft/resolved-${number}`;
+/** AutoCraft's own branch for the CI fix of a merge train car kept with a PR; each new car fix of the PR replaces it. */
+export const carFixBranch = (number: number): string => `autocraft/car-fix-${number}`;
 
 /**
  * Where a resolution went: AutoCraft's own branch and its repository (owner/name), or why not. `denied`: GitHub refuses the push
@@ -104,13 +106,13 @@ export const resolutionBranch = (number: number): string => `autocraft/resolved-
 export type ResolutionPush = { ok: true; head: string; remote: string; branch: string } | { ok: false; detail: string; denied?: true };
 
 /**
- * The push of a conflict resolution a merge batch takes (a conflict task whose merge the PR's branch cannot take): under the
- * task's grant (guardTaskPush: the running task at its head, the PR open there), the resolved merge commit goes to AutoCraft's own
+ * The push of a conflict resolution a merge batch takes (a conflict task whose merge the PR's branch cannot take), or of a merge
+ * train car's CI fix (`branch`: carFixBranch): under the task's grant (guardTaskPush: the running task at its head, the PR open there), the resolved merge commit goes to AutoCraft's own
  * branch where the batch branches go (the base repository on the app identity, else the pipeline account's fork), never to the
  * PR's branch. It is a repo write for the PR's merge, which needs neither switch when a person started or approved the PR. A
  * GitHub failure that passes is infra on the github layer; a refusal that stays is `denied`.
  */
-export async function pushResolution(db: Db, input: GateInput, d: PushDeps = realPushDeps(db)): Promise<ResolutionPush> {
+export async function pushResolution(db: Db, input: GateInput, d: PushDeps = realPushDeps(db), branch = resolutionBranch(input.task.item.number)): Promise<ResolutionPush> {
   const { repo, number } = input.task.item;
   const g = await guardTaskPush(db, { repo, number }, input.task.id, input.base, d.live);
   if ("refused" in g) return { ok: false, detail: g.refused };
@@ -118,7 +120,6 @@ export async function pushResolution(db: Db, input: GateInput, d: PushDeps = rea
   const rg = await guardRepo(db, repo, "merge", "pipeline", undefined, { members: [{ ok: !!row && startedByPerson(row) }] });
   if ("refused" in rg) return { ok: false, detail: rg.refused };
   const w: Writer = { db, login: "core" };
-  const branch = resolutionBranch(number);
   const refused = (stderr: string): ResolutionPush => {
     const f = pushFailure(stderr, `GitHub refused the push of ${branch}`);
     if (f.kind === "retry" || f.kind === "superseded") throw new InfraError("github", oneLine(`the push of ${branch} failed: ${f.reason}`));

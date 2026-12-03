@@ -14,9 +14,9 @@ const items = (text: string): ItemRef[] => JSON.parse(text) as ItemRef[];
 export async function loadCalls(db: Db, ids: number[]): Promise<Map<number, CallSummary>> {
   if (!ids.length) return new Map();
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.remote_calls").select(["id", "state", "error", "prompt_id", "items", "user_login", "own_lane", "run_id", "since", "consumed_at", "job_id"]).where(inList(db, "id", ids, "bigint")));
+  const rows = await q.all(q.k.selectFrom("main.remote_calls").select(["id", "state", "error", "prompt_id", "items", "user_login", "own_lane", "run_id", "since", "queued_since", "consumed_at", "job_id"]).where(inList(db, "id", ids, "bigint")));
   return new Map(rows.map((r) => [Number(r.id), { id: Number(r.id), state: r.state as CallState, error: r.error, promptId: r.prompt_id, items: items(r.items), userLogin: r.user_login, ownLane: Number(r.own_lane) === 1,
-    runId: r.run_id, since: Number(r.since), consumedAt: r.consumed_at, jobId: r.job_id }]));
+    runId: r.run_id, since: Number(r.since), queuedSince: r.queued_since === null ? null : Number(r.queued_since), consumedAt: r.consumed_at, jobId: r.job_id }]));
 }
 
 /** The parents of follow-up turns by id (SessionParent), with whether the credential that ran each still lives at `nowMs`. 1 statement. */
@@ -97,11 +97,11 @@ export async function loadCallPolls(db: Db, ids: number[], nowMs: number): Promi
   return out;
 }
 
-/** Clears the replies of done calls that were read, so each is handed out once and can no longer be adopted. 1 statement. */
+/** Marks the done and failed calls that were read and clears their replies, so each is handed out once, a done one can no longer be adopted, and a failed one no longer wakes a park. 1 statement. */
 export async function takeReplies(db: Db, ids: number[], nowMs: number): Promise<void> {
   if (!ids.length) return;
   const q = queryDb(db);
-  await q.run(q.k.updateTable("main.remote_calls").set({ reply: null, consumed_at: nowMs }).where(inList(db, "id", ids, "bigint")).where("state", "=", "done").where("consumed_at", "is", null));
+  await q.run(q.k.updateTable("main.remote_calls").set({ reply: null, consumed_at: nowMs }).where(inList(db, "id", ids, "bigint")).where("state", "in", ["done", "failed"]).where("consumed_at", "is", null));
 }
 
 /** `GROUP BY job_id`: whether each job has queued calls (for a caller that polls) and when the last lease was taken. */

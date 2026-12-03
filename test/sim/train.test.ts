@@ -131,7 +131,7 @@ test("a car held by a required check that never reports shows as a health warnin
   const [car] = await openBurst(db, [{ repo: REPO, base: "a".repeat(40), tip: "b".repeat(40), below: null, root: "a".repeat(40), members: [{ number: 1, head: "c".repeat(40), resolved: false }] }], at, "test");
   const warned = async () => (await computeChecks(db, Date.parse(at))).filter((c) => c.id.startsWith("train-check:"));
   assert.deepEqual(await warned(), []);
-  await updateCars(db, [{ id: car!.id, at, set: { summary: `${UNREPORTED_NOTE}: ci / build` } }]);
+  await updateCars(db, REPO, [{ id: car!.id, at, set: { summary: `${UNREPORTED_NOTE}: ci / build` } }]);
   const [w] = await warned();
   assert.equal(w?.repo, REPO);
   assert.equal(w?.state, "warn");

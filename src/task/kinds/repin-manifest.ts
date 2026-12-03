@@ -1,7 +1,5 @@
 // The text side of a repin: the pull request a command names, the branch after `via`, and the steps a session follows to set a
 // pin (an autorepin's, an implementation's that bumps a pin). Pure.
-import type { ItemKey } from "../../item/contract.ts";
-import { ownedBy } from "../../owners.ts";
 import { parseBranch } from "../../github/branch-name.ts";
 
 /** A pull request as a command names it: `owner/name#12`, `name#12` (owner null: whichever owner the tracked repo has) or its GitHub URL. */
@@ -37,13 +35,6 @@ export function repinTarget(text: string | null): RepinTarget | "off" | null {
   const ref = parsePrRef(m[1]!);
   const via = m[2] === undefined ? null : parseBranch(m[2]);
   return ref && (m[2] === undefined || via) ? { ref, via } : null;
-}
-
-/** The tracked repository a command's pull request names (case-insensitive name; the owner, when written, must match). */
-export function trackedDep(tracked: readonly string[], ref: PrRef): ItemKey | null {
-  const name = tracked.find((n) => n.toLowerCase() === ref.name.toLowerCase());
-  if (!name || (ref.owner !== null && !ownedBy(name, ref.owner))) return null;
-  return { repo: name, number: ref.number };
 }
 
 /**
