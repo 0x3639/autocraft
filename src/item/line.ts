@@ -1,6 +1,6 @@
 // The one state line (design 5.1, 8.3), for every state, wait kind and question kind, through i18n. Each names what ends it. T1.9.
 import type { ItemRow, Question, Wait } from "./contract.ts";
-import { delayedAfter, UPSTREAM_POLL_MS } from "./contract.ts";
+import { delayedAfter, OFF_DEFAULT_RECHECK_MS, UPSTREAM_POLL_MS } from "./contract.ts";
 import { DEPS_GIVE_UP_FAILS } from "../deps/policy.ts";
 import type { Command } from "../commands/contract.ts";
 import type { CloseWait } from "../merge/train/types.ts";
@@ -262,6 +262,20 @@ function waitSaid(wait: Wait): Said {
         }
         case "mirror": return said(t("Waiting for the mirror to catch up with GitHub; ends when the next sync arrives."), t("Waiting for the mirror to catch up with GitHub"));
         case "deps": return said(t("Waiting for the mirror to read the dependency pins of the head from GitHub; ends when they are read, or after {n} failed reads, when it goes on without them.", { n: DEPS_GIVE_UP_FAILS }), t("Waiting for the mirror to read the dependency pins of the head from GitHub"));
+        case "dep-default": {
+          const commit = d.pin?.commit.slice(0, 7) ?? "";
+          const minutes = OFF_DEFAULT_RECHECK_MS / 60_000;
+          if (d.hidden || !d.pin) return said(t("Waiting for the pinned commit {commit} to reach an integration branch of a private repository; ends when it does (checked each time its default branch moves, and every {minutes} minutes).", { commit, minutes }), t("Waiting for {commit} to reach an integration branch of a private repository", { commit }));
+          const repo = d.pin.repo;
+          const where = d.branches?.length ? t("the default branch of {repo} or {branches}", { repo, branches: d.branches.join(", ") }) : t("the default branch of {repo}", { repo });
+          if (d.unchecked) return said(t("Waiting for the pinned commit {commit} to reach {where}: GitHub could not say whether it is there, so it is held as not there; ends when a later check finds it there, or with ignore {repo}@{commit}.", { commit, repo, where }), t("Waiting for {commit} to reach {where} (could not be checked)", { commit, where }));
+          return said(t("Waiting for the pinned commit {commit} to reach {where}; ends when it does (checked each time the default branch moves, and every {minutes} minutes), when a pull request holding it merges, or with ignore {repo}@{commit}.", { commit, repo, where, minutes }), t("Waiting for {commit} to reach {where}", { commit, where }));
+        }
+        case "dep-check": {
+          const commit = d.pin?.commit.slice(0, 7) ?? "";
+          const repo = d.hidden || !d.pin ? t("a private repository") : d.pin.repo;
+          return said(t("Checking whether the pinned commit {commit} is on the default branch of {repo}; ends when GitHub answers, or after {n} failed tries, when it waits as if the commit were not there.", { commit, repo, n: DEPS_GIVE_UP_FAILS }), t("Checking whether {commit} is on {repo}'s default branch", { commit, repo }));
+        }
         case "upstream": {
           const other = d.item ? itemName(d.item) : refTail(wait.ref);
           const reason = d.reason ? ` (${oneLine(d.reason, 120)})` : "";

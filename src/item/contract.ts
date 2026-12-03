@@ -200,13 +200,13 @@ export type CiWait = WaitBase<"ci", {
 }>;
 /**
  * Why a runner wait waits: `busy` means every slot of a ready runner is in use; `at-limit` that its runners have free slots but its
- * user's Max calls at once is used up (by calls, and by claimed runs that will make one); `no-model` that the runner offers no
+ * own Max calls at once are used up (by calls, and by claimed runs that will make one); `no-model` that the runner offers no
  * accepted model of a tier the task needs. No `why`: a runner that may take the task has room, and the task waits for its claim.
  */
 export type RunnerWhy = "offline" | "busy" | "at-limit" | "quota-held" | "login-refresh" | "not-ready" | "no-model" | "not-opted-in" | "manual-only";
 /**
  * `shared`: shared runners are tried first and are full; `login`'s runner is the fallback. `sharedAtLimit`: each of them is held by
- * its user's Max calls at once, not by its slots.
+ * their own Max calls at once, not by their slots.
  */
 export type RunnerWait = WaitBase<"runner", { task: TaskKind; taskId?: number; login?: string; offlineSince?: string; why?: RunnerWhy; shared?: true; sharedAtLimit?: true }>;
 export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId?: string; unhealthy?: string }>;
@@ -216,9 +216,16 @@ export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId
  * and `reason` the last reading; the registered poll re-reads it. `what: "deps"`: the head's dependency manifests (src/deps)
  * are not read yet; the same poll reads them. `what: "carry"`: AutoCraft opens the pull request that carries this one
  * (ItemRow.carry) and closes this one; `reason` says why it cannot push here. `what: "changes-requested"`: `reviewer` names the
- * writers whose review holds the PR (MergeFacts.changesRequested); a mirror event on the item re-checks it.
+ * writers whose review holds the PR (MergeFacts.changesRequested); a mirror event on the item re-checks it. `what: "dep-default"`:
+ * the head pins `pin`, which is not on its repo's default branch nor on `branches` (its other integration branches); the sync
+ * checks again when the default branch moves and each OFF_DEFAULT_RECHECK_MS (src/deps/links.ts recheckOffDefault) and tells the
+ * item; `unchecked`: GitHub could not say through the infra retry series, so it is held as off.
+ * `what: "dep-check"`: GitHub has not said yet whether pin `pin` is on its repo's default branch; the sync asks again on the infra
+ * retry series and tells the item when it answers or the series runs out.
  */
-export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "upstream" | "deps" | "carry"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; item?: ItemKey; branch?: string; head?: string }>;
+export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "upstream" | "deps" | "dep-default" | "dep-check" | "carry"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; item?: ItemKey; branch?: string; head?: string; pin?: PinRef; hidden?: true; unchecked?: true; branches?: string[] }>;
+/** A commit of tracked repo `repo` (its name) that a PR head pins. */
+export type PinRef = { repo: string; commit: string };
 export type AuthorWait = WaitBase<"author", { what: "push" | "reply" | "ready"; asked?: string; askedBy?: string }>;
 /** `hidden`: the item is in a repo the waiting item's viewers may not see; it is shown without its name. */
 export type ItemWait = WaitBase<"item", { item?: ItemKey; batch?: number; why: "implementation-pr" | "blocker" | "upstream-pr" | "update-line"; hidden?: true }>;
@@ -276,7 +283,7 @@ export const WAIT_TABLE: Record<WaitKind, { waitsFor: string; endsOn: string; re
  */
 export function delayedAfter(wait: Wait): WaitBound {
   if (wait.kind === "ci" && wait.detail.main?.redMainPr) return null;
-  if (wait.kind === "github" && (wait.detail.what === "changes-requested" || wait.detail.what === "upstream")) return null;
+  if (wait.kind === "github" && (wait.detail.what === "changes-requested" || wait.detail.what === "upstream" || wait.detail.what === "dep-default")) return null;
   if (wait.kind === "paused" && wait.detail.by !== "limit") return null;
   return WAIT_TABLE[wait.kind].delayedAfter;
 }
@@ -350,7 +357,7 @@ export type CannotRule = "human-review" | "protected-file" | "approver-access" |
  * without a merge; `detail` names it. `dependency-cycle`: it and the PRs it waits on wait on each other (LinkFacts.cycle);
  * `detail` names the chain.
  */
-export type LinkRule = "upstream-closed" | "dependency-cycle";
+export type LinkRule = "upstream-closed" | "dependency-cycle" | "pin-off-default";
 
 /** What asked, re-checked by `causeHolds` (src/item/next.ts); `head` is the item head it was asked at. */
 export type Cause =
@@ -422,9 +429,10 @@ export type AuthorAsk = { by: By; at: string; text?: string };
 
 /**
  * A person's `ignore <pull request>`: the PR goes on without its link to `item`, the text link for good and a pin while the
- * head the pin was read at is `head` (the PR's head when the person said it).
+ * head the pin was read at is `head` (the PR's head when the person said it). `ignore <repo>@<commit>` (`pin`): the PR goes on
+ * with a pin that is not on that repo's default branch, while the head the pin was read at is `head`.
  */
-export type Ignored = { item: ItemKey; head: string | null };
+export type Ignored = { item: ItemKey; head: string | null; pin?: never } | { pin: PinRef; head: string; item?: never };
 
 /** The item is in its repo's merge queue: next() last returned `merge` at `head` (design 4.2). */
 export type MergeQueued = { head: string; at: string };
@@ -585,9 +593,9 @@ export type Talk = { state: "own" | "opted-in" | "busy" | "none"; ahead?: number
 export type RunnerFacts = {
   /** The person whose runner takes it when no shared (opted-in) runner has room (approver or starter), or null when only opted-in runners may. */
   first: string | null;
-  /** Some shared runner would take it but is full (its slots or its user's Max calls at once): it goes to whichever runner frees first. */
+  /** Some shared runner would take it but is full (its slots or its own Max calls at once): it goes to whichever runner frees first. */
   shared?: true;
-  /** With `shared`: every such runner is held by its user's Max calls at once, not by its slots. */
+  /** With `shared`: every such runner is held by its own Max calls at once, not by its slots. */
   sharedAtLimit?: true;
   /** A runner that may take a model task of this item is ready now. */
   ready: boolean;
@@ -801,9 +809,24 @@ export function runsAs(row: Pick<ItemRow, "approved">): string | null {
   return login === AUTO_RULE ? null : login;
 }
 
-/** The person who approved the item, else the person who started it; null when only the automatic merge rule did, or nobody. */
 /** The part of an item's row the Task Runner routing reads (src/runner/core-route.ts): an ItemRow is one. */
-export type RouteRow = Pick<ItemRow, "item" | "kind" | "state" | "weight" | "approved" | "started" | "redMain"> & { wait: Pick<Wait, "kind"> | null };
+export type RouteRow = Pick<ItemRow, "item" | "kind" | "state" | "goal" | "weight" | "approved" | "started" | "redMain"> & { wait: Pick<Wait, "kind"> | null };
+
+/** A pull request approved for merge: goal merge with a merge approval, a person's or the automatic merge rule's. */
+export const mergeApproved = (row: Pick<ItemRow, "kind" | "goal"> & { approved: object | null }): boolean => row.kind === "pr" && row.goal === "merge" && row.approved !== null;
+
+/**
+ * Whether a task is on the merge path: it carries a pull request approved for merge into the default branch, so it is claimed
+ * before every other task (core-route.ts claimOrder, the runner's task-job order). That is every pushing task on such a PR (a
+ * fix-up of its planned parts, a CI fix, a merge-train ejection's fix, a conflict resolution on the branch or for a merge car, a
+ * default-branch update, the automatic repin, a person's change before the merge) and every review of it before the merge (the
+ * full review of `review and merge`, the delta review of a moved head, the pre-merge check): next() merges none of these PRs until
+ * they end. A queued question on such a PR (a read-only `do`) does not hold its merge, and a post-merge review runs after it.
+ */
+export const onMergePath = (task: Pick<Task, "kind" | "scope" | "pushes">, row: Pick<ItemRow, "kind" | "goal"> & { approved: object | null }): boolean =>
+  mergeApproved(row) && (task.pushes || (task.kind === "review" && task.scope !== "post-merge"));
+
+/** The person who approved the item, else the person who started it; null when only the automatic merge rule did, or nobody. */
 
 /**
  * Work the automatic rule took up and no person started or approved: the only work a switch or the surge breaker pauses
@@ -875,7 +898,40 @@ type FactsBase = {
 export type LinkFacts = {
   waitsOn: WaitLink[]; neededBy: ItemKey[]; neededByPeople: string[]; depsUnread: boolean; depsGaveUp?: { head: string; fails: number };
   cycle?: { chain: ItemKey[]; asks: boolean }; hidden?: string[];
+  /**
+   * The head's pins on tracked repos whose commit is not on that repo's default branch (src/deps/on-default.ts), as last read,
+   * without those a person ignored (a pin `ignore`, or the `ignore` of the link that names the pin).
+   */
+  offDefault?: OffDefaultPin[];
 };
+/**
+ * A pin on tracked repo `upstream` (its name) at `commit`, which is not on any of its integration branches (its default branch,
+ * or one its pull requests merge into: `branches`, those other than the default branch), read at PR head `head`; `crates`: the
+ * crates that use it. `merged`: the upstream pull request holding the commit that merged into an integration branch by a squash
+ * or rebase, with its merge commit; `repinRan`: an automatic autorepin of that pull request ended on this item.
+ */
+export type OffDefaultPin = {
+  upstream: string; commit: string; crates: string[]; head: string;
+  /** The branch or tag names the pins at this commit use (a merged link that names one is the same pin). */
+  refs: string[];
+  /** `off`: GitHub says it is not on the branch; `checking`: no answer yet; `failed`: none through the infra retry series (held as off). */
+  check: "off" | "checking" | "failed";
+  /** Moves of the upstream's default branch after which it was still off (OFF_DEFAULT_MOVES). */
+  moves: number;
+  branches?: string[];
+  merged?: { number: number; commit: string };
+  repinRan?: boolean;
+};
+/**
+ * Moves of an upstream's default branch without a pinned commit after which the PR's maintainers are asked how to go on: by
+ * then the commit is unlikely to get there (a tag on a release branch, a squash-merged PR the mirror did not link).
+ */
+export const OFF_DEFAULT_MOVES = 3;
+/**
+ * A pin found off its upstream's integration branches is checked again after this long even when the default branch did not
+ * move: the commit can reach another integration branch, or a pull request holding it can merge, with no event AutoCraft sees.
+ */
+export const OFF_DEFAULT_RECHECK_MS = 3600_000;
 /** `head`: the PR head a manifest link was read at (null for a text link); a person's `ignore` of the link names it. */
 export type WaitLink = { item: ItemKey; source: "manifest" | "body"; state: "open" | "merged" | "closed" | "unknown"; pin: string | null; head: string | null; atHead: boolean; repinRan: boolean };
 

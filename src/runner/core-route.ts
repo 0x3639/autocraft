@@ -11,7 +11,7 @@
 // harness login is not about to refresh; and only while its free slots, less every lease it holds and the runs bound to it that
 // are about to make a call, leave room.
 import type { Db } from "../db/index.ts";
-import { AUTO_RULE, automatic, itemId, personOf, type ItemKey, type ItemRow, type RouteRow, type RunnerFacts, type RunnerWhy, type Talk } from "../item/contract.ts";
+import { AUTO_RULE, automatic, itemId, mergeApproved, onMergePath, personOf, type ItemKey, type ItemRow, type RouteRow, type RunnerFacts, type RunnerWhy, type Talk } from "../item/contract.ts";
 import { HARNESS_KINDS, pushesOf, type Task, type TaskKind, type TaskScope } from "../task/contract.ts";
 import { taskPromptId } from "../task/kinds/prompt-text.ts";
 import { loadPermissionDenials } from "../data/access/index.ts";
@@ -25,10 +25,11 @@ import { ensurePrompts } from "../data/prompts/index.ts";
 import { claudePromptOf } from "../prompts/index.ts";
 import { acceptedModels, tierOfModel } from "../remote/mode.ts";
 import type { Tier } from "../remote/protocol.ts";
-import { callsLeftOf, canWriteOf, freeSlotsOf, freshReady, isActive, settingsOf, takesCalls, tiersOf } from "../remote/view.ts";
+import { canWriteOf, freeSlotsOf, freshReady, isActive, settingsOf, takesCalls, tiersOf } from "../remote/view.ts";
 import { fixRedMainCovers } from "../remote/fix-red-main.ts";
 import { skipsIn, taskChoiceOf } from "../remote/my-tasks.ts";
 import { questionSlotsOf } from "../remote/interactive-slots.ts";
+import { outsideJob } from "./job-scope.ts";
 
 const lower = (s: string) => s.toLowerCase();
 const person = (login: string | undefined | null): login is string => !!login && login !== AUTO_RULE;
@@ -131,16 +132,16 @@ function loginState(v: RouteView, login: string, repo: string, tiers: readonly T
     const used = (s.leasedByLogin.get(key)?.interactive ?? 0) + (v.interactivePending.get(key) ?? 0);
     return slots - used > 0 ? { ok: true, room: slots - used, idle: slots - used } : { ok: false, why: "busy" };
   }
-  const left = callsLeftOf(s, login), pending = v.pending.get(key) ?? 0;
-  const slotsFree = (past: boolean) => takers.reduce((n, r) => n + freeSlotsOf(r, { past }), 0);
-  const roomOf = (past: boolean) => Math.min(slotsFree(past), left) - pending;
+  const pending = v.pending.get(key) ?? 0;
+  const slotsFree = (past: boolean, max = true) => takers.reduce((n, r) => n + freeSlotsOf(r, { past, max }), 0);
+  const roomOf = (past: boolean) => slotsFree(past) - pending;
   const room = roomOf(person);
   if (room > 0) return { ok: true, room, idle: roomOf(false) };
-  // The runners have free slots, but the user's Max calls at once is used up by calls and runs about to make one.
-  return { ok: false, why: slotsFree(person) - pending > 0 ? "at-limit" : "busy" };
+  // The runners have free slots, but each one's own Max calls at once is used up by calls and runs about to make one.
+  return { ok: false, why: slotsFree(person, false) - pending > 0 ? "at-limit" : "busy" };
 }
 
-/** Every slot the task could take is in use, or its user's Max calls at once is: a slot frees in time. */
+/** Every slot the task could take is in use, or its runners' Max calls at once are: a slot frees in time. */
 const full = (why: RunnerWhy | undefined): boolean => why === "busy" || why === "at-limit";
 
 /**
@@ -267,10 +268,11 @@ export function talkFor(db: Db, login: string, items: ItemKey | readonly ItemKey
   const hit = talkKept.get(key);
   if (hit && now - hit.at < TALK_KEEP_MS) return hit.talk;
   for (const [k, v] of talkKept) if (now - v.at >= TALK_KEEP_MS) talkKept.delete(k);
-  const talk = (async () => {
+  // Kept for every job of the process: read as no job's (src/runner/job-scope.ts).
+  const talk = outsideJob(async () => {
     const [v, ahead, quiet, row] = await Promise.all([loadRouteView(db, now), countQueuedInteractive(db), loadQuiet(db, ids), loadItemRow(db, list[0]!)]);
     return talkOf(v, login, list[0]!.repo, { quiet: quiet.size > 0, ahead, row });
-  })();
+  });
   talkKept.set(key, { at: now, talk });
   void talk.catch(() => talkKept.delete(key));
   return talk;
@@ -289,7 +291,7 @@ export function ruleTakesUp(r: RunnerFacts | undefined): boolean {
  * The route of one model kind of an item: the shared runners first (those whose users opted in for the repo, the task kind and the
  * item), then the approver's or starter's runner when none of them has room. Ready while one of them can take the task now. When
  * no shared runner can, the person's runner's facts, with `shared` when some shared runner is full (the task goes to whichever
- * frees first) and `sharedAtLimit` when each such runner is held by its user's Max calls at once rather than by its slots; without
+ * frees first) and `sharedAtLimit` when each such runner is held by its own Max calls at once rather than by its slots; without
  * a person, full opted-in runners read `busy`, or `at-limit` when only Max calls at once holds them. `redMain`: the item is a red-main PR (the
  * row's mark when absent). `routeAs`: the kind whose opt-in routes a task next() starts of this kind (TaskTrigger.routeAs).
  * `asker`: the person who asked for the task, whose work goes past background calls and counts for the item choice. A null row is
@@ -369,7 +371,7 @@ function doRoute(v: RouteView, task: Task, row: RouteRow, quiet: boolean): Route
 /**
  * Where a run of `task` claimed by `login` runs: a person's `do` on their own runner in its own lane, outside its limit; their
  * question on another user's runner on that user's Interactive slots; their change on a shared runner, and any other task, in one
- * of the runner's slots, counting toward its user's Max calls at once. The routes above bind it so (doRoute).
+ * of the runner's slots, counting toward that runner's own Max calls at once. The routes above bind it so (doRoute).
  */
 export function runLane(task: Pick<Task, "kind" | "pushes"> & { requestedBy: { login: string } | null }, login: string): "own" | "interactive" | "slots" {
   if (task.kind !== "do") return "slots";
@@ -406,23 +408,35 @@ function optedInRoute(v: RouteView, task: Task, row: RouteRow, tiers: readonly T
 }
 
 /**
- * Binds queued tasks to logins, in the order given (heaviest item first). A person's `do` goes by doRoute. Every other task a
- * person asked for, started or approved goes first to a shared runner with room (optedInRoute), else to the runner of who asked
- * for it, else the approver's or starter's, when it has room (owner, 12-01: the subscriptions set up for AutoCraft take approved
- * work first, and a busy pool never delays it). These bind before automatic work takes the shared runners' room. A task left out keeps its runner wait and is bound to whichever frees first. Pure; counts the
- * claims in `v`.
+ * The claim class of a task: 0 the merge path of people's work (onMergePath: what carries a PR approved for merge into the
+ * default branch), 1 the merge path of the automatic merge rule's, 2 the rest of people's work (personsTask), 3 the rest of the
+ * automatic work. Lower classes are claimed first.
+ */
+export const claimClass = (task: Task, row: RouteRow): number => (onMergePath(task, row) ? 0 : 2) + (personsTask(task, row) ? 0 : 1);
+
+/**
+ * Queued tasks in claim order: the merge path first (the conflict resolutions, CI fixes, fix-ups and checks that get approved PRs
+ * merged, so the PR backlog clears before new work takes the runners), people's work before automatic work in each (claimClass),
+ * and in each class the order given (heaviest item first, then the oldest task: queuedCands). Stable.
+ */
+export function claimOrder<C extends RouteCand>(tasks: readonly C[]): C[] {
+  const cls = new Map(tasks.map((c) => [c, claimClass(c.task, c.row)]));
+  return [...tasks].sort((a, b) => cls.get(a)! - cls.get(b)!);
+}
+
+/**
+ * Binds queued tasks to logins in claim order (claimOrder). A person's `do` goes by doRoute. Every other task a person asked
+ * for, started or approved goes first to a shared runner with room (optedInRoute), else to the runner of who asked for it, else
+ * the approver's or starter's, when it has room (owner, 12-01: the subscriptions set up for AutoCraft take approved work first,
+ * and a busy pool never delays it). Automatic work goes only to opted-in runners. A task left out keeps its runner wait and is
+ * bound to whichever frees first. Pure; counts the claims in `v`.
  */
 export function routeTasks(v: RouteView, tasks: readonly RouteCand[]): Map<number, Route> {
   const out = new Map<number, Route>();
-  for (const { task, row, quiet } of tasks) {
+  for (const { task, row, quiet } of claimOrder(tasks)) {
     const own = doRoute(v, task, row, quiet ?? false);
     if (own === "none") continue;
-    const r = own ?? (personsTask(task, row) ? optedInRoute(v, task, row) ?? ownRoute(v, task, row) : null);
-    if (r) out.set(task.id, r);
-  }
-  for (const { task, row } of tasks) {
-    if (out.has(task.id) || personsTask(task, row)) continue;
-    const r = optedInRoute(v, task, row);
+    const r = own ?? (personsTask(task, row) ? optedInRoute(v, task, row) ?? ownRoute(v, task, row) : optedInRoute(v, task, row));
     if (r) out.set(task.id, r);
   }
   return out;
@@ -432,7 +446,8 @@ export function routeTasks(v: RouteView, tasks: readonly RouteCand[]): Map<numbe
 export type RouteCand = { task: Task; row: RouteRow; /** A quiet pull request's. */ quiet?: boolean };
 
 /**
- * The queued model tasks a routing pass considers, in claim order (heaviest item first, then the oldest task): none in its backoff,
+ * The queued model tasks a routing pass considers, heaviest item first, then the oldest task (the order inside each claim class,
+ * claimOrder): none in its backoff,
  * none a switch pauses (automatic work nobody asked for while the pipeline or the repo is off: src/item/facts.ts pausesOf), and a
  * pushing task only on an item that works or waits for a runner. Each question on a pull request carries whether it is quiet
  * (asksElsewhere).
@@ -452,20 +467,16 @@ export async function queuedCands(db: Db, now: string): Promise<RouteCand[]> {
 
 /**
  * The routing view as an item's facts read it: one routing pass over the queued tasks whose item works or waits for a runner as
- * last reduced, in claim order (`order`: people's work first, then automatic work, each heaviest item first, as routeTasks binds),
- * with the runner each was bound to. An item reads the runners' room after the claims of the tasks ahead of it only, so a task the
+ * last reduced, in claim order (`order`: claimOrder, as routeTasks binds; `rank` is the entry's claimClass), with the runner each
+ * was bound to. An item reads the runners' room after the claims of the tasks ahead of it only, so a task the
  * pass binds reads room on its runner, and one it leaves out reads the hold that left it out (every slot in use, or Max calls at
  * once reached), which its line names.
  */
-export type AheadView = { view: RouteView; order: readonly { item: string; person: boolean; weight: number; route: Route | null }[] };
+export type AheadView = { view: RouteView; order: readonly { item: string; rank: number; weight: number; route: Route | null }[] };
 
 /** The AheadView of a routing pass's tasks (`cands`, in claim order) and the routes it bound. Pure. */
 function aheadFrom(v: RouteView, cands: readonly RouteCand[], routes: ReadonlyMap<number, Route>): AheadView {
-  const entry = ({ task, row }: RouteCand, person: boolean) => ({ item: itemId(task.item), person, weight: row.weight, route: routes.get(task.id) ?? null });
-  const order = [
-    ...cands.filter(({ task, row }) => personsTask(task, row)).map((c) => entry(c, true)),
-    ...cands.filter(({ task, row }) => !personsTask(task, row)).map((c) => entry(c, false)),
-  ];
+  const order = claimOrder(cands).map(({ task, row }) => ({ item: itemId(task.item), rank: claimClass(task, row), weight: row.weight, route: routes.get(task.id) ?? null }));
   return { view: { ...v, pending: new Map(v.pending), interactivePending: new Map(v.interactivePending) }, order };
 }
 
@@ -507,15 +518,16 @@ export async function primeAhead(db: Db, nowMs: number): Promise<void> {
 
 /**
  * The view one item's facts read (AheadView): the claims of the tasks ahead of the item's first queued task; for an item with no
- * task in the pass, of every task that would bind before work of its row (people's work before automatic work, then heavier or
- * as heavy). Pure.
+ * task in the pass, of every task that would bind before work of its row: a lower claim class (the row's is the merge path's for a
+ * PR approved for merge, whose next tasks are on it), then heavier or as heavy. Pure.
  */
-export function viewFor(a: AheadView, item: string, row: Pick<ItemRow, "approved" | "started" | "weight"> & { requests?: ItemRow["requests"] }): RouteView {
+export function viewFor(a: AheadView, item: string, row: Pick<ItemRow, "kind" | "goal" | "approved" | "started" | "weight"> & { requests?: ItemRow["requests"] }): RouteView {
   const v: RouteView = { ...a.view, pending: new Map(a.view.pending), interactivePending: new Map(a.view.interactivePending) };
   let at = a.order.findIndex((e) => e.item === item);
   if (at < 0) {
     const mine = firstLogin(row) !== null || (row.requests ?? []).some((r) => person(r.requestedBy?.login));
-    at = a.order.filter((e) => (e.person && !mine) || (e.person === mine && e.weight >= row.weight)).length;
+    const rank = (mergeApproved(row) ? 0 : 2) + (mine ? 0 : 1);
+    at = a.order.filter((e) => e.rank < rank || (e.rank === rank && e.weight >= row.weight)).length;
   }
   for (const { route } of a.order.slice(0, at)) {
     if (!route) continue;
@@ -530,12 +542,12 @@ export function viewFor(a: AheadView, item: string, row: Pick<ItemRow, "approved
  * One routing pass that binds only tasks a runner can claim now: routeTasks over the queued tasks in the order given, where a task
  * whose hold is not the runner wait (a pause, an infra wait, a pod or an upstream: src/item/next.ts queuedHold) takes no room, so
  * the tasks behind it get the room it would have held (the claim would refuse it). `runnable` answers for a batch of tasks which of
- * them wait for a runner; it is asked in claim order (people's work first, then automatic work) about the tasks the pass would bind
+ * them wait for a runner; it is asked in claim order (claimOrder) about the tasks the pass would bind
  * whose answer is not known, and as many next in line, so a batch stays a small multiple of the runners' free room, until every
  * bound task is known to wait for a runner. Counts the claims in `v`; `keep` gets the pass's AheadView, for the facts.
  */
 export async function routeRunnable<C extends RouteCand>(v: RouteView, tasks: readonly C[], runnable: (batch: readonly C[]) => Promise<ReadonlySet<number>>, keep?: (ahead: AheadView) => void): Promise<Map<number, Route>> {
-  const order = [...tasks.filter(({ task, row }) => personsTask(task, row)), ...tasks.filter(({ task, row }) => !personsTask(task, row))];
+  const order = claimOrder(tasks);
   const known = new Map<number, boolean>();
   for (;;) {
     const pass: RouteView = { ...v, pending: new Map(v.pending), interactivePending: new Map(v.interactivePending) };
@@ -612,9 +624,9 @@ const GIVE_BACK_CHECK_MS = 15_000;
  * the interactive lane a runner that no longer runs one, or a user who set their Interactive slots to 0, gives it back. Given back, the run ends as infra on the
  * runner layer, and after the retry rule's backoff the task is bound again to whichever runner can take it then.
  */
-export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, lane: ReturnType<typeof runLane> = "slots"): (nowMs: number) => Promise<string | null> {
+export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, lane: ReturnType<typeof runLane> = "slots"): GiveBack {
   let since: number | null = null, checked = -Infinity, why: RunnerWhy | null = null;
-  return async (nowMs) => {
+  return Object.assign(async (nowMs: number) => {
     if (nowMs - checked >= GIVE_BACK_CHECK_MS) {
       checked = nowMs;
       const [snapshot, accepted] = await db.together(() => Promise.all([loadRunnerSnapshot(db, nowMs), acceptedModels(db)]));
@@ -624,5 +636,8 @@ export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, l
       else since ??= nowMs;
     }
     return why !== null && since !== null && nowMs - since >= GIVE_BACK_AFTER_MS ? `${login}'s Task Runner can no longer take it (${why})` : null;
-  };
+  }, { unable: () => why !== null || checked === -Infinity });
 }
+
+/** giveBackCheck's check; `unable`: the bound runner could not take the call at the last look (or none was made yet), so the wait may end in a give-back. */
+export type GiveBack = ((nowMs: number) => Promise<string | null>) & { unable: () => boolean };

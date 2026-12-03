@@ -170,12 +170,14 @@ export function computeCapacity(input: CapacityInput): Capacity {
 
   const pick = (r: Res, prefer: readonly string[]): NodeFree | null => {
     if (quota && !fits(quota, r)) return null;
+    // Control-plane nodes (etcd) come after every worker, whatever their room or warmth.
+    const cp = (n: NodeFree) => (n.labels["node-role.kubernetes.io/control-plane"] !== undefined ? 1 : 0);
     for (const name of prefer) {
       const n = nodes.find((x) => x.name === name);
-      if (n && fits(n.free, r)) return n;
+      if (n && !cp(n) && fits(n.free, r)) return n;
     }
     // Most free room first, so the order is re-derived after each take.
-    const ordered = [...nodes].sort((a, b) => b.free.cpu - a.free.cpu || b.free.mem - a.free.mem || a.name.localeCompare(b.name));
+    const ordered = [...nodes].sort((a, b) => cp(a) - cp(b) || b.free.cpu - a.free.cpu || b.free.mem - a.free.mem || a.name.localeCompare(b.name));
     return ordered.find((n) => fits(n.free, r)) ?? null;
   };
   return {

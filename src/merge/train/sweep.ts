@@ -57,7 +57,7 @@ export async function sweep(ctx: PassCtx, train: Train): Promise<void> {
     else if (refusedForGood(r)) { gone.push(b.id); left.push(b.branch); }
     else ctx.log(`  ${b.branch}: could not delete the branch: ${(r.stderr || r.stdout).replace(/\s+/g, " ").slice(0, 120)}; tried again next pass`);
   }
-  await markCarBranchesGone(ctx.db, gone);
+  await markCarBranchesGone(ctx.db, ctx.repo, gone);
   if (left.length) ctx.log(`  left ${left.length} integration branch${left.length === 1 ? "" : "es"} in place, AutoCraft cannot delete ${left.length === 1 ? "it" : "them"}: ${left.join(", ")}`);
   if (gone.length > left.length) ctx.log(`  deleted ${gone.length - left.length} integration branch${gone.length - left.length === 1 ? "" : "es"} of ended cars`);
 }
