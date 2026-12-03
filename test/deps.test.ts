@@ -262,13 +262,14 @@ test("an upstream clone holds the head's and the pin's files and the commits bet
   }
 });
 
-test("a pin not on its upstream's default branch is read again only once that branch moves, and found there then", async () => {
+test("a pin not on its upstream's default branch is read again once that branch moves, not before its hourly check, and found there then", async () => {
   const { connectDb } = await import("./helpers/raw-db.ts");
   const { recheckOffDefault } = await import("../src/deps/links.ts");
   const { loadPrDeps, savePrDeps } = await import("../src/data/deps/index.ts");
   const { ensureItemRow, loadItemRow, writeItemRow } = await import("../src/data/item/index.ts");
   const db = await connectDb(":memory:");
   const H = "a".repeat(40), PIN = "b".repeat(40), M1 = "1".repeat(40), M2 = "2".repeat(40);
+  const T1 = "2026-12-01T10:00:00.000Z", T2 = "2026-12-01T10:30:00.000Z";
   await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('lib', 1);
     INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main'), ('lib', 'acme', 'public', 'main');
     INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES ('app', 5, 'pr', 'OPEN', '${H}', 'use-lib', 'acme/app', '');
@@ -278,14 +279,14 @@ test("a pin not on its upstream's default branch is read again only once that br
   const r = (await loadItemRow(db, app5))!;
   await writeItemRow(db, { ...r, state: "working", goal: "merge", started: { login: "mira", at: "t", via: "github" } }, r.version);
   const pins = readDeps(new Map([["Cargo.toml", `[dependencies]\nlib-core = { git = "https://github.com/acme/lib", rev = "${PIN}" }\n`]])).pins
-    .map((p) => ({ ...p, onDefault: { upstream: "lib", main: M1, on: false } }));
+    .map((p) => ({ ...p, onDefault: { upstream: "lib", main: M1, on: false, checkedAt: T1 } }));
   await savePrDeps(db, app5, { head: H, ecosystems: ["cargo"], pins, readAt: "t" });
   let asked = 0;
   const client = { spent: 0, remaining: null, query: async () => { asked++; return { a0: { defaultBranchRef: { target: { oid: M2 }, compare: { status: "BEHIND" } } } }; } };
-  assert.equal(await recheckOffDefault(db, client, "t2"), 0);
+  assert.equal(await recheckOffDefault(db, client, T2), 0);
   assert.equal(asked, 0, "the upstream's default branch has not moved: nothing to read");
   await db.script(`INSERT INTO main_ci (repo, head_sha, branch, state, failing, checks, first_seen_at, state_changed_at, updated_at) VALUES ('lib', '${M2}', 'main', 'success', '[]', '[]', 't2', 't2', 't2');`);
-  assert.equal(await recheckOffDefault(db, client, "t2"), 1, "the moved branch holds the pin");
+  assert.equal(await recheckOffDefault(db, client, T2), 1, "the moved branch holds the pin");
   assert.deepEqual((await loadPrDeps(db, [app5])).get("app#5")?.pins[0]?.onDefault, { upstream: "lib", main: M2, seen: M2, on: true });
 });
 
@@ -296,6 +297,7 @@ test("a pin checked against a newer head than the mirror's counts no move when t
   const { ensureItemRow, loadItemRow, writeItemRow } = await import("../src/data/item/index.ts");
   const db = await connectDb(":memory:");
   const H = "a".repeat(40), PIN = "b".repeat(40), M1 = "1".repeat(40), G = "2".repeat(40), G2 = "3".repeat(40);
+  const at = (m: number) => `2026-12-01T10:${String(m).padStart(2, "0")}:00.000Z`;
   await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('lib', 1);
     INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main'), ('lib', 'acme', 'public', 'main');
     INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES ('app', 5, 'pr', 'OPEN', '${H}', 'use-lib', 'acme/app', '');
@@ -306,20 +308,74 @@ test("a pin checked against a newer head than the mirror's counts no move when t
   await writeItemRow(db, { ...r, state: "working", goal: "merge", started: { login: "mira", at: "t", via: "github" } }, r.version);
   // GitHub compared the commit with G while the mirror still had M1.
   const pins = readDeps(new Map([["Cargo.toml", `[dependencies]\nlib-core = { git = "https://github.com/acme/lib", rev = "${PIN}" }\n`]])).pins
-    .map((p) => ({ ...p, onDefault: { upstream: "lib", main: G, seen: M1, on: false } }));
+    .map((p) => ({ ...p, onDefault: { upstream: "lib", main: G, seen: M1, on: false, checkedAt: at(0) } }));
   await savePrDeps(db, app5, { head: H, ecosystems: ["cargo"], pins, readAt: "t" });
   let asked = 0, oid = G;
   const client = { spent: 0, remaining: null, query: async () => { asked++; return { a0: { defaultBranchRef: { target: { oid }, compare: { status: "DIVERGED" } } } }; } };
-  assert.equal(await recheckOffDefault(db, client, "t2"), 0);
+  assert.equal(await recheckOffDefault(db, client, at(10)), 0);
   assert.equal(asked, 0, "the mirror has not moved");
   await db.script(`INSERT INTO main_ci (repo, head_sha, branch, state, failing, checks, first_seen_at, state_changed_at, updated_at) VALUES ('lib', '${G}', 'main', 'success', '[]', '[]', 't2', 't2', 't2');`);
-  assert.equal(await recheckOffDefault(db, client, "t3"), 0);
+  assert.equal(await recheckOffDefault(db, client, at(20)), 0);
   assert.equal(asked, 0, "the mirror caught up with the head the commit was compared with: no read, no move");
   oid = G2;
   await db.script(`INSERT INTO main_ci (repo, head_sha, branch, state, failing, checks, first_seen_at, state_changed_at, updated_at) VALUES ('lib', '${G2}', 'main', 'success', '[]', '[]', 't3', 't3', 't3');`);
-  await recheckOffDefault(db, client, "t4");
+  await recheckOffDefault(db, client, at(30));
   assert.equal(asked, 1, "a real move is read");
-  assert.deepEqual((await loadPrDeps(db, [app5])).get("app#5")?.pins[0]?.onDefault, { upstream: "lib", main: G2, seen: G2, on: false, moves: 1 });
+  assert.deepEqual((await loadPrDeps(db, [app5])).get("app#5")?.pins[0]?.onDefault, { upstream: "lib", main: G2, seen: G2, on: false, moves: 1, checkedAt: at(30) });
+});
+
+test("a pin off the default branch lands on a branch at least 3 PRs merged into, at its first hourly check; a pin on no such branch still waits, and one a squash merge left behind names that merge", async () => {
+  const { connectDb } = await import("./helpers/raw-db.ts");
+  const { validating } = await import("./gql.ts");
+  const { recheckOffDefault } = await import("../src/deps/links.ts");
+  const { loadPrDeps, savePrDeps } = await import("../src/data/deps/index.ts");
+  const { offDefaultPins } = await import("../src/item/facts.ts");
+  const { ensureItemRow, loadItemRow, writeItemRow } = await import("../src/data/item/index.ts");
+  const db = await connectDb(":memory:");
+  const H = "a".repeat(40), ON_NEXT = "b".repeat(40), ON_FEATURE = "c".repeat(40), SQUASHED = "d".repeat(40), SQUASH = "e".repeat(40), M1 = "1".repeat(40);
+  const NOW = "2026-12-01T10:00:00.000Z", day = (d: number) => new Date(Date.parse(NOW) - d * 86_400_000).toISOString();
+  await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('lib', 1);
+    INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main'), ('lib', 'acme', 'public', 'main');
+    INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES ('app', 5, 'pr', 'OPEN', '${H}', 'a', 'acme/app', ''), ('app', 6, 'pr', 'OPEN', '${H}', 'b', 'acme/app', ''), ('app', 7, 'pr', 'OPEN', '${H}', 'c', 'acme/app', '');
+    INSERT INTO main_ci (repo, head_sha, branch, state, failing, checks, first_seen_at, state_changed_at, updated_at) VALUES ('lib', '${M1}', 'main', 'success', '[]', '[]', 't1', 't1', 't1');`);
+  const seed = async (number: number, rev: string) => {
+    const item = { repo: "app", number };
+    await ensureItemRow(db, item, "pr", "t");
+    const r = (await loadItemRow(db, item))!;
+    await writeItemRow(db, { ...r, state: "working", goal: "merge", started: { login: "mira", at: "t", via: "github" } }, r.version);
+    // Found off the default branch before integration branches were read: no check time on record, and the branch has not moved.
+    const pins = readDeps(new Map([["Cargo.toml", `[dependencies]\nlib-core = { git = "https://github.com/acme/lib", rev = "${rev}" }\n`]])).pins
+      .map((p) => ({ ...p, onDefault: { upstream: "lib", main: M1, seen: M1, on: false } }));
+    await savePrDeps(db, item, { head: H, ecosystems: ["cargo"], pins, readAt: "t" });
+    return item;
+  };
+  const app5 = await seed(5, ON_NEXT), app6 = await seed(6, ON_FEATURE), app7 = await seed(7, SQUASHED);
+  const squashPr = { associatedPullRequests: { nodes: [{ number: 65, merged: true, baseRefName: "next", baseRepository: { nameWithOwner: "acme/lib" }, mergeCommit: { oid: SQUASH } }] } };
+  // Three recent merges into next, one into feature, and three into old long ago.
+  const merged = [...[1, 2, 3].map((d) => ({ baseRefName: "next", mergedAt: day(d) })), { baseRefName: "feature", mergedAt: day(1) }, ...[40, 41, 42].map((d) => ({ baseRefName: "old", mergedAt: day(d) }))];
+  const refsAsked: string[] = [];
+  const client = validating({
+    spent: 0, remaining: null,
+    query: async (q: string, vars: Record<string, string>) => {
+      const out: Record<string, unknown> = {};
+      for (let j = 0; `h${j}` in vars; j++) {
+        const commit = vars[`h${j}`];
+        if (q.includes("ref(qualifiedName")) {
+          refsAsked.push(vars[`r${j}`]!);
+          out[`a${j}`] = { ref: { compare: { status: vars[`r${j}`] === "refs/heads/next" && commit === ON_NEXT ? "BEHIND" : "DIVERGED" } } };
+        } else out[`a${j}`] = { defaultBranchRef: { name: "main", target: { oid: M1 }, compare: { status: "DIVERGED" } }, pullRequests: { nodes: merged }, object: commit === SQUASHED ? squashPr : null };
+      }
+      return out;
+    },
+  });
+  await recheckOffDefault(db, client, NOW);
+  assert.ok(refsAsked.length > 0 && refsAsked.every((r) => r === "refs/heads/next"), `only next is an integration branch: ${refsAsked.join(", ")}`);
+  const stored = await loadPrDeps(db, [app5, app6, app7]);
+  const landed = stored.get("app#5")!, waits = stored.get("app#6")!;
+  assert.deepEqual(offDefaultPins(landed.pins, H, [], []), [], "the commit on next holds no merge");
+  const off = offDefaultPins(waits.pins, H, [], []);
+  assert.ok(off.length === 1 && off[0]!.check === "off" && off[0]!.branches?.includes("next") && !off[0]!.merged, JSON.stringify(off));
+  assert.deepEqual(offDefaultPins(stored.get("app#7")!.pins, H, [], [])[0]?.merged, { number: 65, commit: SQUASH }, "the squash merge's commit is what the autorepin pins to");
 });
 
 test("a pinned commit GitHub cannot compare keeps the head's other pins and links, and is asked again after its backoff", async () => {

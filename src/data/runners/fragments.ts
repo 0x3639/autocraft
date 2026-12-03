@@ -18,6 +18,23 @@ export function leasedRunsOf(db: Db, callIds: number[]): SelectQueryBuilder<any,
   return queryDb(db).k.selectFrom("remote_calls").select("run_id").where(inList(db, "id", callIds, "bigint")).where("state", "=", "leased");
 }
 
+/** The runs of every live lease: a workspace's host serves the calls queued under any of them. */
+export function leasedRuns(db: Db): SelectQueryBuilder<any, any, { run_id: number | null }> {
+  return queryDb(db).k.selectFrom("remote_calls").select("run_id").where("state", "=", "leased").where("run_id", "is not", null);
+}
+
+/**
+ * The `remote_calls` rows bound to workspace `workspaceId` (callWorkspaceId's rule), with `id`, `state` and `run_id`: its read-only
+ * siblings (remote_calls.workspace_id) and the call workspaces.remote_call_id names when that call names no workspace of its own.
+ */
+export function boundCallsOf(db: Db, workspaceId: number): SelectQueryBuilder<any, any, { id: number; state: string; run_id: number | null }> {
+  const k = queryDb(db).k;
+  return k.selectFrom("remote_calls").select(["id", "state", "run_id"]).where((eb) => eb.or([
+    eb("workspace_id", "=", workspaceId),
+    eb.and([eb("workspace_id", "is", null), eb("id", "in", k.selectFrom("main.workspaces").select("remote_call_id").where("id", "=", workspaceId))]),
+  ]));
+}
+
 /** The run of the call in any state: what its last lease ran under. */
 export function runOfCall(db: Db, callId: number): SelectQueryBuilder<any, any, { run_id: number | null }> {
   return queryDb(db).k.selectFrom("remote_calls").select("run_id").where("id", "=", callId);

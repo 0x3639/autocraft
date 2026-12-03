@@ -17,29 +17,31 @@ import { drainInbox, emit } from "../item/events.ts";
 import { inboxDue, releaseFailedInbox, unrepliedMessages } from "../data/item/index.ts";
 import { t } from "../i18n/index.ts";
 import { recheckItem, reduce, reduceItem } from "../item/reduce.ts";
-import { loadFacts, loadFactsMany, workspaceSlotFree } from "../item/facts.ts";
+import { loadFacts, loadFactsMany, sessionEnvironments, workspaceSlotFree } from "../item/facts.ts";
 import { queuedHold } from "../item/next.ts";
-import { sweep } from "../item/sweep.ts";
+import { sweep, type SweepCursor } from "../item/sweep.ts";
 import { infraLayerOf } from "../effects/infra.ts";
 import { StoppedError } from "../agents/call.ts";
 import { withdrawCall } from "../remote/calls.ts";
 import { takeReplies } from "../data/runners/index.ts";
 import { earlierCallOf, HarnessFault } from "../task/session.ts";
+import { ParkedError, parkAlso, wakeKey } from "./park.ts";
 import { codeVersion, loadCoreHealth, released, releaseFaults, storeLayerHealth } from "./core-health.ts";
 import { emitAutoEligible } from "../item/auto-rule.ts";
 import { probedLayers, probeLayers } from "../effects/infra.ts";
 import { infraWaitLayers, itemsInStates, loadItemRows, mergeQueueRepos, waitsDue } from "../data/item/index.ts";
 import { overdueNotices } from "../item/notices.ts";
 import { dueEffects, insertEffects } from "../data/effects/index.ts";
-import { endedRunsOfRunningTasks, endRun, insertRun, liveRuns, loadTask, moveTask, queuedTasks, takeOverRun } from "../data/task/index.ts";
+import { endedRunsOfRunningTasks, endRun, insertRun, liveRuns, loadTask, moveTask, pruneStages, takeOverRun } from "../data/task/index.ts";
 import { freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { activeBatchRepos } from "../data/merge/index.ts";
-import { loadLaneState, loadLiveJobs, saveLaneState, saveSweepMark } from "../data/jobs/index.ts";
+import { loadLaneState, loadLiveJobs, loadSweepCursor, saveLaneState, saveSweepCursor, saveSweepMark } from "../data/jobs/index.ts";
 import { MESSAGE_PREFIX, READ_STEP } from "../commands/request.ts";
 import { keepAhead, loadRouteView, primeAhead, queuedCands, routeRunnable } from "./core-route.ts";
 import { Client, type Querier } from "../mirror.ts";
 import { ciReadWork, readCi } from "../item/ci-poll.ts";
 import { clearPassFaults, loadPassFaults, recordPassFault, type PassKind } from "./core-pass-faults.ts";
+import { itemDomain, WORKSPACE_SLOTS } from "../db/domains.ts";
 
 export type StepReport = { did: number; note?: string };
 
@@ -187,8 +189,8 @@ async function factsOf(db: Db, items: readonly ItemKey[], now: string): Promise<
 }
 
 /**
- * Every queued model task a Task Runner may claim now with the login it is bound to, in claim order (core-route.ts routeRunnable:
- * heaviest item first, shared runners first, people's work before work nobody asked for), of every queued task: a read-only task
+ * Every queued model task a Task Runner may claim now with the login it is bound to, in claim order (core-route.ts claimOrder: the
+ * merge path first, people's work before work nobody asked for, then the heaviest item; shared runners first), of every queued task: a read-only task
  * whatever its item waits on, a pushing one of an item that works or waits for a runner, none in its backoff; and of those only
  * the tasks whose hold (src/item/next.ts queuedHold) is the runner wait, so a paused task, or one waiting for a pod or an infra
  * layer, holds no runner's room ahead of the tasks behind it. Automatic work a switch pauses is left out before any facts are
@@ -248,6 +250,7 @@ async function claimable(db: Db, now: string, only?: number): Promise<{ task: Ta
  */
 export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
   if (!(await coreOn(db))) return OFF;
+  if (o.taskId !== undefined) parkAlso([wakeKey.task(o.taskId)]);
   const clock = deps?.now ?? wall;
   const log = o.log ?? (() => {});
   const work: { task: Task; run: TaskRun }[] = [];
@@ -286,25 +289,33 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
     }
   }
 
+  // A run that parked (src/runner/park.ts) stays open: the job parks once every run here settled, and goes on from it when woken.
+  let parked: ParkedError | null = null;
   await Promise.all(work.map(async ({ task, run }) => {
     try {
       await execute(db, task, run, deps, clock, log);
     } catch (e) {
-      log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: ${e instanceof Error ? e.message : String(e)}`);
+      if (e instanceof ParkedError) parked ??= e;
+      else log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: ${e instanceof Error ? e.message : String(e)}`);
     }
   }));
+  if (parked) throw parked;
   return { did: work.length + lost };
 }
 
 /**
  * Binds a queued task to a runner in one transaction with the claim's event: the task is running, its run claimed and the
  * item working, or none of it (I2). The workspace slot is checked inside that transaction, as claimable() read it before
- * other task jobs claimed: with none free the task stays queued, and the item is reduced again into its pod wait.
+ * other task jobs claimed: with none free the task stays queued, and the item is reduced again into its pod wait. The
+ * transaction holds the item's domain and the workspace slots, which every claim of a slot takes, so claims of other items
+ * wait only for each other's slot check and take. The environments are read before it, as no claim changes them.
  */
-async function claim(db: Db, task: Task, login: string, at: string): Promise<{ task: Task; run: TaskRun } | null> {
+export async function claim(db: Db, task: Task, login: string, at: string): Promise<{ task: Task; run: TaskRun } | null> {
   let full = false;
+  const envs = await sessionEnvironments(db, Date.parse(at));
   const run = await db.write(async () => {
-    if (!(await workspaceSlotFree(db, task.item, Date.parse(at), task.pushes))) {
+    full = false;
+    if (!(await workspaceSlotFree(db, task.item, Date.parse(at), task.pushes, envs))) {
       full = true;
       return null;
     }
@@ -312,7 +323,7 @@ async function claim(db: Db, task: Task, login: string, at: string): Promise<{ t
     const r = await insertRun(db, { taskId: task.id, try: task.tries + 1, runner: { login, helper: null }, callId: null, workspaceId: null, claimedAt: at });
     await reduceItem(db, { item: task.item, at, kind: "run-claimed", taskId: task.id, runId: r.id, runner: login });
     return r;
-  });
+  }, { locks: [itemDomain(task.item), WORKSPACE_SLOTS] });
   if (full) await recheckItem(db, task.item, at, "recheck");
   if (!run) return null;
   return { task: { ...task, state: "running" }, run };
@@ -328,6 +339,7 @@ async function execute(db: Db, task: Task, run: TaskRun, deps: Partial<CoreDeps>
     const kind = deps?.kinds?.[task.kind] ?? KINDS[task.kind];
     end = kind.run ? await kind.run(db, task, run, { session, gate: g }) : await runTask(db, task, run, kind, session);
   } catch (e) {
+    if (e instanceof ParkedError) throw e;
     // runTask ends every failure itself, except a stop of its job (StoppedError), AutoCraft's own fault (HarnessFault) and a
     // fault before it ran. An own fault (FaultEnd) holds `harness` on health, and the task waits for a deploy of new code
     // (src/runner/core-health.ts releaseFaults), with no backoff and no try.
@@ -347,7 +359,8 @@ async function execute(db: Db, task: Task, run: TaskRun, deps: Partial<CoreDeps>
 /**
  * A run whose executor is gone ends as infra on the runner layer; false when it had ended meanwhile. Its last model call is
  * withdrawn when still open, so it holds no Task Runner slot and no workspace the next try needs, and its unread reply is
- * cleared; the gate build tasks it left are cancelled: its next try runs the gate again on build tasks of its own.
+ * cleared. The gate build tasks it left stay while the task runs: its next try gates the same change on them
+ * (src/task/build-check.ts queue); they are cancelled when the task ends (src/task/stop.ts stopTasks) or no longer runs.
  */
 async function lose(db: Db, task: Task, run: TaskRun, at: string, why: string): Promise<boolean> {
   const callId = run.callId === null ? NaN : Number(run.callId);
@@ -355,7 +368,7 @@ async function lose(db: Db, task: Task, run: TaskRun, at: string, why: string): 
     await withdrawCall(db, callId, `its task's run ended: ${why}`).catch(() => false);
     await takeReplies(db, [callId], Date.parse(at)).catch(() => undefined);
   }
-  await cancelGateBuildTasks(db, task).catch((e: unknown) => console.error(`core: gate build tasks of task ${task.id} not cancelled: ${e instanceof Error ? e.message : String(e)}`));
+  if (task.state !== "running") await cancelGateBuildTasks(db, task).catch((e: unknown) => console.error(`core: gate build tasks of task ${task.id} not cancelled: ${e instanceof Error ? e.message : String(e)}`));
   return await finish(db, task, run.id, { end: "infra", layer: "runner", error: why }, at);
 }
 
@@ -372,7 +385,7 @@ async function finish(db: Db, task: Task, runId: number, end: RunEnd, at: string
       if (!(await endRun(db, runId, end, { at }))) return false;
       await reduceItem(db, event);
       return true;
-    });
+    }, { locks: [itemDomain(task.item)] });
   } catch (e) {
     console.error(`core: event ${event.kind} on ${itemId(task.item)} not applied with its run's end: ${e instanceof Error ? e.message : String(e)}`);
     if (!(await endRun(db, runId, end, { at }))) return false;
@@ -562,7 +575,10 @@ export async function effectsWork(db: Db, now: string, check: { queues: boolean;
  */
 export async function sweepStep(db: Db, now: string, _deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
   if (!(await coreOn(db))) return OFF;
-  const r = await sweep(db, now);
+  // A deploy restarts the runner, and a sweep takes minutes: a resumed sweep job goes on after the last item its earlier run saved.
+  const job = o.job;
+  const from = job && job.resumes > 0 ? sweepCursorOf(await loadSweepCursor(db, job.id)) : null;
+  const r = await sweep(db, now, undefined, job ? { from, save: (c) => saveSweepCursor(db, job.id, JSON.stringify(c)) } : {});
   await saveSweepMark(db, {
     at: now, checked: r.checked,
     corrected: r.corrected.map((c) => ({ ref: itemId(c.item), waitKind: c.waitKind })),
@@ -580,9 +596,20 @@ export async function sweepStep(db: Db, now: string, _deps?: Partial<CoreDeps>, 
   const notices = await queueNotices(db, now).catch((e) => (log(`overdue notices: ${e instanceof Error ? e.message : String(e)}`), 0));
   const sessions = await sweepSessions(db, now).catch((e) => (log(`item sessions: ${e instanceof Error ? e.message : String(e)}`), 0));
   const lost = await answerLostMessages(db, now).catch((e) => (log(`unread messages: ${e instanceof Error ? e.message : String(e)}`), 0));
+  // Journal rows a run left behind (src/task/journal.ts): its end went past endRun, or a release before the journal ended it.
+  await pruneStages(db, now).catch((e) => log(`task run stages: ${e instanceof Error ? e.message : String(e)}`));
   for (const c of r.corrected) log(`sweep: ${itemId(c.item)} changed (a missed event${c.waitKind ? `, wait ${c.waitKind}` : ""})`);
   for (const v of r.violations) log(`sweep: ${itemId(v.item)} ${v.invariant}: ${v.detail}`);
   return { did: r.corrected.length + eligible, note: `${r.checked} items checked, ${r.corrected.length} corrected, ${r.violations.length} invariant faults, ${eligible} taken up by the automatic rule, ${notices} overdue notices, ${sessions} item sessions ended, ${lost} lost readings answered` };
+}
+
+/** A stored sweep cursor, or null when it is unreadable. */
+function sweepCursorOf(value: string | null): SweepCursor | null {
+  if (!value) return null;
+  try {
+    const c = JSON.parse(value) as SweepCursor;
+    return typeof c.after?.repo === "string" && typeof c.after.number === "number" && typeof c.checked === "number" && Array.isArray(c.corrected) ? c : null;
+  } catch { return null; }
 }
 
 /** A message's reading has this long to reply before the sweep looks at it (src/commands/request.ts readMessage). */

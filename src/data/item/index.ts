@@ -184,6 +184,8 @@ export async function ensureItemRows(db: Db, items: readonly { item: ItemKey; ki
   const q = queryDb(db);
   let inserted = 0;
   await db.write(async () => {
+    // A write may run again (src/db/write-mode.ts): nothing of a try that rolled back is kept.
+    inserted = 0;
     for (const part of kx.chunks(items, 500)) {
       const r = await q.run(q.k.insertInto("main.item_state")
         .values(part.map((p) => ({ repo: p.item.repo, number: p.item.number, kind: p.kind, state: "idle", updated_at: at })))
@@ -365,6 +367,19 @@ export async function infraWaitLayers(db: Db): Promise<string[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("item_state").select("wait_ref").distinct().where("state", "=", "waiting").where("wait_kind", "=", "infra"));
   return rows.map((r) => r.wait_ref).filter((x): x is string => typeof x === "string");
+}
+
+/**
+ * How many items wait for a slot of the workspace pool: a `pod` wait on the workspace pool with no workspace of their own yet and
+ * no unhealthy pool named. 1 statement.
+ */
+export async function workspaceSlotWaiters(db: Db): Promise<number> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("item_state").select("wait_detail").where("state", "=", "waiting").where("wait_kind", "=", "pod").where("wait_ref", "like", "workspace:%"));
+  return rows.filter((r) => {
+    const d = parse<{ workspaceId?: unknown; unhealthy?: unknown }>(r.wait_detail, {});
+    return d.workspaceId == null && d.unhealthy == null;
+  }).length;
 }
 
 /** Items in any of the states that `login` started, approved or put on hold, most recently changed first. */
@@ -630,6 +645,8 @@ export async function insertEffects(db: Db, effects: Effect[], at: string): Prom
   const q = queryDb(db);
   const ids: number[] = [];
   await db.write(async () => {
+    // A write may run again (src/db/write-mode.ts): nothing of a try that rolled back is kept.
+    ids.length = 0;
     for (const part of kx.batches(effects)) {
       const rows = await q.all(q.k.insertInto("effects").values(part.map((e) => ({
         repo: e.item.repo, number: e.item.number, kind: e.kind, effect_key: e.key, payload: json(e), by_login: e.as, state: "pending", next_at: at, created_at: at,
