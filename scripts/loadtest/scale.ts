@@ -517,6 +517,19 @@ async function main(): Promise<number> {
   const txWrites = markList.reduce((n, m) => n + kinds.reduce((w, k) => w + (m.times[k]?.writes ?? 0), 0), 0);
   const rssPerTask = markList.filter((m) => m.rss.jobs.length).map((m) => m.rss.jobsMb / m.rss.jobs.length);
   const runnerLagP99 = markList.flatMap((m) => (m.lag ? [m.lag.p99] : [])), runnerLagMax = markList.flatMap((m) => (m.lag ? [m.lag.max] : []));
+  // Idle-while-waiting per resource (src/sched/idle.ts): the most requests waiting at one reading, and the longest stretch of
+  // readings with any. Reported, not a check: the scheduler plan's later PRs turn it into one.
+  const { RESOURCES, idleText } = await import("../../src/sched/idle.ts");
+  const idleOf = RESOURCES.map((k) => {
+    const es = markList.flatMap((m) => (m.idle?.idle[k] ? [{ at: Date.parse(m.at), e: m.idle.idle[k]! }] : []));
+    const longest = Math.max(0, ...es.map(({ at, e }) => (e.since ? at - Date.parse(e.since) : 0)));
+    return { k, peak: Math.max(0, ...es.map(({ e }) => e.waiting)), longest, rules: [...new Set(es.flatMap(({ e }) => e.rules.map((r) => r.rule)))].slice(0, 3) };
+  });
+  const heldPeak = RESOURCES.flatMap((k) => {
+    const n = Math.max(0, ...markList.map((m) => m.idle?.held[k]?.n ?? 0));
+    return n ? [`${k} ${n}`] : [];
+  });
+  const lastIdle = markList.at(-1)?.idle;
   const toolsDone = Number((toolCalls.find((r) => r.state === "done") as { n: unknown } | undefined)?.n ?? 0);
   const toolsAll = toolCalls.reduce((t, r) => t + Number(r.n), 0);
   const base = samples.find((s) => s.t >= loadAt) ?? samples[0];
@@ -580,6 +593,7 @@ async function main(): Promise<number> {
   console.log(`  workspace tool calls ${n(toolCalls as never)}${toolFailed.length ? `; not done: ${toolFailed.map((r) => `${Number(r.n)}x ${r.error || "-"}`).join(" | ")}` : ""}; runner event-loop delay p99 ${fmt(pct(runnerLagP99, 50))} median, ${fmt(Math.max(0, ...runnerLagP99))} worst`);
   if (ledger.toolErrorKinds.size) console.log(`  tool calls the harness saw fail: ${[...ledger.toolErrorKinds].sort((x, y) => y[1] - x[1]).map(([k, v]) => `${v}x ${k}`).join(" | ")}`);
   if (cfg.toolHost === "pool") console.log(`  workspaces taken per worker: ${hosted.join(", ") || "none"}; workers started because every worker lagged: ${lagSpawns}`);
+  console.log(`  idle while work waits (scale marks): ${idleOf.filter((x) => x.peak > 0).map((x) => `${x.k} peak ${x.peak} waiting, longest ${fmt(x.longest)}${x.rules.length ? ` (${x.rules.join("; ")})` : ""}`).join(" | ") || "none"}; held idle peak: ${heldPeak.join(", ") || "none"}${lastIdle ? `; last reading: ${idleText(lastIdle)}` : ""}`);
   console.log(`  RSS per running task: p50 ${Math.round(pct(rssPerTask, 50) ?? 0)} MB, max ${Math.round(Math.max(0, ...rssPerTask))} MB; pods created ${cluster.counts().podCreates}, execs ${cluster.counts().execs}`);
   console.log(`  faults: ${faults.join("; ") || "none"}`);
   console.log("  tasks running over time:");

@@ -17,6 +17,7 @@ import {
 } from "./workspace-tool-specs.ts";
 import { adoptSeedFetches, DEPENDENCIES_CALL_MS, fetchDependencies, NEEDS_DEPENDENCIES, seedFetchWait } from "./workspace-fetch.ts";
 import { READY_LIMIT_MS } from "./workspace-launch.ts";
+import type { InfraLayer } from "../task/contract.ts";
 import { CALL_GRACE_MS, cleanOutput, execHelper, isWorkspaceInfra, resumeWorkspace, takeCallNumber, type WsHeader, type WsRaw } from "./workspaces.ts";
 
 /** The MCP server of a workspace session's tools. Claude Code reserves the name `workspace` and drops a server so named. */
@@ -70,7 +71,8 @@ const READY_POLL_MS = 3000;
 
 /** Bookkeeping a call row's result carries, read back when a session is rebuilt. Numbers only, so SQL can read them. */
 type Acct = { ms?: number; bytes?: number; bg?: 1; limit?: number; ref?: number; ended?: 0 | 1; images?: number };
-type Out = WorkspaceToolResult & { acct?: Acct; infra?: true };
+/** `infra`: AutoCraft's infrastructure failed the call, not the session's work; `layer`: which layer, when the tool knows it. */
+type Out = WorkspaceToolResult & { acct?: Acct; infra?: true; layer?: InfraLayer };
 /**
  * A shell command whose time still counts: running ones, and background ones. Times are the job's: the pod's call files
  * are writable by the session, so what they say about a command is advisory (the pod's own limits are the hard bounds).
@@ -194,9 +196,9 @@ export class WorkspaceSession {
         }
       }
     }
-    const { acct, infra, ...result } = out;
+    const { acct, infra, layer, ...result } = out;
     const at = new Date().toISOString();
-    await markCalls(this.db, [{ id: row, set: { state, result: JSON.stringify({ ...result, ...(acct ? { acct } : {}), ...(infra && { infra }) }), started_at: this.startedAt.get(row) ?? at, finished_at: at } }]);
+    await markCalls(this.db, [{ id: row, set: { state, result: JSON.stringify({ ...result, ...(acct ? { acct } : {}), ...(infra && { infra, ...(layer && { layer }) }) }), started_at: this.startedAt.get(row) ?? at, finished_at: at } }]);
     this.startedAt.delete(row);
     await this.touch();
     return result;
@@ -538,7 +540,9 @@ export class WorkspaceSession {
     const dir = a.path !== undefined ? podPath(a.path as string) : SRC_ROOT;
     // A call number marks the row as one a restarted job hands back to the session, which finds its fetch pod again.
     await this.begin(row, DEPENDENCIES_CALL_MS, await this.callNumber(row));
-    return await fetchDependencies(this.db, this.api, this.workspaceId, row, dir, { readOnly: await this.readOnly(row) });
+    const { infra, ...r } = await fetchDependencies(this.db, this.api, this.workspaceId, row, dir, { readOnly: await this.readOnly(row) });
+    // A failure of AutoCraft's own layers is marked on the row, which the session's end reads (dependencyFetchDown).
+    return infra ? { ...r, infra: true, layer: infra.layer } : r;
   }
 
   /** Whether the row's session may not change the tree: its run's call allows neither write nor edit (a review session). */

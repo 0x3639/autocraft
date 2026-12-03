@@ -1,12 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { applyCommands, seenHeadOf } from "../src/commands/apply.ts";
-import { MAX_READS_PER_REQUEST, readMessage, request, type FetchOutcome, type RequestOptions, type RequestStore } from "../src/commands/request.ts";
+import { commandsOf, MAX_READS_PER_REQUEST, readMessage, request, type FetchOutcome, type RequestOptions, type RequestStore } from "../src/commands/request.ts";
+import { parse } from "../src/commands/parse.ts";
 import type { Request } from "../src/commands/contract.ts";
 import type { Facts, ItemEvent, ItemRow, Part, Question, Reduced, View } from "../src/item/contract.ts";
 import type { SessionReport, Task, TaskSpec } from "../src/task/contract.ts";
 import { conflictKind } from "../src/task/kinds/conflict.ts";
 import { applyIntent } from "../src/item/reduce.ts";
+import { availableEntries } from "../src/skills/registry.ts";
 
 const ITEM = { repo: "photocraft", number: 12 };
 const AT = "2026-11-29T10:00:00.000Z";
@@ -160,6 +162,21 @@ test("close on several items makes one effect per item", () => {
   const keys = [12, 13].map((number) =>
     applyCommands(rowOf({ item: { repo: "photocraft", number } }), [{ word: "close" }, { word: "ask-author" }], by, { question: null, head: "h1", live: { pushing: null, readOnly: [] }, author: "dev" }).effects.map((e) => e.key));
   assert.equal(new Set(keys.flat()).size, 4);
+});
+
+test("close: <words> closes the item with the person's words as its closing comment", () => {
+  const by = { login: "mira", at: AT, via: "github" as const };
+  const closeEffect = (text: string) => {
+    const p = parse(text, { repo: "photocraft" });
+    assert.notEqual(p.kind, "ambiguous", text);
+    if (p.kind === "ambiguous") return undefined;
+    const commands = commandsOf(p, { repo: "photocraft", parts: null });
+    return applyCommands(rowOf({ kind: "issue" }), commands, by, { question: null, head: null, live: { pushing: null, readOnly: [] } }).effects.find((e) => e.kind === "close");
+  };
+  const said = closeEffect("close: fixed by #121 (the loader rewrite)");
+  assert.ok(said?.kind === "close" && said.comment === "mira: fixed by #121 (the loader rewrite)");
+  const bare = closeEffect("close");
+  assert.ok(bare?.kind === "close" && bare.comment === undefined);
 });
 
 test("a question from the dashboard with no Task Runner of the sender's own is refused at once; commands still run", async () => {
@@ -503,4 +520,33 @@ test("an answer in words to the question a task asked runs that task again with 
   assert.equal(run?.kind, "conflict");
   assert.ok(!run.instruction?.includes("Allow the deletion"), "the option's words are the model's: never the instruction the gate reads");
   assert.equal(run.trigger.chose, "Allow the deletion and move the new test into an existing file");
+});
+
+test("a weight word beside a command sets the weight with the work, whether the exact match or the router reads the message", async () => {
+  const issue = () => world(rowOf({ kind: "issue" }), null);
+  const typed = issue();
+  await send("review and implement low", typed);
+  assert.deepEqual([typed.now().row.goal, typed.now().row.afterReview], ["review", "implement"]);
+  assert.ok(typed.now().row.weight < rowOf().weight, "the work starts at the lower weight");
+  const pr = world(rowOf(), null);
+  await send("merge urgent", pr);
+  assert.equal(pr.now().row.goal, "merge");
+  assert.ok(pr.now().row.weight > rowOf().weight);
+
+  // Jev's choices carry no weight: the weight the message states in the exact match's words goes into the plan Jev chose.
+  const sequence = availableEntries().find((e) => e.kind === "sequence" && e.of.join() === "review,implement")!;
+  const routed = issue();
+  const viaJev = { choose: async () => ({ [sequence.name]: 0.95, "none of these": 0.02 }), translate: async () => null, score: async () => null };
+  const r = await send("please review and implement this, low", routed, {}, { readers: viaJev });
+  assert.equal(r.kind, "applied");
+  assert.deepEqual([routed.now().row.goal, routed.now().row.afterReview], ["review", "implement"]);
+  assert.ok(routed.now().row.weight < rowOf().weight);
+  assert.match(r.kind === "applied" ? r.items[0]?.line ?? "" : "", /Read from your words as [^.]*weight/);
+
+  // Haiku's plan with no weight of its own gets it too.
+  const haiku = issue();
+  const viaHaiku = { choose: async () => ({ "none of these": 0.9 }), translate: async () => ({ plan: { kind: "skills" as const, skills: [{ skill: "review" as const }, { skill: "implement" as const }], weight: null }, confidence: 0.9 }), score: async () => 0.95 };
+  await send("please review and implement this, low", haiku, {}, { readers: viaHaiku });
+  assert.equal(haiku.now().row.afterReview, "implement");
+  assert.ok(haiku.now().row.weight < rowOf().weight);
 });

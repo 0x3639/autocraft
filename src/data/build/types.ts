@@ -134,14 +134,14 @@ export type EnvRecord = Omit<BuildEnv, "settings"> & {
   keyHash: string; settings: unknown; health: EnvHealth | null; confidentialOnlineAt: string | null; operatorSlots: number; reportedSlots: number | null;
   confidentialSince: string | null; updatedBy: string | null; updatedAt: string | null; createdAt: string;
 };
-export type EnvHealth = { state: string; text: string; since: string };
+export type EnvHealth = { state: string; text: string; since: string; /** src/build/envs.ts EnvHeadWait. */ headWait?: { cpuM: number; memBytes: number; fits: number } };
 export type HealthPatch = { state: string; text: string };
 export type EnvPatch = { id: string; label?: string; kind?: string; enabled?: boolean; confidential?: boolean; settings?: unknown; keyHash?: string; slots?: number };
 export type ClaimPick = { id: number; head?: string; base?: string; plan?: TaskStep[] };
 export type ClaimFit = (task: TaskRecord) => boolean;
 export type ClaimInputs = {
   env: EnvRecord | null; running: number; candidates: TaskRecord[]; otherEnvs: EnvRecord[]; sizings: Map<string, RepoSizing>; warm: Map<string, WarmFacts>;
-  startedRefs: Set<Ref>; batches: Map<number, BatchByTask>; tracked: Map<string, TrackedRepo>;
+  startedRefs: Set<Ref>; batches: Map<number, BatchByTask>; repinMovers: Map<number, number[]>; tracked: Map<string, TrackedRepo>;
   pendingUpdate: UpdateSpec | null;
 };
 export type EnvPassState = { envs: EnvRecord[]; tasks: Map<string, EnvTasks>; reservations: { node: string; cpuM: number; memBytes: number }[] };
