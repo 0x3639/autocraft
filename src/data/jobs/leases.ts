@@ -82,7 +82,8 @@ export async function renewJobHolds(db: Db, holder: string, holds: readonly JobH
   for (const part of kx.batches([...holds])) {
     const [r] = await retryRows(db, () => q.batch([q.k.updateTable("jobs").set({ held_until: holdUntil(nowMs) })
       .where(kx.inList(db, "id", part.map((h) => h.id), "bigint")).where("state", "=", "running").where("held_by", "=", holder)
-      .where((eb) => eb("hold_epoch", "=", kx.caseOf<number>("id", part.map((h) => [h.id, h.epoch] as const))))
+      // The CASE is cast: its inlined literals are of unknown type, Postgres reads them as text, and it has no bigint = text.
+      .where((eb) => eb("hold_epoch", "=", eb.cast<number>(kx.caseOf<number>("id", part.map((h) => [h.id, h.epoch] as const)), "bigint")))
       .returning("id")], { rows: true }));
     for (const row of r!.rows) renewed.add(Number(row.id));
   }

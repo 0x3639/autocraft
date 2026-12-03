@@ -273,11 +273,13 @@ export class Runner {
   private async renewHolds(): Promise<void> {
     const holds = [...this.running].filter(([, r]) => !r.lost).map(([id, r]) => ({ id, epoch: r.epoch }));
     if (this.renewing || !holds.length) return;
+    const sent = new Map(holds.map((h) => [h.id, h.epoch]));
     this.renewing = true;
     try {
       for (const id of await renewJobHolds(this.db, this.holder, holds)) {
         const r = this.running.get(id);
-        if (!r || r.lost) continue;
+        // The answer is for the claim number sent: a newer run of the job (parked, resumed, claimed again meanwhile) is not lost by it.
+        if (!r || r.lost || r.epoch !== sent.get(id)) continue;
         r.lost = true;
         this.o.log(`job ${id}: its lease is held by another process now; stopping it`);
       }
