@@ -83,15 +83,16 @@ export async function loadLiveChunks(db: Db, runId: number, after = 0, limit = 1
 }
 
 /**
- * Drops live events sent before `beforeMs`, and with `endedBefore` (ISO) those of runs that ended before it: 1 or 2 statements.
+ * Drops live events sent before `beforeMs`, and with `endedBefore` (ISO) those of runs that ended before it: 1 or 2 statements, a
+ * row write: it removes old rows only, which no other write needs to stand still (an append locks its run's row and inserts).
  */
 export async function pruneLiveChunks(db: Db, beforeMs: number, endedBefore: string | null): Promise<void> {
   const q = queryDb(db);
-  await db.write(async () => {
+  await retryRows(db, () => atomically(db, endedBefore === null ? 1 : 2, async () => {
     await q.run(q.k.deleteFrom("main.live_transcript_chunks").where("at_ms", "<", beforeMs));
     if (endedBefore !== null) await q.run(q.k.deleteFrom("main.live_transcript_chunks").where("run_id", "in", q.k.selectFrom("main.agent_runs").select("id")
       .where("id", "in", q.k.selectFrom("main.live_transcript_chunks").select("run_id")).where("ended_at", "is not", null).where("ended_at", "<", endedBefore)));
-  });
+  }));
 }
 
 /** The transcripts of a run, oldest first: 1 statement. */

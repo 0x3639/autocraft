@@ -16,8 +16,10 @@ import { repoDocsFor } from "../sandbox/repo-docs.ts";
 import { DISCUSSION_QUERY, fitDiscussion, liveEntries, mirrorEntries, type LivePr, type Writers } from "./review/discussion.ts";
 import {
   addGateRecord, bindTaskSession, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, liveTasksMany, loadPassRecord, loadTask, loginCutsOf, markStop, noteRun,
-  runsOf, savePassRecord, sessionsOf, taskStops, updateSession,
+  runsOf, savePassRecord, sessionsOf, taskStops, updateSession, beginStage, endStage, loadStage, restartStage,
 } from "../data/task/index.ts";
+import { gateStage, inStage, stageRef, type GateStageData, type GateStageRow } from "./journal.ts";
+import { PARK_LEASED_RECHECK_MS, PARK_RECHECK_MS, ParkedError, parkPoint, wakeKey } from "../runner/park.ts";
 import { adoptCall, ASK_PROMPT, loadCalls, withdrawCalls } from "../data/runners/index.ts";
 import { liveBoundCalls, loadWorkspaces } from "../data/build/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
@@ -40,10 +42,10 @@ import type { Tier } from "../remote/protocol.ts";
 import { cachedDiff, gh, ghDiff, type DiffResult } from "./review/diff.ts";
 import { prDiffOrGit } from "./review/own-diffs.ts";
 import { exec, fixupDir, Git } from "../github/git.ts";
-import { readConfig, SETTINGS } from "../data/control/index.ts";
+import { ownPushLanded, readConfig, SETTINGS } from "../data/control/index.ts";
 import {
-  GATE_REFUSALS_MAX, HARNESS_KINDS, LOGIN_CUTS_MAX, OUTCOMES, deniedPush, SESSION_LIMIT_DEFAULTS, STOPS_CONTINUED_MAX,
-  type CannotBlock, type GateInput, type GateProblem, type GateRecord, type GateResult, type ItemSession, type ItemStanding, type KindModule, type PassContext, type PassPlan, type PassRecord, type RunEnd, type SessionForm, type SessionInput, type StoppedEnd, type TurnCut, type TurnStopLimit,
+  GATE_REFUSALS_MAX, GATE_STEPS, HARNESS_KINDS, LOGIN_CUTS_MAX, OUTCOMES, deniedPush, SESSION_LIMIT_DEFAULTS, STOPS_CONTINUED_MAX,
+  type CannotBlock, type OutcomeEnd, type GateInput, type GateProblem, type GateRecord, type GateResult, type ItemSession, type ItemStanding, type KindModule, type PassContext, type PassPlan, type PassRecord, type RunEnd, type SessionForm, type SessionInput, type StoppedEnd, type TurnCut, type TurnStopLimit,
   type SessionReport, type Task, type TaskRun, type TaskState, type TextProblem,
 } from "./contract.ts";
 import { gate, gateDeps, mergeGate } from "./gate.ts";
@@ -503,6 +505,13 @@ export class TaskStoppedError extends StoppedError {
  */
 export class HarnessFault extends Error {}
 
+/**
+ * The base the gate compares a session's commit with: the task's head, or for a session seeded at the default branch head (an
+ * issue's task) that seed. The task's head at start is the default branch head when the task was queued, so the diff against
+ * it would also hold every default-branch commit since.
+ */
+const gateBase = (task: Task, seed: Seed & { ref: string }): string => (seed.at === "default-head" ? seed.ref : task.headAtStart ?? seed.ref);
+
 /** The seed with its commit: the kind's, or the task's head, or the default branch head. */
 async function seedOf(db: Db, task: Task, kind: KindModule, d: InputDeps): Promise<Seed & { ref: string }> {
   const s = kind.seed(task);
@@ -548,7 +557,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
   };
   const d: InputDeps = { ...inputDeps, ...deps.inputs };
   const form: SessionForm = task.pushes ? "push" : "read-only";
-  let session: ItemSession | null = null, ws: WorkspaceRef | null = null, ended: RunEnd | null = null;
+  let session: ItemSession | null = null, ws: WorkspaceRef | null = null, ended: RunEnd | null = null, parked = false;
   const go = async (ctx: TurnsCtx): Promise<RunEnd> => (ended = await turns(db, ctx));
   // The kind's prompt renders its active revision and the repo's guidance from the revisions as they are now.
   const withNotes = (text: string, at: WorkspaceRef): string => [text, dependencyNote(at.dependencies), upstreamNote(at.upstreams)].filter((x) => x !== null).join("\n\n");
@@ -709,7 +718,10 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     const seed = await seedOf(db, task, kind, d);
     session = cut?.session ?? await sessionFor(db, task.item, form, now(), { fresh: run.try > 1, workspace: w });
     await bindTaskSession(db, task.id, session.id);
-    ws = await w.workspaceFor(db, session, seed, stopIfEnded);
+    // A run its job left before its first call goes on in the workspace it requested; a new request is noted on the run at once.
+    ws = await w.workspaceFor(db, session, seed, stopIfEnded, {
+      ...(run.callId === null && run.requestedWorkspaceId != null && { own: run.requestedWorkspaceId }), requested: async (id) => await noteRun(db, run.id, { requestedWorkspaceId: id }),
+    });
     await noteRun(db, run.id, { workspaceId: ws.id });
     const { input, files } = await sessionInput(db, task, session, { run, inputs: deps.inputs, kind, ...(ws.upstreams && { upstreams: ws.upstreams }) });
     await w.placeInputs(db, ws, input, files);
@@ -724,6 +736,11 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     return await loop(plan, pc, { task, run, kind, session, ws, seed, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs }, prompt, (p) => p);
   } catch (e) {
     if (e instanceof StoppedError || e instanceof HarnessFault) throw e;
+    // A parked run does not end: its job goes on from here when woken.
+    if (e instanceof ParkedError) {
+      parked = true;
+      throw e;
+    }
     // A stop withdraws the run's calls and ends a read-only workspace, which the layers raise as their failure: it is the stop.
     const layer = infraLayerOf(e);
     if (layer) {
@@ -737,7 +754,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
   } finally {
     // A read-only session stays while the task's next run goes on from it: after a stop the retry rule lets go on, or an
     // infra end while a stop is pending (the reducer keeps the task's session for that run).
-    if (session && form === "read-only" && !(await goesOn(db, task.id, run.id, ended).catch(() => false))) {
+    if (session && form === "read-only" && !parked && !(await goesOn(db, task.id, run.id, ended).catch(() => false))) {
       await endSession(db, ws ? { ...session, workspaceId: ws.id } : session, now(), w).catch(() => {});
     }
   }
@@ -869,8 +886,11 @@ async function stopNote(db: Db, c: Pick<TurnsCtx, "w" | "ws" | "seed">, lastText
   return `${said}\n${files}`;
 }
 
-/** The first turn of a try a restart cut off: the reply of its open call (`adopt`), or the report asked again of a read call (`ask`). */
-type First = { adopt: string } | { ask: string };
+/**
+ * The first turn of a try a restart cut off: the reply of its open call (`adopt`), the report asked again of a read call (`ask`),
+ * or none for a read call whose report the run's journal holds at its gate stage (`gate`): the try goes on from that stage.
+ */
+type First = { adopt: string } | { ask: string } | { gate: GateStageRow };
 
 /**
  * A run that bound a session (one it noted its workspace in, or one started since its claim) was begun by an executor that is
@@ -898,7 +918,8 @@ async function cutOff(db: Db, task: Task, run: TaskRun, deps: SessionDeps, w: Wo
     await withdrawRunCalls(db, call === "open" ? run.callId : null, record, "its workspace was lost while the job restarted, so the try starts again");
     return { session, record, go: null };
   }
-  return { session, record, go: { ws, first: call === "open" ? { adopt: run.callId! } : call === "read" ? { ask: run.callId! } : null } };
+  const gate = call === "read" ? await loadStage<GateStageData, GateResult>(db, run.id, gateStage(run.callId!)) : null;
+  return { session, record, go: { ws, first: call === "open" ? { adopt: run.callId! } : gate ? { gate } : call === "read" ? { ask: run.callId! } : null } };
 }
 
 /** What became of a run's call: `open` (queued, leased, or answered and unread), `read`, or `ended` (failed or gone). */
@@ -937,10 +958,95 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
   // goes on from its last call.
   const ask = c.first && "ask" in c.first ? c.first.ask : null;
   let adopt = c.first && "adopt" in c.first ? c.first.adopt : undefined;
+  // A try cut off at its gate stage goes on from it, with the counts it had then: the session is not asked again.
+  let journaled = c.first && "gate" in c.first ? c.first.gate : null;
   let resume = ask ?? (readOnly || c.fromStop ? null : session.lastCallId);
   let prompt = ask !== null ? LOST_REPLY_MESSAGE : c.prompt, n = 0, refusals = 0, reportAsks = 0, emptyAsks = 0, unusableAsks = 0, lintAsks = 0;
   const queued = async (callId: string): Promise<void> => await noteRun(db, run.id, { callId });
+  // The stage's result, first in the journal, then in the run's gate records (addGateRecord keeps one record per turn and commit,
+  // so a replay that writes it again after a stop between the two adds none). The record names the commit it judged: a later
+  // try pushes it again when the push failed in the github layer (implement's beforeRun).
+  const recordGate = async (st: GateStageRow, g: GateResult): Promise<void> =>
+    await c.record(db, run.id, { at: c.now(), turn: st.data.turn, commit: st.data.input.commit, result: g });
+  const settled = async (st: GateStageRow, g: GateResult): Promise<void> => {
+    await endStage(db, run.id, st.stage, g, c.now());
+    await recordGate(st, g);
+  };
+  // An open stage a later job goes on from, as the gate can take it, or null when the session must be asked for its report again.
+  // A push of the stage's commit that landed, or that the PR's mirrored head shows, is the gate's pass (the job stopped before the
+  // stage took its result). The change
+  // is a commit in the clone of the pod that made it; in another pod it is made again from the workspace's tree, which must give
+  // the same diff.
+  const replayable = async (st: GateStageRow): Promise<GateStageRow | null> => {
+    const { commit } = st.data.input;
+    const pushed = task.kind !== "implement" && (await ownPushLanded(db, { repo: task.item.repo, number: task.item.number, to: commit })
+      || (await loadItems(db, [task.item], "pr")).get(refKey(task.item.repo, task.item.number))?.head_oid === commit);
+    if (pushed) {
+      const g: GateResult = { pass: true, head: commit, steps: GATE_STEPS.map((step) => ({ step, ok: true as const })) };
+      await settled(st, g);
+      return { ...st, result: g };
+    }
+    if (await (c.w.hasChange?.(task.item.repo, commit) ?? true)) return st;
+    const change = await c.w.readChange(db, ws, c.seed.ref, commitMessage(task, st.data.report));
+    if (!change || !("commit" in change) || JSON.stringify(change.diff) !== JSON.stringify(st.data.input.diff)) return null;
+    const data: GateStageData = { ...st.data, input: { ...st.data.input, commit: change.commit } };
+    await restartStage(db, run.id, st.stage, data);
+    return { ...st, data };
+  };
+  // The gate stage of a pushed report: recorded before the gate starts and given its result when it returns, so a park or a
+  // restart inside the gate goes on from here. Null when the try goes on to another turn (`prompt` is its message).
+  const atGate = async (st: GateStageRow, end: OutcomeEnd): Promise<RunEnd | null> => {
+    const input: GateInput = { ...st.data.input, task };
+    let g = st.result;
+    if (!g) {
+      await c.stopIfEnded();
+      g = await inStage(stageRef(run.id, st.stage), () => c.gateOf(db, input));
+      await settled(st, g);
+    }
+    // A push that opened a PR (an implementation's own branch) names it on the result, so the issue moves to it.
+    if (g.pass) return { ...end, pushedHead: g.head, ...(g.pr !== undefined && { result: { ...end.result, openedPr: g.pr } }) };
+    if (g.infra) {
+      // A cancel ends the gate's build tasks, which the gate reports as the lint layer's failure.
+      await c.stopIfEnded();
+      return { end: "infra", layer: g.infra.layer, error: g.infra.error };
+    }
+    if (g.cannot) {
+      await c.stopIfEnded();
+      return failed(`Nothing was pushed: ${g.cannot.detail}`, g.cannot);
+    }
+    if (g.step === "lease" || g.step === "push") {
+      await c.stopIfEnded();
+      return superseded(g);
+    }
+    const why = g.problems.map((p) => `${p.path ? `${p.path}: ` : ""}${p.detail}`).join("; ");
+    if (refusals >= GATE_REFUSALS_MAX) {
+      const prot = g.problems.find((p) => p.code === "protected-path");
+      return failed(`the gate refused the change ${refusals + 1} times: ${why}`, prot ? { rule: "protected-file", detail: prot.path ?? prot.detail } : undefined);
+    }
+    refusals++;
+    prompt = refusalMessage(g.problems);
+    return null;
+  };
   for (;;) {
+    if (journaled) {
+      const st = journaled;
+      journaled = null;
+      ({ refusals, reportAsks, emptyAsks, unusableAsks, lintAsks } = st.data.counts);
+      n = st.data.turn;
+      resume = st.data.call;
+      const end = withModel(kind.end(task, st.data.report, c.input), st.data.model);
+      if (end.end !== "outcome" || end.outcome !== "pushed") return end;
+      // A result the journal holds may have missed the run's gate record.
+      if (st.result) await recordGate(st, st.result);
+      const ready = st.result ? st : await replayable(st);
+      if (!ready) {
+        prompt = LOST_REPLY_MESSAGE;
+        continue;
+      }
+      const out = await atGate(ready, end);
+      if (out) return out;
+      continue;
+    }
     if (n >= TRY_TURNS_MAX) return failed(`the turn limit (${TRY_TURNS_MAX}) was reached`);
     await c.stopIfEnded();
     // The item's code runs in the pod between turns and could rewrite the maintainers' documents, so they are written again.
@@ -1012,36 +1118,17 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
       prompt = unusableMessage(change.unusable);
       continue;
     }
-    const input: GateInput = {
-      task, repo: task.item.repo, base: task.headAtStart ?? c.seed.ref, ...(c.seed.parents && { parents: c.seed.parents }), commit: change.commit, diff: change.diff,
-      scopeSentence: scopeOf(kind, task), ...(c.quiet && { quiet: true }),
+    const data: GateStageData = {
+      call: r.callId, turn: n, counts: { refusals, reportAsks, emptyAsks, unusableAsks, lintAsks }, report, ...(r.model !== undefined && { model: r.model }),
+      input: {
+        repo: task.item.repo, base: gateBase(task, c.seed), ...(c.seed.parents && { parents: c.seed.parents }), commit: change.commit, diff: change.diff,
+        scopeSentence: scopeOf(kind, task), ...(c.quiet && { quiet: true }),
+      },
     };
-    await c.stopIfEnded();
-    const g = await c.gateOf(db, input);
-    // The record names the commit it judged: a later try pushes it again when the push failed in the github layer (implement's beforeRun).
-    await c.record(db, run.id, { at: c.now(), turn: n, commit: input.commit, result: g });
-    // A push that opened a PR (an implementation's own branch) names it on the result, so the issue moves to it.
-    if (g.pass) return { ...end, pushedHead: g.head, ...(g.pr !== undefined && end.end === "outcome" && { result: { ...end.result, openedPr: g.pr } }) };
-    if (g.infra) {
-      // A cancel ends the gate's build tasks, which the gate reports as the lint layer's failure.
-      await c.stopIfEnded();
-      return { end: "infra", layer: g.infra.layer, error: g.infra.error };
-    }
-    if (g.cannot) {
-      await c.stopIfEnded();
-      return failed(`Nothing was pushed: ${g.cannot.detail}`, g.cannot);
-    }
-    if (g.step === "lease" || g.step === "push") {
-      await c.stopIfEnded();
-      return superseded(g);
-    }
-    const why = g.problems.map((p) => `${p.path ? `${p.path}: ` : ""}${p.detail}`).join("; ");
-    if (refusals >= GATE_REFUSALS_MAX) {
-      const prot = g.problems.find((p) => p.code === "protected-path");
-      return failed(`the gate refused the change ${refusals + 1} times: ${why}`, prot ? { rule: "protected-file", detail: prot.path ?? prot.detail } : undefined);
-    }
-    refusals++;
-    prompt = refusalMessage(g.problems);
+    const stage = gateStage(r.callId);
+    await beginStage(db, run.id, stage, data, c.now());
+    const out = await atGate({ stage, data, result: null }, end);
+    if (out) return out;
   }
 }
 
@@ -1160,19 +1247,32 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
   let id: number, out: CallOutcome;
   // A turn whose runner can no longer take it goes back, so the task is bound again to a runner that can (core-route.ts). A
   // sibling pass waits for room on its runner however long the queue is: a busy runner is a wait, not a failure.
-  const wait = { log: () => {}, ...(!o.sibling && { maxWaitMs: TURN_QUEUE_WAIT_MS }), giveBack: giveBackCheck(db, login, o.task.item.repo, tier, lane) };
+  const giveBack = giveBackCheck(db, login, o.task.item.repo, tier, lane);
+  // While the call waits for a Task Runner, or one runs it, its job may park (src/runner/park.ts): the call's end, its return to the
+  // queue, or the task's stop wakes it, and the resumed run adopts the call (cutOff, or a pass's record). A queued call does not park
+  // while the bound runner may be giving it back.
+  const wait = (callId: number) => {
+    const check = parkPoint([wakeKey.call(callId), wakeKey.task(o.task.id)]);
+    return {
+      log: () => {}, ...(!o.sibling && { maxWaitMs: TURN_QUEUE_WAIT_MS }), giveBack,
+      ...(check && { park: async (due: number, leased?: boolean) => {
+        if (leased) await check(Date.now() + PARK_LEASED_RECHECK_MS);
+        else if (!giveBack.unable()) await check(Math.min(due, Date.now() + PARK_RECHECK_MS));
+      } }),
+    };
+  };
   try {
     if (o.adopt !== undefined) {
       id = Number(o.adopt);
       // Ended between the run's read of it and now: the try is retried after the infra backoff.
       if (!await adoptCall(db, id)) throw new InfraError("runner", `call ${id}, which the try had queued before the restart, ended before it was taken again`);
-      out = await awaitCall(db, id, wait);
+      out = await awaitCall(db, id, wait(id));
     } else {
       id = await queued(o.resume);
-      out = await awaitCall(db, id, wait);
+      out = await awaitCall(db, id, wait(id));
       if (out.state === "unclaimed" && o.resume !== null) {
         id = await queued(null, o.fresh);
-        out = await awaitCall(db, id, wait);
+        out = await awaitCall(db, id, wait(id));
       }
     }
   } catch (e) {

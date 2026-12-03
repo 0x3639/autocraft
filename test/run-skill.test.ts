@@ -46,7 +46,7 @@ const opts = (w: ReturnType<typeof world>) => ({ store: w.store, readers: false 
 test("run_skill applies the skill as its words would, with the same confirmation, and a name that is no skill sends nothing", async () => {
   const words = "merge main first, then rename the flag to --strict";
   const s = world();
-  const r = await runSkillV2(null as never, USER, { item: ITEM, skill: "fix-up", instructions: words, approveMerge: true }, opts(s));
+  const r = await runSkillV2(null as never, USER, { items: [ITEM], skill: "fix-up", instructions: words, approveMerge: true }, opts(s));
   assert.ok(r.ok && r.text.length > 0);
   const said = s.events.find((e) => e.kind === "command");
   assert.ok(said && said.kind === "command");
@@ -59,7 +59,7 @@ test("run_skill applies the skill as its words would, with the same confirmation
   assert.equal(r.text, typed.kind === "applied" ? typed.items.map((x) => x.line).join("\n") : "");
 
   const p = world();
-  const none = await runSkillV2(null as never, USER, { item: ITEM, skill: "deploy" }, opts(p));
+  const none = await runSkillV2(null as never, USER, { items: [ITEM], skill: "deploy" }, opts(p));
   assert.equal(none.ok, false);
   assert.equal(p.events.length, 0);
 });
@@ -77,14 +77,14 @@ test("run_skill runs plan and its sequences, the merge approval carried into the
 test("a dry run of run_skill or command records nothing and shows the line and the commands, in order, that a real send gives", async () => {
   const words = "merge main first";
   const real = world();
-  const sent = await runSkillV2(null as never, USER, { item: ITEM, skill: "fix-up", instructions: words, approveMerge: true }, opts(real));
+  const sent = await runSkillV2(null as never, USER, { items: [ITEM], skill: "fix-up", instructions: words, approveMerge: true }, opts(real));
   assert.ok(sent.ok);
   const ran = real.events.find((e) => e.kind === "command");
   assert.ok(ran && ran.kind === "command" && ran.commands);
 
   const dry = world();
   const before = dry.row();
-  const shown = await runSkillV2(null as never, USER, { item: ITEM, skill: "fix-up", instructions: words, approveMerge: true, dryRun: true }, opts(dry));
+  const shown = await runSkillV2(null as never, USER, { items: [ITEM], skill: "fix-up", instructions: words, approveMerge: true, dryRun: true }, opts(dry));
   assert.ok(shown.ok);
   assert.deepEqual(dry.events, [], "a dry run hands the reducer nothing");
   assert.equal(dry.row(), before, "the row stays as it was");
@@ -96,9 +96,9 @@ test("a dry run of run_skill or command records nothing and shows the line and t
 
   const text = `fix-up and merge: ${words}`;
   const typedReal = world();
-  const typed = await sendCommandV2(null as never, USER, { item: ITEM, text }, opts(typedReal));
+  const typed = await sendCommandV2(null as never, USER, { items: [ITEM], text }, opts(typedReal));
   const typedDry = world();
-  const typedShown = await sendCommandV2(null as never, USER, { item: ITEM, text, dryRun: true }, opts(typedDry));
+  const typedShown = await sendCommandV2(null as never, USER, { items: [ITEM], text, dryRun: true }, opts(typedDry));
   assert.deepEqual(typedDry.events, []);
   assert.ok(typedReal.events.length > 0);
   assert.ok(typedShown.includes(`photocraft#12: ${typed}`), typedShown);
@@ -127,4 +127,32 @@ test("the skills that fit an item follow its kind, its open parts and whether it
   assert.deepEqual(names(facts("pr", { state: "closed" })), ["ask"]);
   // Every example is arguments its skill takes.
   for (const x of skillsFor(facts("pr", { parts: [1] }))) assert.ok(skillCommands(x.entry.name, x.example, ITEM.repo).ok, x.entry.name);
+});
+
+test("run_skill on a list of items applies the skill to each, a short reference completed with each item's own repo", async () => {
+  const s = world();
+  s.store.tracked = async () => new Set(["photocraft", "soundcraft"]);
+  const items = [ITEM, { repo: "photocraft", number: 13 }, { repo: "soundcraft", number: 4 }];
+  const r = await runSkillV2(null as never, USER, { items, skill: "close", instructions: "duplicate of #5" }, opts(s));
+  assert.ok(r.ok);
+  const said = s.events.filter((e) => e.kind === "command");
+  assert.deepEqual(said.map((e) => `${e.item.repo}#${e.item.number}`).sort(), ["photocraft#12", "photocraft#13", "soundcraft#4"]);
+  for (const e of said) assert.deepEqual(e.kind === "command" ? e.commands?.find((c) => c.word === "close") : null, { word: "close", reason: { as: "duplicate", of: { repo: e.item.repo, number: 5 } } });
+});
+
+test("run_skill on items in several repos goes on after one repo's request fails, and says that repo's items may have run", async () => {
+  const s = world();
+  s.store.tracked = async () => new Set(["photocraft", "soundcraft", "fontcraft"]);
+  const facts = s.store.facts!;
+  s.store.facts = async (db, key, now) => { if (key.repo === "soundcraft") throw new Error("database locked"); return await facts(db, key, now); };
+  const logged = console.error;
+  console.error = () => {};
+  try {
+    const r = await runSkillV2(null as never, USER, { items: [ITEM, { repo: "soundcraft", number: 4 }, { repo: "fontcraft", number: 9 }], skill: "merge" }, opts(s));
+    assert.ok(r.ok);
+    assert.deepEqual(s.events.filter((e) => e.kind === "command").map((e) => e.item.repo).sort(), ["fontcraft", "photocraft"]);
+    assert.match(r.text, /soundcraft: .*may have run/);
+  } finally {
+    console.error = logged;
+  }
 });

@@ -16,13 +16,13 @@ import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Requires, SandboxEnv, TaskResult, TaskStep } from "../../web/src/api/types.ts";
 import { envVar } from "../env.ts";
-import { envSettings, hashKey, newPodKey, type EnvHealth } from "./envs.ts";
+import { envSettings, hashKey, newPodKey, type EnvHeadWait, type EnvHealth } from "./envs.ts";
 import { computeCapacity, feedbackCapacity, overQuota, placeOrder, quotaHard, quotaRoom, toCapNode, type Capacity, type CapNode, type Res } from "./capacity.ts";
 import { classifyPodEnd, disruptionPolicy, MAX_DISRUPTIONS, pendingKind } from "./disruption.ts";
 import { guardedApi, inClusterApi, KubeError, type CapacityApi, type KResourceQuota, type ConfigMapApi, type ContainerStatus, type KPod, type KubeApi } from "./kube-api.ts";
 import { podPhases, recordPodPhases } from "./pod-phases.ts";
 import { gib, memoryOf, raiseAfterOom, repoMemory, repoSizing } from "./sizing.ts";
-import { decideWarm, WARM_COPY_CONTAINER, type WarmUse } from "./warm-mount.ts";
+import { decideCargoWarm, decideWarm, WARM_COPY_CONTAINER, type WarmUse } from "./warm-mount.ts";
 import { TOOLCHAIN_ID_CONTAINER } from "../warm/toolchain.ts";
 import { STATUS_NAMESPACE, WarmStatus } from "./warm-status.ts";
 import { takeLog, type LogPos } from "./pod-log.ts";
@@ -43,6 +43,8 @@ import { WARM_TOOLCHAINS, appendTaskLogs, claimRun, failQueuedTasks, loadClaimIn
 import type { ClaimInputs, EnvRecord, PodRun, PodRunPatch } from "../data/build/index.ts";
 import type { Db } from "../db/index.ts";
 import { effect } from "../db/effects.ts";
+import { atomically, retryRows } from "../db/rows.ts";
+import { section } from "../loop-sections.ts";
 
 export const PASS_MS = 5000;
 /** Beyond a deadline Kubernetes should have enforced, the runner gives up on the pod itself. */
@@ -194,6 +196,11 @@ type EnvCtx = {
   cluster: boolean;
   /** What this pass's claim read: the sizings of the queued tasks' repos and the other environments. */
   inputs: ClaimInputs | null;
+  /**
+   * Under cluster capacity, the head of the queue that did not fit this pass (its request) and how many default-size build pods
+   * would fit within the slots, with the pending line that says so: the health carries it only while that line is the one shown.
+   */
+  headWait?: EnvHeadWait & { line: string };
 };
 
 async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, firstRuns: Run[]): Promise<void> {
@@ -252,6 +259,7 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
     state.access.set(env.id, access);
   }
 
+  notePendingPods(env.id, started, ctx.pods, now());
   for (const run of await runs()) await advance(ctx, run);
 
   const back = state.backoff.get(env.id);
@@ -325,7 +333,11 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
     } else if (unschedulable || quotaFull) slots = active;
     else if (v) {
       const w = waiting as Res | null;
-      if (w) ctx.pending.push(`New tasks wait for build pod capacity: the next needs ${cpuText(w.cpu)} CPU and ${gib(w.mem)} of memory`);
+      if (w) {
+        const line = `New tasks wait for build pod capacity: the next needs ${cpuText(w.cpu)} CPU and ${gib(w.mem)} of memory`;
+        ctx.pending.push(line);
+        ctx.headWait = { cpuM: w.cpu, memBytes: w.mem, fits: Math.min(v.cap.countFit(toRes(taskRequest(s))), Math.max(0, env.slots - active)), line };
+      }
       slots = Math.min(env.slots, active + v.cap.countFit(w ?? toRes(taskRequest(s))));
     }
   }
@@ -343,7 +355,7 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
     : !image ? { state: "fail", text: "No AutoCraft image is known for build pods: set AUTOCRAFT_IMAGE on the runner or the environment's image" }
     : backNow && backNow.until > now() && backNow.capacity ? { state: "warn", text: "New tasks wait for build pod capacity: the namespace's quota has no room" }
     : backNow && backNow.until > now() ? { state: "fail", text: `A build pod could not be created: ${backNow.why}`.slice(0, 300) }
-    : ctx.pending.length ? { state: "warn", text: ctx.pending[0]! }
+    : ctx.pending.length ? { state: "warn", text: ctx.pending[0]!, ...(ctx.headWait?.line === ctx.pending[0] && { headWait: { cpuM: ctx.headWait.cpuM, memBytes: ctx.headWait.memBytes, fits: ctx.headWait.fits } }) }
     : !Object.keys(s.toolchainImages).length ? { state: "warn", text: "No toolchain image is set, so tasks that name a toolchain (every pipeline build) are not taken" }
     : null;
   await report(health, true);
@@ -643,7 +655,8 @@ async function podLog(c: EnvCtx, run: Run, container: string, step: string, live
       }
       took = takeLog(text, pos, true);
     }
-    const done = await db.write(async () => {
+    // The task's log rows and its pod run's row only: a row write, so a log read never waits for the writer lock.
+    const wrote = await retryRows(db, () => atomically(db, 4, async () => {
       // A quarter of the chunk cap in characters stays under it in bytes.
       const pieces: string[] = [];
       for (let i = 0; i < took.text.length; i += MAX_CHUNK_BYTES / 4) pieces.push(took.text.slice(i, i + MAX_CHUNK_BYTES / 4));
@@ -652,12 +665,13 @@ async function podLog(c: EnvCtx, run: Run, container: string, step: string, live
       // Positions are kept only for the run's current pod.
       const kept = Object.fromEntries(Object.entries(positions).filter(([k]) => k !== id && k.startsWith(`${run.pod}/`)));
       if (!finished && took.pos) kept[id] = took.pos;
-      run.log_positions = JSON.stringify(kept);
-      if (finished) run.logged = JSON.stringify([...json<string[]>(run.logged, []), id]);
-      await patchRun(db, run.task_id, { logged: run.logged, log_positions: run.log_positions });
-      return finished;
-    });
-    if (done || live) return;
+      const patch = { log_positions: JSON.stringify(kept), logged: finished ? JSON.stringify([...json<string[]>(run.logged, []), id]) : run.logged };
+      await patchRun(db, run.task_id, patch);
+      return { finished, patch };
+    }));
+    run.log_positions = wrote.patch.log_positions;
+    run.logged = wrote.patch.logged;
+    if (wrote.finished || live) return;
   }
 }
 
@@ -996,14 +1010,15 @@ async function createStage(c: EnvCtx, run: Run, t: TaskRow, stage: number): Prom
     memory = await repoMemory(db, t.repo, c.s);
     cpu = (await sizingOf(c, t.repo)).cpu;
     let use: WarmUse | undefined;
-    // A network group before an offline group (the dependency fetch) copies CARGO_HOME from the version that group would
-    // start from, so the fetch downloads only what it lacks; a warm producer's fetch starts empty, as its publish carries it.
+    // A network group before an offline group (the dependency fetch) copies CARGO_HOME from the node's version, whether or not
+    // the offline group starts warm from it, so the fetch downloads only what it lacks; a warm producer's fetch starts empty,
+    // as its publish carries it.
     const seeds = g.network !== "none" && t.step !== WARM_STEP && groups.slice(index + 1).some((x) => x.network === "none");
     const target = (g.network === "none" && !warm) || seeds ? await warmTargetOf(c, t) : "none";
     if (target !== "none") {
       const step = stepMemory(c.s, memory);
-      const view = target === "tmpfs" && c.cluster ? await capacityView(c) : null;
-      const d = decideWarm({
+      const view = target === "tmpfs" && !seeds && c.cluster ? await capacityView(c) : null;
+      const d = seeds ? decideCargoWarm({ target, key: warmKeyOf(t.repo), node: run.node, status: nodeWarm(c, t.repo, run.node), checkout: ciCheckout(t.repo) }) : decideWarm({
         target, key: warmKeyOf(t.repo), node: run.node, status: nodeWarm(c, t.repo, run.node), image: kept.image, toolchain: c.state.warm?.toolchainOf(kept.image) ?? null, envHash: warmEnvHash(kept),
         checkout: ciCheckout(t.repo), cargoLock: kept.cargoLock ?? null, memoryLimitBytes: quantity(step.limit),
         memoryRoomBytes: run.reserved_mem_bytes === null ? null : Math.max(0, run.reserved_mem_bytes - quantity(step.request)),
@@ -1069,6 +1084,30 @@ async function finish(c: EnvCtx, run: Run, failed: string | null): Promise<void>
 
 /** Runs build-task and workspace passes until `signal` aborts. Started by the runner; a pass with no kubernetes environment reads one table. */
 /** `guard` runs before every Kubernetes call that changes something, and stops it by throwing (src/build/kube-api.ts guardedApi). */
+/** Per environment, when its last pass ran and the ages (ms) of its build pods none of whose containers had started then. */
+const pendingPods = new Map<string, { at: number; ages: number[] }>();
+
+/** Records the pass's build pods that are Pending with no container (init or main) started yet: read in-process, never stored. */
+function notePendingPods(envId: string, runs: readonly Run[], pods: readonly KPod[], nowMs: number): void {
+  const byName = new Map(pods.map((p) => [p.metadata.name, p]));
+  const ages = runs.flatMap((r) => {
+    const p = r.pod ? byName.get(r.pod) : undefined;
+    if (!p || p.status?.phase !== "Pending") return [];
+    const began = [...(p.status.initContainerStatuses ?? []), ...(p.status.containerStatuses ?? [])].some((c) => c.state?.running || c.state?.terminated);
+    return began ? [] : [nowMs - Date.parse(r.pod_created_at ?? r.started_at)];
+  });
+  pendingPods.set(envId, { at: nowMs, ages });
+}
+
+/**
+ * The ages (ms) of the build pods this process's launcher last saw Pending with no container started, over its passes within
+ * `freshMs` (the held-but-idle check, src/sched/idle.ts); null when no pass ran in that time, as in a process that does not launch.
+ */
+export function pendingPodAges(nowMs: number, freshMs = 60_000): number[] | null {
+  const fresh = [...pendingPods.values()].filter((e) => nowMs - e.at <= freshMs);
+  return fresh.length ? fresh.flatMap((e) => e.ages) : null;
+}
+
 export function startPodLauncher(db: Db, signal: AbortSignal, log: (line: string) => void, guard?: () => Promise<void>): void {
   const api = inClusterApi();
   const placement = api && {
@@ -1081,13 +1120,13 @@ export function startPodLauncher(db: Db, signal: AbortSignal, log: (line: string
   void (async () => {
     while (!signal.aborted) {
       try {
-        await launcherPass(deps, state);
+        await section("pods", () => launcherPass(deps, state));
       } catch (e) {
         log(`pod launcher: ${(e as Error).stack ?? e}`);
       }
       workspaces.warm = state.warm;
       try {
-        await workspacePass(deps, workspaces);
+        await section("workspaces", () => workspacePass(deps, workspaces));
       } catch (e) {
         log(`workspace launcher: ${(e as Error).stack ?? e}`);
       }

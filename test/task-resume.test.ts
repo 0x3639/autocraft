@@ -36,7 +36,7 @@ const kind: KindModule = {
   end: (_t, r) => ({ end: "outcome", outcome: r.outcome, result: { summary: r.summary } }) as never,
 };
 
-test("a try cut off by a restart takes its open call, asks again for a lost reply, and starts again after an ended call", async () => {
+test("a try cut off by a restart takes its open call, goes on from its gate stage, asks again for a lost reply, and starts again after an ended call", async () => {
   const t = await testDatabase();
   const db = await t.open({ app: true });
   const seeds: { session: number; seed: Seed }[] = [];
@@ -101,8 +101,14 @@ test("a try cut off by a restart takes its open call, asks again for a lost repl
   assert.equal(seeds.length, 1, "the workspace is not reseeded under the call");
   assert.equal(placed, 1, "the inputs are not placed again");
 
-  // Resumed again, the reply read and lost: the same harness session is asked for the report.
+  // Resumed again, the reply read: the run's journal holds its gate stage, which goes on without asking the session.
   earlier = "read";
+  const journaled = await runTask(db, await running(), (await loadRun(db, run.id))!, kind, deps);
+  assert.equal(journaled.end === "outcome" && journaled.outcome, "pushed");
+  assert.equal(turns.length, 2, "the session is not asked again");
+
+  // The reply read and lost before its report reached the journal: the same harness session is asked for the report.
+  await db.run(db.k.deleteFrom("task_run_stages"));
   const asked = await runTask(db, await running(), (await loadRun(db, run.id))!, kind, deps);
   assert.equal(asked.end === "outcome" && asked.outcome, "pushed");
   assert.equal(turns[2]!.adopt, undefined);
