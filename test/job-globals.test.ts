@@ -39,6 +39,7 @@ const ALLOWED: Record<string, string> = {
   "agents/runs.ts:endWakers": KEYED,
   "autoci/index.ts:failures": KEYED,
   "build/launcher.ts:pendingPods": KEYED,
+  "build/workspace-cpu.ts:workspaceCpu": KEYED,
   "build/workspace-fetch.ts:seedFetches": KEYED,
   "build/workspace-host.ts:modes": CACHE,
   "build/workspace-relay.ts:sessions": KEYED,
