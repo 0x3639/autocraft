@@ -44,7 +44,7 @@ export function fakeKubeApi(url: string): Api {
     getEndpointSlice: call("getEndpointSlice") as Api["getEndpointSlice"],
     patchEndpointSlice: call("patchEndpointSlice") as Api["patchEndpointSlice"],
     listNodes: call("listNodes") as Api["listNodes"],
-    listClusterPods: call("listClusterPods") as Api["listClusterPods"],
+    listNamespacePods: call("listNamespacePods") as Api["listNamespacePods"],
     getQuota: call("getQuota") as Api["getQuota"],
     resizePodCpu: call("resizePodCpu") as Api["resizePodCpu"],
     async exec(ns: string, pod: string, container: string, argv: string[], opts: ExecOptions): Promise<ExecResult> {

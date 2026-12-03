@@ -70,13 +70,15 @@ class FakeKube implements KubeApi, CapacityApi {
   async createPvc(_ns: string, pvc: object) { this.#refused("pvc", pvc); const v = structuredClone(pvc) as { metadata: { name: string } }; this.pvcs.set(v.metadata.name, v); }
   async deletePvc(_ns: string, name: string) { this.pvcs.delete(name); }
   async getNode() { return null; }
-  /** What the capacity reads return; `forbidden` makes the cluster-wide reads throw as a 403 would. */
+  /** What the capacity reads return; `forbidden` makes them throw as a 403 would. */
   nodes: object[] = [];
-  clusterPods: object[] = [];
   quotas: object[] = [];
   forbidden = false;
   async listNodes() { if (this.forbidden) throw new Error("HTTP 403"); return structuredClone(this.nodes) as KNode[]; }
-  async listClusterPods() { if (this.forbidden) throw new Error("HTTP 403"); return structuredClone(this.clusterPods) as KPod[]; }
+  async listNamespacePods() {
+    if (this.forbidden) throw new Error("HTTP 403");
+    return structuredClone([...this.pods.values()].filter((p) => p.status?.phase !== "Succeeded" && p.status?.phase !== "Failed")) as KPod[];
+  }
   async getQuota() { if (this.forbidden) throw new Error("HTTP 403"); return structuredClone(this.quotas) as KResourceQuota[]; }
   async canI() { return true; }
   async resizePodCpu(_ns: string, name: string): Promise<KPod> { return { metadata: { name } }; }
@@ -303,8 +305,9 @@ test("under cluster capacity, claims stop at the first task that does not fit an
   assert.equal((await queued(a)).state, "running");
   assert.equal((await queued(b)).state, "queued", "the node has no room left for a second step pod");
   const first = kube.only(a);
-  assert.deepEqual(first.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].values, ["node-a"]);
-  assert.deepEqual(first.spec.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution, [PREFER_WORKERS], "a chosen node keeps its required term and still carries the worker preference");
+  const prefs = first.spec.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution;
+  assert.deepEqual(prefs[0].preference.matchExpressions[0].values, ["node-a"]);
+  assert.deepEqual(prefs.slice(1), [PREFER_WORKERS], "a chosen node is a preference next to the worker preference");
   const slots = async () => (await db.get(db.k.selectFrom("build_envs").select("reported_slots").where("id", "=", "pods")))!.reported_slots;
   assert.equal(await slots(), 1);
 
@@ -319,6 +322,37 @@ test("under cluster capacity, claims stop at the first task that does not fit an
 
   await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "in", [a, b]));
   await capacityPass();
+  assert.equal(kube.pods.size, 0);
+  kube.nodes = [];
+});
+
+test("under cluster capacity, a node the build namespace's other pods fill is not picked; the run follows the node its task pod lands on", async () => {
+  kube.nodes = [node("node-a", "16"), node("node-b", "8")];
+  const workspace: Pod = {
+    metadata: { name: "ws-1", labels: { "app.kubernetes.io/name": "autocraft-workspace" } },
+    spec: { nodeName: "node-a", containers: [{ name: "ws", resources: { requests: { cpu: "14", memory: "1Gi" } } }] },
+    status: { phase: "Running" },
+  };
+  kube.pods.set("ws-1", workspace);
+  const id = await simple();
+  await capacityPass();
+  const first = kube.only(id);
+  assert.deepEqual(first.spec.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].preference.matchExpressions[0].values, ["node-b"], "the workspace's request leaves node-a less room than node-b");
+  assert.equal(first.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution, undefined, "the scheduler may place the task pod elsewhere");
+
+  first.spec.nodeName = "node-a";
+  first.status = { phase: "Running" };
+  await capacityPass();
+  const reserved = await db.get(db.k.selectFrom("build_pod_runs").select("node").where("task_id", "=", id));
+  assert.equal(reserved?.node, "node-a", "the reservation moves to the node the scheduler picked");
+  kube.end(first);
+  await capacityPass();
+  const source = kube.only(id);
+  assert.deepEqual(source.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].values, ["node-a"], "later stages follow the volume");
+
+  await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", id));
+  await capacityPass();
+  kube.pods.delete("ws-1");
   assert.equal(kube.pods.size, 0);
   kube.nodes = [];
 });

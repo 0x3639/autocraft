@@ -286,8 +286,8 @@ export function parsePrepared(message: string | undefined): { ok: true; prepared
 
 /**
  * `memory`: the repository's step memory (src/build/sizing.ts); absent, the environment's. `cpu`: the cores the repository's plan
- * steps typically use (stepCpu). `node`: the node the run was placed on; the pod may run only there (its volume binds or is bound
- * there).
+ * steps typically use (stepCpu). `node`: the node the run is placed on. A later stage's pod may run only there (its volume is
+ * bound there); the task pod prefers it (nodeAffinity).
  */
 export type PodCtx = { s: KubeSettings; envId: string; taskId: number; stage: number; name: string; pvc: string; deadlineSec: number; memory?: StepMemory | null; cpu?: StepCpu; node?: string | null };
 
@@ -601,6 +601,17 @@ export function preferWorkers(affinity: { nodeAffinity?: Record<string, unknown>
   return { ...affinity, nodeAffinity: { ...node, preferredDuringSchedulingIgnoredDuringExecution: [...prefs, PREFER_WORKERS] } };
 }
 
+/**
+ * Where a pod with a node goes. A task pod's volume binds where the pod lands (WaitForFirstConsumer; a volume bound by an
+ * earlier task pod holds a recreated one on its node by itself), so the runner's choice is a preference: the runner sees
+ * only the build namespace's pods, and the scheduler, which sees every pod, has the final say; the run's reservation
+ * follows the node it picks. A later stage's volume is on its node, so the node is required.
+ */
+const hostname = (node: string) => ({ matchExpressions: [{ key: "kubernetes.io/hostname", operator: "In", values: [node] }] });
+const nodeAffinity = (stage: number, node: string) => stage === STAGE_TASK
+  ? { nodeAffinity: { preferredDuringSchedulingIgnoredDuringExecution: [{ weight: 100, preference: hostname(node) }] } }
+  : { nodeAffinity: { requiredDuringSchedulingIgnoredDuringExecution: { nodeSelectorTerms: [hostname(node)] } } };
+
 const AWAY_FROM_HEAVY = {
   podAntiAffinity: {
     preferredDuringSchedulingIgnoredDuringExecution: [{
@@ -621,9 +632,7 @@ function pod(c: PodCtx, network: "api" | TaskStep["network"], volumes: object[],
       restartPolicy: "Never", automountServiceAccountToken: false, enableServiceLinks: false, activeDeadlineSeconds: Math.max(60, Math.round(c.deadlineSec)),
       terminationGracePeriodSeconds: 5,
       nodeSelector: { "kubernetes.io/arch": ARCH_LABEL[c.s.arch] },
-      affinity: preferWorkers(c.node
-        ? { nodeAffinity: { requiredDuringSchedulingIgnoredDuringExecution: { nodeSelectorTerms: [{ matchExpressions: [{ key: "kubernetes.io/hostname", operator: "In", values: [c.node] }] }] } } }
-        : c.stage === STAGE_TASK ? AWAY_FROM_HEAVY : {}),
+      affinity: preferWorkers(c.node ? nodeAffinity(c.stage, c.node) : c.stage === STAGE_TASK ? AWAY_FROM_HEAVY : {}),
       ...(c.s.priorityClassName ? { priorityClassName: c.s.priorityClassName } : {}),
       ...(c.s.runtimeClassName ? { runtimeClassName: c.s.runtimeClassName } : {}),
       securityContext: { runAsNonRoot: true, runAsUser: POD_UID, runAsGroup: POD_UID, fsGroup: POD_UID, seccompProfile: { type: "RuntimeDefault" } },

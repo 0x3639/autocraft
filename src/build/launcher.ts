@@ -6,10 +6,11 @@
 // stops answering) unless its node is still up, and pods and volumes of tasks that are no longer this environment's are deleted. The launcher owns
 // the tasks it runs: reapLost leaves them alone.
 //
-// Capacity (setting `capacity`): `fixed` claims up to the slots. `cluster` reads the nodes and the namespace's quota
-// once per pass when a task waits, and claims while the next task fits node room left by our own runs' reservations
-// and the quota; the slots are the ceiling. It sees no other pod, so the scheduler is the feedback: while one of our
-// pods is Unschedulable, nothing new is claimed. A pod the cluster takes away (preemption, eviction) runs again on the
+// Capacity (setting `capacity`): `fixed` claims up to the slots. `cluster` reads the nodes, the namespace's quota and
+// its pods once per pass when a task waits, and claims while the next task fits node room left by the namespace's other
+// pods, our own runs' reservations and the quota; the slots are the ceiling. It sees no pod of another namespace, so a
+// task pod only prefers the node picked for it, the scheduler has the final say and the run follows its pod; and while
+// one of our pods is Unschedulable, nothing new is claimed. A pod the cluster takes away (preemption, eviction) runs again on the
 // same volume without using one of the task's attempts. A later stage's pod that its volume's node has no room for starts
 // the task again from its first stage on a new volume, also without using an attempt (restart).
 import { podsFailing, podsReady } from "./core-events.ts";
@@ -18,7 +19,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { Requires, SandboxEnv, TaskResult, TaskStep } from "../../web/src/api/types.ts";
 import { envVar } from "../env.ts";
 import { envSettings, hashKey, newPodKey, type EnvHeadWait, type EnvHealth } from "./envs.ts";
-import { computeCapacity, feedbackCapacity, overQuota, placeOrder, quotaHard, quotaRoom, toCapNode, type Capacity, type CapNode, type Res } from "./capacity.ts";
+import { computeCapacity, feedbackCapacity, overQuota, placeOrder, quotaHard, quotaRoom, toCapNode, toCapPod, type Capacity, type CapNode, type CapPod, type Res } from "./capacity.ts";
 import { classifyPodEnd, disruptionPolicy, MAX_DISRUPTIONS, pendingKind } from "./disruption.ts";
 import { guardedApi, inClusterApi, KubeError, type CapacityApi, type KResourceQuota, type ConfigMapApi, type ContainerStatus, type KPod, type KubeApi } from "./kube-api.ts";
 import { podPhases, recordPodPhases } from "./pod-phases.ts";
@@ -111,11 +112,12 @@ type CapView = {
   /** Each node's CPU use in millicores from the metrics API, or null when it cannot be read. */
   cpuUse: Map<string, number> | null;
 } | { error: string };
-/** Reads made once per pass: the nodes, each namespace's quota, and the capacity views built from them. */
+/** Reads made once per pass: the nodes, each namespace's quota and pods, and the capacity views built from them. */
 class PassReads {
   nodes: Promise<CapNode[]> | null = null;
   cpuUse: Promise<Map<string, number> | null> | null = null;
   quotas = new Map<string, Promise<KResourceQuota[]>>();
+  pods = new Map<string, Promise<CapPod[]>>();
   views = new Map<string, Promise<CapView>>();
 }
 
@@ -452,8 +454,13 @@ async function readView(c: EnvCtx): Promise<CapView> {
       q = api.getQuota(ns);
       reads.quotas.set(ns, q);
     }
+    let p = reads.pods.get(ns);
+    if (!p) {
+      p = api.listNamespacePods(ns).then((ps) => ps.map(toCapPod));
+      reads.pods.set(ns, p);
+    }
     reads.cpuUse ??= nodeCpuUse(c);
-    const [nodes, quotas, cpuUse] = await Promise.all([reads.nodes, q, reads.cpuUse]);
+    const [nodes, quotas, pods, cpuUse] = await Promise.all([reads.nodes, q, p, reads.cpuUse]);
     const quota = quotaRoom(quotas), hard = quotaHard(quotas);
     const reserve: Res = { cpu: Math.round(quantity(c.s.nodeReserveCpu) * 1000) || 0, mem: Math.round(quantity(c.s.nodeReserveMemory)) || 0 };
     const archLabel = ARCH_LABEL[c.s.arch];
@@ -466,8 +473,10 @@ async function readView(c: EnvCtx): Promise<CapView> {
       reservations.set(r.node, u);
       runs.set(r.node, (runs.get(r.node) ?? 0) + 1);
     }
-    // Other pods are not visible to the runner (capacity.ts): only our own reservations are taken off.
-    const cap = computeCapacity({ nodes, pods: [], quota, reservations, settings: { archLabel, nodeReserve: reserve, buildPriority: 0 } });
+    // The build namespace's other pods (workspaces at their current, possibly raised, requests) come off their nodes' room;
+    // build pods are counted by their runs' reservations. Pods in other namespaces are not readable: the scheduler places
+    // a task pod (pods.ts taskPod: a preferred node), so a node full of those still takes no task.
+    const cap = computeCapacity({ nodes, pods, quota, reservations, settings: { archLabel, nodeReserve: reserve, buildPriority: 0 } });
     // The bound counts every node of the arch, Ready or not, cordoned or not: one that comes back may take the task.
     const arch = nodes.filter((n) => n.arch === archLabel);
     const room = arch.map((n) => ({ cpu: n.allocatable.cpu - reserve.cpu, mem: n.allocatable.mem - reserve.mem }));
@@ -553,8 +562,9 @@ async function warmTargetOf(c: EnvCtx, t: TaskRow) {
 /**
  * Places a run under cluster capacity: picks its node in placeOrder (warm nodes first unless they hold more build runs than
  * the others, then fewer build runs, less CPU in use, more free room; with `avoid`, any other node that fits before it) and
- * records node and reservation. Without a view the node is left to the scheduler, whose choice the task pod's preference
- * keeps away from heavy step pods (pods.ts AWAY_FROM_HEAVY), and learnt from the pod.
+ * records node and reservation; the task pod prefers that node, and the run moves to the node the scheduler picks (advance).
+ * Without a view the node is left to the scheduler, whose choice the task pod's preference keeps away from heavy step pods
+ * (pods.ts AWAY_FROM_HEAVY), and learnt from the pod.
  */
 async function place(c: EnvCtx, run: Run, t: TaskRow, view: CapView | null, avoid?: string | null): Promise<void> {
   const { res } = await requestOf(c, t.repo, t.step, json<Requires>(t.requires, {}), json<TaskStep[]>(t.plan, []));
@@ -579,7 +589,7 @@ async function start(c: EnvCtx, run: Run, taskId: number, key: string, view: Cap
     await place(c, run, t, c.cluster ? view : null);
     await c.api!.createPvc(c.s.namespace, pvcSpec(c.s, c.env.id, taskId, pvc));
     await createPod(c, run, STAGE_TASK, (ctx) => taskPod(ctx, runImage(c, run), key));
-    c.d.log(`pod launcher: task ${taskId} started on ${c.env.id}${run.node ? ` (node ${run.node})` : ""}`);
+    c.d.log(`pod launcher: task ${taskId} started on ${c.env.id}${run.node ? ` (prefers node ${run.node})` : ""}`);
     return null;
   } catch (e) {
     const msg = (e as Error).message;
@@ -735,8 +745,9 @@ async function advance(c: EnvCtx, run: Run): Promise<void> {
     if (classifyPodEnd(null, run.node ? await nodeReady(c, run.node) : null) === "disruption") return disrupted(c, run, t, null, "it disappeared while its node stayed up");
     return lose(c, run, "The build pod disappeared before it finished (deleted, or its node went away).");
   }
-  // A run the scheduler placed (fixed capacity, or no node fitted) reserves on the node its pod went to.
-  if (!run.node && pod.spec?.nodeName) {
+  // A run reserves on the node its pod went to: the scheduler places a task pod (fixed capacity, no node fitted, or another
+  // node than the preferred one), and later stages follow it there.
+  if (pod.spec?.nodeName && pod.spec.nodeName !== run.node) {
     run.node = pod.spec.nodeName;
     await patchRun(db, run.task_id, { node: run.node });
   }
