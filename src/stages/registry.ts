@@ -211,6 +211,12 @@ export function zeroOnlySteps(): string[] {
  * while the shared runners report room; then the person's own runner may take it too (src/remote/calls.ts claimOrder).
  */
 export const POOL_ROOM_WAIT_MS = 60_000;
+/**
+ * A Discord call (discord.*) goes to a shared Task Runner's Interactive slot first: a runner whose settings take the call but not
+ * everything passes it over this long while a shared runner reports a free Interactive slot for it (src/remote/calls.ts claimOrder).
+ * Short: the bot withdraws a Discord call no runner took within seconds (src/discord/limits.ts DISCORD_TAKE_WAIT_MS).
+ */
+export const DISCORD_SHARED_FIRST_MS = 2_000;
 
 // The bounded merge train's timers (src/merge/train). Quiet time and the hold limit are per-repo settings (merge_quiet_minutes,
 // merge_hold_minutes), approved by the owner as timed waits; the values here are their defaults and bounds.
@@ -268,5 +274,6 @@ export const CORE_TIMERS: CoreTimer[] = [
   { name: "Event inbox", why: "An event a write transaction stored and its commit did not apply (a crash, a failed reduce) is applied by the item step after this period, then on the effect retry series; past the series it waits for new code", everyMs: INBOX_LEASE_MS, showsAs: "Job log of the item step" },
   { name: "AutoCraft CI retry", why: "AutoCraft CI that ended without a verdict at a head (a lost pod, a failed networked fetch, a cancelled build) never starts a CI fix: after its two reruns there it runs once more after each period from its last end; past the last period a PR waits `infra` on the layer it failed on while that layer's health check fails and runs once more when it passes, and asks a person (`cannot`, ci-unrun) only when it keeps failing so with the layer healthy; the default branch's head stays red. A step that timed out or ran out of memory on its third run reports a failure, which a CI fix takes. A new head ends the wait", everyMs: OWN_CI_BACKOFF_MS, showsAs: "The item's `backoff` wait; then its `infra` wait or `cannot` question (ci-unrun)" },
   { name: "Shared runner room wait", why: "A call of a person's work goes to a shared Task Runner first and to the person's own when no shared runner has room. When the shared runners report room and none takes the call within this period (its settings, harness or login refresh keep it from claiming), the person's own Task Runner may take it as well", everyMs: POOL_ROOM_WAIT_MS, showsAs: "The model queue's wait text of the call" },
+  { name: "Discord shared runner first", why: "A Discord call goes to a shared Task Runner's Interactive slot first. While a shared runner reports a free Interactive slot for it, other Task Runners whose settings take the call pass it over for this period; then any of them may take it", everyMs: DISCORD_SHARED_FIRST_MS, showsAs: "The call stays queued in the model queue" },
   { name: "Effect retry series", why: "A write that failed is retried after each period in turn; the next failure after the last is final and health lists it", everyMs: INFRA_BACKOFF_MS, showsAs: "History line; health check `core`" },
 ];

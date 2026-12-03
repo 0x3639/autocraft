@@ -29,6 +29,7 @@ import { SCRATCH } from "./scratch.ts";
 import { checkoutForPr } from "../src/sandbox/index.ts";
 import { mapSeq } from "../src/async-seq.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 import { excluded } from "../src/db/kx.ts";
 import { dropQueueCache, SESSION_FALLBACK_PREFIX } from "../src/data/runners/calls-shared.ts";
 import { markHelperIdle } from "../src/data/runners/index.ts";
@@ -737,6 +738,41 @@ describe("user-local remote calls", async () => {
     assert.equal((await claimCall(db, op, both({ interactiveLane: true }), canWrite)).lease, null, "the interactive slot never takes a pipeline call");
     assert.ok(other);
     await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("state", "in", ["queued", "leased"]));
+  });
+
+  test("a maintainer's Interactive slot takes a Discord call over public repos, and one with a private repo only with write permission; a shared runner's slot comes first", async () => {
+    await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("state", "in", ["queued", "leased"]));
+    await db.run(db.k.insertInto("tracked_repos").values([{ name: "photocraft" }, { name: "vaultcraft" }]).onConflict((oc) => oc.doNothing()));
+    await putRepos(db, [{ name: "photocraft", visibility: "PUBLIC" }, { name: "vaultcraft", visibility: "PRIVATE" }]);
+    const signal = async (repo: string) => enqueueCall(db, { promptId: "discord.signal.haiku", promptVersion: "1", tier: "small", effort: "medium", askedModel: "haiku", items: [{ repo, number: 7 }], level: 0, maxAttempts: 1,
+      bundle: { promptId: "discord.signal.haiku", promptVersion: "1", tier: "small", effort: "medium", timeoutSeconds: 60, maxTurns: null, stdin: "x", system: null, mounts: [], mcpServers: [], keepSession: false, hints: {} } });
+    const lane = (): Claim => ({ ...claim(), tiers: { small: "haiku" }, interactiveLane: true });
+    const noWrite = async () => false;
+    const runner = async (login: string): Promise<Caller> => {
+      await db.run(db.k.insertInto("access").values({ login, role: "maintainer" }));
+      return { tokenId: (await createToken(db, login, "helper", { kind: "runner" })).row.id, login, role: "maintainer" };
+    };
+    const mira = await runner("mira");
+    await userSettings.setSettings(db, req("mira", "maintainer", { interactiveSlots: 1 }));
+
+    const open = await signal("photocraft");
+    assert.equal((await claimCall(db, mira, lane(), noWrite)).lease?.id, open, "a public repo requires no write permission and no operator");
+    const secret = await signal("vaultcraft");
+    assert.equal((await claimCall(db, mira, lane(), noWrite)).lease, null, "a private repo the maintainer cannot write to keeps the call from her");
+    await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("id", "=", open));
+    assert.equal((await claimCall(db, mira, lane(), canWrite)).lease?.id, secret, "with write permission she takes it");
+    await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("state", "in", ["queued", "leased"]));
+
+    // A shared runner (settings that take everything) reports a free Interactive slot; mira's settings take only some repos.
+    const sven = await runner("sven");
+    await storeStatus(db, sven.tokenId, "sven", parseStatus({ slots: 1, busy: 0, readiness: "ready", harness: "claude", models: { small: "haiku" }, reserve: { fiveHour: 0, weekly: 0 }, interactiveLane: true }));
+    await markHelperIdle(db, sven, { now: Date.now(), tiers: ["small"] });
+    await userSettings.setSettings(db, req("mira", "maintainer", { repos: ["photocraft"] }));
+    const next = await signal("photocraft");
+    assert.equal((await claimCall(db, mira, lane(), noWrite)).lease, null, "she passes it over while the shared runner has room");
+    assert.equal((await claimCall(db, mira, lane(), noWrite, Date.now() + 5_000)).lease?.id, next, "and takes it once it has waited");
+    await db.run(db.k.updateTable("remote_calls").set({ state: "failed" }).where("state", "in", ["queued", "leased"]));
+    await db.run(db.k.deleteFrom("remote_helpers").where("login", "=", "sven"));
   });
 
   test("an item session's turn cut at its login's room or at its turn limit ends with a stop naming the cut and the model's last text; another call cut at its login's room goes back to the queue", async () => {
