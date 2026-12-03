@@ -42,6 +42,7 @@ import { podPhases, recordPodPhases, SEEDED_PHASE } from "./pod-phases.ts";
 import type { LauncherDeps } from "./launcher.ts";
 import { CREATE_TRIES, ciCheckout, LIST_GRACE_MS, PENDING_LIMIT_MS, PULL_LIMIT_MS, PULL_REASONS, quantity, STUCK_MS, type KubeSettings } from "./pods.ts";
 import { repoWarmTarget } from "./sizing.ts";
+import { RESIZE_HOLD_MS, resizePending, workspaceCpu } from "./workspace-cpu.ts";
 import { warmKeyOf } from "./tasks.ts";
 import { COPY_MARK_FILE, type WarmTarget, type WarmUse } from "./warm-mount.ts";
 import { warmBytes } from "./warm-queue.ts";
@@ -122,6 +123,10 @@ export class WorkspaceState {
   counts = new Map<string, string>();
   /** Failed reads of each requested workspace's CI gate: how many, and when the next may start. */
   prepareTries = new Map<number, { tries: number; next: number }>();
+  /** Per workspace, the pod resize the kubelet reported it cannot apply now that the log already has. */
+  resizeNoted = new Map<number, string>();
+  /** Per workspace, the last failure of lowering its CPU request that the log has. */
+  lowerFailed = new Map<number, string>();
   /** The nodes' warm status, shared with the build-task launcher (it refreshes it); null: no workspace starts warm. */
   warm: WarmStatus | null = null;
   /** Resolves when nothing runs in the background (tests). */
@@ -196,6 +201,7 @@ async function envPass(c: Ctx): Promise<void> {
   c.release = await sessionRelease(c);
   c.waitPark = await waitParkOf(c);
   for (const w of c.pass.rows) if (!c.state.busy.has(w.id)) await advance(c, w, pods);
+  for (const w of c.pass.rows) if (w.state === "ready" && !c.state.busy.has(w.id)) await cpuPass(c, w, pods);
 
   const back = c.state.backoff.get(c.env.id);
   if (c.env.enabled && !(back && back > c.now())) {
@@ -223,7 +229,7 @@ async function envPass(c: Ctx): Promise<void> {
   const kept = (p: KPod): boolean => podNames.has(p.metadata.name) || fetchPodKept(p, owned, c.now());
   for (const p of pods) if (!kept(p) && !p.metadata.deletionTimestamp) await api.deletePod(ns, p.metadata.name).catch((e: Error) => c.d.log(`workspace launcher: delete pod ${p.metadata.name}: ${e.message}`));
   for (const v of pvcs) if (!pvcNames.has(v.metadata.name)) await api.deletePvc(ns, v.metadata.name).catch((e: Error) => c.d.log(`workspace launcher: delete volume ${v.metadata.name}: ${e.message}`));
-  for (const m of [c.state.unknownSince, c.state.checkpointTried, c.state.prepareTries]) for (const id of m.keys()) if (!owned.some((w) => w.id === id)) m.delete(id);
+  for (const m of [c.state.unknownSince, c.state.checkpointTried, c.state.prepareTries, c.state.resizeNoted, c.state.lowerFailed]) for (const id of m.keys()) if (!owned.some((w) => w.id === id)) m.delete(id);
 
   const n = (st: string) => owned.filter((w) => w.state === st).length;
   const line = `${n("starting") + n("seeding") + n("ready")}/${s.workspaceSlots} running (${n("ready")} ready), ${n("parked")} parked, ${n("requested")} waiting`;
@@ -732,6 +738,42 @@ function backgroundRunning(c: Ctx, w: WorkspaceRow, now: number): boolean {
   const ended = new Set(rows.filter((r) => r.tool !== "shell" && r.ended === 1).map((r) => r.ref));
   return rows.some((r) => r.tool === "shell" && r.bg === 1 && !ended.has(r.id) && r.startedAt !== null
     && Date.parse(r.startedAt) + (r.limit ?? 0) * 1000 + BACKGROUND_GRACE_MS > now);
+}
+
+/**
+ * The CPU request of a ready workspace's pod (workspace-cpu.ts). Logs once a resize the kubelet reports it cannot apply now.
+ * Lowers a raised request to the idle size when nothing in the workspace may be a heavy command: no call running, no
+ * background shell command that may still run, and no shell call finished within RESIZE_HOLD_MS. The process that raised
+ * it lowers it itself; this pass covers one that ended meanwhile. A background command that runs on (a dev server) keeps a
+ * raise the pass found, as it keeps the workspace from parking.
+ */
+async function cpuPass(c: Ctx, w: WorkspaceRow, pods: KPod[]): Promise<void> {
+  const pod = pods.find((p) => p.metadata.name === w.pod);
+  if (!pod || pod.metadata.deletionTimestamp || pod.status?.phase !== "Running" || pod.metadata.labels?.["craft.build/workspace"] !== String(w.id)) return;
+  const pending = resizePending(pod);
+  if (!pending) c.state.resizeNoted.delete(w.id);
+  else if (c.state.resizeNoted.get(w.id) !== pending) {
+    c.state.resizeNoted.set(w.id, pending);
+    c.d.log(`workspace launcher: workspace ${w.id}: its pod's CPU resize is ${pending}; its commands run at the current request`);
+  }
+  const requested = pod.spec?.containers?.find((x) => x.name === WS_CONTAINER)?.resources?.requests?.cpu;
+  if (!requested || !(quantity(requested) > quantity(c.s.workspaceCpuRequest))) return;
+  const now = c.now();
+  if (workspaceCpu.busy(w.id) || callRunning(c, w.id, now) || backgroundRunning(c, w, now)) return;
+  const lastShell = Math.max(0, ...(c.pass.calls.get(w.id)?.background ?? []).map((r) => r.finishedAt ? Date.parse(r.finishedAt) : 0));
+  if (now - lastShell < RESIZE_HOLD_MS) return;
+  try {
+    await c.api.resizePodCpu(c.s.namespace, pod.metadata.name, WS_CONTAINER, c.s.workspaceCpuRequest);
+    c.state.lowerFailed.delete(w.id);
+    c.d.log(`workspace launcher: workspace ${w.id}: CPU request ${requested} lowered to ${c.s.workspaceCpuRequest}, nothing runs in it`);
+  } catch (e) {
+    // A pod this pass's own steps just deleted (parked, lost) needs no lowering.
+    if (e instanceof KubeError && e.status === 404) return;
+    const why = errText(e);
+    if (c.state.lowerFailed.get(w.id) === why) return;
+    c.state.lowerFailed.set(w.id, why);
+    c.d.log(`workspace launcher: workspace ${w.id}: lowering its CPU request failed: ${why}`);
+  }
 }
 
 /**
