@@ -26,7 +26,9 @@ import { enqueueJobs, jobsWrite, loadDeadlineStops, loadLastJobPerStep, loadLane
 import { loadTakerSignature } from "../data/runners/index.ts";
 import { trackedNames } from "../repos.ts";
 import { refreshOutsideHolds } from "../outside.ts";
+import { loadTriage, triageRefusal } from "../triage/select.ts";
 import type { Db } from "../db/index.ts";
+import { atomically, retryRows } from "../db/rows.ts";
 
 /** Fallback only: the planner normally runs on a content change, a finished job or a wait coming due. */
 export const PLAN_EVERY_MS = 5 * 60_000;
@@ -153,7 +155,18 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
   { name: "dupes-compare", detect: oneJob("dupes-compare") },
   {
     name: "labels",
-    detect: async (db, ctx) => (await withWriteRoom(db, ctx, "labels-apply", "labels-apply", ctx.tracked)).map((repo) => ({ step: "labels-apply", params: { repo } })),
+    detect: async (db, ctx) => {
+      // Only repos with an item due for labels: the lane's idle hold compares global topic counters, which move with any change on
+      // any repo, so it cannot keep a repo with nothing to label from being queued again.
+      if (!ctx.tracked.length) return [];
+      // The set of repos only: loadTriage with the pipeline's refusal check, without the ordering triageDue reads items for.
+      const due = new Set<string>();
+      for (const { facts, actions } of await loadTriage(db)) {
+        if (actions.some((a) => a.kind === "label" && triageRefusal(facts, a, "pipeline") === null)) due.add(facts.repo);
+      }
+      const repos = ctx.tracked.filter((repo) => due.has(repo));
+      return (await withWriteRoom(db, ctx, "labels-apply", "labels-apply", repos)).map((repo) => ({ step: "labels-apply", params: { repo } }));
+    },
   },
   {
     // The hourly self-evaluation of AutoCraft's own records, while the setting eval_repo names a tracked repo (also one whose switch is off).
@@ -734,10 +747,11 @@ export async function planDue(db: Db, nowMs: number = Date.now(), read?: PlanDue
   if (!changed && plannedAt !== null && nowMs - planned < PLAN_EVERY_MS && !woken) return false;
   // The pass about to run sets the next wake time when it is applied. With the switch off nothing is applied, so a
   // wake time that has passed would stay and make every tick plan again.
-  await db.write(async () => {
+  // The planner's marks only, each replaced whole: a row write (as saveLaneState's marks alone are).
+  await retryRows(db, () => atomically(db, 2, async () => {
     await saveLaneState(db, [{ kind: "mark", step: MARK_SEQS_SEEN, value: sig }, { kind: "mark", step: MARK_PLANNED_AT, value: new Date(nowMs).toISOString() }]);
     if (woken) await removeLaneState(db, [{ kind: "mark", step: MARK_WAKE_AT }]);
-  });
+  }));
   return true;
 }
 
