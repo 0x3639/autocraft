@@ -623,6 +623,11 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["item_state", "dropped_work", "TEXT"],
   // 1 while the row's weight is the automatic rule's default, not a number a person gave (src/item/contract.ts ItemRow.weightAuto).
   ["item_state", "weight_auto", "INTEGER NOT NULL DEFAULT 0"],
+  // JSON ItemKey[]: the items a person's `after #N` holds the item's work behind until they land (src/item/contract.ts ItemRow.after).
+  ["item_state", "after_items", "TEXT NOT NULL DEFAULT '[]'"],
+  // 1 for a dependency the item's text states on a line of its own (`Depends on #N`, src/deps/text.ts holdRefs): its work holds
+  // until the other item lands, not only its merge.
+  ["item_links", "hold", "INTEGER NOT NULL DEFAULT 0"],
   // Whose fault a run's failure was: 'own' for AutoCraft's own (FaultEnd, FailedEnd.own), null otherwise.
   ["task_runs", "fault", "TEXT"],
   // The lane a call runs on: 'interactive' on its user's Interactive slots (CallLane), null in the ordinary slots.
