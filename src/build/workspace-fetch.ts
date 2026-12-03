@@ -389,16 +389,25 @@ export async function adoptSeedFetches(db: Db, api: KubeApi, workspaceId: number
   runSeedFetch(db, api, w, take.id, seedFetchDir(take.args)!, o);
 }
 
+/** What a call that needs the dependencies returns when its wait for the seed's fetch ran out (seedFetchWait's `signal`). */
+export const STILL_FETCHING = "not run: the workspace's dependencies are still being fetched; call it again";
+
 /**
  * Waits for the workspace's seed fetch, for a tool call that needs the dependencies (NEEDS_DEPENDENCIES). Returns what the call
  * returns in place of running when the fetch failed: to every call that waited for it, and to the first call after it ended. Null:
- * run the call. A fetch row that another process runs is read until it ends, or until its deadline has passed.
+ * run the call. A fetch row that another process runs is read until it ends, or until its deadline has passed. When `signal`
+ * fires first (the call's own wait limit), returns STILL_FETCHING; the fetch goes on.
  */
-export async function seedFetchWait(db: Db, workspaceId: number, o: { pollMs?: number } = {}): Promise<string | null> {
+export async function seedFetchWait(db: Db, workspaceId: number, o: { pollMs?: number; signal?: AbortSignal } = {}): Promise<string | null> {
+  const aborted = o.signal ? new Promise<"aborted">((resolve) => {
+    if (o.signal!.aborted) resolve("aborted");
+    else o.signal!.addEventListener("abort", () => resolve("aborted"), { once: true });
+  }) : null;
   const f = seedFetches.get(workspaceId);
   if (f) {
     const waited = !f.settled;
-    const r = await f.done;
+    const r = aborted ? await Promise.race([f.done, aborted]) : await f.done;
+    if (r === "aborted") return STILL_FETCHING;
     if (seedFetches.get(workspaceId) === f && (!r.isError || f.told)) seedFetches.delete(workspaceId);
     if (!r.isError || (!waited && f.told)) return null;
     f.told = true;
@@ -408,8 +417,12 @@ export async function seedFetchWait(db: Db, workspaceId: number, o: { pollMs?: n
   for (;;) {
     const row = (await loadRunningSeeds(db, [workspaceId])).find((r) => seedFetchDir(r.args) !== null);
     if (!row || (row.deadline_at !== null && row.deadline_at < new Date().toISOString())) break;
+    if (o.signal?.aborted) return STILL_FETCHING;
     waited = true;
-    await new Promise((r) => setTimeout(r, o.pollMs ?? SEED_POLL_MS));
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([new Promise((r) => { timer = setTimeout(r, o.pollMs ?? SEED_POLL_MS); }), ...(aborted ? [aborted] : [])]);
+    clearTimeout(timer);
+    if (o.signal?.aborted) return STILL_FETCHING;
   }
   if (!waited) return null;
   const w = await getWorkspace(db, workspaceId);

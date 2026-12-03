@@ -19,7 +19,7 @@ import { adoptSeedFetches, DEPENDENCIES_CALL_MS, fetchDependencies, NEEDS_DEPEND
 import { READY_LIMIT_MS } from "./workspace-launch.ts";
 import { isHeavyCommand, workspaceCpu, workspaceCpuIo } from "./workspace-cpu.ts";
 import type { InfraLayer } from "../task/contract.ts";
-import { CALL_GRACE_MS, cleanOutput, execHelper, isWorkspaceInfra, resumeWorkspace, takeCallNumber, type WsHeader, type WsRaw } from "./workspaces.ts";
+import { CALL_GRACE_MS, cleanOutput, EXEC_START, ExecStartError, isWorkspaceInfra, resumeWorkspace, startedHelper, takeCallNumber, type StartedRaw, type WsHeader, type WsRaw } from "./workspaces.ts";
 
 /** The MCP server of a workspace session's tools. Claude Code reserves the name `workspace` and drops a server so named. */
 export const WORKSPACE_SERVER = "work";
@@ -43,6 +43,13 @@ export const SESSION_LIMITS = { calls: 2000, shellMs: 3 * 3600_000, execs: 4, ba
  * PASSES_MAX of a large change, most of them reading files) share them; builds wait on cargo's lock in the pod anyway.
  */
 export const WORKSPACE_LIMITS = { execs: 16, background: 16 } as const;
+
+/**
+ * How long a call may wait before its exec starts: for the workspace to be ready (a resume), for the seed's dependency fetch, for
+ * the path's lock and the exec slots, and for the kill of an earlier run's shells (WorkspaceRows). Past it the call is not run and
+ * the model is told why, so a call never waits longer than the session's harness counts it as progress. An object so tests can lower it.
+ */
+export const WAIT_LIMIT = { ms: 120_000 };
 
 /** The job's own deadline for an exec, past the pod's `timeout`: then it closes the stream and kills the command. */
 const JOB_GRACE_MS = 15_000;
@@ -72,8 +79,11 @@ const READY_POLL_MS = 3000;
 
 /** Bookkeeping a call row's result carries, read back when a session is rebuilt. Numbers only, so SQL can read them. */
 type Acct = { ms?: number; bytes?: number; bg?: 1; limit?: number; ref?: number; ended?: 0 | 1; images?: number };
-/** `infra`: AutoCraft's infrastructure failed the call, not the session's work; `layer`: which layer, when the tool knows it. */
-type Out = WorkspaceToolResult & { acct?: Acct; infra?: true; layer?: InfraLayer };
+/**
+ * `infra`: AutoCraft's infrastructure failed the call, not the session's work; `layer`: which layer, when the tool knows it;
+ * `start`: the call hit a start deadline, of its exec into the pod (`exec`) or of the relay waiting for its result (`relay`).
+ */
+type Out = WorkspaceToolResult & { acct?: Acct; infra?: true; layer?: InfraLayer; start?: "exec" | "relay" };
 /**
  * A shell command whose time still counts: running ones, and background ones. Times are the job's: the pod's call files
  * are writable by the session, so what they say about a command is advisory (the pod's own limits are the hard bounds).
@@ -85,6 +95,24 @@ type Cmd = { n: number; run: number | null; startMs: number; limitMs: number; en
 type Budget = { counted: Set<number>; fgMs: number; images: number };
 
 class Refused extends Error {}
+/** A call that was not run because a wait before its exec passed the call's wait limit (WAIT_LIMIT); the message says which. */
+class NotRun extends Error {}
+
+/** `p`, or a NotRun with `why()` once `signal` fires; `p`'s own failure after that is dropped. */
+async function unlessAborted<T>(p: Promise<T>, signal: AbortSignal | undefined, why: () => string): Promise<T> {
+  if (!signal) return await p;
+  void p.catch(() => { /* answered by the race */ });
+  let onAbort: (() => void) | undefined;
+  try {
+    return await Promise.race([p, new Promise<never>((_, reject) => {
+      onAbort = () => reject(new NotRun(why()));
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    })]);
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
 
 const statusLine = (h: Extract<WsHeader, { kind: "status" }>): string =>
   h.state === "running" ? `running for ${seconds(h.ms)}` : h.state === "exited" ? `exited ${h.exit} after ${seconds(h.ms)}` : h.state === "timed-out" ? `timed out after ${seconds(h.ms)}` : `killed after ${seconds(h.ms)}`;
@@ -95,25 +123,48 @@ const helperFailure = (r: WsRaw, what: string): Out => ({
   isError: true,
 });
 
-/** Runs at most `max` tasks at once, the rest in arrival order. */
+/**
+ * Runs at most `max` tasks at once, the rest in arrival order. A task waiting for a slot leaves the queue when its `signal`
+ * fires, with a NotRun that names the slots (`what`).
+ */
 class Gate {
   private active = 0;
   private readonly waiting: (() => void)[] = [];
   private readonly max: number;
-  constructor(max: number) {
+  private readonly what: string;
+  constructor(max: number, what: string) {
     this.max = max;
+    this.what = what;
   }
-  private async take(): Promise<void> {
-    if (this.active < this.max) this.active++;
-    else await new Promise<void>((r) => this.waiting.push(r));
+  private async take(signal?: AbortSignal): Promise<void> {
+    if (this.active < this.max) {
+      this.active++;
+      return;
+    }
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = (): void => {
+        const i = this.waiting.indexOf(enter);
+        if (i < 0) return;
+        this.waiting.splice(i, 1);
+        reject(new NotRun(`${this.what} are all held by other calls`));
+      };
+      // Handed the slot of a task that ended (release): the slot passes on without being counted free.
+      const enter = (): void => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      };
+      this.waiting.push(enter);
+      if (signal?.aborted) onAbort();
+      else signal?.addEventListener("abort", onAbort, { once: true });
+    });
   }
   private release(): void {
     const next = this.waiting.shift();
     if (next) next();
     else this.active--;
   }
-  async run<T>(f: () => Promise<T>): Promise<T> {
-    await this.take();
+  async run<T>(f: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    await this.take(signal);
     try {
       return await f();
     } finally {
@@ -121,10 +172,10 @@ class Gate {
     }
   }
   /** Runs `f` holding every slot: after the tasks running now, before the ones that arrive later. */
-  async runAll<T>(f: () => Promise<T>): Promise<T> {
+  async runAll<T>(f: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     let held = 0;
     try {
-      for (; held < this.max; held++) await this.take();
+      for (; held < this.max; held++) await this.take(signal);
       return await f();
     } finally {
       for (; held > 0; held--) this.release();
@@ -149,12 +200,14 @@ export class WorkspaceSession {
   private readonly cmds = new Map<number, Cmd>();
   /** Log bytes of each shell call the session has seen, so shell_status returns only what is new. */
   private readonly seen = new Map<number, number>();
-  private readonly gate = new Gate(WORKSPACE_LIMITS.execs);
+  private readonly gate = new Gate(WORKSPACE_LIMITS.execs, "the workspace's exec slots");
   /** Each model run's exec slots, inside the workspace's. */
   private readonly runGates = new Map<number | null, Gate>();
   private readonly pathLocks = new Map<string, Promise<void>>();
   /** The wait for the workspace to be ready that the session's calls share. */
   private ready: Promise<void> | null = null;
+  /** The workspace's state as that wait last read it. */
+  private readyState: string | null = null;
   /** When each row started, so the row's settling keeps the first time. */
   private readonly startedAt = new Map<number, string | null>();
 
@@ -164,8 +217,11 @@ export class WorkspaceSession {
     this.workspaceId = workspaceId;
   }
 
-  /** Runs tool `name` with `args` for the queued workspace_calls row `row` and returns its result; never throws for a tool error. */
-  async call(name: string, args: unknown, row: number): Promise<WorkspaceToolResult> {
+  /**
+   * Runs tool `name` with `args` for the queued workspace_calls row `row` and returns its result; never throws for a tool error.
+   * `waitUntil` (epoch ms, default WAIT_LIMIT.ms from now) ends the waits before the call's exec starts: past it the call is not run.
+   */
+  async call(name: string, args: unknown, row: number, o: { waitUntil?: number } = {}): Promise<WorkspaceToolResult> {
     await (this.loaded ??= this.load().catch((e: unknown) => {
       this.loaded = null;
       throw e;
@@ -183,24 +239,41 @@ export class WorkspaceSession {
       out = { text: `refused: the session's ${SESSION_LIMITS.calls} workspace tool calls are used up; submit your work`, isError: true };
     } else {
       counted.add(row);
+      // The waits before the exec end at the call's wait limit; the exec itself has its own limits.
+      const waits = new AbortController();
+      const timer = setTimeout(() => waits.abort(), Math.max(0, (o.waitUntil ?? Date.now() + WAIT_LIMIT.ms) - Date.now()));
       try {
         if (!isToolName(name)) throw new Refused(`there is no workspace tool ${JSON.stringify(name.slice(0, 64))}`);
         const checked = checkArgs(name, args);
-        await this.whenReady();
+        // The shared wait goes on for the calls after this one.
+        await unlessAborted(this.whenReady(), waits.signal, () => `the workspace is coming back${this.readyState ? ` (${this.readyState})` : ""}`);
         // A tool that needs the dependencies waits for the seed's fetch, which runs beside the model call.
-        const held = NEEDS_DEPENDENCIES.has(name) ? await seedFetchWait(this.db, this.workspaceId) : null;
-        out = held !== null ? { text: held, isError: true } : await this.run(name, checked, row);
+        const held = NEEDS_DEPENDENCIES.has(name) ? await seedFetchWait(this.db, this.workspaceId, { signal: waits.signal }) : null;
+        out = held !== null ? { text: held, isError: true } : await this.run(name, checked, row, waits.signal);
       } catch (e) {
         if (e instanceof Refused || e instanceof ArgError) out = { text: `refused: ${e.message}`, isError: true };
-        else {
+        else if (e instanceof NotRun) {
           state = "failed";
-          out = { text: `failed: ${cleanOutput(Buffer.from(String(e instanceof Error ? e.message : e))).slice(0, 2000)}`, isError: true, ...(isWorkspaceInfra(e) && { infra: true as const }) };
+          out = { text: `not run: ${e.message} (it waited ${seconds(WAIT_LIMIT.ms)}); call it again`, isError: true };
+        } else {
+          state = "failed";
+          out = {
+            text: `failed: ${cleanOutput(Buffer.from(String(e instanceof Error ? e.message : e))).slice(0, 2000)}`, isError: true, ...(isWorkspaceInfra(e) && { infra: true as const }),
+            // The exec into the pod did not start in either try: the cluster's exec failed, not the workspace.
+            ...(e instanceof ExecStartError && { layer: "cluster" as const, start: "exec" as const }),
+          };
         }
+      } finally {
+        clearTimeout(timer);
       }
     }
-    const { acct, infra, layer, ...result } = out;
+    const { acct, infra, layer, start, ...result } = out;
     const at = new Date().toISOString();
-    await markCalls(this.db, [{ id: row, set: { state, result: JSON.stringify({ ...result, ...(acct ? { acct } : {}), ...(infra && { infra, ...(layer && { layer }) }) }), started_at: this.startedAt.get(row) ?? at, finished_at: at } }]);
+    // Only a row still open: one the relay already answered (its deadline passed) keeps what the session was told.
+    await markCalls(this.db, [{
+      id: row, where: ["queued", "running"],
+      set: { state, result: JSON.stringify({ ...result, ...(acct ? { acct } : {}), ...(infra && { infra, ...(layer && { layer }) }), ...(start && { start }) }), started_at: this.startedAt.get(row) ?? at, finished_at: at },
+    }]);
     this.startedAt.delete(row);
     await this.touch();
     return result;
@@ -270,6 +343,7 @@ export class WorkspaceSession {
     const from = Date.now();
     for (;;) {
       const w = (await loadWorkspaces(this.db, { ids: [this.workspaceId] })).get(this.workspaceId);
+      this.readyState = w?.state ?? null;
       if (w?.state === "ready") return;
       if (!w || w.state === "ended" || w.state === "failed") throw new Refused(`the workspace is ${w?.state ?? "gone"}${w?.error ? ` (${w.error})` : ""}; submit your work`);
       if (w.state === "parked" && !await resumeWorkspace(this.db, this.workspaceId)) throw new Refused(`the workspace could not be resumed${w.error ? ` (${w.error})` : ""}; submit your work`);
@@ -288,58 +362,63 @@ export class WorkspaceSession {
     return (await loadToolCalls(this.db, this.workspaceId, { id }))[0];
   }
 
-  /** Marks the row running once its exec starts. */
+  /**
+   * Marks the row running once its exec starts. Its deadline is the exec's time limit, plus CALL_GRACE_MS, plus both tries of
+   * the exec's start (EXEC_START).
+   */
   private async begin(row: number, timeoutMs: number, n: number | null = null): Promise<void> {
     const at = new Date();
     const started = this.startedAt.get(row) ?? at.toISOString();
     this.startedAt.set(row, started);
-    await markCalls(this.db, [{ id: row, set: { state: "running", ...(n !== null ? { n } : {}), started_at: started, deadline_at: new Date(at.getTime() + timeoutMs + CALL_GRACE_MS).toISOString() } }]);
+    await markCalls(this.db, [{ id: row, set: { state: "running", ...(n !== null ? { n } : {}), started_at: started, deadline_at: new Date(at.getTime() + timeoutMs + CALL_GRACE_MS + 2 * EXEC_START.ms).toISOString() } }]);
     await this.touch();
   }
 
-  private async exec(argv: string[], opts: ExecOptions): Promise<WsRaw> {
-    return await execHelper(this.db, this.api, this.workspaceId, argv, opts);
+  /** Runs `ws <argv>` in the pod with the start deadline and its one retry (startedHelper); throws ExecStartError when neither try started. */
+  private async exec(argv: string[], opts: ExecOptions): Promise<StartedRaw> {
+    return await startedHelper(this.db, this.api, this.workspaceId, argv, opts);
   }
 
-  /** Runs `f` holding one of its run's exec slots, then one of the workspace's. */
-  private async slot<T>(row: number, f: () => Promise<T>): Promise<T> {
+  /** Runs `f` holding one of its run's exec slots, then one of the workspace's; the waits for them end when `signal` fires. */
+  private async slot<T>(row: number, f: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     const run = this.runs.get(row) ?? null;
     let g = this.runGates.get(run);
-    if (!g) this.runGates.set(run, g = new Gate(SESSION_LIMITS.execs));
-    return await g.run(async () => await this.gate.run(f));
+    if (!g) this.runGates.set(run, g = new Gate(SESSION_LIMITS.execs, "the session's exec slots"));
+    return await g.run(async () => await this.gate.run(f, signal), signal);
   }
 
-  /** Runs `f` holding the path's lock (writes and edits to one path never overlap), then an exec slot. */
-  private async onPath<T>(path: string, row: number, f: () => Promise<T>): Promise<T> {
+  /** Runs `f` holding the path's lock (writes and edits to one path never overlap), then an exec slot; the waits end when `signal` fires. */
+  private async onPath<T>(path: string, row: number, f: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     const prev = this.pathLocks.get(path) ?? Promise.resolve();
     let release!: () => void;
     const held = new Promise<void>((r) => { release = r; });
+    // A call that gives up waiting still holds its place: the calls after it wait for the ones before it.
     const mine = prev.then(() => held);
     this.pathLocks.set(path, mine);
-    await prev;
     try {
-      return await this.slot(row, f);
+      await unlessAborted(prev, signal, () => `another write or edit of ${path} is still running`);
+      return await this.slot(row, f, signal);
     } finally {
       release();
       if (this.pathLocks.get(path) === mine) this.pathLocks.delete(path);
     }
   }
 
-  private async run(name: WorkspaceToolName, a: Args, row: number): Promise<Out> {
+  private async run(name: WorkspaceToolName, a: Args, row: number, signal?: AbortSignal): Promise<Out> {
     switch (name) {
-      case "shell": return await this.slot(row, () => this.shell(a, row));
-      case "shell_status": return await this.slot(row, () => this.shellStatus(a, row));
-      case "shell_kill": return await this.slot(row, () => this.shellKill(a, row));
-      case "read": return await this.slot(row, () => this.read(a, row));
-      case "write": { const p = podPath(a.path as string); return await this.onPath(p, row, () => this.write(p, a, row)); }
-      case "edit": { const p = podPath(a.path as string); return await this.onPath(p, row, () => this.edit(p, a, row)); }
-      case "glob": return await this.slot(row, () => this.glob(a, row));
-      case "grep": return await this.slot(row, () => this.grep(a, row));
-      case "app_start": return await this.slot(row, () => this.appStart(a, row));
-      case "app_stop": return await this.slot(row, () => this.appStop(a, row));
-      case "screenshot": return await this.slot(row, () => this.screenshot(a, row));
+      case "shell": return await this.slot(row, () => this.shell(a, row), signal);
+      case "shell_status": return await this.slot(row, () => this.shellStatus(a, row), signal);
+      case "shell_kill": return await this.slot(row, () => this.shellKill(a, row), signal);
+      case "read": return await this.slot(row, () => this.read(a, row), signal);
+      case "write": { const p = podPath(a.path as string); return await this.onPath(p, row, () => this.write(p, a, row), signal); }
+      case "edit": { const p = podPath(a.path as string); return await this.onPath(p, row, () => this.edit(p, a, row), signal); }
+      case "glob": return await this.slot(row, () => this.glob(a, row), signal);
+      case "grep": return await this.slot(row, () => this.grep(a, row), signal);
+      case "app_start": return await this.slot(row, () => this.appStart(a, row), signal);
+      case "app_stop": return await this.slot(row, () => this.appStop(a, row), signal);
+      case "screenshot": return await this.slot(row, () => this.screenshot(a, row), signal);
       // Every exec slot: no foreground command or other call runs while cargo fetch rewrites Cargo.lock and CARGO_HOME.
-      case "fetch_dependencies": return await this.gate.runAll(() => this.fetchDependencies(a, row));
+      case "fetch_dependencies": return await this.gate.runAll(() => this.fetchDependencies(a, row), signal);
     }
   }
 
@@ -425,7 +504,14 @@ export class WorkspaceSession {
         await workspaceCpu.start(this.workspaceId, workspaceCpuIo(this.db, this.api, this.workspaceId));
       }
       const argv = ["run", String(cmd.n), String(limitSec), "--cwd", cwd, ...(background ? ["--background"] : []), "--", "bash", "-c", a.command as string];
-      r = await this.exec(argv, { ...(a.stdin !== undefined ? { stdin: Buffer.from(a.stdin as string) } : {}), maxOut: RUN_OUT, timeoutMs });
+      const ran = await this.exec(argv, { ...(a.stdin !== undefined ? { stdin: Buffer.from(a.stdin as string) } : {}), maxOut: RUN_OUT, timeoutMs });
+      r = ran;
+      // The second try of the start found the call number used: the first try did start the command after all. It is
+      // followed, never run twice.
+      if (ran.retried && ran.header?.kind === "error" && ran.header.code === "conflict") {
+        if (background) return { text: JSON.stringify({ id: row }), acct: { bg: 1, limit: limitSec } };
+        r = await this.follow(cmd, (await this.exec(["status", String(cmd.n), "--since", NO_OUTPUT], { maxOut: SMALL_OUT, timeoutMs: 30_000 })).header);
+      }
     } catch (e) {
       this.cmds.delete(row);
       this.heavyEnded(cmd);
@@ -457,14 +543,22 @@ export class WorkspaceSession {
     const startMs = prior.started_at ? Date.parse(prior.started_at) : Date.now();
     const cmd = this.cmds.get(row) ?? { n, run: this.runs.get(row) ?? null, startMs, limitMs: Number(a.timeout_sec ?? 120) * 1000, endMs: null, background: false };
     this.cmds.set(row, cmd);
+    return await this.foregroundResult(row, cmd, await this.follow(cmd, st.header));
+  }
+
+  /**
+   * Follows foreground command `cmd`, which runs in the pod without this call's exec stream (a restart, or a start whose first
+   * try did start it), from its status `h` until it ends or its limit passes, kills it then, and returns its final status.
+   */
+  private async follow(cmd: Cmd, h: WsHeader | null): Promise<WsRaw> {
+    const n = cmd.n;
     const deadline = cmd.startMs + cmd.limitMs + JOB_GRACE_MS;
-    let h: WsHeader | null = st.header;
     while (h?.kind === "status" && h.state === "running" && Date.now() < deadline) {
       const wait = Math.min(300, Math.max(1, Math.ceil((deadline - Date.now()) / 1000)));
       h = (await this.exec(["status", String(n), "--wait", String(wait), "--since", NO_OUTPUT], { maxOut: SMALL_OUT, timeoutMs: wait * 1000 + JOB_GRACE_MS })).header;
     }
     if (h?.kind === "status" && h.state === "running") await this.exec(["kill", String(n)], { maxOut: SMALL_OUT, timeoutMs: 30_000 });
-    return await this.foregroundResult(row, cmd, await this.exec(["status", String(n)], { maxOut: RUN_OUT, timeoutMs: 30_000 }));
+    return await this.exec(["status", String(n)], { maxOut: RUN_OUT, timeoutMs: 30_000 });
   }
 
   /** The result of a foreground command from its final status; one the job lost track of is killed first. */
@@ -642,7 +736,8 @@ export class WorkspaceSession {
     const to = a.new_string as string;
     if (!from) throw new Refused("old_string is empty; use write to create or replace a whole file");
     if (from === to) throw new Refused("old_string and new_string are the same");
-    await this.begin(row, 60_000);
+    // Two execs: the read and the write.
+    await this.begin(row, 120_000);
     const cur = await this.exec(["cat", p, String(FILE_MAX_BYTES)], { maxOut: FILE_MAX_BYTES + SMALL_OUT, timeoutMs: 60_000 });
     const h = cur.header;
     if (h?.kind === "error" && h.code === "nofile") throw new Refused(`${h.message}; create it with write`);
@@ -662,7 +757,15 @@ export class WorkspaceSession {
     const next = Buffer.from(replaced.text);
     if (next.length > FILE_MAX_BYTES) throw new Refused(`the edit would make ${p} larger than ${FILE_MAX_BYTES} bytes`);
     const put = await this.exec(["put", p, "--expect", sha!], { stdin: next, maxOut: SMALL_OUT, timeoutMs: 60_000 });
-    if (put.header?.kind === "error" && put.header.code === "conflict") throw new Refused(`${p} changed while the edit ran; read it again and redo the edit`);
+    if (put.header?.kind === "error" && put.header.code === "conflict") {
+      // The write's second try found the file changed: by its own first try, when the file now holds the edit.
+      const now = put.retried ? await this.exec(["cat", p, String(FILE_MAX_BYTES)], { maxOut: FILE_MAX_BYTES + SMALL_OUT, timeoutMs: 60_000 }) : null;
+      const nextSha = createHash("sha256").update(next).digest("hex");
+      if (now?.header?.kind === "ok" && now.header.fields[1] === nextSha) {
+        return { text: `replaced ${replaced.count} ${replaced.count === 1 ? "occurrence" : "occurrences"} in ${p}; ${next.length} bytes (sha256 ${nextSha})` };
+      }
+      throw new Refused(`${p} changed while the edit ran; read it again and redo the edit`);
+    }
     if (put.header?.kind !== "ok") return helperFailure(put, `cannot write ${p}`);
     return { text: `replaced ${replaced.count} ${replaced.count === 1 ? "occurrence" : "occurrences"} in ${p}; ${put.header.fields[0]} bytes (sha256 ${put.header.fields[1]})` };
   }
