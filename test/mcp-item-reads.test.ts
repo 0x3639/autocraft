@@ -185,19 +185,24 @@ test("get_item gives a maintainer the running task's tries with their transcript
     await db.run(db.k.insertInto("main.task_runs").values([
       { task_id: taskId, try: 1, runner_login: "mira", call_id: "811", claimed_at: T, ended_at: "2026-11-05T00:10:00Z", end_kind: "infra", layer: "runner", turns: 1, cost: 0 },
       { task_id: taskId, try: 2, runner_login: "mira", call_id: "812", claimed_at: "2026-11-05T00:20:00Z", turns: 0, cost: 0 },
+      // Try 3 is claimed and has made no call yet: no transcript, and no header line of its own.
+      { task_id: taskId, try: 3, runner_login: "mira", call_id: null, claimed_at: "2026-11-05T00:30:00Z", turns: 0, cost: 0 },
     ] as never));
   });
   const maintainer = { ...as("mia", "maintainer"), baseUrl: "https://auto.example" };
   const got = await call("get_item", { item: "photocraft#1" }, maintainer);
   assert.equal(got.isError, false, got.text);
   const tries = data(got.text).task.tries as { try: number; endedAt: string | null; transcript: string | null }[];
-  assert.deepEqual(tries.map((x) => x.try), [1, 2]);
+  assert.deepEqual(tries.map((x) => x.try), [1, 2, 3]);
   assert.ok(tries[0]!.transcript?.startsWith("https://auto.example/") && tries[0]!.transcript.endsWith("/agents/701/transcript"), tries[0]!.transcript ?? "none");
   assert.ok(tries[1]!.transcript?.endsWith("/agents/702/transcript"), tries[1]!.transcript ?? "none");
-  // The header carries the running try's link, not the ended one's.
+  assert.equal(tries[2]!.transcript, null);
+  // The header carries the latest running try that has a transcript (try 2), not the ended one's and not the one without a call.
   const header = got.text.slice(0, got.text.indexOf("<<<untrusted"));
-  assert.match(header, /\/agents\/702\/transcript/);
+  assert.match(header, /Transcript of try 2 \(live\): \S+\/agents\/702\/transcript/);
   assert.doesNotMatch(header, /\/agents\/701\//);
+  assert.doesNotMatch(header, /Transcript of try 3/);
+  assert.equal(header.match(/\(live\)/g)?.length, 1);
   const viewer = await call("get_item", { item: "photocraft#1" }, { ...as("vic", "viewer"), baseUrl: "https://auto.example" });
   assert.equal(viewer.isError, false, viewer.text);
   assert.equal(data(viewer.text).task.tries, undefined);
