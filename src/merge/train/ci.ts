@@ -28,7 +28,7 @@ import { CAR_BUILD_MAX_MS, CAR_BUILD_RETRY_MIN } from "../../stages/registry.ts"
 import { hasKnownBuild } from "../../task/build-check.ts";
 import { BatchGit } from "../batch-git.ts";
 import { getBatch, MAX_BUILD_TRIES, updateBatch } from "../batch-store.ts";
-import { approveBatchRuns, markReread } from "../ci-approval.ts";
+import { approveBatchRuns, markReread, STALE_RUNS_NOTE } from "../ci-approval.ts";
 import { repoHasNoCi } from "../no-ci.ts";
 import type { Car, CarCheck, CarCi, CarCiReading, CarCiState, CarRun, FirstFailure, TipGreen, TrainDeps } from "./types.ts";
 
@@ -394,15 +394,19 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     return queue(task.id);
   }
 
-  /** Approves the fork runs GitHub holds on the car's PR (its members were reviewed at their car heads), unless GitHub refused the identity. */
-  async function approveRuns(car: Car): Promise<void> {
-    if (!car.pr) return;
+  /**
+   * Approves the fork runs GitHub holds on the car's PR (its members were reviewed at their car heads), unless GitHub refused the
+   * identity. Returns what approveBatchRuns did, or null when it was not called.
+   */
+  async function approveRuns(car: Car): Promise<string | null> {
+    if (!car.pr) return null;
     const stored = (await loadRunApprovals(db, [{ repo: car.repo, number: car.pr.number }])).get(`${car.repo}#${car.pr.number}@${car.tip}`);
-    if (stored && RUNS_DENIED in stored.failed) return;
+    if (stored && RUNS_DENIED in stored.failed) return null;
     await markReread(db, car.repo, car.pr.number, car.tip, at());
     const did = await approveBatchRuns(db, { w, exec: deps.exec, live: liveOf(db, deps.querier) }, { repo: car.repo, number: car.pr.number, head: car.tip },
       car.members.map((m) => ({ number: m.number, head: m.head })));
     log(`  ${car.branch}: fork runs: ${did}`);
+    return did;
   }
 
   async function cancel(car: Car): Promise<void> {
@@ -470,7 +474,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     async read(car) {
       const { facts, judged, rules } = await judgeAt(car.repo, car.tip);
       if (judged.state === "none" && await repoHasNoCi(db, car.repo)) return tipBuild(car);
-      if (judged.state === "approval") await approveRuns(car);
+      const approved = judged.state === "approval" ? await approveRuns(car) : null;
       const runs: CarRun[] = facts.runs.map((r) => ({
         runId: r.id, workflow: r.name, createdAt: r.createdAt, startedAt: r.startedAt, completedAt: r.completedAt,
         conclusion: r.status === "completed" ? r.conclusion : null, cancelled: r.conclusion === "cancelled",
@@ -483,6 +487,10 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       if (judged.first && car.firstFailedAt === null) { set.firstFailedAt = judged.first.at; set.failedJob = judged.first.job; }
       // A note about a check that did not report is true until one does: the first check that reports takes it off.
       if (judged.state !== "none" && !judged.unreported && (car.summary?.startsWith(SILENT_NOTE) || car.summary?.startsWith(UNREPORTED_NOTE))) set.summary = null;
+      // Runs GitHub keeps at action_required after it stopped accepting their approval: a person acts, and the note says so until
+      // the tip leaves `approval`.
+      if (approved === STALE_RUNS_NOTE) { if (car.summary !== STALE_RUNS_NOTE) set.summary = STALE_RUNS_NOTE; }
+      else if (judged.state !== "approval" && car.summary?.startsWith(STALE_RUNS_NOTE)) set.summary = null;
       if (Object.keys(set).length) await updateCars(db, car.repo, [{ id: car.id, at: at(), set }]);
       return { state: judged.state, runs, first: judged.first, at: at(), ended: judged.ended, ...(judged.unreported ? { unreported: judged.unreported } : {}) };
     },
