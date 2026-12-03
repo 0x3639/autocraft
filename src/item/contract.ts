@@ -249,9 +249,10 @@ export type BackoffWait =
   | (WaitBase<"backoff", { ci: string }> & { ref: `item:${ItemId}`; until: string });
 /**
  * `ends`: what ends the wait. `check`: the layer's health check passing after the task's last failure, not before `until` (the
- * end of its backoff, infraRetryMs); `deploy`: new code (AutoCraft's own fault, layer `harness`); `time`: a layer with no stored
- * check is tried again at `until`, an hour after the last failure. Without it: while the layer's check fails. `until` is in the
- * detail, as a `ci` wait's `reportBy` is: the time-due re-check (waitsDue) re-plans the item then.
+ * end of its backoff, infraRetryMs; left out once the wait is planned past it); `deploy`: new code (AutoCraft's own fault, layer
+ * `harness`); `time`: a layer with no stored check is tried again at `until`, an hour after the last failure. Without `ends`:
+ * while the layer's check fails. `until` is in the detail, as a `ci` wait's `reportBy` is: the time-due re-check (waitsDue)
+ * re-plans the item then.
  */
 export type InfraWait = WaitBase<"infra", { layer: HealthLayer; taskId?: number; error?: string; ends?: "check" | "deploy" | "time"; until?: string }>;
 export type Wait = CiWait | RunnerWait | PodWait | GithubWait | AuthorWait | ItemWait | AccessWait | PausedWait | BackoffWait | InfraWait;

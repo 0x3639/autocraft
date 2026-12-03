@@ -2,7 +2,7 @@
 // Each layer with a health check has a probe here; the item step runs them and stores what they find
 // (src/runner/core-health.ts), and an infra wait reads the stored result, so every job sees the same health.
 import type { Db } from "../db/index.ts";
-import { KubeError, passingStatus } from "../build/kube-api.ts";
+import { KubeError, passingStatus, type KubeApi } from "../build/kube-api.ts";
 import { AnswerTimeout, hasConnectionLost, isLockTimeout, isConflict } from "../db/errors.ts";
 import type { HealthLayer, InfraLayer } from "../task/contract.ts";
 
@@ -59,28 +59,54 @@ async function sessionEnvUsable(db: Db): Promise<boolean> {
   return !!env && env.health?.state !== "fail";
 }
 
-/** Longest one exec of the workspace check may take; two fit in PROBE_TIMEOUT_MS. */
-const WORKSPACE_EXEC_MS = 5_000;
+/**
+ * Longest the workspace check gives one workspace, over the pod check, the exec connection and the command together; two fit
+ * in PROBE_TIMEOUT_MS.
+ */
+const WORKSPACE_TRY_MS = 6_000;
+
+/**
+ * Runs `true` in workspace `id`. True when it ran; false when the workspace's infrastructure failed (isWorkspaceInfra, a lost
+ * exec stream, or no answer within WORKSPACE_TRY_MS); null when the workspace failed for its own reasons (its pod ran out of
+ * memory, was evicted or is not the one its row names), which says nothing about the layer.
+ */
+async function tryWorkspace(db: Db, api: KubeApi, id: number): Promise<boolean | null> {
+  const { execInWorkspace, isWorkspaceInfra } = await import("../build/workspaces.ts");
+  const ran = execInWorkspace(db, api, id, ["true"], { maxOut: 1024, timeoutMs: WORKSPACE_TRY_MS, connectTimeoutMs: WORKSPACE_TRY_MS }).then(
+    (r) => (r.exitCode === 0 ? true : r.transport ? false : null),
+    (e: unknown) => (isWorkspaceInfra(e) ? false : null),
+  );
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), WORKSPACE_TRY_MS); });
+  try {
+    return await Promise.race([ran, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /**
  * The workspace layer works: the session environment is usable and a command runs in a ready workspace of it. The two newest
- * ready workspaces are tried, so one parked or ended during the check does not fail it. With none ready there is nothing to
- * run in: the check passes, and a workspace that gets ready ends a workspace wait itself (Facts.pods.readyAt).
+ * ready workspaces are tried, so one parked or ended during the check does not fail it. It fails only when a try met an
+ * infrastructure failure and none ran; a workspace that failed for its own reasons is skipped. With none to run in the check
+ * passes, and a workspace that gets ready ends a workspace wait itself (Facts.pods.readyAt).
  */
 async function workspaceExecs(db: Db): Promise<boolean> {
   if (!(await sessionEnvUsable(db))) return false;
-  const [{ sessionEnv }, { loadWorkspaces }, { execInWorkspace }, { inClusterApi }] = await Promise.all([
-    import("../task/workspace.ts"), import("../data/build/index.ts"), import("../build/workspaces.ts"), import("../build/kube-api.ts"),
+  const [{ sessionEnv }, { loadWorkspaces }, { inClusterApi }] = await Promise.all([
+    import("../task/workspace.ts"), import("../data/build/index.ts"), import("../build/kube-api.ts"),
   ]);
   const ready = [...(await loadWorkspaces(db, { env: await sessionEnv(db), states: ["ready"] })).keys()].sort((a, b) => b - a).slice(0, 2);
   if (!ready.length) return true;
   const api = inClusterApi();
   if (!api) return false;
+  let failed = false;
   for (const id of ready) {
-    const r = await execInWorkspace(db, api, id, ["true"], { maxOut: 1024, timeoutMs: WORKSPACE_EXEC_MS, connectTimeoutMs: WORKSPACE_EXEC_MS }).catch(() => null);
-    if (r?.exitCode === 0) return true;
+    const ran = await tryWorkspace(db, api, id);
+    if (ran) return true;
+    failed ||= ran === false;
   }
-  return false;
+  return !failed;
 }
 
 /**

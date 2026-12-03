@@ -697,7 +697,8 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
       } else {
         const until = lastMs + infraRetryMs(failures);
         const answered = (check.healthy && Date.parse(check.at) > lastMs) || readySince(f, layer, last);
-        if (nowMs < until || !answered) return infraWait(f, layer, id, error, { ends: "check", until: iso(until) });
+        // Once the backoff has ended the wait names no time: only the layer's answer ends it.
+        if (nowMs < until || !answered) return infraWait(f, layer, id, error, { ends: "check", ...(nowMs < until && { until: iso(until) }) });
       }
     }
   }
