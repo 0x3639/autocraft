@@ -4,7 +4,7 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { triesKey, type By, type ItemKey, type RouteRow, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
-import { STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type RunEnd, type SessionLimit, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
+import { GIVEN_BACK, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type RunEnd, type SessionLimit, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
 import { isStopLayer, STOP_LAYERS, STOPPED_LAYERS, stopsOfRuns, wentOnOfLayer, type TaskStops } from "./stops.ts";
 
 const parse = <T>(text: string | null | undefined, fallback: T): T => {
@@ -287,7 +287,9 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     if (stopped && wentOnOfLayer(r.layer as string) === true) wentOn.set(taskId, before + 1);
     // A stop that could not go on ended the try as a failed one, which raised the task's `tries` as a failed end does.
     const countedStop = stopped && before >= STOPS_CONTINUED_MAX;
-    if (r.end_kind === "infra" && !stopped && !own && (since === null || ended >= since) && !applying) {
+    // A call its bound Task Runner gave back says nothing about the task or a layer (retry.ts): it never counts, also for runs before this rule.
+    const givenBack = r.end_kind === "infra" && r.layer === "runner" && String(r.error ?? "").startsWith(GIVEN_BACK);
+    if (r.end_kind === "infra" && !stopped && !own && !givenBack && (since === null || ended >= since) && !applying) {
       if (unread) e.unread = (e.unread ?? 0) + 1;
       else e.infra += 1;
     }

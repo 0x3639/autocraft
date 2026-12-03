@@ -466,6 +466,8 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["pr_commits", "seen_at", "TEXT"],
   // The AutoCraft image every pod of a build pod run uses, fixed when its first pod is created (src/build/launcher.ts).
   ["build_pod_runs", "image", "TEXT"],
+  // Restarts of a build pod run from its first stage on a new volume when its volume's node stayed full (src/build/launcher.ts).
+  ["build_pod_runs", "restarts", "INTEGER NOT NULL DEFAULT 0"],
 ];
 
 // Indexes on added columns: they can only be created once the column exists.
@@ -623,6 +625,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["item_state", "dropped_work", "TEXT"],
   // 1 while the row's weight is the automatic rule's default, not a number a person gave (src/item/contract.ts ItemRow.weightAuto).
   ["item_state", "weight_auto", "INTEGER NOT NULL DEFAULT 0"],
+  // 1 when a person's `weight` command set the row's weight, so the automatic rule keeps it (src/item/contract.ts ItemRow.weightGiven).
+  ["item_state", "weight_given", "INTEGER NOT NULL DEFAULT 0"],
   // JSON ItemKey[]: the items a person's `after #N` holds the item's work behind until they land (src/item/contract.ts ItemRow.after).
   ["item_state", "after_items", "TEXT NOT NULL DEFAULT '[]'"],
   // 1 for a dependency the item's text states on a line of its own (`Depends on #N`, src/deps/text.ts holdRefs): its work holds

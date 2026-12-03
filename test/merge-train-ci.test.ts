@@ -1,14 +1,15 @@
 // The train's car CI on GitHub (src/merge/train/ci.ts): green only on the exact commit with every check ended and passed, the first
 // failed job found while its run still goes on, and a car's failing set compared with its base's. GitHub is a fake `gh api`.
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { loadCarChecks, loadCars, loadTrain, openBurst, updateCars } from "../src/data/merge/index.ts";
 import { savePrHeadFailures, type CheckFailures } from "../src/data/merge/index.ts";
 import { REPO_SETTINGS, saveSettings } from "../src/data/control/index.ts";
-import type { ExecResult } from "../src/github/exec.ts";
+import { exec, type ExecResult } from "../src/github/exec.ts";
 import type { Querier } from "../src/mirror.ts";
-import { githubCarCi, judgeTip, SILENT_NOTE, type TipFacts } from "../src/merge/train/ci.ts";
+import { githubCarCi, judgeTip, SILENT_NOTE, TIP_MISSING, type TipFacts } from "../src/merge/train/ci.ts";
 import { STALE_RUNS_NOTE } from "../src/merge/ci-approval.ts";
 import { ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
 import { coreOn } from "./helpers/core.ts";
@@ -134,6 +135,26 @@ test("a car's failing set counts only failures its base does not have", async ()
   assert.deepEqual(newAgainst(await failing(1), base), [], "the base's own failure is not new");
   assert.deepEqual(newAgainst(await failing(2), base).map((f) => f.id), ["lexer::eof"], "a failure the base does not have is new");
   assert.equal(newAgainst(await failing(3), await failing(3)).length, 1, "a failure that names nothing to compare is always new");
+});
+
+test("a car whose tip is not in the git cache does not start: nothing reaches GitHub and the cache directory is made", async () => {
+  const { db, deps } = await setup({});
+  const gh: string[] = [];
+  const reads: string[] = [];
+  const git: TrainDeps["exec"] = async (cmd, args, o) => {
+    if (cmd !== "git") { gh.push(args.join(" ")); return { code: 1, stdout: "", stderr: "no GitHub in this test" }; }
+    return exec(cmd, args, o);
+  };
+  const querier = { query: async (q: string) => { reads.push(q); throw new Error("no GitHub in this test"); } } as unknown as Querier;
+  const root = tmpdir("train-ci-empty");
+  const [car] = await openBurst(db, [{ repo: "app", base: sha("0"), tip: sha("1"), below: null, root: sha("0"), members: [{ number: 5, head: sha("5"), resolved: false }] }], NOW, "t");
+  const r = await githubCarCi(db, { ...deps, exec: git, querier, root }).start(car!);
+  assert.deepEqual(r, { ok: false, error: TIP_MISSING });
+  assert.ok(existsSync(join(root, "app")), "git ran in a cache directory that exists");
+  assert.deepEqual(gh, [], "no gh command ran");
+  assert.deepEqual(reads, [], "no GitHub read ran");
+  const pushes = await db.all(db.k.selectFrom("audit").select("action").where("action", "=", "batch-push"));
+  assert.equal(pushes.length, 0, "no push was recorded");
 });
 
 test("a failed tip has ended only when nothing on it still goes, waits for approval or is a required check that never reported", () => {

@@ -185,7 +185,7 @@ One item pane (`ItemPane`), the same beside the Items list (split) and on the it
 - Throughput: 24 hourly columns in one hue with a dashed average line and a hover readout, drawn at the container's pixel width so labels stay at type size.
 - By repo: a table with sortable headers. Repo names link to Items filtered to that repo. On phones, one compact row per repo.
 - Work of the last 7 days: one row per task kind with how its tasks ended.
-- Inference cost (operators and maintainers): period chips, three stat cards, stacked daily spend columns by model with a legend of totals, and tabs for the table by model, step or repo; phones keep calls and spend and drop the token columns.
+- Inference cost (operators and maintainers): period chips, three stat cards, stacked daily spend columns by step or by model (chips, step first) with a legend of totals, bars of cost per call and of tokens in and out by step, and tabs for the table by model, step or repo; phones keep calls and spend and drop the token columns.
 - Details, a folded panel: one small column chart of model calls per step, and the same totals as a table.
 
 Charts are hand-written SVG and HTML (no chart library): every bar has a 2 px surface gap, series are identified by legend and direct labels, never colour alone, and hover shows exact values.
