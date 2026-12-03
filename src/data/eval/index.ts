@@ -148,7 +148,7 @@ export async function loadEvalIssues(db: Db, repo: string, label: string): Promi
   const since = open.reduce((m, r) => (r.created_at && r.created_at < m ? r.created_at : m), open[0]!.created_at ?? "");
   const comments: EvalIssueRows["comments"] = [];
   for (const part of kx.chunks(numbers)) {
-    for (const c of await q.all(q.k.selectFrom("comments").select(["number", "author"]).where("repo", "=", repo).where(kx.inList(db, "number", part)))) comments.push({ number: Number(c.number), author: c.author });
+    for (const c of await q.all(q.k.selectFrom("comments").select(["number", "author"]).where("repo", "=", repo).where(kx.inList(db, "number", part, "bigint")))) comments.push({ number: Number(c.number), author: c.author });
   }
   const merged = await q.all(q.k.selectFrom("items")
     .select((eb) => ["number", "merged_at", "author", "closing_issues", "text_refs",
