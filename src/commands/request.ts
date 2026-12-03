@@ -25,6 +25,7 @@ import { Client, readItemNow } from "../mirror.ts";
 import { t } from "../i18n/index.ts";
 import { canActMany, permKey, PERM_READ_TTL } from "../data/access/index.ts";
 import { loadTrackedRepos, setting, SETTINGS } from "../data/control/index.ts";
+import { listItems } from "../data/mirror/index.ts";
 import { addNotes, eventApplied, loadMessage, saidEventOf, noteAudience, questionsOf, loadQuestion } from "../data/item/index.ts";
 import { enqueueJobs } from "../data/jobs/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
@@ -58,6 +59,8 @@ export type RequestStore = {
    * item in the repo, "unreadable" when the read failed.
    */
   fetch(db: Db, item: ItemKey): Promise<FetchOutcome>;
+  /** Whether the mirror already holds the item's row (an item first seen closed has one, and no item core). */
+  stored(db: Db, item: ItemKey): Promise<boolean>;
   question(db: Db, id: number): Promise<Question | null>;
   questions(db: Db, item: ItemKey): Promise<Question[]>;
   quiet(db: Db, items: ItemKey[]): Promise<ReadonlySet<string>>;
@@ -142,6 +145,7 @@ const STORE: RequestStore = {
   tracked: async (db) => new Set((await loadTrackedRepos(db)).keys()),
   facts: loadFacts,
   fetch: fetchItem,
+  stored: async (db, item) => (await listItems(db, { repos: [item.repo], numbers: [item.number] }, "ref")).length > 0,
   question: loadQuestion,
   questions: questionsOf,
   quiet: async (db, items) => loadQuiet(db, items.map((i) => itemId(i))),
@@ -196,20 +200,28 @@ const noReaderLine = (): string =>
 const refOf = (k: ItemKey): string => `${k.repo}#${k.number}`;
 const sameItem = (a: ItemKey, b: ItemKey): boolean => a.repo === b.repo && a.number === b.number;
 
+/** How many unread items one request reads from GitHub; one that names more is refused for the rest, which a later request can read. */
+export const MAX_READS_PER_REQUEST = 3;
+
 /**
  * The item's facts; an item of a tracked repo the mirror has not read yet (one opened since its last read) is read from GitHub
- * now and stored first. Else the refusal, which says whether GitHub has no such item, the item was closed before AutoCraft
- * tracked it (the mirror starts no item core for one it first sees closed), or GitHub could not be read.
+ * now and stored first, while the request's `reads.left` lasts. Else the refusal, which says whether GitHub has no such item, the
+ * item was closed before AutoCraft tracked it (the mirror holds its row and starts no item core for one it first sees closed:
+ * no read is made for it), the request has read its share, or GitHub could not be read.
  */
-async function factsOrRead(db: Db, s: RequestStore, key: ItemKey, now: string): Promise<{ facts: Facts } | { refused: { code: RefusedCode; line: string } }> {
+async function factsOrRead(db: Db, s: RequestStore, key: ItemKey, now: string, reads: { left: number }): Promise<{ facts: Facts } | { refused: { code: RefusedCode; line: string } }> {
   const known = await s.facts(db, key, now);
   if (known) return { facts: known };
   const ref = refOf(key);
+  const closed = { refused: { code: "not-found" as const, line: t("{ref} was closed before AutoCraft tracked it.", { ref }) } };
+  if (await s.stored(db, key)) return closed;
+  if (reads.left <= 0) return { refused: { code: "not-found", line: t("AutoCraft has not read {ref} yet, and this request has read as many items from GitHub as it may. Send it again in a minute.", { ref }) } };
+  reads.left -= 1;
   const read = await s.fetch(db, key);
   if (read === "gone") return { refused: { code: "not-found", line: t("GitHub has no issue or pull request {ref}.", { ref }) } };
   if (read === "unreadable") return { refused: { code: "not-found", line: t("AutoCraft could not read {ref} from GitHub just now. Send it again in a minute.", { ref }) } };
   const facts = await s.facts(db, key, now);
-  return facts ? { facts } : { refused: { code: "not-found", line: t("{ref} was closed before AutoCraft tracked it.", { ref }) } };
+  return facts ? { facts } : closed;
 }
 
 /** The tracked repo a written name (`name` or `owner/name`) is, or null. */
@@ -460,6 +472,7 @@ export async function request(db: Db, req: Request, o: RequestOptions = {}): Pro
   if (!written.length) return refused("not-found", t("Name the item: write the command on it, or list it after a colon (merge: repo#12)."));
   const results: ItemResult[] = [];
   const targets: Target[] = [];
+  const reads = { left: MAX_READS_PER_REQUEST };
   for (const w of written) {
     const repo = trackedRepo(tracked, w.repo);
     const key = { repo: repo ?? w.repo.split("/").pop()!, number: w.number };
@@ -467,7 +480,7 @@ export async function request(db: Db, req: Request, o: RequestOptions = {}): Pro
     if (!repo) { results.push({ item: key, ok: false, code: "not-tracked", line: t("AutoCraft does not track {repo}.", { repo: w.repo }) }); continue; }
     const no = await s.refusal(db, login, repo, now, o.canWrite);
     if (no) { results.push({ item: key, ok: false, ...no }); continue; }
-    const known = await factsOrRead(db, s, key, now);
+    const known = await factsOrRead(db, s, key, now, reads);
     if ("refused" in known) { results.push({ item: key, ok: false, ...known.refused }); continue; }
     targets.push({ key, facts: known.facts });
   }
@@ -588,7 +601,7 @@ async function noteOn(db: Db, req: Request, s: RequestStore, o: RequestOptions, 
   const item = { repo, number: items[0]!.number };
   const no = await s.refusal(db, by.login, repo, by.at, o.canWrite);
   if (no) return refused(no.code, no.line);
-  const known = await factsOrRead(db, s, item, by.at);
+  const known = await factsOrRead(db, s, item, by.at, { left: MAX_READS_PER_REQUEST });
   if ("refused" in known) return refused(known.refused.code, known.refused.line);
   // A note reaches only people who may read the item: never a login outside AutoCraft or the repo, nor a viewer on a quiet item.
   const audience = await s.audience(db, repo, named, (await s.quiet(db, [item])).size > 0);

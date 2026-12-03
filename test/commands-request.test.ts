@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { applyCommands, seenHeadOf } from "../src/commands/apply.ts";
-import { readMessage, request, type FetchOutcome, type RequestOptions, type RequestStore } from "../src/commands/request.ts";
+import { MAX_READS_PER_REQUEST, readMessage, request, type FetchOutcome, type RequestOptions, type RequestStore } from "../src/commands/request.ts";
 import type { Request } from "../src/commands/contract.ts";
 import type { Facts, ItemEvent, ItemRow, Part, Question, Reduced, View } from "../src/item/contract.ts";
 import type { SessionReport, Task, TaskSpec } from "../src/task/contract.ts";
@@ -39,6 +39,7 @@ function world(row: ItemRow, question: Question | null, o: { asked?: Question; a
   const events: ItemEvent[] = [];
   const fetched: string[] = [];
   let known = o.unread === undefined;
+  let stored = known;
   const tasks: TaskSpec[] = [];
   const notes: string[][] = [];
   const queued: { item: { repo: string; number: number }; key: string }[] = [];
@@ -49,9 +50,10 @@ function world(row: ItemRow, question: Question | null, o: { asked?: Question; a
     facts: async () => (known ? factsOf(state.row, state.question, o.asker) : null),
     fetch: async (_db, item) => {
       fetched.push(`${item.repo}#${item.number}`);
-      if (o.unread === "stored") known = true;
+      if (o.unread === "stored") known = stored = true;
       return o.unread ?? "stored";
     },
+    stored: async () => stored,
     question: async (_db, id) => (o.asked?.id === id ? o.asked : null),
     questions: async () => (o.asked ? [o.asked] : []),
     quiet: async () => new Set(),
@@ -344,12 +346,34 @@ test("an unread item GitHub has no record of, one closed before AutoCraft tracke
   }
   // Stored, yet no item core: GitHub had it closed when AutoCraft first read it.
   const closed = world(rowOf(), null, { unread: "gone" });
-  closed.store.fetch = async () => "stored";
+  closed.store.fetch = async () => { closed.fetched.push("read"); return "stored"; };
   const c = await send("review", closed);
   assert.equal(c.kind === "refused" && c.code, "not-found");
   lines.push(c.kind === "refused" ? c.line : "");
   assert.equal(new Set(lines).size, 3, "each case says what happened");
   assert.ok(lines.every((l) => l.includes("photocraft#12")));
+});
+
+test("an item the mirror stores without facts is refused as closed on every command, with no GitHub read", async () => {
+  const w = world(rowOf(), null, { unread: "gone" });
+  w.store.stored = async () => true;
+  const lines = new Set<string>();
+  for (const text of ["review", "merge"]) {
+    const r = await send(text, w);
+    assert.equal(r.kind === "refused" && r.code, "not-found");
+    lines.add(r.kind === "refused" ? r.line : "");
+  }
+  assert.deepEqual(w.fetched, []);
+  assert.equal(lines.size, 1);
+});
+
+test("one request reads only a few unread items from GitHub and refuses the rest as not found", async () => {
+  const w = world(rowOf(), null, { unread: "gone" });
+  const numbers = Array.from({ length: MAX_READS_PER_REQUEST + 3 }, (_, i) => 100 + i);
+  const r = await send(`merge: ${numbers.map((n) => `photocraft#${n}`).join(" ")}`, w);
+  assert.equal(r.kind, "refused");
+  assert.equal(w.fetched.length, MAX_READS_PER_REQUEST, "the reads stop at the cap");
+  assert.ok(r.kind === "refused" && r.line.includes(`photocraft#${numbers.at(-1)}`));
 });
 
 test("an untracked repo and a sender who may not act are refused before any GitHub read", async () => {
