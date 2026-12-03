@@ -57,7 +57,7 @@ for (const dialect of dialects()) {
 
   test(`noteDrops: statements do not grow with the number of drops (${dialect})`, async () => {
     await expectFlat(unit(dialect, async (db, n) => {
-      // One login: drops across two users' runners are an outage and are not counted.
+      // Several credentials of one user: drops of two or more logins in one window count as an outage and record nothing.
       const drops = Array.from({ length: n }, (_, i) => ({ tokenId: i + 1, login: "u0", callId: i + 1 }));
       assert.deepEqual(await noteDrops(db, drops, NOW), []);
       const q = queryDb(db);

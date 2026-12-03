@@ -8,6 +8,7 @@ import { gh as ghRead } from "../task/review/diff.ts";
 import { readFailure, type CiFailure, type CompareRead, type FailedCheck, type Reading } from "../task/ci-logs.ts";
 import { crashed, failedTargets, summaryTests, testLocations } from "../core/failure-locations.ts";
 import { optionalChecks } from "../optional-checks.ts";
+import { optionalMatcher } from "../core/optional-checks.ts";
 import { failureIds, failureKey, loadMainFailures, loadPrHeadFailures, saveMainFailures, savePrHeadFailures, type CheckFailures, type CheckRun } from "../data/merge/index.ts";
 import { loadLatestMainHeads, loadMainCiAt, loadMainHeadTimes } from "../data/mirror/index.ts";
 import { logSignals } from "../task/ci-triage.ts";
@@ -114,7 +115,8 @@ export function checkLabel(name: string): string {
 async function mainFailures(db: Db, gh: Gh, repo: string, sha: string, optional: string[], at: string): Promise<{ keys: HeadFailures } | { why: string; permanent: boolean }> {
   const stored = await loadMainFailures(db, repo, sha);
   // A head turns red at its first failed gate check, while the rest still run: a check that failed after the read is read again.
-  const late = stored?.state === "read" ? (await failedNamesAt(db, repo, sha)).filter((n) => !optional.includes(n) && !(n in stored.keys)) : [];
+  const isOptional = optionalMatcher(optional);
+  const late = stored?.state === "read" ? (await failedNamesAt(db, repo, sha)).filter((n) => !isOptional(n) && !(n in stored.keys)) : [];
   if (stored?.state === "read" && !late.length) return { keys: stored.keys };
   if (stored?.state === "gone") return { why: `main's failure log: ${stored.reason ?? "gone"}`, permanent: true };
   const reading = await readFailure(gh, repo, sha, optional, compareRead(db, repo, sha));

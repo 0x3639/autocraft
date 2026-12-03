@@ -27,9 +27,9 @@ export type MergeEvent =
   /**
    * The landing was refused. `canClear`: it can clear by itself (wait github); otherwise only a person can satisfy it. `retryAt`: it
    * is tried again then. `main`: the default branch head the refusal was read at; it counts only while main stays there. `batch`:
-   * the car whose landing was refused.
+   * the car whose landing was refused. `repin`: the car's repin failed again (src/merge/train/repin.ts); the core asks repin-failed.
    */
-  | { kind: "refused"; item: ItemKey; head: string; reason: string; canClear: boolean; retryAt?: string; main?: string; batch?: number }
+  | { kind: "refused"; item: ItemKey; head: string; reason: string; canClear: boolean; retryAt?: string; main?: string; batch?: number; repin?: true }
   | { kind: "merge-started"; item: ItemKey; head: string; call: MergeCall }
   | { kind: "joined-car"; item: ItemKey; head: string; car: number; place: CarPlace & { in: "car" } }
   /** Left car `car` without landing: the car was superseded, invalidated or split, or the PR left the queue. Back to the queue. */
