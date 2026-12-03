@@ -64,7 +64,7 @@ export function loadEstimates(db: Db, nowMs: number = Date.now()): Promise<Estim
   const table = readEstimates(db);
   const entry = { at: nowMs, table };
   cache.set(db, entry);
-  table.catch(() => { if (cache.get(db) === entry) cache.delete(db); });
+  void table.catch(() => { if (cache.get(db) === entry) cache.delete(db); });
   return table;
 }
 
@@ -121,8 +121,7 @@ export type EstimateSamples = {
 /**
  * The samples of the last days: the `task` jobs started since `since` (jobs_step_started) beside the workspace seedings
  * (pod_phases_started), then in one wave the jobs' tasks, runs, done calls (remote_calls_job), gate builds (build_tasks_ended) and
- * done GitHub writes (audit_at).
- * (pod_phases_started). Lists are bound in chunks of kx.JSON_CHUNK. 2 statements in one wave, then 5 per chunk in another.
+ * done GitHub writes (audit_at). Lists are bound in chunks of kx.JSON_CHUNK. 2 statements in one wave, then 5 per chunk in another.
  */
 export async function loadEstimateSamples(db: Db, o: { since: string; buildSteps: readonly string[] }): Promise<EstimateSamples> {
   const q = queryDb(db);

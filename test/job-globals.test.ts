@@ -73,6 +73,7 @@ const ALLOWED: Record<string, string> = {
   "data/prompts/active.ts:cache": CACHE,
   "data/prompts/active.ts:served": CACHE,
   "data/runners/calls-shared.ts:queueCaches": CACHE,
+  "data/sched/estimates.ts:cache": CACHE,
   "data/runners/calls-shared.ts:parsedCalls": CACHE,
   "data/runners/runner-snapshot.ts:lastSignature": CACHE,
   "data/runners/snapshot-cache.ts:caches": CACHE,
