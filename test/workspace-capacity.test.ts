@@ -42,6 +42,7 @@ class FakeKube implements KubeApi, CapacityApi {
   async listPods(_ns: string, sel: string) { return [...this.pods.values()].filter((p) => matches(p.metadata.labels, sel)); }
   async createPod(_ns: string, pod: object) { const p = structuredClone(pod) as KPod; this.pods.set(p.metadata.name, { ...p, status: { phase: "Pending" } }); }
   async deletePod(_ns: string, name: string) { this.pods.delete(name); }
+  async resizePodCpu(_ns: string, name: string): Promise<KPod> { return { metadata: { name } }; }
   async podLog() { return ""; }
   async listPvcs(_ns: string, sel: string) { return [...this.pvcs.values()].filter((v) => matches(v.metadata.labels, sel)); }
   async createPvc(_ns: string, pvc: object) { const v = structuredClone(pvc) as { metadata: { name: string } }; this.pvcs.set(v.metadata.name, v); }
@@ -49,7 +50,7 @@ class FakeKube implements KubeApi, CapacityApi {
   async canI() { return true; }
   async exec(): Promise<ExecResult> { return { exitCode: 2, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), truncated: false }; }
   async listNodes() { return structuredClone(this.nodes); }
-  async listClusterPods() { return []; }
+  async listNamespacePods(_ns: string): Promise<KPod[]> { return []; }
   async getQuota() { return structuredClone(this.quotas); }
 }
 

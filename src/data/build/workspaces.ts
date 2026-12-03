@@ -65,7 +65,7 @@ export async function loadWorkspacePass(db: Db, envId: string, nowMs: number): P
     q.all(k.selectFrom("main.workspace_calls as c").innerJoin("main.workspaces as w", "w.id", "c.workspace_id")
       .select((eb) => {
         const res = eb.case().when(kx.jsonValid(db, "c.result")).then(eb.ref("c.result")).end();
-        return ["c.workspace_id", "c.id", "c.tool", "c.started_at", kx.jsonNum(db, res, "$.acct.bg").as("bg"), kx.jsonNum(db, res, "$.acct.limit").as("lim"),
+        return ["c.workspace_id", "c.id", "c.tool", "c.started_at", "c.finished_at", kx.jsonNum(db, res, "$.acct.bg").as("bg"), kx.jsonNum(db, res, "$.acct.limit").as("lim"),
           kx.jsonNum(db, res, "$.acct.ref").as("ref"), kx.jsonNum(db, res, "$.acct.ended").as("ended")] as const;
       })
       .where("w.env_id", "=", envId).where("w.state", "=", "ready").where("c.tool", "in", BG_TOOLS).where("c.state", "=", "done")
@@ -75,7 +75,7 @@ export async function loadWorkspacePass(db: Db, envId: string, nowMs: number): P
   const slot = (id: number): CallActivity => calls.get(id) ?? calls.set(id, { running: [], background: [] }).get(id)!;
   for (const r of running) slot(Number(r.workspace_id)).running.push({ id: Number(r.id), tool: r.tool, deadlineAt: r.deadline_at! });
   for (const r of background) {
-    slot(Number(r.workspace_id)).background.push({ id: Number(r.id), tool: r.tool, startedAt: r.started_at, bg: r.bg === null ? null : Number(r.bg), limit: r.lim === null ? null : Number(r.lim),
+    slot(Number(r.workspace_id)).background.push({ id: Number(r.id), tool: r.tool, startedAt: r.started_at, finishedAt: r.finished_at, bg: r.bg === null ? null : Number(r.bg), limit: r.lim === null ? null : Number(r.lim),
       ref: r.ref === null ? null : Number(r.ref), ended: r.ended === null ? null : Number(r.ended) });
   }
   const bound = new Map<number, "queued" | "leased">();

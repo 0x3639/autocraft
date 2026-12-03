@@ -40,6 +40,8 @@ export const MEMBER_LEFT = "a PR in the car was closed, merged, pushed to or tur
 export const CAR_ENDED = "the car ended while its PR was opened";
 /** start() refuses with this when a member is no longer in the merge queue at its car head, or the repo's writes are refused. */
 export const NOT_GRANTED = "not every PR in the car is in the merge queue at its car head";
+/** start() refuses with this when the car's tip is not in the git cache: the car is rebuilt (the same tip), not retried. */
+export const TIP_MISSING = "the car's tip is not in the git cache";
 /** The summary start of a red car whose failure went to the triage session (src/merge/train/failure.ts case 5); the queue view reads it. */
 export const CAR_FIX_NOTE = "its CI failed and the log traces to no PR; a model session triages it in a workspace";
 /** The summary start of a car whose CI was cancelled while a car below it is red (failure.ts pauseAbove); it is rebuilt after. */
@@ -426,6 +428,14 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     async start(car) {
       const repo = car.repo;
       const run = runId(repo);
+      // The push runs git in the cache: a cache that lost the tip (or was removed) can never push it, so nothing reaches GitHub.
+      const git = new BatchGit(deps.exec, deps.root, repo);
+      try {
+        await git.init();
+        if (!await git.hasCommit(car.tip)) return { ok: false, error: TIP_MISSING };
+      } catch (e) {
+        return { ok: false, error: oneLine(String((e as Error).message ?? e)) };
+      }
       // Time passes between building and pushing: the members must still be open at their car heads.
       const checks = await refreshChecks(db, deps.querier, repo, car.members.map((m) => m.number));
       const live = car.members.filter((m) => checks.some((c) => c.number === m.number && c.state === "OPEN" && !c.is_draft && c.head_oid === m.head));
@@ -435,7 +445,6 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
       try {
         const who = await pipelineActor(db, repo, deps.exec, deps.bot);
         const fork = await forkOf(w, g, deps.exec, who.login, repo, { run });
-        const git = new BatchGit(deps.exec, deps.root, repo);
         const push = await pushOwnBranch(w, g, git, "batch-push", { repo, remote: fork, branch: car.branch, sha: car.tip }, { run, fork });
         if (push.code !== 0) return { ok: false, error: `push failed: ${oneLine(push.stderr)}` };
         await updateCars(db, car.repo, [{ id: car.id, at: at(), set: { fork } }]);
