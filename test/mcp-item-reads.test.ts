@@ -170,3 +170,36 @@ test("read_item queues no second read when the one it queued ends without a copy
   assert.match(r.text, /finished without a copy/);
   assert.deepEqual(await requests(), []);
 });
+
+test("get_item gives a maintainer the running task's tries with their transcript links, the running one's in the header; a viewer neither", async () => {
+  const task = await db.get(db.k.selectFrom("main.tasks").select("id").where("repo", "=", "photocraft").where("number", "=", 1));
+  const taskId = Number(task!.id);
+  await db.write(async () => {
+    // Try 1 ended after a call of agent run 701; try 2 runs, and its call is agent run 702.
+    for (const [id, run] of [[811, 701], [812, 702]] as const) {
+      await db.run(db.k.insertInto("main.remote_calls").values({
+        id, step: "task", stage: 6, prompt_id: "review.full", prompt_version: "v", tier: "top", effort: "high", asked_model: "opus", bundle: "{}", state: id === 811 ? "done" : "leased",
+        items: "[]", since: 1, seen_at: 1, queued_since: 1, max_attempts: 2, timeout_ms: 1_200_000, run_id: run,
+      } as never));
+    }
+    await db.run(db.k.insertInto("main.task_runs").values([
+      { task_id: taskId, try: 1, runner_login: "mira", call_id: "811", claimed_at: T, ended_at: "2026-11-05T00:10:00Z", end_kind: "infra", layer: "runner", turns: 1, cost: 0 },
+      { task_id: taskId, try: 2, runner_login: "mira", call_id: "812", claimed_at: "2026-11-05T00:20:00Z", turns: 0, cost: 0 },
+    ] as never));
+  });
+  const maintainer = { ...as("mia", "maintainer"), baseUrl: "https://auto.example" };
+  const got = await call("get_item", { item: "photocraft#1" }, maintainer);
+  assert.equal(got.isError, false, got.text);
+  const tries = data(got.text).task.tries as { try: number; endedAt: string | null; transcript: string | null }[];
+  assert.deepEqual(tries.map((x) => x.try), [1, 2]);
+  assert.ok(tries[0]!.transcript?.startsWith("https://auto.example/") && tries[0]!.transcript.endsWith("/agents/701/transcript"), tries[0]!.transcript ?? "none");
+  assert.ok(tries[1]!.transcript?.endsWith("/agents/702/transcript"), tries[1]!.transcript ?? "none");
+  // The header carries the running try's link, not the ended one's.
+  const header = got.text.slice(0, got.text.indexOf("<<<untrusted"));
+  assert.match(header, /\/agents\/702\/transcript/);
+  assert.doesNotMatch(header, /\/agents\/701\//);
+  const viewer = await call("get_item", { item: "photocraft#1" }, { ...as("vic", "viewer"), baseUrl: "https://auto.example" });
+  assert.equal(viewer.isError, false, viewer.text);
+  assert.equal(data(viewer.text).task.tries, undefined);
+  assert.doesNotMatch(viewer.text, /\/agents\//);
+});

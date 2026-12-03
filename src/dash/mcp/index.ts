@@ -288,7 +288,7 @@ export const TOOLS = [
 export const WORKFLOW_READ_TOOLS = [
   {
     name: "get_item",
-    description: "One item as every surface shows it: its state and state line, the goal, whether a full review applies, its weight, who started, approved and holds it, the open question (id, kind, text, what a yes runs, and the options), the plan's parts, the current task, its place in the merge queue, a linked item, and the last 10 history entries. A viewer sees a quiet item's state only.",
+    description: "One item as every surface shows it: its state and state line, the goal, whether a full review applies, its weight, who started, approved and holds it, the open question (id, kind, text, what a yes runs, and the options), the plan's parts, the current task, its place in the merge queue, a linked item, and the last 10 history entries. Operators and maintainers also get the current task's tries, each with the link to its transcript (the running try's live). A viewer sees a quiet item's state only.",
     inputSchema: { type: "object", additionalProperties: false, required: ["item"], properties: { item: { type: "string", description: ITEM_HELP } } },
     annotations: { readOnlyHint: true },
   },
@@ -1088,7 +1088,7 @@ async function getWorkflowItem(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const r = itemArg(args(raw, { item: "item" }, ["item"]).item);
   const ref = refText(r);
   await needWorkflowItem(env, r);
-  const got = await getItemV2(env.db, await env.user(false), r);
+  const got = await getItemV2(env.db, await env.user(false), r, { link: (p) => link(env, p) });
   if (!got) throw new HttpError(404, t("{ref} is not an item AutoCraft has read.", { ref }));
   return show(got.header, "item", { ...got.data, link: link(env, itemPath(r.repo, r.number)) });
 }
