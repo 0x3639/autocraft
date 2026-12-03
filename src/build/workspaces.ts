@@ -3,6 +3,8 @@
 // session, and records the call in workspace_calls. Output from the pod is untrusted: it is decoded as UTF-8 with
 // replacement and stripped of control characters before it is stored or printed.
 import type { Db } from "../db/index.ts";
+import { WORKSPACE_SLOTS } from "../db/domains.ts";
+import { domainWrite } from "../db/domain-write.ts";
 import {
   addWorkspaceCalls, loadCheckpoint, loadEnvs, loadWorkspaces, markCalls, moveWorkspaces, patchWorkspaces, requestWorkspaces, takeCallNumber as nextCallNumber, WorkspaceError,
   DEFAULT_WORKSPACE_DEADLINE_SEC, LIVE_STATES, POD_STATES, WORKSPACE_STATES,
@@ -90,7 +92,8 @@ export async function resumeWorkspace(db: Db, id: number, now = Date.now()): Pro
   if (!w) return false;
   if (w.state !== "parked") return POD_STATES.includes(w.state as WorkspaceStateName) || w.state === "requested";
   if (w.resume_tries >= RESUME_TRIES) return false;
-  if (await moveWorkspace(db, id, ["parked"], "requested", { create_tries: 0, ...(w.pvc ? {} : { node: null }) }, now)) return true;
+  // `requested` takes a slot: the move is a slot claim, under the workspace slots' domain as every claim of a slot is.
+  if (await domainWrite(db, [WORKSPACE_SLOTS], "the workspace slots", () => moveWorkspace(db, id, ["parked"], "requested", { create_tries: 0, ...(w.pvc ? {} : { node: null }) }, now))) return true;
   return await resumeWorkspace(db, id, now);
 }
 

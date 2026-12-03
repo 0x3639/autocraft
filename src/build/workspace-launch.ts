@@ -5,8 +5,11 @@
 //   seeding    → ready     `git archive <base_sha>` from AutoCraft's clone streamed into `ws untar`, which commits it
 //   ready      → parked    no call for IDLE_PARK_MS, or at once for a pushing item session whose item has no queued or
 //                          running task; no bound remote call queued or leased and no background command running:
-//                          checkpoint, pod deleted, volume kept (PARKED_VOLUME_MS, then deleted)
-//   parked     → requested its bound remote call is queued or leased, or a session asks for it (resumeWorkspace). The new
+//                          checkpoint, pod deleted, volume kept (PARKED_VOLUME_MS, then deleted). With workspace_wait_park, also
+//                          an item session's workspace whose run waits on something that does not use it (waitParks).
+//   parked     → requested its bound remote call is queued or leased, or a session asks for it (resumeWorkspace). With
+//                          workspace_wait_park, an item session's workspace whose call is only queued waits while the pool has
+//                          requests waiting (waitHolds), and comes back when the call is leased. The new
 //                          pod uses the kept volume, which seeding only checks (never seeds again); without one, seeding
 //                          fills a new volume from the base and applies the checkpoint. A resume onto a volume whose node
 //                          is gone drops the volume and rebuilds, unless the last checkpoint failed.
@@ -40,7 +43,7 @@ import type { LauncherDeps } from "./launcher.ts";
 import { CREATE_TRIES, ciCheckout, LIST_GRACE_MS, PENDING_LIMIT_MS, PULL_LIMIT_MS, PULL_REASONS, quantity, STUCK_MS, type KubeSettings } from "./pods.ts";
 import { repoWarmTarget } from "./sizing.ts";
 import { warmKeyOf } from "./tasks.ts";
-import { COPY_MARK_FILE, type WarmTarget } from "./warm-mount.ts";
+import { COPY_MARK_FILE, type WarmTarget, type WarmUse } from "./warm-mount.ts";
 import { warmBytes } from "./warm-queue.ts";
 import type { WarmStatus } from "./warm-status.ts";
 import { chooseWarm, LAYOUT_CI, sha256, warmOf, WARM_CHANGED_DIRS, WARM_CHANGED_FILES, WARM_MTIMES_SH, workspacePreparedOf, workspaceStorageBytes, type WorkspacePrepared, type WorkspaceWarm } from "./workspace-layout.ts";
@@ -49,11 +52,14 @@ import { SRC_ROOT } from "./workspace-tool-specs.ts";
 import { checkoutRefs, resolveGate } from "../worker/gate.ts";
 import { gateConfig } from "./gate-settings.ts";
 import { EXT_ARCHIVE_MAX_BYTES, gateStepEnv } from "../worker/environment.ts";
-import { changedFrom, parseLsTree, type CopyMark } from "../worker/warm-copy.ts";
+import { CARGO_MARK_FILE, changedFrom, parseLsTree, type CopyMark } from "../worker/warm-copy.ts";
 import { describeHeader, endWorkspace, execInWorkspace, execWs, getCheckpoint, getWorkspace, itemSessionOf, limitsOf, LIVE_STATES, moveWorkspace, POD_STATES, RESUME_TRIES, resumeWorkspace, type WorkspaceRow, type WorkspaceStateName, type WsCallResult } from "./workspaces.ts";
 import { effect } from "../db/effects.ts";
 import { liveSessions, liveTasks, liveTasksMany } from "../data/task/index.ts";
-import type { ItemKey } from "../item/contract.ts";
+import { loadOpenTasks, workspaceInUse } from "../data/build/index.ts";
+import { readConfig, SETTINGS } from "../data/control/index.ts";
+import { workspaceSlotWaiters } from "../data/item/index.ts";
+import { itemId, type ItemKey } from "../item/contract.ts";
 import { workspaceFreed, workspaceReady } from "./core-events.ts";
 
 export const SEED_LIMIT_MS = 10 * 60_000;
@@ -136,7 +142,13 @@ export async function sweepStuckCalls(db: Db, now: number): Promise<number> {
 type EnvRow = { id: string; enabled: boolean };
 /** `ended`: the item session the workspace belongs to has ended; `idle`: it is a pushing session whose `item` has no live task. */
 type Release = { kind: "ended" } | { kind: "idle"; item: ItemKey };
-type Ctx = { d: LauncherDeps; state: WorkspaceState; api: KubeApi; env: EnvRow; s: KubeSettings; now: () => number; pass: WorkspacePass; release: Map<number, Release> };
+/**
+ * What a pass reads to park an item session's workspace while its run waits (workspace_wait_park): the grace and the condition,
+ * whether the pool has requests waiting (`requested` rows, or items waiting for a workspace slot), and per item whose session
+ * holds an idle ready workspace its open gate build tasks: when the first was queued, and whether one is still queued.
+ */
+type WaitPark = { graceMs: number; when: "pool" | "pool-or-long"; pressure: boolean; items: Map<number, ItemKey>; gate: Map<string, { since: number; queued: boolean }> };
+type Ctx = { d: LauncherDeps; state: WorkspaceState; api: KubeApi; env: EnvRow; s: KubeSettings; now: () => number; pass: WorkspacePass; release: Map<number, Release>; waitPark: WaitPark | null };
 
 const clean = (s: string | undefined): string => (s ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 300);
 const errText = (e: unknown): string => clean(e instanceof Error ? e.message : String(e));
@@ -161,7 +173,7 @@ export async function workspacePass(d: LauncherDeps, state: WorkspaceState): Pro
     const s = envSettings(env);
     if (s.warmWriter) continue;
     try {
-      await envPass({ d, state, api, env, s, now: d.now ?? Date.now, pass: { rows: [], calls: new Map(), bound: new Map() }, release: new Map() });
+      await envPass({ d, state, api, env, s, now: d.now ?? Date.now, pass: { rows: [], calls: new Map(), bound: new Map(), queuedSince: new Map() }, release: new Map(), waitPark: null });
     } catch (e) {
       d.log(`workspace launcher: ${env.id}: ${(e as Error).stack ?? e}`);
     }
@@ -182,13 +194,16 @@ async function envPass(c: Ctx): Promise<void> {
   const [pods, pvcs] = await Promise.all([api.listPods(ns, workspaceEnvSelector(c.env.id)), api.listPvcs(ns, workspaceEnvSelector(c.env.id))]);
   c.pass = await loadWorkspacePass(c.d.db, c.env.id, c.now());
   c.release = await sessionRelease(c);
+  c.waitPark = await waitParkOf(c);
   for (const w of c.pass.rows) if (!c.state.busy.has(w.id)) await advance(c, w, pods);
 
   const back = c.state.backoff.get(c.env.id);
   if (c.env.enabled && !(back && back > c.now())) {
     const rows = await liveRows(c);
     let active = rows.filter((w) => POD_STATES.includes(w.state as WorkspaceStateName)).length;
-    for (const w of rows) {
+    // With workspace_wait_park, a workspace whose call a Task Runner already leased starts first: its session waits for it.
+    const order = c.waitPark ? [...rows].sort((a, b) => Number(boundCall(c, b) === "leased") - Number(boundCall(c, a) === "leased")) : rows;
+    for (const w of order) {
       if (w.state !== "requested" || c.state.busy.has(w.id)) continue;
       if (active >= s.workspaceSlots) break;
       if (w.layout === LAYOUT_CI && w.prepared === null) {
@@ -243,6 +258,75 @@ async function sessionRelease(c: Ctx): Promise<Map<number, Release>> {
   }
   return out;
 }
+
+/** The gate's build steps on a build pod (src/task/build-check.ts), loaded here: that module reaches this one through its imports. */
+const gateSteps = async (): Promise<Set<string>> => {
+  const g = await import("../task/build-check.ts");
+  return new Set([g.LINT_STEP, g.LICENCES_STEP, g.BUILD_CHECK_STEP]);
+};
+
+/** The pass's WaitPark, or null while workspace_wait_park is off. */
+async function waitParkOf(c: Ctx): Promise<WaitPark | null> {
+  const db = c.d.db;
+  const cfg = await readConfig(db, [SETTINGS.workspaceWaitPark.name, SETTINGS.workspaceWaitParkGraceSec.name, SETTINGS.workspaceWaitParkWhen.name]);
+  if (!cfg.workspaceWaitPark) return null;
+  const graceMs = cfg.workspaceWaitParkGraceSec * 1000;
+  const pressure = c.pass.rows.some((w) => w.state === "requested") || await workspaceSlotWaiters(db) > 0;
+  const now = c.now();
+  // Only an idle ready workspace with no bound call can be in a gate wait; a parked one is held only by its queued call.
+  const idle = c.pass.rows.filter((w) => w.state === "ready" && itemSessionOf(w) !== null && !c.pass.bound.has(w.id) && now - lastCallOf(w) >= graceMs);
+  const items = new Map<number, ItemKey>();
+  const gate = new Map<string, { since: number; queued: boolean }>();
+  if (idle.length) {
+    const sessions = new Map((await liveSessions(db)).map((s) => [s.id, s.item]));
+    for (const w of idle) {
+      const item = sessions.get(itemSessionOf(w)!);
+      if (item) items.set(w.id, item);
+    }
+    if (items.size) {
+      const steps = await gateSteps();
+      for (const [key, tasks] of await loadOpenTasks(db, [...items.values()])) {
+        const open = tasks.filter((t) => steps.has(t.step));
+        if (open.length) gate.set(key, { since: Math.min(...open.map((t) => Date.parse(t.queuedAt))), queued: open.some((t) => t.state === "queued") });
+      }
+    }
+  }
+  return { graceMs, when: cfg.workspaceWaitParkWhen, pressure, items, gate };
+}
+
+/** When the workspace was last used: its last call, or its arrival at ready. */
+const lastCallOf = (w: WorkspaceRow): number => Math.max(Date.parse(w.state_at), w.last_call_at ? Date.parse(w.last_call_at) : 0);
+
+/**
+ * Why a ready item session's workspace parks now while its task run waits on something that does not use it, or null. The wait is
+ * a gate build task on a build pod (open since `grace` or longer), or the session's model call queued for `grace` or longer with no
+ * Task Runner taking it. It parks while the pool has requests waiting, or, with `pool-or-long`, when the wait is known to be long (a
+ * gate build task still queued). Never while a bound call is leased (its session's tool calls run here), a call runs in the pod, a
+ * background command may still run, or within `grace` of the workspace's last call.
+ */
+function waitParks(c: Ctx, w: WorkspaceRow, now: number, bound: "queued" | "leased" | null): string | null {
+  const wp = c.waitPark;
+  if (!wp || itemSessionOf(w) === null || bound === "leased" || now - lastCallOf(w) < wp.graceMs) return null;
+  if (callRunning(c, w.id, now) || backgroundRunning(c, w, now)) return null;
+  const pool = "the workspace pool has requests waiting";
+  if (bound === "queued") {
+    const since = c.pass.queuedSince.get(w.id);
+    if (since === undefined || !Number.isFinite(since) || now - since < wp.graceMs || !wp.pressure) return null;
+    return `its model call has waited ${Math.round((now - since) / 1000)} s for a Task Runner and ${pool}`;
+  }
+  const item = wp.items.get(w.id);
+  const gate = item ? wp.gate.get(itemId(item)) : undefined;
+  if (!gate || now - gate.since < wp.graceMs) return null;
+  if (wp.pressure) return `its run waits for a gate build task and ${pool}`;
+  if (wp.when === "pool-or-long" && gate.queued) return "its run waits for a gate build task that is still queued";
+  return null;
+}
+
+/**
+ * Whether a parked workspace stays parked though its bound call is queued: an item session's, while the pool has requests waiting
+ * (workspace_wait_park). It comes back once a Task Runner leases the call (here, or the call's first tool call), or a session asks.
+ */
+const waitHolds = (c: Ctx, w: WorkspaceRow): boolean => !!c.waitPark?.pressure && itemSessionOf(w) !== null;
 
 /** The re-check for a workspace that left its slot; nothing for one that held none (requested, parked). */
 async function freed(c: Ctx, from: string): Promise<void> {
@@ -320,8 +404,10 @@ async function start(c: Ctx, w: WorkspaceRow): Promise<boolean> {
   let ci: Partial<Pick<WorkspaceRow, "warm" | "warm_commit">> = {};
   if (w.layout === LAYOUT_CI) {
     const warm = await planWarm(c, w, fresh === 1, images.toolchainImage);
-    ci = { warm: JSON.stringify(warm), warm_commit: fresh ? warm.use?.commit ?? null : w.warm_commit };
-    c.d.log(`workspace launcher: workspace ${w.id}: ${warm.use ? `starts warm from ${warm.use.key}@${warm.use.commit.slice(0, 12)} on ${warm.use.node} (${warm.use.target})` : warm.why ? `starts cold: ${warm.why}` : "keeps its volume's target"}`);
+    const full = warm.use && !warm.use.cargoOnly ? warm.use : null;
+    ci = { warm: JSON.stringify(warm), warm_commit: fresh ? full?.commit ?? null : w.warm_commit };
+    const crates = warm.use?.cargoOnly ? `; copies CARGO_HOME from ${warm.use.key}@${warm.use.commit.slice(0, 12)} on ${warm.use.node}` : "";
+    c.d.log(`workspace launcher: workspace ${w.id}: ${full ? `starts warm from ${full.key}@${full.commit.slice(0, 12)} on ${full.node} (${full.target})` : warm.why ? `starts cold: ${warm.why}${crates}` : "keeps its volume's target"}`);
   }
   if (!await moveWorkspace(c.d.db, w.id, ["requested"], "starting", { pod: name, pvc, volume_fresh: fresh, create_tries: 0, error: null, ...ci }, c.now())) return true;
   return await create(c, { ...w, state: "starting", pod: name, pvc, volume_fresh: fresh, create_tries: 0, ...ci }, images);
@@ -392,7 +478,7 @@ async function planWarm(c: Ctx, w: WorkspaceRow, fresh: boolean, image: string):
   const prepared = preparedOf(w);
   const checkout = ciCheckout(w.repo);
   if (!prepared || !checkout) return { target, storageBytes, use: null, why: "the workspace has no CI layout" };
-  if (!fresh) return { target, storageBytes, use: null, why: null };
+  if (!fresh) return { target, storageBytes, use: null, why: null, ...(prev?.crates && { crates: prev.crates }) };
   const nodes = c.state.warm?.warmNodesFor(key) ?? [];
   const load = new Map<string, number>();
   for (const r of await liveRows(c)) {
@@ -408,17 +494,20 @@ async function planWarm(c: Ctx, w: WorkspaceRow, fresh: boolean, image: string):
 /** A starting pod pinned to its warm node that the scheduler cannot place there: it starts again cold, wherever it fits. */
 async function coldInstead(c: Ctx, w: WorkspaceRow, warm: WorkspaceWarm, why: string): Promise<void> {
   const name = workspaceName(w.id, c.now().toString(36));
-  const next: WorkspaceWarm = { ...warm, use: null, why: `node ${warm.use?.node} had no room for it (${why})` };
+  const { crates: _crates, ...rest } = warm;
+  const next: WorkspaceWarm = { ...rest, use: null, why: `node ${warm.use?.node} had no room for it (${why})` };
   const at = new Date(c.now()).toISOString();
   if (!await patchIf(c, w, ["starting"], { pod: w.pod }, { pod: name, warm: JSON.stringify(next), warm_commit: null, create_tries: 0, pod_created_at: null, state_at: at, updated_at: at })) return;
   c.d.log(`workspace launcher: workspace ${w.id}: ${next.why}; starting cold on another node`);
   if (w.pod) await c.api.deletePod(c.s.namespace, w.pod).catch(() => {});
 }
 
-/** The row's warm plan once its volume is replaced by an empty one: nothing to copy from the old node. */
+/** The row's warm plan once its volume is replaced by an empty one: nothing to copy from the old node, and no crates on the new volume. */
 const lostWarm = (w: WorkspaceRow, why: string): Partial<Pick<WorkspaceRow, "warm" | "warm_commit">> => {
   const warm = warmOf(w);
-  return warm ? { warm: JSON.stringify({ ...warm, use: null, why } satisfies WorkspaceWarm), warm_commit: null } : {};
+  if (!warm) return {};
+  const { crates: _crates, ...rest } = warm;
+  return { warm: JSON.stringify({ ...rest, use: null, why } satisfies WorkspaceWarm), warm_commit: null };
 };
 
 /** A pod of the same name is still being deleted: the create is tried again once it is gone. */
@@ -505,6 +594,7 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[]): Promise<void> {
   }
   if (w.state === "parked") {
     const bound = resumesFor(c, w);
+    if (bound === "queued" && waitHolds(c, w)) return;
     if (bound) {
       if (await resumeWorkspace(c.d.db, w.id, now)) c.d.log(`workspace launcher: workspace ${w.id} resuming for call ${w.remote_call_id} (${bound})${w.pvc ? " on its volume" : "; rebuilding from base and checkpoint"}`);
       return;
@@ -589,8 +679,15 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[]): Promise<void> {
     return;
   }
   // ready
-  const lastCall = Math.max(Date.parse(w.state_at), w.last_call_at ? Date.parse(w.last_call_at) : 0);
+  const lastCall = lastCallOf(w);
   const bound = boundCall(c, w);
+  const waiting = waitParks(c, w, now, bound);
+  if (waiting) {
+    // Parked only if nothing started using it while the checkpoint ran: no call, no lease, no tool call since this look.
+    const seen = w.last_call_at;
+    return background(c, w.id, () => park(c, w.id, waiting, async () =>
+      !await workspaceInUse(c.d.db, w.id, c.now()) && (await getWorkspace(c.d.db, w.id))?.last_call_at === seen));
+  }
   if (bound === "leased" && now - lastCall > LEASE_TOUCH_MS) {
     const at = new Date(now).toISOString();
     await patchWorkspaces(c.d.db, [{ id: w.id, whereState: ["ready"], set: { last_call_at: at, updated_at: at } }]);
@@ -871,6 +968,9 @@ async function putExt(c: Ctx, id: number, name: string, ref: string, deadline: n
   if (r.header?.kind !== "status" || r.header.state !== "exited" || r.header.exit !== 0) throw new Error(`${name} could not be unpacked (${r.error ?? describeHeader(r.header)})`);
 }
 
+/** The row's `warm` with seeding's note (and `more`), and its `warm_commit`. */
+type WarmDone = (note: string, commit: string | null, more?: Pick<WorkspaceWarm, "crates">) => Partial<Pick<WorkspaceRow, "warm" | "warm_commit">>;
+
 /**
  * What warm-copy did in the current pod (its mark on the volume), as the row's note: the copy's size and time, or why it
  * started cold. With `mtimes` (a fresh checkout) it then sets the checkout's mtimes against the warm commit: every file old
@@ -879,12 +979,13 @@ async function putExt(c: Ctx, id: number, name: string, ref: string, deadline: n
 async function warmDone(c: Ctx, w: WorkspaceRow, warm: WorkspaceWarm, mtimes: boolean): Promise<Partial<Pick<WorkspaceRow, "warm" | "warm_commit">>> {
   const { db } = c.d;
   const at = new Date(c.now()).toISOString();
-  const done = (note: string, commit: string | null) => {
+  const done: WarmDone = (note, commit, more) => {
     c.d.log(`workspace launcher: workspace ${w.id}: ${note}`);
-    return { warm: JSON.stringify({ ...warm, note, at } satisfies WorkspaceWarm), warm_commit: commit };
+    return { warm: JSON.stringify({ ...warm, ...more, note, at } satisfies WorkspaceWarm), warm_commit: commit };
   };
   const use = warm.use;
   if (!use) return done(warm.why ? `started cold: ${warm.why}` : "kept its volume's target", mtimes ? null : w.warm_commit);
+  if (use.cargoOnly) return await cratesDone(c, w, warm, use, done);
   const raw = await execInWorkspace(db, c.api, w.id, ["cat", `/work/${COPY_MARK_FILE}`], { maxOut: 4096, timeoutMs: 30_000 });
   const mark = raw.exitCode === 0 ? parse<CopyMark>(raw.stdout.toString("utf8")) : null;
   if (mark?.state !== "done" || mark.commit !== use.commit) return done(`started cold: ${mark?.why ?? "the warm copy left no result"}`, null);
@@ -911,6 +1012,20 @@ async function warmDone(c: Ctx, w: WorkspaceRow, warm: WorkspaceWarm, mtimes: bo
       : `; every file counts as changed (${!mark.trimmed ? "the version may hold units its build did not check" : ch && "error" in ch ? `no list of changed files: ${ch.error}` : "too many files changed"})`;
   }
   return done(`warm copy ${((mark.bytes ?? use.bytes) / 1e9).toFixed(1)} GB in ${Math.round(mark.secs ?? 0)} s from ${use.key}@${use.commit.slice(0, 12)} on ${use.node} (${use.target === "pvc" ? "volume" : "memory"})${how}`, use.commit);
+}
+
+/**
+ * The outcome of a copy of CARGO_HOME only (the target started cold): its mark on the volume names the version it copied, which
+ * the row keeps as `crates` when it was built with the workspace's toolchain, so the seed's fetch runs only when the base
+ * commit's Cargo.lock files differ from that version's.
+ */
+async function cratesDone(c: Ctx, w: WorkspaceRow, warm: WorkspaceWarm, use: WarmUse, done: WarmDone): Promise<Partial<Pick<WorkspaceRow, "warm" | "warm_commit">>> {
+  const raw = await execInWorkspace(c.d.db, c.api, w.id, ["cat", `/work/${CARGO_MARK_FILE}`], { maxOut: 4096, timeoutMs: 30_000 });
+  const mark = raw.exitCode === 0 ? parse<{ commit?: string }>(raw.stdout.toString("utf8")) : null;
+  const cold = `started cold: ${warm.why ?? "the target has no warm version"}`;
+  if (mark?.commit !== use.commit) return done(`${cold}; CARGO_HOME was not copied from ${use.key}@${use.commit.slice(0, 12)}`, null);
+  // A version of another toolchain still saves the downloads, but the seed's fetch runs anyway: only `crates` skips it.
+  return done(`${cold}; CARGO_HOME copied from ${use.key}@${use.commit.slice(0, 12)} on ${use.node}`, null, use.sameToolchain ? { crates: use.commit } : {});
 }
 
 /** Applies the stored checkpoint to a rebuilt tree; false when there is none. Throws when it does not apply. */

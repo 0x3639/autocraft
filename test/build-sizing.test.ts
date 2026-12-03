@@ -37,7 +37,8 @@ test("OOM kills raise a repo's step memory up to maxPodMemory; its step pod runs
   assert.equal(quantity(step.resources.limits.memory), last.memory.limitBytes);
   assert.ok(taskRequest(s, last.memory).memBytes >= quantity(step.resources.requests.memory), "the reservation covers the step pod");
   const unplaced = stepPod({ ...ctx, node: null }, "rust-stable:test", "autocraft:test", plan, groupsOf(plan)[0]!, prepared, false, "app") as { spec: Record<string, any> };
-  assert.equal(unplaced.spec.affinity, undefined);
+  assert.equal(unplaced.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution, undefined, "an unplaced pod is not pinned to a node");
+  assert.ok(unplaced.spec.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution.length > 0, "it prefers worker nodes");
   await db.close();
 });
 

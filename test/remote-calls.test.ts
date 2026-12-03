@@ -15,7 +15,7 @@ import type { User } from "../src/dash/types.ts";
 import { SAMPLE_COMPARE_PRS } from "../src/prompts/samples.ts";
 import { SAMPLE_EVAL } from "../src/eval/prompt.ts";
 const EVAL_PHOTOCRAFT = SAMPLE_EVAL.map((e) => ({ ...e, evidence: e.evidence.map((x) => ({ ...x, ref: "photocraft#1287" })) }));
-import { awaitCall, bundleOf, claimableCalls, claimCall, CLAIM_RETRY_S, enqueueCall, expireLeases, heartbeat, leaseState, RELEASE_SKIP_MS, releaseCall, SETUP_RETRY_MS, withdrawCall, submitCall, type Caller } from "../src/remote/calls.ts";
+import { awaitCall, bundleOf, claimableCalls, claimCall, CLAIM_RETRY_S, enqueueCall, expireLeases, heartbeat, leaseState, parseClaim, RELEASE_SKIP_MS, releaseCall, SETUP_RETRY_MS, withdrawCall, submitCall, type Caller } from "../src/remote/calls.ts";
 import { stampAlive } from "../src/remote/liveness.ts";
 import { clearCooloff } from "../src/remote/cooloff.ts";
 import * as userSettings from "../src/dash/api/user-settings.ts";
@@ -66,7 +66,7 @@ describe("user-local remote calls", async () => {
   };
   /** `login`'s helper asked for top-tier work a moment ago and found none; its write permission on the repo is cached. */
   const idle = async (login: string) => {
-    await markHelperIdle(db, callers[login]!, { now: Date.now(), tiers: ["top"], repos: null });
+    await markHelperIdle(db, callers[login]!, { now: Date.now(), tiers: ["top"] });
     await db.run(db.k.insertInto("repo_permissions").values({ login, repo: "photocraft", permission: "write", checked_at: new Date().toISOString() })
       .onConflict((oc) => oc.columns(["login", "repo"]).doUpdateSet(excluded(["permission", "checked_at"]))));
   };
@@ -199,7 +199,7 @@ describe("user-local remote calls", async () => {
     assert.match(runs[1]!.error!, /lease expired/);
   });
 
-  test("three lost leases of distinct calls of one Task Runner within two hours cool it off for six hours; its next claim says why and until when; the user's other runner keeps claiming; an operator clears it", async () => {
+  test("three lost leases of distinct calls of one Task Runner within two hours cool it off for a short while; its next claim says why and until when; the user's other runner keeps claiming; an operator clears it", async () => {
     await db.run(db.k.insertInto("access").values({ login: "erin", role: "maintainer" }));
     const tokens = await mapSeq([1, 2], async () => (await createToken(db, "erin", "helper", { kind: "runner" })).row.id);
     const erin: Caller = { tokenId: tokens[0]!, login: "erin", role: "maintainer" };
@@ -236,7 +236,7 @@ describe("user-local remote calls", async () => {
     await lose(third.id, at(4));
     const reply = await claimCall(db, erin, claim(), canWrite);
     assert.equal(reply.lease, null);
-    assert.equal(reply.lease === null && reply.until, at(4) + 6 * 3600_000);
+    assert.ok(reply.lease === null && reply.until! > at(4) && reply.until! < at(4) + 3600_000, "the first cool-off is short");
     assert.match(reply.lease === null ? reply.reason ?? "" : "", /3 times within 2 hours/);
     assert.equal((await claimCall(db, other, claim(), canWrite)).lease?.id, third.id, "the same user's other Task Runner keeps claiming");
     assert.deepEqual(await clearCooloff(db, { tokenId: tokens[0]! }, "test"), [tokens[0]]);
@@ -319,24 +319,23 @@ describe("user-local remote calls", async () => {
     await db.run(db.k.deleteFrom("remote_runner_cooloffs").where("token_id", "=", callers.bob!.tokenId));
   });
 
-  test("a user's repo picks limit their claims and next_task; the helper's own list narrows them, never widens them", async () => {
+  test("a user's repo picks limit their claims and next_task; a repos list in the claim changes nothing", async () => {
     await noneIdle();
     await db.prepare("INSERT INTO tracked_repos (name, pipeline) VALUES ('photocraft', 1), ('fontcraft', 1), ('gridcraft', 0) ON CONFLICT (name) DO UPDATE SET pipeline = excluded.pipeline").run();
     const pick = (repos: string[]) => userSettings.setSettings(db, req("bob", "maintainer", { repos }));
+    // What an older Task Runner sends: its config.json `repos`, read through the wire check as the route reads it.
+    const sent = (repos: string[]) => parseClaim({ ...claim(), repos });
     const got = await pick(["fontcraft", "gridcraft"]);
     assert.deepEqual([got.repos, got.repoChoices], [["fontcraft", "gridcraft"], ["fontcraft", "photocraft"]], "picks are kept; choices are the pipeline-on repos");
     await assert.rejects(pick(["nosuchrepo"]), /not tracked/);
     const ask = askClaude("dupes.compare-prs.opus", "opus", SAMPLE_COMPARE_PRS, db);
     while (!await db.get(db.k.selectFrom("remote_calls").select((eb) => eb.lit(1).as("one")).where("state", "=", "queued"))) await sleep(5);
-    assert.equal((await claimCall(db, callers.bob!, claim(), canWrite)).lease, null, "photocraft is not picked");
-    assert.equal((await db.get(db.k.selectFrom("remote_helpers").select("idle_repos").where("token_id", "=", callers.bob!.tokenId)))!.idle_repos, '["fontcraft","gridcraft"]', "the idle helper records what it takes");
+    assert.equal((await claimCall(db, callers.bob!, sent(["photocraft"]), canWrite)).lease, null, "photocraft is not picked, whatever the claim lists");
     assert.equal(await claimableCalls(db, callers.bob!, {}, canWrite), 0);
     await pick(["photocraft"]);
     assert.equal(await claimableCalls(db, callers.bob!, {}, canWrite), 1);
-    assert.equal((await claimCall(db, callers.bob!, { ...claim(), repos: ["fontcraft"] }, canWrite)).lease, null, "the helper's list narrows");
-    assert.equal((await db.get(db.k.selectFrom("remote_helpers").select("idle_repos").where("token_id", "=", callers.bob!.tokenId)))!.idle_repos, "[]");
-    const lease = (await claimCall(db, callers.bob!, { ...claim(), repos: ["photocraft", "fontcraft"] }, canWrite)).lease!;
-    assert.match(lease.title, /photocraft#1287/);
+    const lease = (await claimCall(db, callers.bob!, sent(["fontcraft"]), canWrite)).lease!;
+    assert.match(lease.title, /photocraft#1287/, "a claim listing other repos still takes a picked one");
     await done(lease.secret, "picked");
     assert.equal((await ask)?.text, "picked");
     await pick([]);
@@ -643,7 +642,7 @@ describe("user-local remote calls", async () => {
     const status = { slots: 9, busy: 0, harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 }, usage: { fiveHour: { usedPercent: 10, resetsAt: null }, weekly: null, at: new Date().toISOString() }, readiness: "ready" };
     for (const c of [two!, five!]) {
       await storeStatus(db, c.tokenId, "gwen", parseStatus(status));
-      await markHelperIdle(db, c, { now: Date.now(), tiers: ["top"], repos: null });
+      await markHelperIdle(db, c, { now: Date.now(), tiers: ["top"] });
     }
     await db.run(db.k.insertInto("repo_permissions").values({ login: "gwen", repo: "photocraft", permission: "write", checked_at: new Date().toISOString() }));
     assert.equal(await remoteRoom(db, 0) - before, 7, "2 and 5, not one limit for the user");

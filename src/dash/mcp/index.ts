@@ -27,6 +27,7 @@ import { hasSyncRequests, loadComments, loadItemReads, loadItems, loadPrMirror, 
 import { reader, veiled } from "../api/v2/common.ts";
 import { loadLaneState } from "../../data/jobs/index.ts";
 import { scaleOf, scaleText, SCALE_MARK } from "../../runner/scale.ts";
+import { idleText } from "../../sched/idle.ts";
 import { setTimeout as sleep } from "node:timers/promises";
 import { callStatus, claimableCalls } from "../../remote/calls.ts";
 import { BuildError } from "../../build/envs.ts";
@@ -472,7 +473,7 @@ export const WORK_READ_TOOLS = [
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
-        state: { type: "string", enum: ["queued", "running", "done", "failed", "cancelled"] },
+        state: { type: "string", enum: ["queued", "running", "waiting", "done", "failed", "cancelled"] },
         step: { type: "string", description: "Only jobs of this step." },
         limit: { type: "integer", minimum: 1, maximum: LIST_MAX, description: "At most this many (default 10)." },
         cursor: { type: "string", description: "The next value of the previous page." },
@@ -1606,7 +1607,8 @@ async function stats(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const [home, work, r] = await Promise.all([v2Home.get(env.db, req), v2Stats.get(env.db, req), reader(env.db, req)]);
   const scale = r.staff ? scaleOf((await loadLaneState(env.db, ["mark"])).get(`mark|${SCALE_MARK}|`)?.value) : null;
   const header = `${home.running.length} task${home.running.length === 1 ? "" : "s"} running now across ${home.repos.length} repositor${home.repos.length === 1 ? "y" : "ies"}; ${work.queued} queued. The last ${work.days} days per task kind follow.`
-    + (scale ? `\nScale at ${scale.at.slice(11, 19)}: ${scaleText(scale)}.` : "");
+    + (scale ? `\nScale at ${scale.at.slice(11, 19)}: ${scaleText(scale)}.` : "")
+    + (scale?.idle ? `\nCapacity at ${scale.at.slice(11, 19)}: ${idleText(scale.idle)}.` : "");
   return show(header, "stats", { counts: home.counts, repos: home.repos, running: home.running, runners: home.runnerCount, lastDays: work, ...(scale && { scale }) });
 }
 

@@ -34,6 +34,7 @@ import { scaled, scaledS } from "./time-scale.ts";
 import { CALLER_STALE_MS, SEEN_EVERY_MS } from "./room.ts";
 import { loadQueuedWorkspaces } from "../data/build/index.ts";
 import { WorkspaceServer, type ToolSession } from "../build/workspace-relay.ts";
+import { toolHostMode } from "../build/workspace-host.ts";
 import { resumePrompt } from "../build/workspace-call.ts";
 import { WORKSPACE_SERVER } from "../build/workspace-tools.ts";
 import { NO_TAKER_SKIP, skipItem } from "../runner/leases.ts";
@@ -46,6 +47,7 @@ import { fastLaneFits, judges, roleFits, runnerTakes, sameLogin } from "./rules.
 import { itemFilterIn, LOGIN_CUT_MIN_MS, LOGIN_ROOM_SLACK_MS, settingsOf, type RemoteView } from "./view.ts";
 import { runnerChanged } from "./core-events.ts";
 import type { Db } from "../db/index.ts";
+import { outsideJob } from "../runner/job-scope.ts";
 
 export { judges, roleFits, runnerTakes };
 export type { Cand };
@@ -111,6 +113,9 @@ export type NewCall = {
   workspaceId?: number;
 };
 
+/** The domain a call queued now for `promptId` is inserted under (its job's calls), for a caller that declares it with other domains. */
+export const enqueueDomain = (promptId: string): string => runners.jobCallsDomain(stepOf(promptId).jobId);
+
 /**
  * Queues a call for the current job and step; a follow-up is offered only to the helper of the parent's lease holder. In a
  * resumed job (src/runner/resuming.ts) it adopts an equal call of the job's earlier run instead: the reply a Task Runner
@@ -125,7 +130,10 @@ export async function enqueueCall(db: Db, c: NewCall, nowMs: number = Date.now()
 
 /** Ends a call that is in one of `states` as failed; true when it did. A leased call's agent run fails with it. */
 export async function withdrawCall(db: Db, id: number, reason: string, states: ("queued" | "leased")[] = ["queued", "leased"], nowMs: number = Date.now()): Promise<boolean> {
-  return (await runners.withdrawCalls(db, [{ id, reason }], { states, now: nowMs })).length > 0;
+  const ended = (await runners.withdrawCalls(db, [{ id, reason }], { states, now: nowMs })).length > 0;
+  // The caller ended the call itself, so it has read the end: a later park of its job must not find it unread.
+  if (ended) await runners.takeReplies(db, [id], nowMs);
+  return ended;
 }
 
 /**
@@ -209,7 +217,6 @@ export function parseClaim(raw: unknown): Claim {
     if (!c.efforts || typeof c.efforts !== "object" || Array.isArray(c.efforts) || !Object.entries(c.efforts).every(([t, e]) => isTier(t) && isEffort(e))) throw new HttpError(400, "efforts must map a tier to an effort of the ladder low, medium, high, xhigh, max");
     efforts = c.efforts as Claim["efforts"];
   }
-  if (c.repos !== undefined && (!Array.isArray(c.repos) || c.repos.length > 500 || !c.repos.every((x) => short(x, 100)))) throw new HttpError(400, "repos must be a list of repo names");
   if (c.sessions !== undefined && (!Array.isArray(c.sessions) || c.sessions.length > 500 || !c.sessions.every((x) => Number.isInteger(x)))) throw new HttpError(400, "sessions must be a list of call ids");
   if (c.root !== undefined && (typeof c.root !== "string" || !validRoot(c.root))) throw new HttpError(400, "root must be an absolute path of plain characters (letters, digits, . _ + @ -) without . or .. components");
   if (typeof c.requestId !== "string" || !/^[A-Za-z0-9_-]{8,64}$/.test(c.requestId)) throw new HttpError(400, "requestId must be 8 to 64 letters, digits, - or _");
@@ -222,7 +229,7 @@ export function parseClaim(raw: unknown): Claim {
   // Protocol 3 helpers know no wait; a field they might send is not read.
   const wait = protocol >= 4 ? c.wait : undefined;
   if (wait !== undefined && (!Number.isInteger(wait) || (wait as number) < 0 || (wait as number) > 30)) throw new HttpError(400, "wait must be whole seconds from 0 to 30");
-  return { requestId: c.requestId, ...(c.fastLane === true && { fastLane: true }), ...(c.ownLane === true && { ownLane: true }), ...(c.withOwnLane === true && { withOwnLane: true }), ...(c.interactiveLane === true && { interactiveLane: true }), ...(wait !== undefined && { wait: wait as number }), protocol, helperVersion: c.helperVersion, harness: c.harness as HarnessId, harnessVersion: c.harnessVersion, tiers, ...(efforts && { efforts }), ...(c.repos !== undefined && { repos: c.repos as string[] }), ...(c.sessions !== undefined && { sessions: c.sessions as number[] }), ...(c.root !== undefined && { root: c.root as string }), ...(c.maxTimeoutSeconds !== undefined && { maxTimeoutSeconds: c.maxTimeoutSeconds as number }) };
+  return { requestId: c.requestId, ...(c.fastLane === true && { fastLane: true }), ...(c.ownLane === true && { ownLane: true }), ...(c.withOwnLane === true && { withOwnLane: true }), ...(c.interactiveLane === true && { interactiveLane: true }), ...(wait !== undefined && { wait: wait as number }), protocol, helperVersion: c.helperVersion, harness: c.harness as HarnessId, harnessVersion: c.harnessVersion, tiers, ...(efforts && { efforts }), ...(c.sessions !== undefined && { sessions: c.sessions as number[] }), ...(c.root !== undefined && { root: c.root as string }), ...(c.maxTimeoutSeconds !== undefined && { maxTimeoutSeconds: c.maxTimeoutSeconds as number }) };
 }
 
 /** Whether dotted version `v` is older than `min` (numeric parts compared in order; a part that is not a number counts as 0). */
@@ -383,7 +390,7 @@ export async function claimableCalls(db: Db, caller: Caller, opts: { tiers?: rea
   const w = claimView(x, nowMs);
   const can = memoWrite(canWrite);
   let n = 0;
-  for (const r of claimOrder(w.q, orderReadsOf(w.view, caller.login), caller, tiers, claimReposOf(set.repos, undefined), [], nowMs)) if (await mayTake(caller, r, can)) n++;
+  for (const r of claimOrder(w.q, orderReadsOf(w.view, caller.login), caller, tiers, claimReposOf(set.repos), [], nowMs)) if (await mayTake(caller, r, can)) n++;
   return n;
 }
 
@@ -526,7 +533,7 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
     if (!tiers.size && cooled) return coolReply(cooled);
     if (!tiers.size) throw new HttpError(400, `no tier of the claim has an accepted model at the minimum effort; accepted: ${(Object.keys(x.accepted) as Tier[]).map((t) => `${t} ${x.accepted[t].join("/")}${x.floors[t] ? ` at effort ${x.floors[t]} or higher` : ""}`).join(", ")}`);
     const can = memoWrite(canWrite);
-    repos = claimReposOf(set.repos, claim.repos);
+    repos = claimReposOf(set.repos);
     const max = f.maxCalls;
     // An interactive-lane claim is bounded by the user's Interactive slots alone; Max calls at once and the pipeline slots do not apply to it.
     if (lane && !slots) return { lease: null, retryAfter: CLAIM_RETRY_S, reason: "your Interactive slots are 0 (Connect page, My settings)", reserve: set.reserve };
@@ -577,11 +584,11 @@ async function prepareClaim(db: Db, caller: Caller, claim: Claim, canWrite: (rep
   };
   return {
     attempt,
-    // An idle helper, with what it takes (the user's picks narrowed by the helper's list). The fast lane and the own lane say
+    // An idle helper, with the tiers it takes. The fast lane and the own lane say
     // nothing about the helper's other slots.
     // A claim that left calls for want of login room is no idle helper's (its renewal is recorded by noteLoginRoom).
     idle: async (now) => {
-      if (!tooLong && !fast && !own && !oldHelper) await runners.markHelperIdle(db, caller, { now, tiers: [...tiers], repos: repos ? [...repos] : null });
+      if (!tooLong && !fast && !own && !oldHelper) await runners.markHelperIdle(db, caller, { now, tiers: [...tiers] });
     },
     empty: async (now, held) => ({ lease: null, retryAfter: held ? scaledS(1) : CLAIM_RETRY_S, reserve: last?.at === now ? last.reserve : settingsOf(await runners.loadRunnerSnapshot(db, now), login).reserve,
       ...(!tooLong && oldHelper && { reason: `${oldHelper} queued workspace call${oldHelper === 1 ? "" : "s"} need a helper of ${WORKSPACE_HELPER} or newer, this one is ${claim.helperVersion}: update the Task Runner` }),
@@ -969,7 +976,8 @@ class CallPoller {
 
   #schedule(): void {
     if (this.#timer || this.#running || !this.#waiting.size) return;
-    this.#timer = setTimeout(() => void this.#tick(), Math.max(0, this.#last + allocation.pollMs - Date.now()));
+    // The process's poller serves every job's calls: its ticks run as no job's (src/runner/job-scope.ts).
+    this.#timer = outsideJob(() => setTimeout(() => void this.#tick(), Math.max(0, this.#last + allocation.pollMs - Date.now())));
   }
 
   async #tick(): Promise<void> {
@@ -1029,7 +1037,7 @@ class CallPoller {
 
   /** Answers the waiters of `ids`; the reply of a done call is taken (runners.takeReplies) before it is handed out. */
   async #hand(batch: ReadonlyMap<number, { reject: (e: unknown) => void }[]>, ids: number[], polls: ReadonlyMap<number, runners.CallPoll>, now: number, resolve: (id: number, p: runners.CallPoll) => void): Promise<void> {
-    const taken = ids.filter((id) => { const c = polls.get(id)!.call; return c?.state === "done" && c.consumedAt === null; });
+    const taken = ids.filter((id) => { const c = polls.get(id)!.call; return (c?.state === "done" || c?.state === "failed") && c.consumedAt === null; });
     for (const id of ids) if (!taken.includes(id)) resolve(id, polls.get(id)!);
     try {
       await runners.takeReplies(this.#db, taken, now);
@@ -1056,10 +1064,11 @@ const pollerOf = (db: Db): CallPoller => {
  * because of its item (runners.ITEM_WITHDRAWN_PREFIX: merged or closed, its work ended, or taken over by a person's workflow) throws an
  * ItemWithdrawnError: the item is skipped without a failure, and nothing plans it again on that account. While the
  * call is leased, each poll runs the tool calls of the workspace bound to the call (src/build/workspace-relay.ts), which also run as soon as their wake
- * arrives. The helper's progress lines go to `onProgress`, each once. `workspace` gives the session they run on (default: the process's session on the workspace, jobSession).
+ * arrives; with the setting workspace_tool_host `pool` the workspace's tool host serves them instead (src/build/workspace-host.ts), and the wait
+ * only reads the call. The helper's progress lines go to `onProgress`, each once. `workspace` gives the session they run on (default: the process's session on the workspace, jobSession).
  */
 export async function awaitCall(db: Db, id: number, opts: AwaitOptions = {}): Promise<Outcome> {
-  const ws = await WorkspaceServer.open(db, id, opts.workspace);
+  const ws = (await toolHostMode(db)) === "pool" ? null : await WorkspaceServer.open(db, id, opts.workspace);
   const poller = pollerOf(db);
   poller.hold(id, { workspaceId: ws?.workspaceId ?? null });
   try {
@@ -1074,6 +1083,12 @@ type AwaitOptions = {
   onProgress?: (line: string) => void; maxWaitMs?: number; log?: (line: string) => void; workspace?: (db: Db, workspaceId: number) => ToolSession;
   /** Asked on each poll while the call is queued: a reason withdraws it and throws a GivenBackError (its bound runner can no longer take it). */
   giveBack?: (nowMs: number) => Promise<string | null>;
+  /**
+   * Asked on each poll while the call is queued, after the checks above, with the time the next of them that a wait alone can make
+   * due falls due (the follow-up's stick, `maxWaitMs`; Infinity for none), and with `leased` on each poll while a Task Runner runs
+   * the call and the pool's host serves its workspace tools (Infinity): it may throw to park the caller's job (src/runner/park.ts).
+   */
+  park?: (due: number, leased?: boolean) => Promise<void>;
 };
 
 const parseJson = (v: string | null): unknown => {
@@ -1093,8 +1108,8 @@ export async function peekCall(db: Db, id: number, nowMs: number = Date.now()): 
   const r = (await runners.loadCallPolls(db, [id], nowMs)).get(id)?.call ?? null;
   if (!r) return { state: "failed", error: "the call is gone", tokens: null, runId: null };
   if (r.state === "queued" || r.state === "leased") return { state: "waiting" };
+  await runners.takeReplies(db, [id], nowMs);
   if (r.state === "done") {
-    await runners.takeReplies(db, [id], nowMs);
     const stored = parseJson(r.usage) as { byModel?: Record<string, { input: number; output: number; cacheRead: number; cacheWrite: number }>; costUsd?: number };
     const costUsd = typeof stored.costUsd === "number" ? stored.costUsd : null;
     return { state: "done", text: r.reply ?? "", usage: { ...storedTokens(stored), cost: costUsd }, byModel: stored.byModel ?? null, costUsd, turns: r.turns, sessionId: r.sessionId, runId: r.runId };
@@ -1152,9 +1167,15 @@ async function pollCall(db: Db, id: number, opts: AwaitOptions, ws: WorkspaceSer
           continue;
         }
         // Only time in the queue counts; a helper running the call is not waiting.
-        if (opts.maxWaitMs !== undefined && queued.queuedMs + (queued.queuedSince === null ? 0 : nowMs - queued.queuedSince) >= opts.maxWaitMs) {
+        const inQueue = queued.queuedMs + (queued.queuedSince === null ? 0 : nowMs - queued.queuedSince);
+        if (opts.maxWaitMs !== undefined && inQueue >= opts.maxWaitMs) {
           if (await withdrawCall(db, id, "no helper took the call in time", ["queued"])) throw new WaitLimitError(CALL_WAIT_LIMIT);
           continue;
+        }
+        if (opts.park) {
+          const since = queued.queuedSince ?? queued.since;
+          await opts.park(Math.min(opts.maxWaitMs === undefined ? Infinity : nowMs + opts.maxWaitMs - inQueue,
+            queued.parentId === null ? Infinity : since + (poll.parentLive ? STICKY_CAP_MS : STICKY_MS)));
         }
         if (nowMs - lastLog >= allocation.logEveryMs) {
           lastLog = nowMs;
@@ -1163,6 +1184,8 @@ async function pollCall(db: Db, id: number, opts: AwaitOptions, ws: WorkspaceSer
       }
     }
     if (r.state === "leased" && ws && poll.tools) await ws.serve();
+    // A running call needs nothing of this process when the pool's host serves its tools: its end, or its lease's loss, wakes the job.
+    if (r.state === "leased" && !ws && opts.park) await opts.park(Infinity, true);
     if (r.progress !== null && r.progress !== lastProgress) {
       lastProgress = r.progress;
       try { opts.onProgress?.(r.progress); } catch { /* progress is best effort */ }

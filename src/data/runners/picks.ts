@@ -6,7 +6,7 @@ import { scaled } from "../../remote/time-scale.ts";
 import { setting } from "../control/index.ts";
 import { STATUS_FRESH_MS } from "./helpers.ts";
 import { loadRunnerSnapshot } from "./runner-snapshot.ts";
-import { dropQueueCache, laneOf } from "./calls-shared.ts";
+import { callsWrite, dropQueueCache, laneOf, picksDomain } from "./calls-shared.ts";
 import { pickLapsedExpr } from "./cross.ts";
 import type { CallState, PickContext, PickResult, QueuedCall, RunnerSnapshot, Tier } from "./types.ts";
 
@@ -82,13 +82,13 @@ export async function loadPickContext(db: Db, user: string, callId: number, now:
 }
 
 /**
- * Picks a queued call for `login`: re-counts the login's live picks and sets the pick in one compare-and-set, under the writer lock so two
+ * Picks a queued call for `login`: re-counts the login's live picks and sets the pick in one compare-and-set, under the login's picks domain so two
  * picks of one login cannot both pass the count. `cap`: how long the pick counts in ms (null: until it ends otherwise); `max`: the most
  * live picks the login may hold. `taken`: another user's pick counts, or the call is no longer queued.
  */
 export async function savePick(db: Db, a: { callId: number; login: string; cap: number | null; max: number; now: number }): Promise<PickResult> {
   const q = queryDb(db);
-  const result = await db.write(async (): Promise<PickResult> => {
+  const result = await callsWrite(db, [picksDomain(a.login)], async (): Promise<PickResult> => {
     if (Number((await livePickCount(db, a.login, a.now, a.callId))!.n) >= a.max) return "limit";
     const r = await q.run(q.k.updateTable("main.remote_calls").set({ picked_by: a.login, picked_at: a.now, pick_until: a.cap === null ? null : a.now + a.cap })
       .where("id", "=", a.callId).where("state", "=", "queued").where("parent_id", "is", null).where("for_login", "is", null)

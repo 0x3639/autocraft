@@ -51,7 +51,8 @@ export async function openRuns(db: Db, starts: readonly RunStart[], scrub?: Scru
     }
     return ids;
   };
-  return db.inTransaction("write") ? await open() : await db.write(open);
+  // New rows only, so a row write: opening a run never waits for the writer lock.
+  return db.inTransaction("write") ? await open() : await retryRows(db, () => atomically(db, 4, open));
 }
 
 /** One-run wrapper over `openRuns`. */
@@ -76,7 +77,8 @@ export async function finishRuns(db: Db, ends: RunEnd[], scrub?: Scrub): Promise
   const set = ["state", "ended_at", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "cost_usd", "summary", "error", "refusal"] as const;
   const outputs = new Map<number, Uint8Array>();
   for (const e of byId.values()) if (e.output) outputs.set(e.id, stored(e.output, scrub, "the output"));
-  return await db.write(async () => {
+  // A compare-and-set on the runs' own rows and an upsert of their texts: a row write, run again after a deadlock.
+  return await retryRows(db, () => atomically(db, 2, async () => {
     let n = 0;
     for (const chunk of kx.chunks(rows, 500)) {
       const v = kx.valuesTable(db, chunk, {
@@ -92,7 +94,7 @@ export async function finishRuns(db: Db, ends: RunEnd[], scrub?: Scrub): Promise
       if (live.length) await recordTexts(db, live.map((d) => ({ runId: Number(d.id), output: outputs.get(Number(d.id))! })));
     }
     return n;
-  });
+  }));
 }
 
 /** One-line wrapper over `finishRuns`. */
@@ -167,14 +169,15 @@ export async function recordTexts(db: Db, rows: { runId: number; prompt?: string
       run_id: r.runId, ...(r.prompt !== undefined && { prompt: stored(r.prompt, scrub, "the prompt") }), ...(r.output !== undefined && { output: stored(r.output, scrub, "the output") }),
     });
   }
-  await db.write(async () => {
+  // An upsert of values computed here: a row write.
+  await retryRows(db, () => atomically(db, 2, async () => {
     for (const [shape, m] of shapes) {
       const cols = [...(shape.includes("p") ? ["prompt"] : []), ...(shape.includes("o") ? ["output"] : [])] as ("prompt" | "output")[];
       for (const part of kx.batches([...m.values()])) {
         await q.run(q.k.insertInto("main.agent_run_texts").values(part).onConflict((oc) => oc.column("run_id").doUpdateSet(kx.excluded(cols))));
       }
     }
-  });
+  }));
 }
 
 /** Deletes texts of runs of the given steps, optionally only finished ones. */
