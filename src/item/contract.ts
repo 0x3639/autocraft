@@ -209,7 +209,8 @@ export type RunnerWhy = "offline" | "busy" | "at-limit" | "quota-held" | "login-
  * their own Max calls at once, not by their slots.
  */
 export type RunnerWait = WaitBase<"runner", { task: TaskKind; taskId?: number; login?: string; offlineSince?: string; why?: RunnerWhy; shared?: true; sharedAtLimit?: true }>;
-export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId?: string; unhealthy?: string }>;
+/** `volumes`: the session environment's volume provisioner creates no volumes (src/build/volumes.ts), which `unhealthy` names. */
+export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId?: string; unhealthy?: string; volumes?: string }>;
 /**
  * `subject`: which call GitHub refused, for `what: "refused"`. `what: "upstream"`: an autorepin's upstream pull request that only
  * GitHub can answer for (merged, and its commit must reach `branch`; or the mirror does not have it), with `item` the upstream
@@ -247,7 +248,8 @@ export type BackoffWait =
   | (WaitBase<"backoff", { merge: string }> & { ref: `item:${ItemId}`; until: string })
   /** AutoCraft CI could not run at the head (`ci`: why) after its reruns there: it runs again at `until` (next.ts check 17). */
   | (WaitBase<"backoff", { ci: string }> & { ref: `item:${ItemId}`; until: string });
-export type InfraWait = WaitBase<"infra", { layer: HealthLayer; taskId?: number; error?: string }>;
+/** `volumes`: on the pod or workspace layer, the volume provisioner that creates no volumes (PodFacts.volumes). */
+export type InfraWait = WaitBase<"infra", { layer: HealthLayer; taskId?: number; error?: string; volumes?: string }>;
 export type Wait = CiWait | RunnerWait | PodWait | GithubWait | AuthorWait | ItemWait | AccessWait | PausedWait | BackoffWait | InfraWait;
 
 /**
@@ -630,6 +632,8 @@ export type RunnerFacts = {
  */
 export type PodFacts = {
   workspace: boolean; build: boolean; misconfigured?: string; unhealthy?: string;
+  /** The volume provisioner that has stopped creating volumes for the session environment (its health's stall, src/build/volumes.ts). */
+  volumes?: string;
   /** Whether a read-only task (a review, a reply) may take a workspace: only while one slot stays free for pushing tasks. Absent: as `workspace`. */
   readOnly?: boolean;
   /** When a workspace of the item's repo last got ready (while it still is): it ends an infra wait on the workspace or pod layer. */

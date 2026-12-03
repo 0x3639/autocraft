@@ -975,7 +975,8 @@ export function podsOf(envs: readonly EnvRecord[], pool: { active: number; holds
   const slots = envSettings(env).workspaceSlots;
   return {
     workspace: ok(env) && (pool.active < slots || !!pool.holds), readOnly: ok(env) && pool.active < Math.max(1, slots - 1), build,
-    ...(env.enabled && env.health?.state === "fail" ? { unhealthy: env.label || env.id } : {}), ...(pool.readyAt !== undefined && { readyAt: pool.readyAt }),
+    ...(env.enabled && env.health?.state === "fail" ? { unhealthy: env.label || env.id, ...(env.health.volumes && { volumes: env.health.volumes.provisioner }) } : {}),
+    ...(pool.readyAt !== undefined && { readyAt: pool.readyAt }),
   };
 }
 
