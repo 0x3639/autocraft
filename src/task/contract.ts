@@ -12,8 +12,14 @@ import type { UpstreamClones } from "./upstreams.ts";
 export const TASK_KINDS = ["review", "fix", "ci-fix", "conflict", "update", "implement", "plan", "do"] as const;
 export type TaskKind = (typeof TASK_KINDS)[number];
 
-export const REVIEW_SCOPES = ["full", "delta", "final", "post-merge", "issue"] as const;
+/**
+ * `investigate`: the issue review of a bug (task.investigate): it reproduces the bug at the default branch's head, finds its root
+ * cause and writes a test that fails there. It is an issue review in every other respect (isIssueReview).
+ */
+export const REVIEW_SCOPES = ["full", "delta", "final", "post-merge", "issue", "investigate"] as const;
 export type ReviewScope = (typeof REVIEW_SCOPES)[number];
+/** A review of an issue against its default branch: the issue review, or the investigation of a bug. */
+export const isIssueReview = (task: { kind: TaskKind; scope: TaskScope | null }): boolean => task.kind === "review" && (task.scope === "issue" || task.scope === "investigate");
 /** A do task pushes when its instructions ask for a change; `ask` and questions run read-only. */
 export type DoForm = "push" | "read-only";
 export type TaskScope = ReviewScope | DoForm;
@@ -216,6 +222,29 @@ export type Plan = {
   size: PlanSize;
 };
 
+export const INVESTIGATION_VERDICTS = ["confirmed", "cannot-reproduce", "already-fixed", "not-a-bug"] as const;
+export type InvestigationVerdict = (typeof INVESTIGATION_VERDICTS)[number];
+/** A place in the code the investigation names, with what it read or ran that shows it. */
+export type InvestigationLocation = { file: string; line: number; evidence: string };
+/**
+ * The report of a bug's investigation (review scope `investigate`), as src/task/investigate.ts keeps it. `confirmed` has the test
+ * that fails at the default branch's head (its path, content, the command that runs it and what it printed), the root cause with
+ * at least one location and a one-sentence `fix` direction. `cannot-reproduce` has the steps `tried` and the one `question` for the
+ * reporter; `already-fixed` the commit or code that fixes it (`fixedBy`); `not-a-bug` the `reason` with what shows it is intended.
+ * `reproduction`: the commands run to reproduce it and the lines they printed.
+ */
+export type Investigation = {
+  verdict: InvestigationVerdict;
+  reproduction: { command: string; output: string }[];
+  rootCause?: { text: string; locations: InvestigationLocation[] };
+  test?: { path: string; content: string; command: string; output: string };
+  fix?: string;
+  tried?: string[];
+  question?: string;
+  fixedBy?: string;
+  reason?: string;
+};
+
 /** What a task's session reported, as kept (tasks.result). The harness reads the diff from the pod; claims about it count for nothing. */
 export type TaskResult = {
   summary: string;
@@ -242,6 +271,8 @@ export type TaskResult = {
   openedPr?: number;
   /** `plan`: the implementation plan. */
   plan?: Plan;
+  /** Review scope `investigate`: the bug's investigation, from which the harness builds the recommendation. */
+  investigation?: Investigation;
   /** The model the session ran on (`SessionPrompt.model`), for the note line of a reply posted on GitHub. */
   model?: string;
   /** `ci-fix`: the session says the failure is not the PR's. */
@@ -572,6 +603,11 @@ export type KindContext = {
   upstreams?: string[];
   /** An implementation's: the maintainer who approved the plan it follows (src/task/kinds/plan.ts planApprover); null: AutoCraft's own plan. */
   planApprovedBy?: string | null;
+  /**
+   * A plan's, an implementation's and a full or final review's of the implementation PR: the newest confirmed investigation of the
+   * bug (src/task/investigate.ts investigationLines), its root cause and the test that failed before the fix.
+   */
+  investigation?: string;
 };
 
 /** A task kind: a prompt, a seed and a scope sentence (design 3.3), plus how its report becomes an outcome. */

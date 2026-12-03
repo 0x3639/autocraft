@@ -9,7 +9,7 @@ import {
   AUTO_RULE, automatic, BUILD_CHECK_NAME, itemId, refs, runsAs, type AfterUpdate, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
   type Ignored, type Landing, type LinkFacts, type OffDefaultPin, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Wait,
 } from "./contract.ts";
-import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
+import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, isIssueReview, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
 import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
@@ -17,6 +17,9 @@ import { ciMedianMsOf, effectsOf, eventApplied, eventLines, latestInstructions, 
 import { liveRuns, liveSessions, liveTasksMany, tasksOf, triesAt, unplacedRunTasks } from "../data/task/index.ts";
 import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import type { MainHeadSummary } from "../data/mirror/types.ts";
+import { classifyRun, loadSettled } from "../data/triage/index.ts";
+import type { Settled } from "../data/triage/types.ts";
+import { isTypeLabel, sameLabel } from "../core/item-rules.ts";
 import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig, REPO_SETTINGS, settingKey } from "../data/control/index.ts";
 import { endsMergeBreaker, mergeBreakerEnds, mergeBreakerKey, type BreakerEnds } from "./merge-breaker.ts";
 import { countMerges, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRunApprovals, RUNS_DENIED, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
@@ -464,7 +467,7 @@ export function issueReviewDone(row: ItemRow, tasks: readonly Task[]): boolean {
 /** An issue review since the item was started gave its recommendation, whatever the goal is now. */
 export function issueReviewEnded(row: ItemRow, tasks: readonly Task[]): boolean {
   const since = row.started?.at ?? null;
-  return tasks.some((t) => readCode(t) && t.scope === "issue" && t.outcome === "replied" && (since === null || t.createdAt >= since));
+  return tasks.some((t) => readCode(t) && isIssueReview(t) && t.outcome === "replied" && (since === null || t.createdAt >= since));
 }
 
 /** The issue's current plan: what its implementation follows (IssueFacts.plan). */
@@ -473,9 +476,35 @@ export function issuePlan(tasks: readonly Task[]): IssueFacts["plan"] {
   return p ? { taskId: p.taskId, rev: p.rev, head: p.head, size: p.plan.size } : null;
 }
 
+/** The type label that marks a bug, on GitHub and in the classification (src/classify/rules.ts). */
+export const BUG_LABEL = "bugfix";
+
+/**
+ * Whether the issue's review is an investigation (IssueFacts.investigates): a type label on the GitHub issue decides first (the bug
+ * label is a bug, any other type label is not), else the settled label of the current classification run; and whatever the labels
+ * say, an investigation a person asked for since the item was started keeps the item investigating (its retries, a failed twice).
+ */
+export function issueInvestigates(o: { labels: readonly string[]; settled: string | null; row: ItemRow; tasks: readonly Task[] }): boolean {
+  const since = o.row.started?.at ?? null;
+  if (o.tasks.some((t) => t.kind === "review" && t.scope === "investigate" && t.requestedBy !== null && (since === null || t.createdAt >= since))) return true;
+  const typed = o.labels.find(isTypeLabel);
+  if (typed) return sameLabel(typed, BUG_LABEL);
+  return o.settled !== null && sameLabel(o.settled, BUG_LABEL);
+}
+
+/** The label names of a mirrored item (its JSON `labels` column); none when it cannot be read. */
+export function labelNames(labels: string | null | undefined): string[] {
+  try {
+    const v = JSON.parse(labels ?? "[]") as unknown;
+    return Array.isArray(v) ? v.flatMap((x) => (typeof x === "string" ? [x] : x && typeof x === "object" && typeof (x as { name?: unknown }).name === "string" ? [(x as { name: string }).name] : [])) : [];
+  } catch {
+    return [];
+  }
+}
+
 /** The newest issue review task and its recommendation. */
 export function issueReview(tasks: readonly Task[]): IssueFacts["review"] {
-  const t = tasks.filter((x) => readCode(x) && x.scope === "issue").sort((a, b) => b.id - a.id)[0];
+  const t = tasks.filter((x) => readCode(x) && isIssueReview(x)).sort((a, b) => b.id - a.id)[0];
   return t ? { taskId: t.id, recommendation: t.result?.recommendation ?? null } : null;
 }
 
@@ -1209,7 +1238,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
 
   // Wave 2: the mirror, the item's own records, merge state and resources. The runner routing reads no started work: it
   // routes by the row's approver and starter.
-  const [prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, perms, ahead, envs, merged, own, reads, quiet, dependents, prDeps, waitGraph, linkRepoRows, gates] = await db.together(() => Promise.all([
+  const [prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, perms, ahead, envs, merged, own, reads, quiet, dependents, prDeps, waitGraph, linkRepoRows, gates, settled] = await db.together(() => Promise.all([
     loadPrMirror(db, prKeys), loadItems(db, issueKeys, "card"), loadItems(db, implKeys, "ref"), loadItems(db, upKeys, "ref"), loadChecks(db, prKeys), loadCommits(db, prKeys), loadFiles(db, prKeys),
     loadMadePushes(db, prKeys), loadRunApprovals(db, prKeys), loadBatchMembership(db, prKeys),
     loadPermissions(db, permPairs),
@@ -1227,6 +1256,8 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     cycleCandidates ? loadWaitGraph(db) : Promise.resolve([] as WaitEdge[]),
     linkRepos.length ? loadRepos(db, { names: linkRepos, all: true }) : Promise.resolve(new Map<string, { visibility: string | null }>()),
     loadGates(db, prKeys),
+    // An issue classified as a bug is investigated (IssueFacts.investigates): the current run's settled labels, as the auto rule reads them.
+    issueKeys.length ? classifyRun(db).then((run) => loadSettled(db, issueKeys, run)) : Promise.resolve(new Map<string, Settled>()),
   ]));
   // The repos of the head pins not known to be on their default branch are named too (LinkFacts.offDefault); their rows can
   // only be read once the pins are.
@@ -1440,6 +1471,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
         reviewDone: issueReviewDone(row, tasks),
         reviewEnded: issueReviewEnded(row, tasks),
         review: issueReview(tasks),
+        investigates: issueInvestigates({ labels: labelNames(it.labels), settled: settled.get(key)?.label ?? null, row, tasks }),
         plan: issuePlan(tasks),
         implementationPr: row.prNumber === null || !impl ? null : { number: row.prNumber, state: prState(impl.state) },
         closeRefused: closeRefused(effects, k, row.prNumber),

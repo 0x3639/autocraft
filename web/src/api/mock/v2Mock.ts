@@ -78,9 +78,21 @@ const PLAN: NonNullable<ItemResponse["plan"]> = {
   },
 };
 
+/** An issue's investigation of its bug as the item page shows it. */
+const INVESTIGATION: NonNullable<ItemResponse["investigation"]> = {
+  taskId: 4101, head: "9c0d1e2f",
+  investigation: {
+    verdict: "confirmed",
+    reproduction: [{ command: "cargo test -p export csv_header", output: "thread 'csv_header' panicked: assertion failed: first line is the header\n  left: \"1,2\"\n right: \"a,b\"" }],
+    rootCause: { text: "The CSV writer starts at the first row and never writes the column names.", locations: [{ file: "src/export/csv.rs", line: 42, evidence: "write_rows iterates rows only; nothing writes table.columns." }] },
+    test: { path: "tests/it/export.rs", content: "#[test]\nfn csv_header() {\n    let out = export_csv(&table(&[\"a\", \"b\"], &[[1, 2]]));\n    assert_eq!(out.lines().next(), Some(\"a,b\"));\n}", command: "cargo test -p export csv_header", output: "test csv_header ... FAILED" },
+    fix: "Write the header from the column names before the first row in the CSV writer.",
+  },
+};
+
 const detail = (r: ItemsRow): ItemResponse => ({
   ...r, head: r.kind === "pr" ? "3f2a1c0" : null, parts: [{ n: 1, title: "Read the trailing byte", state: "planned" }, { n: 2, title: "Add a regression test", state: "planned" }] as never, link: null, canAct: mockRole() !== "viewer", heldOutside: r.item.number === 12040,
-  plan: r.kind === "issue" ? PLAN : null, planned: r.kind === "issue",
+  plan: r.kind === "issue" ? PLAN : null, planned: r.kind === "issue", investigation: r.kind === "issue" ? INVESTIGATION : null,
   // One item of each composer state: a runner of the sender's own, other users' Interactive slots all in use, and none. Viewers get none.
   talk: mockRole() === "viewer" ? null : r.item.number === 12025 ? { state: "none", changes: false } : r.item.number === 12040 ? { state: "busy", ahead: 3, changes: false } : { state: "own", changes: true },
   duplicates: r.item.number === 12031 ? [

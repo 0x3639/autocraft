@@ -148,7 +148,7 @@ function stepExpr(eb: kx.AnyEb, v: StepValue): Expression<SqlBool> {
   const e = eb as any;
   switch (v) {
     case "implement": return liveTask(eb, ["implement"]);
-    case "review": return liveTask(eb, ["review"], ["full", "issue"]);
+    case "review": return liveTask(eb, ["review"], ["full", "issue", "investigate"]);
     case "review-again": case "new-commits": return liveTask(eb, ["review"], ["delta", "final"]);
     case "fix-up": return liveTask(eb, ["fix", "do"]);
     case "update": return liveTask(eb, ["update"]);

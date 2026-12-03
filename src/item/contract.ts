@@ -2,7 +2,7 @@
 // derives the next step from the facts; the reducer applies one event at a time. Types only, plus the constant tables
 // the design fixes. Every track codes against these shapes; a change goes through core-v2/contract-requests.md.
 import type { Command, ReadRecord } from "../commands/contract.ts";
-import { INFRA_BACKOFF_MS, type FindingClass, type HealthLayer, type InfraLayer, type Placement, type Plan, type PlanSize, type ReviewScope, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
+import { INFRA_BACKOFF_MS, type FindingClass, type HealthLayer, type InfraLayer, type Investigation, type Placement, type Plan, type PlanSize, type ReviewScope, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import type { CarChange as BatchChange, CarPlace, MergeCall, MergeEvent as TrainEvent } from "../merge/train/events.ts";
 import type { CloseWait } from "../merge/train/types.ts";
@@ -1040,8 +1040,13 @@ export type IssueFacts = FactsBase & {
   reviewDone: boolean;
   /** An issue review since the item was started gave its recommendation, whatever the goal is now. */
   reviewEnded: boolean;
-  /** The newest issue review task and its recommendation; null when there is none. */
+  /** The newest issue review task (an investigation included) and its recommendation; null when there is none. */
   review: { taskId: number; recommendation: Recommendation | null } | null;
+  /**
+   * The issue's review is an investigation (review scope `investigate`): it is classified as a bug (a type label on GitHub first,
+   * else the settled classification), or a person asked for an investigation since it was started (src/item/facts.ts issueInvestigates).
+   */
+  investigates: boolean;
   implementationPr: { number: number; state: "open" | "merged" | "closed" } | null;
   /**
    * The issue's current plan (src/task/plan.ts currentPlan): the newest plan task's, when it is newer than the newest issue review.
@@ -1258,8 +1263,13 @@ export type View = {
    * `implement and merge`, and words that are no command change the plan.
    */
   planned: boolean;
+  /** An issue's newest investigation of its bug (review scope `investigate`); null or absent for a PR and an issue never investigated. */
+  investigation?: ViewInvestigation | null;
   history: { at: string; kind: EventKind; actor: string | null; line: string }[];
 };
+
+/** A bug's investigation as surfaces show it: its task, the default branch head it ran at, and the report (src/task/investigate.ts). */
+export type ViewInvestigation = { taskId: number; head: string | null; investigation: Investigation };
 
 /** A plan as surfaces show it: its revision, the default branch head it read, and whether the implementation follows it (currentPlan). */
 export type ViewPlan = { rev: number; head: string | null; plan: Plan; current: boolean };
