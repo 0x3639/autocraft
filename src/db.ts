@@ -657,6 +657,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // The task run stage that read a gate build task's result (src/task/build-check.ts, `<run id>/<stage>`): only that stage,
   // resumed, gets the ended task back.
   ["build_tasks", "read_by", "TEXT"],
+  // The workspace pool size the launcher last derived from cluster capacity (src/build/workspace-launch.ts); NULL: workspaceSlots.
+  ["build_envs", "reported_workspace_slots", "INTEGER"],
 ];
 
 const STATE_INDEXES = [

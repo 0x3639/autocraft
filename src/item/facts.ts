@@ -26,7 +26,7 @@ import { BUILD_CHECK_STEP, ciRunKey, loadCiRunsAt, loadEnvs, loadTasks, loadStep
 import { readBuildTest, readKnownBuild, type BuildTestRead, type KnownBuildRead } from "../task/build-check.ts";
 import { buildManifestOf, repoToolchain } from "../build/toolchain-choice.ts";
 import type { MadePush } from "../data/control/types.ts";
-import { envSettings, sessionEnvProblem } from "../build/envs.ts";
+import { envSettings, sessionEnvProblem, workspaceSlotsOf } from "../build/envs.ts";
 import { isOutsideAuthor, loadInsiders } from "../data/intake/index.ts";
 import { optionalChecksOf } from "../optional-checks.ts";
 import { optionalMatcher } from "../core/optional-checks.ts";
@@ -959,7 +959,7 @@ const sessionEnvs = (envs: readonly EnvRecord[]): EnvRecord[] =>
 /**
  * Whether pods can start. Every repo's workspace runs in the one session environment: a workspace can start while it is the
  * only one, its health check does not fail, and it has a free workspace slot (`pool.active`, the workspaces starting, seeding
- * or ready, below its `workspaceSlots`), or the item's live pushing session already holds a ready workspace (`pool.holds`),
+ * or ready, below its pool size: workspaceSlotsOf, under cluster capacity what fits now), or the item's live pushing session already holds a ready workspace (`pool.holds`),
  * which its next task reuses. A read-only task always takes a new workspace, and only while a slot stays free after it for
  * pushing tasks (with one slot, while it is free). A build pod (lint) runs on any enabled environment that takes PR code.
  * `readyAt`: when a workspace of the item's repo got ready.
@@ -972,7 +972,7 @@ export function podsOf(envs: readonly EnvRecord[], pool: { active: number; holds
   const build = envs.some((e) => !e.confidential && ok(e));
   if (misconfigured) return { workspace: false, build, misconfigured };
   const env = session[0]!;
-  const slots = envSettings(env).workspaceSlots;
+  const slots = workspaceSlotsOf(env);
   return {
     workspace: ok(env) && (pool.active < slots || !!pool.holds), readOnly: ok(env) && pool.active < Math.max(1, slots - 1), build,
     ...(env.enabled && env.health?.state === "fail" ? { unhealthy: env.label || env.id } : {}), ...(pool.readyAt !== undefined && { readyAt: pool.readyAt }),
@@ -993,7 +993,7 @@ export async function workspacePool(db: Db, envs: readonly EnvRecord[]): Promise
   const session = sessionEnvs(envs);
   if (session.length !== 1) return { active: 0, holders: new Set(), readyAt: new Map() };
   const env = session[0]!;
-  const slots = envSettings(env).workspaceSlots;
+  const slots = workspaceSlotsOf(env);
   // One wave: a claim reads it under the workspace slots' domain, which every other claim waits for.
   const [workspaces, runs, sessions, runTasks] = await db.together(() => Promise.all([
     loadWorkspaces(db, { env: env.id, states: SLOT_STATES }), liveRuns(db), liveSessions(db), unplacedRunTasks(db),

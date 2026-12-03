@@ -878,6 +878,10 @@ describe("next() on a pull request", () => {
     const fix = { item: pr().item, kind: "fix" as const, scope: null, pushes: true, instruction: "tidy", trigger: {}, requestedBy: MIRA, headAtStart: "aaa1111" };
     const holds = decide(pr({ row: approved({ requests: [fix] }), pods: held }));
     assert.ok(holds.type === "start-task" && holds.task.pushes && holds.hold !== "harness" && holds.hold.kind === "runner", "its own ready workspace is reused");
+
+    // Under cluster capacity the pool is what the launcher last found fits, below the setting.
+    assert.equal(podsOf([{ ...env, reportedWorkspaceSlots: 1 }], { active: 1 }).workspace, false, "a pool sized to the cluster's room is full sooner");
+    assert.equal(podsOf([{ ...env, reportedWorkspaceSlots: null }], { active: 1 }).workspace, true, "without a stored size the setting applies");
   });
 
   test("a rule-approved PR whose later head is sensitive goes to a write-maintainer before any model call or merge", () => {
