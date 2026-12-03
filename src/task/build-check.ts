@@ -7,9 +7,12 @@ import type { Db } from "../db/index.ts";
 import type { CannotBlock, GateInput, GateProblem, InfraLayer } from "./contract.ts";
 import type { TreeReader } from "./protected.ts";
 import { BuildError } from "../build/envs.ts";
-import { createTask, warmKeyOf } from "../build/tasks.ts";
-import { BUILD_CHECK_STEP, cancelTasks, loadLogTails, loadOpenTasks, loadTasks, TERMINAL, type TaskRecord } from "../data/build/index.ts";
+import { createTask, createTaskOnce, warmKeyOf } from "../build/tasks.ts";
+import { BUILD_CHECK_STEP, cancelTasks, markTaskRead, type NewTask, loadLogTails, loadOpenTasks, loadTasks, TERMINAL, type TaskRecord } from "../data/build/index.ts";
 import { onTaskEnded } from "../data/build/index.ts";
+import { PARK_LEASED_RECHECK_MS, PARK_LOOK_MS, parkBackoffMs, parkPoint, parkWith, wakeKey } from "../runner/park.ts";
+import { scoped } from "../runner/job-scope.ts";
+import { currentStage } from "./journal.ts";
 import { loadLatestMainHeads } from "../data/mirror/index.ts";
 import { InfraError } from "../effects/infra.ts";
 import { slugOf } from "../owners.ts";
@@ -31,28 +34,67 @@ const METADATA_ERR_ARTIFACT = "metadata-err.txt";
 // Without --locked: the session may have added a dependency, which Cargo resolves and fetches through the crate mirror here.
 const METADATA_SCRIPT = `cargo metadata --format-version 1 > /out/${METADATA_ARTIFACT} 2> /out/${METADATA_ERR_ARTIFACT}`;
 
-/** Resolves once build task `id` is in a terminal state or gone: each end signal (or any-task wake) reads it again. */
+/**
+ * This execution of the job's run (a process, or a worker's turn at the job; a resumed job is a new one): when it first asked for
+ * a gate build task, and the tasks whose end its waits returned, whose results it has read. The read is also kept on the task
+ * (build_tasks.read_by) when a task run's stage read it (src/task/journal.ts), so a later execution knows it too.
+ */
+const execution = scoped(() => ({ began: new Date().toISOString(), read: new Set<number>() }));
+
+/**
+ * Resolves once build task `id` is in a terminal state or gone: each end signal (or any-task wake) reads it again. In a task run
+ * whose job parks (src/runner/park.ts) the wait parks on the task's end: at once while the task is queued (the build queue waits
+ * for tens of minutes), after PARK_AFTER_MS once it runs, with a `wake_at` backstop that grows with the job's parks. A park from
+ * a wait beside it (the gate's lint and build-test) waits for this task's end too. The end wakes the job, and its resumed run
+ * asks for the same task (queue, createTaskOnce) and reads the result here. Inside a task run's stage the task is then marked
+ * read by that stage; outside one only this execution knows it read it.
+ */
 export async function awaitBuildTask(db: Db, id: number): Promise<void> {
-  const ended = async (): Promise<boolean> => {
-    const t = (await loadTasks(db, [id])).get(id);
-    return !t || TERMINAL.includes(t.state);
-  };
+  const stage = currentStage();
+  const key = wakeKey.build(id);
+  const park = parkPoint([key]);
+  const beside = parkWith([key]);
+  // Read here, in the run: the end signals call back outside it.
+  const backstop = park ? parkBackoffMs(PARK_LEASED_RECHECK_MS) : 0;
   await new Promise<void>((resolve, reject) => {
-    let busy = false, again = false, done = false;
+    let busy = false, again = false, done = false, queued = false;
+    const finish = (e?: unknown): void => {
+      if (done) return;
+      done = true;
+      off();
+      beside();
+      if (timer) clearInterval(timer);
+      if (e !== undefined) reject(e);
+      else {
+        execution().read.add(id);
+        resolve();
+      }
+    };
+    // Throws ParkedError when the wait parks now.
+    const look = async (): Promise<void> => { await park?.(Date.now() + backstop, { long: queued }); };
     const check = (): void => {
       if (done) return;
       if (busy) { again = true; return; }
       busy = true;
-      void ended().then((yes) => {
+      void (async () => {
+        const t = (await loadTasks(db, [id])).get(id);
+        // A run that parked from another of its waits goes no further, though this task ended.
+        if (!t || TERMINAL.includes(t.state)) return finish(park?.parked() ?? undefined);
+        queued = t.state === "queued";
+        await look();
+      })().then(() => {
         busy = false;
-        if (yes) { done = true; off(); resolve(); }
-        else if (again) { again = false; check(); }
-      }, (e: unknown) => { done = true; off(); reject(e); });
+        if (again) { again = false; check(); }
+      }, (e: unknown) => { busy = false; finish(e); });
     };
     // Subscribed before the first read, so an end between the two is not missed.
     const off = onTaskEnded(db, (ended) => { if (ended === null || ended === id) check(); });
+    // Parkable: looks again on its own, so the wait parks once it ran long enough, or at once when its job stops or parked.
+    const timer = park ? setInterval(() => { if (!busy && !done) void look().catch(finish); }, PARK_LOOK_MS) : null;
+    timer?.unref();
     check();
   });
+  if (stage !== null) await markTaskRead(db, id, stage);
 }
 
 /**
@@ -70,18 +112,32 @@ async function patchOf(tree: TreeReader, input: GateInput): Promise<string> {
 }
 
 /**
- * Queues a gate build task on the change's tree (with `base`, on the pod's base alone), in the repo's CI environment as the default branch's latest head defines it
- * (the pod reads the CI gate at `baseSha`, never at the PR's own commits). A full build queue is the lint layer's failure, which passes.
+ * A gate build task of input `t` (createTaskOnce): the job's own ended task only when this execution of its run had not asked
+ * before it ended and no one but the stage it runs in read it, so a resumed run reads the result it waited for, while a run that
+ * read a result and asks again for the same input (a flaky failure, a later gate pass) gets a new task, also after a restart.
  */
-async function queue(db: Db, input: GateInput, step: string, plan: BuildPlan, tree: TreeReader, toolchain: string, o: { base?: boolean } = {}): Promise<number> {
+export async function gateTaskOnce(db: Db, t: NewTask, passed: (id: number) => Promise<boolean>): Promise<number> {
+  const e = execution();
+  return (await createTaskOnce(db, t, passed, { endedBefore: e.began, read: e.read, stage: currentStage() })).id;
+}
+
+/**
+ * Queues a gate build task on the change's tree (with `base`, on the pod's base alone), in the repo's CI environment as the default branch's latest head defines it
+ * (the pod reads the CI gate at `baseSha`, never at the PR's own commits). A task of the same input that is open, or that finished
+ * and `passed` (the step's own read) reads as a clear pass, is used instead (createTaskOnce): a run that starts again after a
+ * restart waits for the task it queued before rather than queueing behind the whole build queue again. So is the job's own task
+ * that ended before this execution first asked and that it has not read: the task a resumed run parked or was stopped on. A full
+ * build queue is the lint layer's failure, which passes.
+ */
+async function queue(db: Db, input: GateInput, step: string, plan: BuildPlan, tree: TreeReader, toolchain: string, passed: (id: number) => Promise<boolean>, o: { base?: boolean } = {}): Promise<number> {
   const main = (await loadLatestMainHeads(db, [input.repo])).get(input.repo)?.head_sha ?? await remoteHead(tree, input.repo);
   // `base`: the pod's base as it is, without the change (what the change is compared with).
   const patch = o.base ? "" : await patchOf(tree, input);
   try {
-    return await createTask(db, {
+    return await gateTaskOnce(db, {
       step, repo: input.repo, number: input.task.item.number, headSha: podBaseOf(input), baseSha: main, requires: { os: "linux", toolchains: [toolchain] },
       warm: { key: warmKeyOf(input.repo), role: "use" }, plan, ...(patch && { patch }),
-    });
+    }, passed);
   } catch (e) {
     if (e instanceof BuildError && e.status === 429) throw new InfraError("lint", e.message, { cause: e });
     throw e;
@@ -89,6 +145,17 @@ async function queue(db: Db, input: GateInput, step: string, plan: BuildPlan, tr
 }
 
 type BuildPlan = NonNullable<ReturnType<typeof lintPlan>>;
+
+/** An artifact's JSON object, or null when it is missing or not one: a licence task that finished is reused only when its list reads. */
+function parsed(text: string | null): object | null {
+  if (text === null) return null;
+  try {
+    const v: unknown = JSON.parse(text);
+    return v && typeof v === "object" ? v : null;
+  } catch {
+    return null;
+  }
+}
 
 /** The Rust lint and licence steps run in the repo's toolchain when it is a Rust one, else in the default Rust toolchain. */
 const rustToolchainOf = (c: ToolchainChoice): string => (isRustToolchain(c.toolchain) ? c.toolchain : DEFAULT_TOOLCHAIN);
@@ -231,7 +298,10 @@ export async function buildTestOnPod(db: Db, input: GateInput, tree: TreeReader)
   if (!(await hasKnownBuild(tree, input.commit, tc.toolchain))) return [];
   // A Node repo's lint scripts are the lint step's (nodeLintOnPod), which compares them with the base.
   const plan = isNodeToolchain(tc.toolchain) ? nodePlan(tc.scripts.filter((s) => !(NODE_LINT_SCRIPTS as readonly string[]).includes(s))) : buildTestPlanOf(tc);
-  const id = await queue(db, input, BUILD_CHECK_STEP, plan, tree, tc.toolchain);
+  const id = await queue(db, input, BUILD_CHECK_STEP, plan, tree, tc.toolchain, async (id) => {
+    const t = (await loadTasks(db, [id])).get(id);
+    return !!t && (await readBuildTest(db, t)).kind === "passed";
+  });
   await awaitBuildTask(db, id);
   const t = (await loadTasks(db, [id])).get(id);
   if (!t) throw new InfraError("pod", `build task ${id} is gone`);
@@ -266,7 +336,10 @@ export async function lintOnPod(db: Db, input: GateInput, tree: TreeReader): Pro
   const own = input.diff.map((f) => f.patch).join("");
   const plan = lintPlan(changedRsFiles(own));
   if (!plan) return [];
-  const id = await queue(db, input, LINT_STEP, plan, tree, rustToolchainOf(tc));
+  const id = await queue(db, input, LINT_STEP, plan, tree, rustToolchainOf(tc), async (id) => {
+    const r = await readLint(db, id, { against: own });
+    return r.kind === "result" && !r.formatDiff && !r.findings.length;
+  });
   await awaitBuildTask(db, id);
   // Findings count on the session's own lines: for a conflict those of its resolution, not the merge's.
   const r = await readLint(db, id, { against: own });
@@ -293,7 +366,11 @@ async function nodeLintOnPod(db: Db, input: GateInput, tree: TreeReader, tc: Too
   const scripts = tc.scripts.filter((s) => (NODE_LINT_SCRIPTS as readonly string[]).includes(s));
   if (!scripts.length) return [];
   const plan = nodeLintPlan(scripts);
-  const [changed, base] = await Promise.all([queue(db, input, LINT_STEP, plan, tree, tc.toolchain), queue(db, input, LINT_STEP, plan, tree, tc.toolchain, { base: true })]);
+  const passed = async (id: number): Promise<boolean> => {
+    const r = await lintRun(db, id, scripts);
+    return r.kind === "ran" && [...r.scripts.values()].every((x) => x.code === 0);
+  };
+  const [changed, base] = await Promise.all([queue(db, input, LINT_STEP, plan, tree, tc.toolchain, passed), queue(db, input, LINT_STEP, plan, tree, tc.toolchain, passed, { base: true })]);
   await awaitBuildTask(db, changed);
   const now = await lintRun(db, changed, scripts);
   const failing = now.kind === "ran" ? [...now.scripts].filter(([, r]) => r.code !== 0) : [];
@@ -389,7 +466,7 @@ type Package = { name?: unknown; license?: unknown };
  */
 export async function licencesOnPod(db: Db, input: GateInput, crates: string[], tree: TreeReader, allowed: (spdx: string) => boolean): Promise<Map<string, string | null> | { failed: string }> {
   const plan = [{ name: "metadata", cmd: ["sh", "-c", METADATA_SCRIPT], network: "fetch" as const, timeoutSec: 900, artifacts: [METADATA_ARTIFACT, METADATA_ERR_ARTIFACT] }];
-  const id = await queue(db, input, LICENCES_STEP, plan, tree, rustToolchainOf(await repoToolchain(db, input.repo)));
+  const id = await queue(db, input, LICENCES_STEP, plan, tree, rustToolchainOf(await repoToolchain(db, input.repo)), async (id) => parsed(await artifactText(db, id, METADATA_ARTIFACT)) !== null);
   await awaitBuildTask(db, id);
   const t = (await loadTasks(db, [id])).get(id);
   if (!t || t.results.length === 0 || t.state === "cancelled" || t.state === "lost") throw new InfraError("lint", `licence task ${id} ${t ? `${t.state} before it ran` : "is gone"}`);
@@ -424,7 +501,10 @@ export async function licencesOnPod(db: Db, input: GateInput, crates: string[], 
 export async function npmLicencesOnPod(db: Db, input: GateInput, packages: NpmLicenceTarget[], tree: TreeReader, allowed: (spdx: string) => boolean): Promise<Map<string, string | null> | { failed: string }> {
   const tc = await repoToolchain(db, input.repo);
   if (!isNodeToolchain(tc.toolchain)) return { failed: `the change adds npm packages, but ${input.repo} builds in ${tc.toolchain}, so their licences could not be read` };
-  const id = await queue(db, input, LICENCES_STEP, nodeLicencePlan(packages), tree, tc.toolchain);
+  const id = await queue(db, input, LICENCES_STEP, nodeLicencePlan(packages), tree, tc.toolchain, async (id) => {
+    const v = parsed(await artifactText(db, id, NODE_LICENCES_ARTIFACT)) as { licences?: Record<string, unknown>; skipped?: Record<string, unknown> } | null;
+    return !!v && packages.every((p) => Object.hasOwn(v.skipped ?? {}, licenceKey(p)) || Object.hasOwn(v.licences ?? {}, licenceKey(p)));
+  });
   await awaitBuildTask(db, id);
   const t = (await loadTasks(db, [id])).get(id);
   if (!t || t.results.length === 0 || t.state === "cancelled" || t.state === "lost") throw new InfraError("lint", `licence task ${id} ${t ? `${t.state} before it ran` : "is gone"}`);

@@ -538,7 +538,8 @@ export interface CostReport {
 
 // ---- pipeline (runner jobs, steps, the on/off switch and stage limits) ------------------------------
 
-export type JobState = "queued" | "running" | "done" | "failed" | "cancelled";
+/** `waiting`: parked, holding no process until the event it waits for (a model call taken, a workspace ready) wakes it. */
+export type JobState = "queued" | "running" | "waiting" | "done" | "failed" | "cancelled";
 
 /** A step parameter. Only enums, tracked repos, bounded whole numbers and run ids: never free text. */
 export type StepParam =
@@ -645,7 +646,8 @@ export interface PipelineOverview {
   steps: PipelineStep[];
   runner: { lastSeen: string | null; alive: boolean };
   sync: { lastFinishedAt: string | null; runs: SyncRun[] };
-  counts: { queued: number; running: number };
+  /** `waiting`: parked jobs, which hold no process. */
+  counts: { queued: number; running: number; waiting: number };
 }
 
 // ---- prompts ----------------------------------------------------------------

@@ -1,7 +1,8 @@
 // Commands to intent (design 7.1): a command sets intent on the item row, queues a task, or both. An answer is the same
 // commands, applied against the open question: a yes runs its recommendation (design 6.3). Pure; the reducer writes the result.
 import { t } from "../i18n/index.ts";
-import { parsePinRef, parsePrRef, repinTarget, trackedDep } from "../task/kinds/repin-manifest.ts";
+import { parsePinRef, parsePrRef, repinTarget } from "../task/kinds/repin-manifest.ts";
+import { trackedDep } from "../owners.ts";
 import { AUTO_RULE, itemId, proposalOf, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN, type By, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type OffDefaultPin, type Part, type Question, type Recommendation } from "../item/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import { ownedBy } from "../owners.ts";
