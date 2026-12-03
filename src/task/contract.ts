@@ -52,6 +52,18 @@ export type TaskTrigger = {
   ciAt?: string;
   /** `ci-fix`: the merge batch the PR failed alone in, with its summary (the failure's tail when no check names it). */
   failedBatch?: { id: number; summary: string | null };
+  /**
+   * `ci-fix` of a red merge train car whose log traced no culprit (`needs-car-fix`), on the car's last PR: the triage session works on
+   * the car's `tip` (also `ciAt`), with the car's PRs `prs` (absent on older tasks), judges the failure, and only a clear fix is kept,
+   * on AutoCraft's side, for the PR at its head onto `base`, the commit before its merge in the car (car_fixes), which the car builder
+   * merges in its place. Nothing is pushed to the PR's branch.
+   */
+  carFix?: { car: number; tip: string; base: string; prs?: number[] };
+  /**
+   * `review` post-merge of a PR a merge train car landed with AutoCraft's CI fix of the car: each fix commit with the car tip it
+   * was made on, so the review reads the fix's own diff beside the PR's.
+   */
+  carFixes?: { car: number; tip: string; commit: string }[];
   /** `review` delta: the commits since the accepted head. */
   from?: string;
   /** The review task whose findings a fix makes, or the question an answer came from. */
@@ -247,6 +259,17 @@ export type TaskResult = {
    * `nothing-to-do` (kept): `commit` is null, the default branch merged cleanly and the batch merges the head as it is.
    */
   resolution?: { commit: string | null; base: string; remote?: string; branch?: string };
+  /**
+   * `ci-fix` of a merge train car (TaskTrigger.carFix), outcome `pushed` with no pushed head of the PR: the fix commit on the car's
+   * `tip`, on AutoCraft's branch `branch` of `remote` (owner/name) and recorded in car_fixes.
+   */
+  carFix?: { commit: string; tip: string; remote?: string; branch?: string };
+  /**
+   * `ci-fix` of a merge train car (TaskTrigger.carFix): the session's verdict on the failure, which the train acts on (failure.ts):
+   * `fix` (outcome pushed), `flake`, `culprits` (the car's PRs whose own change causes it) or `unclear`. `ran`: the commands it ran in
+   * the workspace to check the failure or the fix, and their outcome; null when it ran none.
+   */
+  carTriage?: CarTriage;
   /** Review: the owner statements the change goes against, each with the review's one-line reason. Staff only; never posted. */
   conflicts?: StatementConflict[];
   /** Review run as a variant other than the production review (src/task/review/variant.ts): its calls with time and cost. */
@@ -611,4 +634,7 @@ export type PassPlan = { prompt: string; kind: KindModule; as?: TurnAs; onTurn?(
 export type PassRecord = { plan: unknown; calls: Record<string, { call: string; login?: string; model?: string }>; restored?: true; treeChanged?: true };
 
 /** The report a session returns (design 3.1). */
-export type SessionReport = { outcome: Outcome; summary: string; reply?: string; findings?: Finding[]; followUps?: FollowUp[]; question?: TaskResult["question"]; recommendation?: TaskResult["recommendation"]; accepted?: boolean; notThePrs?: boolean; cannot?: CannotBlock };
+/** A car triage session's verdict (TaskResult.carTriage). */
+export type CarTriage = { verdict: "fix" | "flake" | "culprits" | "unclear"; culprits: number[]; why: string; ran: string | null };
+
+export type SessionReport = { outcome: Outcome; summary: string; reply?: string; findings?: Finding[]; followUps?: FollowUp[]; question?: TaskResult["question"]; recommendation?: TaskResult["recommendation"]; accepted?: boolean; notThePrs?: boolean; cannot?: CannotBlock; car?: unknown };
