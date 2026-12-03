@@ -197,12 +197,13 @@ export async function withdrawCalls(db: Db, rows: { id: number; reason: string }
 }
 
 /**
- * Withdraws the open calls of a job, or of every job except resuming ones, and finishes their runs. With `keepOpenRuns` (the job
+ * Withdraws the open calls of a job, or of every job except resuming ones and the jobs `exceptJobs`, and finishes their runs. With `keepOpenRuns` (the job
  * ended for the runner's sake, not its own) the calls open task runs wait on stay (openRunCall): the task's next job takes them.
  */
-export async function withdrawJobCalls(db: Db, reason: string, jobId?: number, o: { keepOpenRuns?: boolean } = {}): Promise<number> {
+export async function withdrawJobCalls(db: Db, reason: string, jobId?: number, o: { keepOpenRuns?: boolean; exceptJobs?: readonly number[] } = {}): Promise<number> {
   return (await withdrawWhere(db, reason, Date.now(), (eb) => eb.and([eb("state", "in", ["queued", "leased"]),
     jobId === undefined ? eb("job_id", "is not", null) : eb("job_id", "=", jobId), eb("job_id", "not in", resumingJobs(db)),
+    ...(o.exceptJobs?.length ? [inList(db, "job_id", [...o.exceptJobs], "bigint", true)] : []),
     ...(o.keepOpenRuns ? [eb.not(openRunCall(db, eb, "remote_calls.id"))] : [])]))).length;
 }
 

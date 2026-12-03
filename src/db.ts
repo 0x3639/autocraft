@@ -657,6 +657,11 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // The task run stage that read a gate build task's result (src/task/build-check.ts, `<run id>/<stage>`): only that stage,
   // resumed, gets the ended task back.
   ["build_tasks", "read_by", "TEXT"],
+  // A running job's lease (src/data/jobs/leases.ts): the process that runs it (`<machine>:<pid>`, src/build/holder.ts), the time it
+  // holds it until unless renewed, and the claim number each claim raises, so a holder whose lease was taken over can tell.
+  ["jobs", "held_by", "TEXT"],
+  ["jobs", "held_until", "TEXT"],
+  ["jobs", "hold_epoch", "INTEGER NOT NULL DEFAULT 0"],
 ];
 
 const STATE_INDEXES = [
@@ -686,6 +691,8 @@ const STATE_INDEXES = [
   // A gate build task's earlier tasks of the same input (createTaskOnce), and at most one open task per input.
   "CREATE INDEX IF NOT EXISTS main.build_tasks_input ON build_tasks(input_key, id) WHERE input_key IS NOT NULL",
   "CREATE UNIQUE INDEX IF NOT EXISTS main.build_tasks_input_open ON build_tasks(input_key) WHERE input_key IS NOT NULL AND state IN ('queued', 'claimed', 'running')",
+  // The running jobs whose lease ran out (src/data/jobs/leases.ts expiredHolds).
+  "CREATE INDEX IF NOT EXISTS main.jobs_held_until ON jobs(held_until) WHERE state = 'running'",
 ];
 
 // Columns added to existing tables after their first release. CREATE TABLE IF NOT EXISTS leaves an older table as it was, so these are added here.
