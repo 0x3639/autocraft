@@ -1,7 +1,7 @@
 /**
  * Cluster capacity for build and workspace pods: a pure model over what the cluster reports. Free room on a node is
  * its allocatable minus the requests of every pod that is not a build pod, minus our own reservations there (each
- * build run's, and each workspace pod's request on the node its row records), minus a per-node reserve. Build pods are
+ * build run's, and each workspace pod's request on its node: the row's, the warm node it is pinned to, or the one its pod was placed on), minus a per-node reserve. Build pods are
  * excluded because each run reserves its largest stage's request for its whole life, so the pod itself would count twice.
  */
 import type { KContainerSpec, KNode, KPod, KResourceQuota } from "./kube-api.ts";

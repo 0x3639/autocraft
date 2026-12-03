@@ -38,7 +38,8 @@ import {
 } from "./pods.ts";
 import { autocraftVersion, recordTrimmedPublish, recordWarmBytes, releaseGc, takeGc, WARM_PRODUCER_REV, warmBytes } from "./warm-queue.ts";
 import { workspacePass, WorkspaceState } from "./workspace-launch.ts";
-import { workspaceRequest } from "./workspace-pods.ts";
+import { WORKSPACE_APP, workspaceRequest } from "./workspace-pods.ts";
+import { warmOf } from "./workspace-layout.ts";
 import { claimConfigKeys } from "./choose.ts";
 import { readConfig } from "../data/control/index.ts";
 import { appendLog, finishTask, loseTask, pickTasks, satisfies, type ClaimFit, MAX_CHUNK_BYTES, MAX_LOG_BYTES, WARM_STEP, warmKeyOf } from "./tasks.ts";
@@ -467,7 +468,7 @@ async function readView(c: CapCtx): Promise<CapView> {
     const reserve: Res = { cpu: Math.round(quantity(c.s.nodeReserveCpu) * 1000) || 0, mem: Math.round(quantity(c.s.nodeReserveMemory)) || 0 };
     const archLabel = ARCH_LABEL[c.s.arch];
     // Every environment's runs reserve on the nodes they were placed on, whatever their namespace, and so does every
-    // workspace pod on the node its row records, with its environment's workspace request.
+    // workspace pod on its node, with its environment's workspace request.
     const reservations = new Map<string, Res>(), runs = new Map<string, number>();
     const book = (node: string, cpu: number, mem: number) => {
       const u = reservations.get(node) ?? { cpu: 0, mem: 0 };
@@ -481,9 +482,19 @@ async function readView(c: CapCtx): Promise<CapView> {
       runs.set(r.node, (runs.get(r.node) ?? 0) + 1);
     }
     const wsRequest = new Map(pass.envs.map((e) => [e.id, workspaceRequest(envSettings(e))]));
+    // A pod takes its node's room from the scheduler's binding on, not only once it is ready (image pull, warm copy): the row's
+    // node, else the warm node it is pinned to, else the node the pod's spec names. The quota already counts every pod it holds.
+    const unplaced = placed.filter((w) => !(w.node ?? warmOf(w)?.use?.node) && w.pod && wsRequest.has(w.envId));
+    const podNode = new Map<string, string>();
+    if (unplaced.length && c.d.api) {
+      const spaces = new Set(unplaced.map((w) => envSettings(pass.envs.find((e) => e.id === w.envId)!).namespace));
+      for (const ns of spaces) for (const p of await c.d.api.listPods(ns, `app.kubernetes.io/name=${WORKSPACE_APP}`)) if (p.spec?.nodeName) podNode.set(`${ns}/${p.metadata.name}`, p.spec.nodeName);
+    }
     for (const w of placed) {
       const r = wsRequest.get(w.envId);
-      if (r) book(w.node, r.cpu, r.mem);
+      const ns = r ? envSettings(pass.envs.find((e) => e.id === w.envId)!).namespace : null;
+      const node = w.node ?? warmOf(w)?.use?.node ?? (ns && w.pod ? podNode.get(`${ns}/${w.pod}`) : undefined);
+      if (r && node) book(node, r.cpu, r.mem);
     }
     // Other pods are not visible to the runner (capacity.ts): only our own reservations are taken off.
     const cap = computeCapacity({ nodes, pods: [], quota, reservations, settings: { archLabel, nodeReserve: reserve, buildPriority: 0 } });

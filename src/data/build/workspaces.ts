@@ -175,11 +175,15 @@ export async function startingWorkspacesOf(db: Db, ids: number[]): Promise<numbe
   return rows.filter((r) => (STARTING as readonly string[]).includes(r.state)).map((r) => Number(r.id));
 }
 
-/** Every environment's workspaces that hold a pod (starting, seeding or ready) on a node the row records: their environment and node. 1 statement. */
-export async function loadWorkspacePlacements(db: Db): Promise<{ envId: string; node: string }[]> {
+/**
+ * Every environment's workspaces that hold a pod (starting, seeding or ready): their environment, the node the row records (null
+ * until the pod runs and is ready), the row's warm record (which names the node a warm copy pins the pod to) and the pod's name.
+ * 1 statement.
+ */
+export async function loadWorkspacePlacements(db: Db): Promise<{ envId: string; node: string | null; warm: string | null; pod: string | null }[]> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.workspaces").select(["env_id", "node"]).where("state", "in", POD_STATES).where("node", "is not", null).orderBy("id"), { label: "build.loadWorkspacePlacements" });
-  return rows.map((r) => ({ envId: r.env_id, node: r.node! }));
+  const rows = await q.all(q.k.selectFrom("main.workspaces").select(["env_id", "node", "warm", "pod"]).where("state", "in", POD_STATES).orderBy("id"), { label: "build.loadWorkspacePlacements" });
+  return rows.map((r) => ({ envId: r.env_id, node: r.node, warm: r.warm, pod: r.pod }));
 }
 
 /**
