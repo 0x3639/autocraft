@@ -27,3 +27,27 @@ test("afterCommit runs its callbacks in order once the outer write commits, drop
     await tdb.close();
   }
 });
+
+test("afterRollback undoes once when the outer write rolls back, the last queued first; a commit drops it, and outside a write it does nothing", async () => {
+  const tdb = await testDatabase("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+  try {
+    const db = await tdb.open();
+    const ran: string[] = [];
+    await assert.rejects(db.write(async () => {
+      db.afterRollback(() => void ran.push("outer"));
+      await db.write(async () => db.afterRollback(() => void ran.push("nested")));
+      db.afterRollback(() => {
+        throw new Error("logged, not thrown");
+      });
+      assert.deepEqual(ran, [], "nothing runs before the rollback");
+      throw new Error("roll back");
+    }), /roll back/);
+    assert.deepEqual(ran, ["nested", "outer"]);
+
+    await db.write(async () => db.afterRollback(() => void ran.push("committed")));
+    db.afterRollback(() => void ran.push("outside"));
+    assert.deepEqual(ran, ["nested", "outer"]);
+  } finally {
+    await tdb.close();
+  }
+});
