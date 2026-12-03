@@ -132,7 +132,7 @@ export async function prepareImplement(db: Db, task: Task, d: PrepareDeps = real
   const seed = await d.defaultHead(db, repo);
   if (!seed) throw new InfraError("github", `the default branch head of ${repo} could not be read`);
   if (parent.code !== 0 || parent.stdout.trim() !== seed) return { task };
-  const input: GateInput = { task, repo, base: task.headAtStart ?? seed, commit, diff: [], scopeSentence: "" };
+  const input: GateInput = { task, repo, base: seed, commit, diff: [], scopeSentence: "" };
   const nothing = (step: string, why: string): { end: RunEnd } => ({ end: { end: "outcome", outcome: "nothing-to-do", result: { summary: `Nothing was pushed: the gate refused the push at ${step}: ${why}.` } } });
   const late = await lease(db, input);
   if (late.length) return nothing("lease", late.map((p) => p.detail).join("; "));

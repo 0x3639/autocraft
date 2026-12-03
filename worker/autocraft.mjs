@@ -42,7 +42,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.13.0";
+export const HELPER_VERSION = "1.13.1";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -84,7 +84,6 @@ export const ROUTES = {
  * @property {string} harnessVersion
  * @property {Partial<Record<Tier, string>>} tiers
  * @property {Partial<Record<Tier, "low" | "medium" | "high" | "xhigh" | "max">>} [efforts]
- * @property {string[]} [repos]
  * @property {number[]} [sessions]
  * @property {string} [root]
  * @property {string} requestId
@@ -1845,7 +1844,7 @@ const ADAPTERS = { claude: claudeAdapter, codex: codexAdapter };
  * @property {string} [claudeBin]
  * @property {string} [codexBin]
  * @property {Partial<Record<Tier, string>>} [tiers]  model per tier; defaults are the adapter's
- * @property {string[]} [repos]
+ * @property {string[]} [repos]  not read: the dashboard's My repos decide which repos the runner takes (`work` says so once)
  * @property {Reserve} [reserve]  the local usage reserve: it only raises the server's, window by window
  * @property {number} [treeCacheGb]  the cap of the cached trees in GB (default TREE_CACHE_GB)
  * @property {boolean} [autoUpdate]  false: `work` never replaces this file by itself (default true)
@@ -3150,7 +3149,7 @@ async function claimOnce(cfg, slot, fastLane = false, requestId = newClaimId(), 
   const mac = process.platform === "darwin";
   const n = mac ? slot ?? pickSlot(slotBase()) : undefined;
   const root = n === undefined ? undefined : slotRoot(slotBase(), n);
-  const claim = { requestId, helperVersion: HELPER_VERSION, harness: adapter.id, harnessVersion: d.version, tiers, efforts: Object.fromEntries(Object.keys(tiers).map((t) => [t, adapter.maxEffort])), ...(cfg.repos && { repos: cfg.repos }), sessions: heldSessions(n), ...(root && { root }), ...claimLaneFlags(fastLane, ownLane, withOwnLane, interactiveLane), ...(ready.maxTimeoutSeconds !== undefined && { maxTimeoutSeconds: ready.maxTimeoutSeconds }) };
+  const claim = { requestId, helperVersion: HELPER_VERSION, harness: adapter.id, harnessVersion: d.version, tiers, efforts: Object.fromEntries(Object.keys(tiers).map((t) => [t, adapter.maxEffort])), sessions: heldSessions(n), ...(root && { root }), ...claimLaneFlags(fastLane, ownLane, withOwnLane, interactiveLane), ...(ready.maxTimeoutSeconds !== undefined && { maxTimeoutSeconds: ready.maxTimeoutSeconds }) };
   /** @type {ClaimReply} */
   let reply;
   try {
@@ -4125,7 +4124,9 @@ async function cmdWork(argv) {
     console.log(`the ${LEGACY_SERVICE} service did not stop; claiming as it is`);
   }
   // A harness whose login refreshes in place runs one call at a time: parallel calls must not share it.
-  const exclusive = adapterOf(loadConfig());
+  const startCfg = loadConfig();
+  const exclusive = adapterOf(startCfg);
+  if (startCfg.repos) console.log(`the "repos" list in ${join(configDir(), "config.json")} is ignored: My repos on the Connect page (My settings) decide which repos this Task Runner takes`);
   const problem = platformProblem();
   if (problem) throw new Error(problem);
   // A failed canary holds the helper (sandbox-failed, see checkReady) and runs again after a while; the process stays up.

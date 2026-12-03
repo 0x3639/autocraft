@@ -11,7 +11,7 @@
 // harness login is not about to refresh; and only while its free slots, less every lease it holds and the runs bound to it that
 // are about to make a call, leave room.
 import type { Db } from "../db/index.ts";
-import { AUTO_RULE, automatic, itemId, personOf, type ItemKey, type ItemRow, type RouteRow, type RunnerFacts, type RunnerWhy, type Talk } from "../item/contract.ts";
+import { AUTO_RULE, automatic, itemId, mergeApproved, onMergePath, personOf, type ItemKey, type ItemRow, type RouteRow, type RunnerFacts, type RunnerWhy, type Talk } from "../item/contract.ts";
 import { HARNESS_KINDS, pushesOf, type Task, type TaskKind, type TaskScope } from "../task/contract.ts";
 import { taskPromptId } from "../task/kinds/prompt-text.ts";
 import { loadPermissionDenials } from "../data/access/index.ts";
@@ -408,23 +408,35 @@ function optedInRoute(v: RouteView, task: Task, row: RouteRow, tiers: readonly T
 }
 
 /**
- * Binds queued tasks to logins, in the order given (heaviest item first). A person's `do` goes by doRoute. Every other task a
- * person asked for, started or approved goes first to a shared runner with room (optedInRoute), else to the runner of who asked
- * for it, else the approver's or starter's, when it has room (owner, 12-01: the subscriptions set up for AutoCraft take approved
- * work first, and a busy pool never delays it). These bind before automatic work takes the shared runners' room. A task left out keeps its runner wait and is bound to whichever frees first. Pure; counts the
- * claims in `v`.
+ * The claim class of a task: 0 the merge path of people's work (onMergePath: what carries a PR approved for merge into the
+ * default branch), 1 the merge path of the automatic merge rule's, 2 the rest of people's work (personsTask), 3 the rest of the
+ * automatic work. Lower classes are claimed first.
+ */
+export const claimClass = (task: Task, row: RouteRow): number => (onMergePath(task, row) ? 0 : 2) + (personsTask(task, row) ? 0 : 1);
+
+/**
+ * Queued tasks in claim order: the merge path first (the conflict resolutions, CI fixes, fix-ups and checks that get approved PRs
+ * merged, so the PR backlog clears before new work takes the runners), people's work before automatic work in each (claimClass),
+ * and in each class the order given (heaviest item first, then the oldest task: queuedCands). Stable.
+ */
+export function claimOrder<C extends RouteCand>(tasks: readonly C[]): C[] {
+  const cls = new Map(tasks.map((c) => [c, claimClass(c.task, c.row)]));
+  return [...tasks].sort((a, b) => cls.get(a)! - cls.get(b)!);
+}
+
+/**
+ * Binds queued tasks to logins in claim order (claimOrder). A person's `do` goes by doRoute. Every other task a person asked
+ * for, started or approved goes first to a shared runner with room (optedInRoute), else to the runner of who asked for it, else
+ * the approver's or starter's, when it has room (owner, 12-01: the subscriptions set up for AutoCraft take approved work first,
+ * and a busy pool never delays it). Automatic work goes only to opted-in runners. A task left out keeps its runner wait and is
+ * bound to whichever frees first. Pure; counts the claims in `v`.
  */
 export function routeTasks(v: RouteView, tasks: readonly RouteCand[]): Map<number, Route> {
   const out = new Map<number, Route>();
-  for (const { task, row, quiet } of tasks) {
+  for (const { task, row, quiet } of claimOrder(tasks)) {
     const own = doRoute(v, task, row, quiet ?? false);
     if (own === "none") continue;
-    const r = own ?? (personsTask(task, row) ? optedInRoute(v, task, row) ?? ownRoute(v, task, row) : null);
-    if (r) out.set(task.id, r);
-  }
-  for (const { task, row } of tasks) {
-    if (out.has(task.id) || personsTask(task, row)) continue;
-    const r = optedInRoute(v, task, row);
+    const r = own ?? (personsTask(task, row) ? optedInRoute(v, task, row) ?? ownRoute(v, task, row) : optedInRoute(v, task, row));
     if (r) out.set(task.id, r);
   }
   return out;
@@ -434,7 +446,8 @@ export function routeTasks(v: RouteView, tasks: readonly RouteCand[]): Map<numbe
 export type RouteCand = { task: Task; row: RouteRow; /** A quiet pull request's. */ quiet?: boolean };
 
 /**
- * The queued model tasks a routing pass considers, in claim order (heaviest item first, then the oldest task): none in its backoff,
+ * The queued model tasks a routing pass considers, heaviest item first, then the oldest task (the order inside each claim class,
+ * claimOrder): none in its backoff,
  * none a switch pauses (automatic work nobody asked for while the pipeline or the repo is off: src/item/facts.ts pausesOf), and a
  * pushing task only on an item that works or waits for a runner. Each question on a pull request carries whether it is quiet
  * (asksElsewhere).
@@ -454,20 +467,16 @@ export async function queuedCands(db: Db, now: string): Promise<RouteCand[]> {
 
 /**
  * The routing view as an item's facts read it: one routing pass over the queued tasks whose item works or waits for a runner as
- * last reduced, in claim order (`order`: people's work first, then automatic work, each heaviest item first, as routeTasks binds),
- * with the runner each was bound to. An item reads the runners' room after the claims of the tasks ahead of it only, so a task the
+ * last reduced, in claim order (`order`: claimOrder, as routeTasks binds; `rank` is the entry's claimClass), with the runner each
+ * was bound to. An item reads the runners' room after the claims of the tasks ahead of it only, so a task the
  * pass binds reads room on its runner, and one it leaves out reads the hold that left it out (every slot in use, or Max calls at
  * once reached), which its line names.
  */
-export type AheadView = { view: RouteView; order: readonly { item: string; person: boolean; weight: number; route: Route | null }[] };
+export type AheadView = { view: RouteView; order: readonly { item: string; rank: number; weight: number; route: Route | null }[] };
 
 /** The AheadView of a routing pass's tasks (`cands`, in claim order) and the routes it bound. Pure. */
 function aheadFrom(v: RouteView, cands: readonly RouteCand[], routes: ReadonlyMap<number, Route>): AheadView {
-  const entry = ({ task, row }: RouteCand, person: boolean) => ({ item: itemId(task.item), person, weight: row.weight, route: routes.get(task.id) ?? null });
-  const order = [
-    ...cands.filter(({ task, row }) => personsTask(task, row)).map((c) => entry(c, true)),
-    ...cands.filter(({ task, row }) => !personsTask(task, row)).map((c) => entry(c, false)),
-  ];
+  const order = claimOrder(cands).map(({ task, row }) => ({ item: itemId(task.item), rank: claimClass(task, row), weight: row.weight, route: routes.get(task.id) ?? null }));
   return { view: { ...v, pending: new Map(v.pending), interactivePending: new Map(v.interactivePending) }, order };
 }
 
@@ -509,15 +518,16 @@ export async function primeAhead(db: Db, nowMs: number): Promise<void> {
 
 /**
  * The view one item's facts read (AheadView): the claims of the tasks ahead of the item's first queued task; for an item with no
- * task in the pass, of every task that would bind before work of its row (people's work before automatic work, then heavier or
- * as heavy). Pure.
+ * task in the pass, of every task that would bind before work of its row: a lower claim class (the row's is the merge path's for a
+ * PR approved for merge, whose next tasks are on it), then heavier or as heavy. Pure.
  */
-export function viewFor(a: AheadView, item: string, row: Pick<ItemRow, "approved" | "started" | "weight"> & { requests?: ItemRow["requests"] }): RouteView {
+export function viewFor(a: AheadView, item: string, row: Pick<ItemRow, "kind" | "goal" | "approved" | "started" | "weight"> & { requests?: ItemRow["requests"] }): RouteView {
   const v: RouteView = { ...a.view, pending: new Map(a.view.pending), interactivePending: new Map(a.view.interactivePending) };
   let at = a.order.findIndex((e) => e.item === item);
   if (at < 0) {
     const mine = firstLogin(row) !== null || (row.requests ?? []).some((r) => person(r.requestedBy?.login));
-    at = a.order.filter((e) => (e.person && !mine) || (e.person === mine && e.weight >= row.weight)).length;
+    const rank = (mergeApproved(row) ? 0 : 2) + (mine ? 0 : 1);
+    at = a.order.filter((e) => e.rank < rank || (e.rank === rank && e.weight >= row.weight)).length;
   }
   for (const { route } of a.order.slice(0, at)) {
     if (!route) continue;
@@ -532,12 +542,12 @@ export function viewFor(a: AheadView, item: string, row: Pick<ItemRow, "approved
  * One routing pass that binds only tasks a runner can claim now: routeTasks over the queued tasks in the order given, where a task
  * whose hold is not the runner wait (a pause, an infra wait, a pod or an upstream: src/item/next.ts queuedHold) takes no room, so
  * the tasks behind it get the room it would have held (the claim would refuse it). `runnable` answers for a batch of tasks which of
- * them wait for a runner; it is asked in claim order (people's work first, then automatic work) about the tasks the pass would bind
+ * them wait for a runner; it is asked in claim order (claimOrder) about the tasks the pass would bind
  * whose answer is not known, and as many next in line, so a batch stays a small multiple of the runners' free room, until every
  * bound task is known to wait for a runner. Counts the claims in `v`; `keep` gets the pass's AheadView, for the facts.
  */
 export async function routeRunnable<C extends RouteCand>(v: RouteView, tasks: readonly C[], runnable: (batch: readonly C[]) => Promise<ReadonlySet<number>>, keep?: (ahead: AheadView) => void): Promise<Map<number, Route>> {
-  const order = [...tasks.filter(({ task, row }) => personsTask(task, row)), ...tasks.filter(({ task, row }) => !personsTask(task, row))];
+  const order = claimOrder(tasks);
   const known = new Map<number, boolean>();
   for (;;) {
     const pass: RouteView = { ...v, pending: new Map(v.pending), interactivePending: new Map(v.interactivePending) };

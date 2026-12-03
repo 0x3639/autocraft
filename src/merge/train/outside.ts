@@ -7,9 +7,9 @@ import { branchOf } from "../../github/fork.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import { ownerOf } from "../../owners.ts";
 import { queueAuthors } from "./authors.ts";
-import { buildCar, REPIN_BELOW } from "./build.ts";
+import { buildCar, fixesOf, REPIN_BELOW } from "./build.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
-import { resolutionEvents, resolutionLookup } from "./resolve.ts";
+import { carFixLookup, resolutionEvents, resolutionLookup } from "./resolve.ts";
 import type { Car, CarMember, MainMark, NewCar, PassCtx, Train } from "./types.ts";
 
 const short = (sha: string): string => sha.slice(0, 7);
@@ -120,6 +120,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
   const build = o.build ?? buildCar;
   const who = o.who ?? await pipelineActor(ctx.db, repo, ctx.deps.exec, ctx.deps.bot);
   const resolution = resolutionLookup(ctx.db, repo, ctx.git);
+  const fix = carFixLookup(ctx.db, repo, ctx.git);
   const authors = await queueAuthors(ctx.db, ctx.queue);
   const below = kept.length ? kept[kept.length - 1]! : null;
   const root = kept.length ? kept[0]!.root : base;
@@ -127,7 +128,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
   const cars: NewCar[] = [];
   let tip = base;
   for (const [i, l] of layers.entries()) {
-    const built = await build(ctx.git, { repo, base: tip, prs: l.members.map((m) => ({ number: m.number, head: m.head })), who, authors, resolution, ...(repin ? { repin } : {}) });
+    const built = await build(ctx.git, { repo, base: tip, prs: l.members.map((m) => ({ number: m.number, head: m.head })), who, authors, resolution, fix, ...(repin ? { repin } : {}) });
     for (const e of resolutionEvents(repo, built)) await ctx.emit(e);
     // A PR the builder put off (it conflicts with a resolved PR ahead of it, or its head is not in the cache) leaves the car and
     // waits in the queue for the next one.
@@ -136,7 +137,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     cars.push({
       repo, base: tip, tip: built.tip, below: below?.id ?? null, root, parentId: l.parent.id, state: "checking", ...(o.silent ? { silentRebuilt: true } : {}),
       ...(built.held ? { summary: built.held } : {}),
-      members: built.merged.map((m) => ({ number: m.number, head: m.head, resolved: m.resolved })),
+      members: built.merged.map((m) => ({ number: m.number, head: m.head, resolved: m.resolved })), carFixes: fixesOf(built.merged),
     });
     tip = built.tip;
     if (built.held) {

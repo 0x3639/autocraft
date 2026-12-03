@@ -29,7 +29,7 @@ import { filterSeq, forEachSeq } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
 import { getBatch } from "../data/merge/index.ts";
 import { abandonWrites, addOwnCommits, addOwnPush, beginPacedWrite, beginWrite, finishWrite, landOwnPush, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries } from "../data/control/index.ts";
-import { BULK_ACTIONS, CONTENT_ACTIONS, SECONDARY_LIMIT } from "../data/control/audit.ts";
+import { BULK_ACTIONS, CONTENT_ACTIONS, SECONDARY_LIMIT } from "../data/control/index.ts";
 import { effect } from "../db/effects.ts";
 
 export { GITHUB_ACTIONS } from "./actions.ts";
