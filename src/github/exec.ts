@@ -19,7 +19,10 @@ export function failReason(r: ExecResult): string {
 }
 /** `replaceEnv`: `env` is the child's whole environment, not an addition to this process's (the app lane, which must not inherit the box account's tokens). */
 /** `inherit`: run with this process's own environment and the box account's login, never the app's read token (the security-advisory writes, the pipeline account lookup). */
-export type ExecOpts = { cwd?: string; env?: Record<string, string>; input?: string; replaceEnv?: boolean; inherit?: boolean };
+/** `timeoutMs`: when the process is ended with SIGTERM (default EXEC_TIMEOUT_MS). */
+export type ExecOpts = { cwd?: string; env?: Record<string, string>; input?: string; replaceEnv?: boolean; inherit?: boolean; timeoutMs?: number };
+/** How long a command may run before it is ended. Network git commands get NETWORK_GIT_TIMEOUT_MS (git.ts). */
+export const EXEC_TIMEOUT_MS = 300_000;
 /** Runs a command; resolves with its exit code, rejects only when it can't be started. */
 export type Exec = (cmd: string, args: string[], opts?: ExecOpts) => Promise<ExecResult>;
 
@@ -35,7 +38,7 @@ export const exec: Exec = async (cmd, args, opts = {}) => {
 
 const spawned = (cmd: string, args: string[], opts: ExecOpts, env: NodeJS.ProcessEnv | undefined): Promise<ExecResult> => new Promise((resolve, reject) => {
   const started = Date.now();
-  const p = spawn(cmd, args, { cwd: opts.cwd, env, stdio: ["pipe", "pipe", "pipe"], timeout: 300_000 });
+  const p = spawn(cmd, args, { cwd: opts.cwd, env, stdio: ["pipe", "pipe", "pipe"], timeout: opts.timeoutMs ?? EXEC_TIMEOUT_MS });
   let stdout = "", stderr = "";
   p.stdout.on("data", (d) => (stdout += d));
   p.stderr.on("data", (d) => (stderr += d));
