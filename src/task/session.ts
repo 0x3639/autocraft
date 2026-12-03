@@ -29,6 +29,7 @@ import { dependencyFetchDownFor, STOPPED_STREAK, workspaceStoppedFor } from "../
 import { BuildError } from "../build/envs.ts";
 import { isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { finishCallRun } from "../agents/runs.ts";
+import { GIVEN_BACK } from "./retry.ts";
 import { GivenBackError, NoTakerError, StoppedError, WaitLimitError } from "../agents/call.ts";
 import { giveBackCheck, loadPassRouter, runLane } from "../runner/core-route.ts";
 import { readFailure } from "./ci-logs.ts";
@@ -1310,7 +1311,7 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
       }
     }
   } catch (e) {
-    if (e instanceof GivenBackError) throw new InfraError("runner", `call given back: ${e.message}`, { cause: e });
+    if (e instanceof GivenBackError) throw new InfraError("runner", `${GIVEN_BACK} ${e.message}`, { cause: e });
     if (e instanceof NoTakerError || e instanceof WaitLimitError) throw new InfraError("runner", (e as Error).message, { cause: e });
     throw e;
   }
