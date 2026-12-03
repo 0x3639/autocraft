@@ -8,10 +8,13 @@ import { AUTO_RULE } from "../src/item/contract.ts";
 import { installFactsDeps } from "../src/item/facts.ts";
 import { queueMergeCheckEffects, writeMergeCheck } from "../src/merge/check.ts";
 import { queueStatusEffects, writeStatusComment } from "../src/prstatus/write.ts";
-import { installEffectWriters, runOutbox } from "../src/effects/outbox.ts";
+import { EFFECTS_AT_ONCE, installEffectWriters, runOutbox } from "../src/effects/outbox.ts";
 import { effectsStep, effectsWork, MERGE_PASSES_AT_ONCE } from "../src/runner/core-steps.ts";
 import { expectFlat } from "./helpers/query-count.ts";
 import { T0, T1, world, type World } from "./world-db.ts";
+
+/** T1 as the service writes times: the outbox moves its `now` on as it runs and compares times as text, milliseconds included. */
+const AT = new Date(T1).toISOString();
 
 let current: World[] = [];
 afterEach(() => { for (const w of current) w.close(); current = []; installFactsDeps({}); installEffectWriters({}); });
@@ -62,8 +65,8 @@ test("a status comment costs a fixed number of statements, however many one run 
   await expectFlat(async (size) => {
     const w = await setup(size);
     install(fakeGitHub().exec);
-    assert.equal(await queueStatusEffects(w.db, T1), size);
-    return { db: w.db, run: async () => assert.equal((await runOutbox(w.db, T1)).sent, size) };
+    assert.equal(await queueStatusEffects(w.db, AT), size);
+    return { db: w.db, run: async () => assert.equal((await runOutbox(w.db, AT)).sent, size) };
   }, 3, 8, { perEffect: PER_WRITE });
 });
 
@@ -71,8 +74,8 @@ test("a merge check costs a fixed number of statements, however many one run sen
   await expectFlat(async (size) => {
     const w = await setup(size);
     install(fakeGitHub().exec);
-    assert.equal(await queueMergeCheckEffects(w.db, T1), size);
-    return { db: w.db, run: async () => assert.equal((await runOutbox(w.db, T1)).sent, size) };
+    assert.equal(await queueMergeCheckEffects(w.db, AT), size);
+    return { db: w.db, run: async () => assert.equal((await runOutbox(w.db, AT)).sent, size) };
   }, 3, 8, { perEffect: PER_WRITE });
 });
 
@@ -90,9 +93,12 @@ test("a job whose time is up leaves the writes it did not reach pending and uncl
   const done = async (): Promise<number> => Number((await w.db.prepare("SELECT COUNT(*) AS n FROM effects WHERE state = 'done'").get())!.n);
   const k = 3;
   await effectsStep(w.db, at, { querier: null, merge: noMerge }, { timeUp: async () => (await done()) >= k });
-  assert.equal(await done(), k, "the job stops once its time is up");
-  const left = await w.rows("SELECT id, next_at FROM effects WHERE state = 'pending' ORDER BY id");
-  assert.deepEqual(left, before.slice(k), "the rows not reached keep their next_at: they were never claimed");
+  // Writes of other items already going when the time ran out still finish.
+  const sent = await done();
+  assert.ok(sent >= k && sent < k + EFFECTS_AT_ONCE && sent < before.length, `the job stops once its time is up: ${sent} of ${before.length} sent, time up after ${k}`);
+  const left = await w.rows("SELECT id, next_at, leased_until FROM effects WHERE state = 'pending' ORDER BY id");
+  assert.equal(left.length, before.length - sent);
+  assert.deepEqual(left, left.map((r) => ({ id: r.id, next_at: before.find((b) => b.id === r.id)?.next_at, leased_until: null })), "the rows not reached keep their next_at and hold no claim");
   assert.equal(await effectsWork(w.db, at, { queues: false, ci: false }), true, "the rows left make the next job due");
 
   await effectsStep(w.db, at, { querier: null, merge: noMerge }, { timeUp: async () => false });

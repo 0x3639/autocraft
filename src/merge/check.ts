@@ -174,8 +174,8 @@ type MergeCheckEffect = Extract<Effect, { kind: "merge-check" }>;
 export type CheckScope = { repos?: readonly string[]; items?: readonly ItemKey[]; changedSince?: string; sweep?: boolean };
 
 /**
- * What the writes of one outbox run share (src/effects/outbox.ts OutboxBatch): the repos' settings and the views of every item with a
- * `merge-check` row in the run, read once at its first merge-check write. Each write still reads its own item's head and posted check.
+ * What the writes of one batch of an outbox run share (src/effects/outbox.ts OutboxBatch): the repos' settings and the views of every
+ * item with a `merge-check` row in the batch, read once at its first merge-check write. Each write still reads its own item's head and posted check.
  */
 type CheckBatch = { repos: { on: Set<string>; dry: Set<string> }; open: boolean; views: Map<string, View> };
 
@@ -241,8 +241,8 @@ const byPerson = (login: string | null | undefined): boolean => !!login && login
 /**
  * The sender of the `merge-check` effect (install it with installEffectWriters). It writes what the item should show when it is
  * sent, not what the effect was queued with: a merge since may have posted success, or the item may have left the queue.
- * `batch`: the outbox run it is sent in, whose merge-check writes read the repos' settings and their items' views once (checkBatch).
- * With a batch the view comes from the start of the run (the run's first merge-check write), so a check written later in the run
+ * `batch`: the outbox batch it is sent in, whose merge-check writes read the repos' settings and their items' views once (checkBatch).
+ * With a batch the view comes from the batch's first merge-check write, so a check written later in the batch
  * can show a state a few seconds old; the next queue pass rewrites a stale check. The item's head and posted check are read for
  * each write.
  */
