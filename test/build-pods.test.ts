@@ -12,7 +12,7 @@ import { decodeManifest, encodeManifest, makeHeader } from "../src/warm/manifest
 import { authenticate, createEnv, kubeReport } from "../src/build/envs.ts";
 import type { CapacityApi, ExecResult, KNode, KPod, KResourceQuota, KubeApi } from "../src/build/kube-api.ts";
 import { launcherPass, LauncherState } from "../src/build/launcher.ts";
-import { DEFAULT_SETTINGS, groupsOf, kubeCapabilities, parseSettings, quantity, stepPod, type Prepared } from "../src/build/pods.ts";
+import { DEFAULT_SETTINGS, groupsOf, PREFER_WORKERS, preferWorkers, kubeCapabilities, parseSettings, quantity, stepPod, type Prepared } from "../src/build/pods.ts";
 import { claim, createTask, getTask } from "../src/build/tasks.ts";
 import { queueWarm, WARM_PRODUCER_REV } from "../src/build/warm-queue.ts";
 import { createWorkspace } from "../src/build/workspaces.ts";
@@ -79,6 +79,7 @@ class FakeKube implements KubeApi, CapacityApi {
   async listClusterPods() { if (this.forbidden) throw new Error("HTTP 403"); return structuredClone(this.clusterPods) as KPod[]; }
   async getQuota() { if (this.forbidden) throw new Error("HTTP 403"); return structuredClone(this.quotas) as KResourceQuota[]; }
   async canI() { return true; }
+  async resizePodCpu(_ns: string, name: string): Promise<KPod> { return { metadata: { name } }; }
   /** What the next execs return, and the argv of each call. */
   execResult: ExecResult = { exitCode: 0, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), truncated: false };
   execs: string[][] = [];
@@ -303,6 +304,7 @@ test("under cluster capacity, claims stop at the first task that does not fit an
   assert.equal((await queued(b)).state, "queued", "the node has no room left for a second step pod");
   const first = kube.only(a);
   assert.deepEqual(first.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].values, ["node-a"]);
+  assert.deepEqual(first.spec.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution, [PREFER_WORKERS], "a chosen node keeps its required term and still carries the worker preference");
   const slots = async () => (await db.get(db.k.selectFrom("build_envs").select("reported_slots").where("id", "=", "pods")))!.reported_slots;
   assert.equal(await slots(), 1);
 
@@ -371,6 +373,35 @@ test("a task pod recreated after a disruption stays on its volume's node; an evi
   assert.equal(t.state, "failed");
   assert.equal((await queued(id)).attempts, 1);
   assert.match(t.summary ?? "", /exceeds the limit/);
+});
+
+test("a step pod its volume's node has no room for starts the task again from its first pod on a new volume; a first pod waits", async () => {
+  const id = await simple();
+  await pass();
+  kube.end(kube.only(id));
+  await pass();
+  kube.end(kube.only(id), { source: { exitCode: 0, message: SOURCE_OK } });
+  await pass();
+  const step = kube.only(id);
+  const volume = step.spec.volumes[0].persistentVolumeClaim.claimName;
+  step.status = structuredClone(UNSCHEDULABLE);
+  clock += 6 * 60_000;
+  await pass();
+  const again = kube.only(id);
+  assert.equal(again.metadata.labels!["craft.build/stage"], "0", "back to the task pod");
+  assert.notEqual(again.spec.volumes[0].persistentVolumeClaim.claimName, volume, "on a new volume");
+  assert.ok(!kube.pvcs.has(volume) && kube.pvcs.has(again.spec.volumes[0].persistentVolumeClaim.claimName));
+  assert.deepEqual({ ...await queued(id) }, { state: "running", attempts: 1 }, "not a failed attempt");
+  const log = (await db.all(db.k.selectFrom("build_task_logs").select("chunk").where("task_id", "=", id))).map((r) => String(r.chunk)).join("");
+  assert.match(log, /Restarted on another node/);
+
+  again.status = structuredClone(UNSCHEDULABLE);
+  clock += 6 * 60_000;
+  await pass();
+  assert.equal(kube.only(id).metadata.name, again.metadata.name, "a first pod can go to any node: it waits");
+  await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", id));
+  await pass();
+  assert.equal(kube.pods.size, 0);
 });
 
 test("with a compile cache, offline build steps read it at the CI runners' paths; fetch and bare steps never reach it", () => {
@@ -646,4 +677,15 @@ test("every pod of a task uses the AutoCraft image its first pod had, though a d
   await run();
   assert.deepEqual(appImages(k.only(next)), ["autocraft@sha256:new"], "a task started after the deploy takes the new image");
   await d.close();
+});
+
+test("the worker preference joins a pod's anti-affinity and required node terms instead of replacing them", () => {
+  const anti = { podAntiAffinity: { preferredDuringSchedulingIgnoredDuringExecution: [{ weight: 50 }] } };
+  const a = preferWorkers(anti) as any;
+  assert.deepEqual(a.podAntiAffinity, anti.podAntiAffinity);
+  assert.deepEqual(a.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution, [PREFER_WORKERS]);
+  const req = { nodeAffinity: { requiredDuringSchedulingIgnoredDuringExecution: { nodeSelectorTerms: [] } } };
+  const b = preferWorkers(req) as any;
+  assert.equal(b.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution, req.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution);
+  assert.equal(PREFER_WORKERS.preference.matchExpressions[0].operator, "DoesNotExist");
 });
