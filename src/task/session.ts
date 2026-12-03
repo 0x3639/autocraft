@@ -20,10 +20,10 @@ import {
 } from "../data/task/index.ts";
 import { gateStage, inStage, stageRef, type GateStageData, type GateStageRow } from "./journal.ts";
 import { PARK_LEASED_RECHECK_MS, PARK_RECHECK_MS, ParkedError, parkPoint, wakeKey } from "../runner/park.ts";
-import { adoptCall, ASK_PROMPT, loadCalls, withdrawCalls } from "../data/runners/index.ts";
+import { adoptCall, ASK_PROMPT, loadCalls, loadSessionParents, withdrawCalls } from "../data/runners/index.ts";
 import { liveBoundCalls, loadWorkspaces } from "../data/build/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
-import { awaitCall, type Outcome as CallOutcome } from "../remote/calls.ts";
+import { awaitCall, resumeRefusal, type Outcome as CallOutcome } from "../remote/calls.ts";
 import { queueWorkspaceCall, type WorkspaceCallRequest } from "../build/workspace-call.ts";
 import { dependencyFetchDownFor, STOPPED_STREAK, workspaceStoppedFor } from "../build/workspace-relay.ts";
 import { BuildError } from "../build/envs.ts";
@@ -1216,8 +1216,9 @@ export async function itemSessionPrompt(db: Db, task: Task, as?: TurnAs): Promis
 /**
  * The real runner seam: one call in the session's workspace on the run's Task Runner (bound to its login; a person's do task on
  * their own runner runs in its own lane, outside its limit; their question bound to another user runs on that user's Interactive
- * slots, on the interactive lane; anything else in a slot: src/runner/core-route.ts runLane), continuing `resume` when given. A follow-up whose harness session its
- * helper no longer holds is sent once as a fresh call. A runner that takes no call, or a call that fails, is infra.
+ * slots, on the interactive lane; anything else in a slot: src/runner/core-route.ts runLane), continuing `resume` when given. A follow-up the runner could
+ * never take (src/remote/calls.ts resumeRefusal) is queued as a fresh call at once; one whose harness session its helper turns out not to hold is
+ * withdrawn as a fallback and sent once as a fresh call. A runner that takes no call, or a call that fails, is infra.
  */
 /** The Task Runner login a turn runs on, and its lane: a person's own do task, or their question on another user's Interactive slots. */
 function turnLane(o: TurnRequest): { login: string; lane: ReturnType<typeof runLane>; own: boolean; interactive: boolean } {
@@ -1270,13 +1271,15 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
   // A turn whose runner can no longer take it goes back, so the task is bound again to a runner that can (core-route.ts). A
   // sibling pass waits for room on its runner however long the queue is: a busy runner is a wait, not a failure.
   const giveBack = giveBackCheck(db, login, o.task.item.repo, tier, lane);
+  // A follow-up waits for its session's runner while that runner is connected, as long as a fresh call would: the fresh call is
+  // bound to the same runner.
   // While the call waits for a Task Runner, or one runs it, its job may park (src/runner/park.ts): the call's end, its return to the
   // queue, or the task's stop wakes it, and the resumed run adopts the call (cutOff, or a pass's record). A queued call does not park
   // while the bound runner may be giving it back.
   const wait = (callId: number) => {
     const check = parkPoint([wakeKey.call(callId), wakeKey.task(o.task.id)]);
     return {
-      log: () => {}, ...(!o.sibling && { maxWaitMs: TURN_QUEUE_WAIT_MS }), giveBack,
+      log: () => {}, ...(!o.sibling && { maxWaitMs: TURN_QUEUE_WAIT_MS }), giveBack, stickyCap: false,
       ...(check && { park: async (due: number, leased?: boolean) => {
         if (leased) await check(Date.now() + PARK_LEASED_RECHECK_MS);
         else if (!giveBack.unable()) await check(Math.min(due, Date.now() + PARK_RECHECK_MS));
@@ -1290,10 +1293,19 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
       if (!await adoptCall(db, id)) throw new InfraError("runner", `call ${id}, which the try had queued before the restart, ended before it was taken again`);
       out = await awaitCall(db, id, wait(id));
     } else {
-      id = await queued(o.resume);
+      // A resume the run's runner could never take (another login's session, a removed credential, a session past the runner's
+      // keep) starts a fresh session at once instead of waiting in the queue first.
+      const now = Date.now();
+      const refusal = o.resume === null ? null : resumeRefusal((await loadSessionParents(db, [Number(o.resume)], now)).get(Number(o.resume)), login, now);
+      if (refusal !== null) console.log(`task ${o.task.id}: the turn starts a fresh session instead of resuming call ${o.resume}: ${refusal}`);
+      id = refusal === null ? await queued(o.resume) : await queued(null, o.fresh);
       out = await awaitCall(db, id, wait(id));
-      if (out.state === "unclaimed" && o.resume !== null) {
+      if (out.state === "unclaimed" && o.resume !== null && refusal === null) {
+        const from = id;
         id = await queued(null, o.fresh);
+        console.log(`task ${o.task.id}: follow-up call ${from} was withdrawn (${out.why}); asked again as call ${id} in a fresh session`);
+        // The run's first call is the one that ran, not the withdrawn one.
+        await noteRun(db, o.run.id, { fellBack: { from: String(from), to: String(id) } });
         out = await awaitCall(db, id, wait(id));
       }
     }

@@ -217,5 +217,11 @@ export function queuedMsAfter(db: Db, eb: Eb, now: number): Expression<number> {
  */
 export const ITEM_WITHDRAWN_PREFIX = "withdrawn for the item: ";
 
+/**
+ * Starts the error of a follow-up turn withdrawn on purpose because the Task Runner that held its session can no longer take it:
+ * no failure, its caller asks the turn again as a fresh session (src/remote/calls.ts awaitCall gives it as `unclaimed`).
+ */
+export const SESSION_FALLBACK_PREFIX = "withdrawn for a fresh session: ";
+
 /** Starts the error of a call that ended because the model's safety filter declined it. */
 export const REFUSED_PREFIX = "refused by the model's safety filter";
