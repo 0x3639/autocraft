@@ -3,7 +3,7 @@
 // (src/runner/core-health.ts), and an infra wait reads the stored result, so every job sees the same health.
 import type { Db } from "../db/index.ts";
 import { KubeError, passingStatus } from "../build/kube-api.ts";
-import { isLockTimeout, isConflict } from "../db/errors.ts";
+import { AnswerTimeout, hasConnectionLost, isLockTimeout, isConflict } from "../db/errors.ts";
 import type { HealthLayer, InfraLayer } from "../task/contract.ts";
 
 /** An error raised by one of AutoCraft's layers, carrying that layer. Layers throw it; nothing parses messages. */
@@ -26,12 +26,21 @@ export function infraLayerOf(error: unknown): InfraLayer | null {
   if (error instanceof KubeError) return passingStatus(error.status) ? "cluster" : null;
   // A lock timeout, serialization failure or deadlock that outlasted the write's own retries: contention a later try outlives.
   if (isLockTimeout(error) || isConflict(error)) return "database";
+  // A database connection that broke (ConnectionLost) or a statement whose answer never came (AnswerTimeout), or an error one
+  // caused: the database's for a moment, never AutoCraft's own fault. Matched by type: other clients fail with the same socket codes.
+  if (hasConnectionLost(error) || answerTimedOut(error)) return "database";
   // A write GitHub's write budget held back (src/github/write.ts WritePacedError, named so this module loads no writer): the
   // github layer's, never a failed try of the work.
   if (error instanceof Error && error.name === "WritePacedError") return "github";
   // A serializable write that kept meeting other writes (src/db/write-mode.ts SerializationGaveUp): contention, which a later
   // try outlives, never AutoCraft's own fault.
   return error instanceof Error && error.name === "SerializationGaveUp" ? "database" : null;
+}
+
+/** Whether `e` is an AnswerTimeout or was caused by one. */
+function answerTimedOut(e: unknown): boolean {
+  for (let x = e, depth = 0; x && depth < 5; x = (x as { cause?: unknown }).cause, depth++) if (x instanceof AnswerTimeout) return true;
+  return false;
 }
 
 /** A layer's health check: true when the layer works now. A throw, or no answer within PROBE_TIMEOUT_MS, counts as failing. */
@@ -50,9 +59,34 @@ async function sessionEnvUsable(db: Db): Promise<boolean> {
   return !!env && env.health?.state !== "fail";
 }
 
+/** Longest one exec of the workspace check may take; two fit in PROBE_TIMEOUT_MS. */
+const WORKSPACE_EXEC_MS = 5_000;
+
+/**
+ * The workspace layer works: the session environment is usable and a command runs in a ready workspace of it. The two newest
+ * ready workspaces are tried, so one parked or ended during the check does not fail it. With none ready there is nothing to
+ * run in: the check passes, and a workspace that gets ready ends a workspace wait itself (Facts.pods.readyAt).
+ */
+async function workspaceExecs(db: Db): Promise<boolean> {
+  if (!(await sessionEnvUsable(db))) return false;
+  const [{ sessionEnv }, { loadWorkspaces }, { execInWorkspace }, { inClusterApi }] = await Promise.all([
+    import("../task/workspace.ts"), import("../data/build/index.ts"), import("../build/workspaces.ts"), import("../build/kube-api.ts"),
+  ]);
+  const ready = [...(await loadWorkspaces(db, { env: await sessionEnv(db), states: ["ready"] })).keys()].sort((a, b) => b - a).slice(0, 2);
+  if (!ready.length) return true;
+  const api = inClusterApi();
+  if (!api) return false;
+  for (const id of ready) {
+    const r = await execInWorkspace(db, api, id, ["true"], { maxOut: 1024, timeoutMs: WORKSPACE_EXEC_MS, connectTimeoutMs: WORKSPACE_EXEC_MS }).catch(() => null);
+    if (r?.exitCode === 0) return true;
+  }
+  return false;
+}
+
 /**
  * The layers the design names that have a check of their own: the database answers; the cluster API lists the pods of the
- * cluster environment; GitHub answers an authenticated rate read; the workspace and pod layers have a usable session
+ * cluster environment and answers a create (an access review for creating pods); GitHub answers an authenticated rate read;
+ * the workspace layer runs a command in a ready workspace of a usable session environment; the pod layer has a usable session
  * environment. `runner`, `call`, `lint` and `network` have none: a failure there belongs to one Task Runner, call or log, and
  * its infra wait ends at the hourly re-check (INFRA_RECHECK_MS), which tries the work again.
  */
@@ -71,15 +105,17 @@ const probes = new Map<InfraLayer, LayerProbe>([
     const env = (await loadEnvs(db, { enabled: true })).find((e) => e.kind === "kubernetes");
     // No cluster environment: nothing to reach (the workspace layer names that).
     if (!env) return true;
-    await api.listPods(envSettings(env).namespace, workspaceEnvSelector(env.id));
-    return true;
+    const ns = envSettings(env).namespace;
+    await api.listPods(ns, workspaceEnvSelector(env.id));
+    // A SelfSubjectAccessReview is a create: the API's write path answers too, not only its reads.
+    return await api.canI(ns, "create", "pods");
   }],
   ["github", async (db) => {
     const [{ loadTrackedRepos }, { coreRate }] = await Promise.all([import("../data/control/index.ts"), import("../task/review/diff.ts")]);
     const owner = [...(await loadTrackedRepos(db)).keys()].find((r) => r.includes("/"))?.split("/")[0];
     return owner === undefined || (await coreRate(owner)) !== null;
   }],
-  ["workspace", sessionEnvUsable],
+  ["workspace", workspaceExecs],
   ["pod", sessionEnvUsable],
 ]);
 

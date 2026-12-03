@@ -345,11 +345,23 @@ function waitSaid(wait: Wait): Said {
       const layer = wait.detail.layer ? t(" in the {layer} layer", { layer: wait.detail.layer }) : "";
       return said(t("Retrying after a failure{layer}; ends at {until}.", { layer, until }), t("Retrying after a failure{layer}", { layer }));
     }
-    case "infra":
-      return said(t("Waiting for the {layer} layer{error}; ends when its health check passes (checked hourly).", {
-        layer: wait.detail.layer,
-        error: wait.detail.error ? ` (${oneLine(wait.detail.error, 120)})` : "",
-      }), t("Waiting for the {layer} layer", { layer: wait.detail.layer }));
+    case "infra": {
+      const layer = wait.detail.layer;
+      const error = wait.detail.error ? ` (${oneLine(wait.detail.error, 120)})` : "";
+      const brief = t("Waiting for the {layer} layer", { layer });
+      const until = wait.detail.until;
+      switch (wait.detail.ends) {
+        case "check":
+          return said(until
+            ? t("Waiting for the {layer} layer{error}; ends when it answers again, not before {until}.", { layer, error, until: when(until) })
+            : t("Waiting for the {layer} layer{error}; ends when it answers again.", { layer, error }), brief);
+        case "deploy":
+          return said(t("Waiting for the {layer} layer{error}; ends when new code is deployed.", { layer, error }), brief);
+        case "time":
+          if (until) return said(t("Waiting for the {layer} layer{error}; ends at {until}, when the task is tried again.", { layer, error, until: when(until) }), brief);
+      }
+      return said(t("Waiting for the {layer} layer{error}; ends when its health check passes (checked hourly).", { layer, error }), brief);
+    }
   }
 }
 

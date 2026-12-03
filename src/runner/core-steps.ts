@@ -102,8 +102,9 @@ export async function itemStep(db: Db, now: string, deps?: Partial<CoreDeps>, _o
 /**
  * `health-changed` for each layer whose health changed, as stored in the database (src/runner/core-health.ts), so a flip is
  * seen once whichever job finds it. The first item step under new code releases AutoCraft's own faults and re-checks every
- * item that waits on an infra layer or asks failed-twice or cannot; a restart of the same code does not. Then the checks due (layersToProbe) run, and an
- * infra wait on a layer whose result flipped is re-checked.
+ * item that waits on an infra layer or asks failed-twice or cannot; a restart of the same code does not. Then the checks due
+ * (layersToProbe) run, and the infra waits on a layer are re-checked when its check passed (whether or not that changed what was
+ * stored) or flipped to failing. Checks run at most every LAYER_PROBE_MS per layer, and only while something needs them.
  */
 async function healthFlips(db: Db, now: string, deps?: Partial<CoreDeps>): Promise<number> {
   let n = 0;
@@ -117,7 +118,12 @@ async function healthFlips(db: Db, now: string, deps?: Partial<CoreDeps>): Promi
   if (!probe) return n;
   const layers = await layersToProbe(db, Date.parse(now));
   if (!layers.length) return n;
-  for (const { layer, healthy } of await storeLayerHealth(db, await probe(db, layers), now)) {
+  const found = await probe(db, layers);
+  const flips = await storeLayerHealth(db, found, now);
+  // A flip to failing re-checks the layer's waits; so does every pass, also one that changes nothing stored: a task past its
+  // infra retries waits for a pass after its last failure (next.ts queuedHold).
+  const sent = new Map<InfraLayer, boolean>([...flips.filter((x) => !x.healthy).map((x) => [x.layer, false] as const), ...[...found].filter(([, ok]) => ok)]);
+  for (const [layer, healthy] of sent) {
     await emit(db, { kind: "health-changed", layer, healthy, at: now, keys: [{ kind: "infra", ref: layer }] });
     n++;
   }
