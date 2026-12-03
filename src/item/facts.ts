@@ -7,14 +7,14 @@ import { MERGE_LIMIT_DEFAULTS } from "../merge/day-limit.ts";
 import type { Db } from "../db/index.ts";
 import {
   AUTO_RULE, automatic, BUILD_CHECK_NAME, itemId, refs, runsAs, type AfterUpdate, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
-  type Landing, type LinkFacts, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Wait,
+  type Ignored, type Landing, type LinkFacts, type OffDefaultPin, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Wait,
 } from "./contract.ts";
 import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
 import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
 import { ciMedianMsOf, effectsOf, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestion } from "../data/item/index.ts";
-import { liveRuns, liveSessions, liveTasksMany, loadTask, tasksOf, triesAt } from "../data/task/index.ts";
+import { liveRuns, liveSessions, liveTasksMany, tasksOf, triesAt, unplacedRunTasks } from "../data/task/index.ts";
 import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import type { MainHeadSummary } from "../data/mirror/types.ts";
 import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig, REPO_SETTINGS, settingKey } from "../data/control/index.ts";
@@ -49,6 +49,8 @@ import type { RepinTarget } from "../task/kinds/repin-manifest.ts";
 import { repinPin, type RepinPin } from "../task/kinds/autorepin.ts";
 import { findCycle, linkIgnored, loadLinks, loadPrDeps, loadRepoDeps, loadWaitGraph, type ItemLink, type WaitEdge } from "../data/deps/index.ts";
 import { depsReadState, readsDeps, slugsOf, touchesManifests } from "../deps/policy.ts";
+import { changedFrom, pinCheck, pinCommit } from "../deps/on-default.ts";
+import type { DepPin } from "../deps/reader.ts";
 import { layerHealthy } from "../effects/infra.ts";
 import { loadCoreHealth } from "../runner/core-health.ts";
 import { aheadFor, ownRunner, runnerRoute, viewFor } from "../runner/core-route.ts";
@@ -985,49 +987,55 @@ const SLOT_STATES: WorkspaceStateName[] = ["requested", ...POD_STATES];
  * claim checks it again inside its write transaction (workspaceSlotFree), so task jobs claiming at once cannot over-claim.
  * `readyAt`: per repo, when its newest ready workspace got ready.
  */
-async function workspacePool(db: Db, envs: readonly EnvRecord[]): Promise<{ active: number; holders: Set<string>; readyAt: Map<string, string> }> {
+export async function workspacePool(db: Db, envs: readonly EnvRecord[]): Promise<{ active: number; holders: Set<string>; readyAt: Map<string, string> }> {
   const session = sessionEnvs(envs);
   if (session.length !== 1) return { active: 0, holders: new Set(), readyAt: new Map() };
   const env = session[0]!;
   const slots = envSettings(env).workspaceSlots;
-  const rows = [...(await loadWorkspaces(db, { env: env.id, states: SLOT_STATES })).values()];
+  // One wave: a claim reads it under the workspace slots' domain, which every other claim waits for.
+  const [workspaces, runs, sessions, runTasks] = await db.together(() => Promise.all([
+    loadWorkspaces(db, { env: env.id, states: SLOT_STATES }), liveRuns(db), liveSessions(db), unplacedRunTasks(db),
+  ]));
+  const rows = [...workspaces.values()];
   const readyAt = new Map<string, string>();
   for (const w of rows) if (w.state === "ready" && w.state_at && w.state_at > (readyAt.get(w.repo) ?? "")) readyAt.set(w.repo, w.state_at);
+  // The items whose live pushing session holds a ready workspace among the rows: their next task reuses it.
+  const holders = (): Set<string> => {
+    const ready = new Set(rows.filter((w) => w.state === "ready").map((w) => String(w.id)));
+    return new Set(sessions.filter((s) => s.form === "push" && s.workspaceId !== null && ready.has(s.workspaceId)).map((s) => keyOf(s.item)));
+  };
   let active = rows.length;
-  if (active >= slots) return { active, holders: await holdersOf(db, rows), readyAt };
-  const unplaced = (await liveRuns(db)).filter((r) => r.runner !== null && r.workspaceId === null);
+  if (active >= slots) return { active, holders: holders(), readyAt };
+  const unplaced = runs.filter((r) => r.runner !== null && r.workspaceId === null);
   if (active + unplaced.length < slots) return { active: active + unplaced.length, holders: new Set(), readyAt };
   const counted = new Set(rows.map((w) => String(w.id)));
-  const sessions = await liveSessions(db);
   const holding = new Set(sessions.filter((s) => s.workspaceId !== null && counted.has(s.workspaceId)).map((s) => s.id));
   const formHolding = new Set(sessions.filter((s) => holding.has(s.id)).map((s) => `${keyOf(s.item)} ${s.form}`));
   for (const r of unplaced) {
-    const t = await loadTask(db, r.taskId);
+    const t = runTasks.get(r.taskId);
     if (!t || HARNESS_KINDS.includes(t.kind)) continue;
     // The run's session reuses (or is making) a workspace counted above.
     if ((t.sessionId !== null && holding.has(t.sessionId)) || formHolding.has(`${keyOf(t.item)} ${t.pushes ? "push" : "read-only"}`)) continue;
     active++;
   }
-  return { active, holders: active >= slots ? await holdersOf(db, rows) : new Set(), readyAt };
-}
-
-/** The items whose live pushing session holds a ready workspace among `rows` (by `<repo>#<n>`): their next task reuses it. */
-async function holdersOf(db: Db, rows: readonly { id: number; state: string }[]): Promise<Set<string>> {
-  const ready = new Set(rows.filter((w) => w.state === "ready").map((w) => String(w.id)));
-  return new Set((await liveSessions(db)).filter((s) => s.form === "push" && s.workspaceId !== null && ready.has(s.workspaceId)).map((s) => keyOf(s.item)));
+  return { active, holders: active >= slots ? holders() : new Set(), readyAt };
 }
 
 /**
  * Whether a model task of `item` may take a workspace now (podsOf's workspace fact for a pushing task, its readOnly fact for
- * any other, read afresh). A claim calls it inside its write transaction, which every writer takes in turn, so it sees every
- * claim before it.
+ * any other, read afresh). A claim calls it inside its write transaction under the workspace slots' domain (WORKSPACE_SLOTS),
+ * which every claim of a slot takes, so it sees every claim before it: one round trip there. `envs`: the enabled environments
+ * (sessionEnvironments), read before that transaction, since no claim changes them.
  */
-export async function workspaceSlotFree(db: Db, item: ItemKey, nowMs: number, pushes = true): Promise<boolean> {
-  const envs = await loadEnvs(db, { enabled: true, nowMs });
+export async function workspaceSlotFree(db: Db, item: ItemKey, nowMs: number, pushes = true, envs?: readonly EnvRecord[]): Promise<boolean> {
+  envs ??= await sessionEnvironments(db, nowMs);
   const pool = await workspacePool(db, envs);
   const pods = podsOf(envs, { active: pool.active, holds: pool.holders.has(keyOf(item)) });
   return pushes ? pods.workspace : pods.readOnly ?? pods.workspace;
 }
+
+/** The enabled environments workspaceSlotFree reads the slots of. */
+export const sessionEnvironments = (db: Db, nowMs: number): Promise<EnvRecord[]> => loadEnvs(db, { enabled: true, nowMs });
 
 /** The items among `keys` whose author is outside (src/data/intake isOutsideAuthor), by `<repo>#<n>`. */
 async function outsideItems(db: Db, keys: ItemKey[]): Promise<Set<string>> {
@@ -1053,6 +1061,40 @@ const headOf = (repo: string, number: number, head: string): string => `${repo}#
 const maxIso = (...xs: (string | null | undefined)[]): string | null => xs.reduce<string | null>((a, x) => (x && (a === null || x > a) ? x : a), null);
 const dayStartOf = (now: string): string => `${now.slice(0, 10)}T00:00:00.000Z`;
 const nextDayOf = (now: string): string => new Date(Date.parse(dayStartOf(now)) + 86_400_000).toISOString();
+/**
+ * The pins read at `head` whose commit is not known to be on its tracked repo's default branch (OnDefault), one per repo and
+ * commit: only those the head changes compared with the default branch's own pins (`base`, changedFrom), so a pin the default
+ * branch has too holds nothing, and without those a person ignored: a pin `ignore` at this head, or the ignored manifest link
+ * (of this head) that names the same commit or branch.
+ */
+export function offDefaultPins(pins: readonly DepPin[], head: string, ignored: readonly Ignored[], found: readonly ItemLink[], base: readonly DepPin[] = []): OffDefaultPin[] {
+  const out = new Map<string, OffDefaultPin>();
+  const rank = { checking: 0, failed: 1, off: 2 } as const;
+  for (const p of pins) {
+    const d = p.onDefault;
+    const commit = pinCommit(p);
+    if (!d || !commit) continue;
+    const check = pinCheck(d);
+    if (check === "on" || !changedFrom(base, p)) continue;
+    if (ignored.some((x) => x.pin?.repo === d.upstream && x.pin?.commit === commit && x.head === head)) continue;
+    const linkIgnoredHere = found.some((l) => l.source === "manifest" && l.head === head && l.on.repo === d.upstream
+      && (l.pin === commit || (p.how === "branch" && l.pin === p.ref)) && linkIgnored(ignored, l));
+    if (linkIgnoredHere) continue;
+    const k = `${d.upstream}@${commit}`;
+    const refs = p.ref && p.how !== "rev" ? [p.ref] : [];
+    const had = out.get(k);
+    if (had) {
+      had.crates = [...new Set([...had.crates, ...p.crates])].sort();
+      had.refs = [...new Set([...had.refs, ...refs])].sort();
+      if (rank[check] > rank[had.check]) had.check = check;
+      had.moves = Math.max(had.moves, d.moves ?? 0);
+      if (d.branches?.length) had.branches = [...new Set([...(had.branches ?? []), ...d.branches])];
+      had.merged ??= d.merged;
+    } else out.set(k, { upstream: d.upstream, commit, crates: [...p.crates], head, refs, check, moves: d.moves ?? 0, ...(d.branches?.length ? { branches: [...d.branches] } : {}), ...(d.merged ? { merged: d.merged } : {}) });
+  }
+  return [...out.values()];
+}
+
 /** A live or requested autorepin's upstream pull request and the branch its merge must reach, as its task names them. */
 type RepinOf = { upstream: ItemKey; via: string | null };
 /** The upstreams of the autorepins among these tasks and specs (TaskTrigger.upstream). */
@@ -1128,6 +1170,8 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     loadLinks(db, uniq), loadRepoDeps(db, { repos: repoNames }),
   ]));
   const depRepos = new Set(repoDeps.map((d) => d.repo));
+  const basePins = new Map<string, DepPin[]>();
+  for (const d of repoDeps) basePins.set(d.repo, [...(basePins.get(d.repo) ?? []), ...d.pins]);
   const depSlugs = await slugsOf(uniq.map((k) => k.repo));
   const present = uniq.filter((k) => rows.has(keyOf(k)) && tracked.has(k.repo));
   if (!present.length) return out;
@@ -1173,6 +1217,10 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     linkRepos.length ? loadRepos(db, { names: linkRepos, all: true }) : Promise.resolve(new Map<string, { visibility: string | null }>()),
     loadGates(db, prKeys),
   ]));
+  // The repos of the head pins not known to be on their default branch are named too (LinkFacts.offDefault); their rows can
+  // only be read once the pins are.
+  const pinRepos = [...new Set([...prDeps.values()].flatMap((d) => d.pins.flatMap((p) => (p.onDefault && p.onDefault.on !== true && !linkRepoRows.has(p.onDefault.upstream) ? [p.onDefault.upstream] : []))))];
+  const namedRepoRows = pinRepos.length ? new Map([...linkRepoRows, ...(await loadRepos(db, { names: pinRepos, all: true }))]) : linkRepoRows;
 
   // Wave 3: comments by each item's author (one read per author), the batches and the car below, a red-main PR's targets, tries.
   const authorOf = new Map<string, string>();
@@ -1308,10 +1356,11 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       neededBy.set(keyOf(l.item), l.item);
       for (const login of [r.started?.login, r.approved?.login]) if (login && login !== AUTO_RULE) people.set(login.toLowerCase(), login);
     }
+    // Once per item and upstream: a repin that left the pin as it was is not tried again; the PR goes on with the pin it has.
+    const repinRan = (on: ItemKey): boolean => tasks.some((x) => x.kind === "do" && x.trigger.preset === "autorepin" && x.requestedBy === null && x.trigger.upstream && keyOf(x.trigger.upstream) === keyOf(on) && x.state === "done");
     const waitsOn = foundOf(k).map((l): WaitLink => {
       const st = upstreams.get(keyOf(l.on))?.state;
-      // Once per item and upstream: a repin that left the pin as it was is not tried again; the PR goes on with the pin it has.
-      const ran = tasks.some((x) => x.kind === "do" && x.trigger.preset === "autorepin" && x.requestedBy === null && x.trigger.upstream && keyOf(x.trigger.upstream) === keyOf(l.on) && x.state === "done");
+      const ran = repinRan(l.on);
       return { item: l.on, source: l.source === "manifest" ? "manifest" : "body", state: st === undefined ? "unknown" : prState(st), pin: l.pin, head: l.source === "manifest" ? l.head : null, atHead: l.source !== "manifest" || l.head === itemHead, repinRan: ran };
     });
     // The same rule as the reader's (src/deps/links.ts): a goal-merge PR that changes a manifest is read in any repo.
@@ -1319,15 +1368,17 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const reads = itemHead !== null && row.kind === "pr" && readsDeps(k.repo, depRepos.has(k.repo), depSlugs, changes);
     const stored = prDeps.get(key);
     const readState = reads ? depsReadState(stored, itemHead!, nowMs) : "read";
+    const offDefault = (itemHead !== null && stored?.head === itemHead ? offDefaultPins(stored.pins, itemHead, row.ignored, links.from.get(key) ?? [], basePins.get(k.repo) ?? []) : [])
+      .map((p) => (p.merged ? { ...p, repinRan: repinRan({ repo: p.upstream, number: p.merged.number }) } : p));
     const chain = row.kind === "pr" && row.goal === "merge" && waitsOn.length ? findCycle(waitGraph, k) : null;
     const cycle = chain ? { chain, asks: chain.every((x) => x.repo > k.repo || (x.repo === k.repo && x.number >= k.number)) } : null;
-    const named = [...waitsOn.map((l) => l.item), ...neededBy.values(), ...(chain ?? [])];
-    const hidden = [...new Set(named.map((x) => x.repo).filter((r) => r !== k.repo && linkRepoRows.get(r)?.visibility?.toLowerCase() !== "public"))];
+    const named = [...waitsOn.map((l) => l.item), ...neededBy.values(), ...(chain ?? []), ...offDefault.map((p) => ({ repo: p.upstream, number: 0 }))];
+    const hidden = [...new Set(named.map((x) => x.repo).filter((r) => r !== k.repo && namedRepoRows.get(r)?.visibility?.toLowerCase() !== "public"))];
     return {
       waitsOn, neededBy: [...neededBy.values()], neededByPeople: [...people.values()],
       depsUnread: readState === "due" || readState === "backoff",
       ...(readState === "gave-up" && stored?.fail ? { depsGaveUp: { head: itemHead!, fails: stored.fail.count } } : {}),
-      ...(cycle ? { cycle } : {}), ...(hidden.length ? { hidden } : {}),
+      ...(cycle ? { cycle } : {}), ...(hidden.length ? { hidden } : {}), ...(offDefault.length ? { offDefault } : {}),
     };
   };
 
@@ -1464,6 +1515,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       approverCanWrite: as === null || !perm || WRITE.has(perm.permission),
       humanRule: defaultBranch && it.base_ref && it.base_ref !== defaultBranch ? "base-not-default" : r && !r.canClear ? "human-review" : null,
       ejected: ejectedOf.get(key) ?? null,
+      carFix: r?.carFix && !tasks.some((t) => t.kind === "ci-fix" && t.trigger.carFix?.car === r.carFix!.car) ? r.carFix : null,
       ...(cfg.repo(k.repo).mergeDryRun ? { dryRun: true } : {}),
       changesRequested: changesRequestedOf(k, row),
       reviewsUnread: reviewsUnreadOf(k),

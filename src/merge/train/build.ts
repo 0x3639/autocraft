@@ -4,9 +4,12 @@
 // A layered batch is built bottom up, each layer a car on the tip of the one below. A PR that does not merge cleanly where its layer
 // puts it moves to the end of the last car, after every clean PR: there it merges with AutoCraft's conflict resolution onto the tip
 // of the clean layers (`resolved`), or, with none, it is left out and needs one made onto that tip (`unresolved`).
+//
+// A PR with a car CI fix where it lands (src/merge/train/resolve.ts carFixLookup) merges with that fix: a red car whose triage made a
+// clear fix (failure.ts case 5), rebuilt, carries the commit that made it pass in the merge of its last PR.
 import { ownerOf } from "../../owners.ts";
 import type { BatchGit } from "../batch-git.ts";
-import type { BuiltCar, ResolutionLookup } from "./types.ts";
+import type { BuiltCar, CarFixLookup, ResolutionLookup } from "./types.ts";
 
 export type BuildPr = { number: number; head: string; title?: string };
 
@@ -16,9 +19,16 @@ export type BuildInput = {
   base: string;
   /** In build order; a PR that conflicts onto the commits before it and has no resolution at that base is left out (`unresolved`). */
   prs: readonly BuildPr[];
-  /** The author and committer of the merge commits. */
+  /** The committer of the merge commits, and the author of those of PRs with no entry in `authors`. */
   who: { name: string; email: string };
+  /**
+   * By PR number: who put it in the merge queue at `head` (queueAuthors), the author of its merge commit, with `who` as its co-author.
+   * A PR built at another head was not queued by them there, and its merge commit is `who`'s alone.
+   */
+  authors?: ReadonlyMap<number, { head: string; name: string; email: string }>;
   resolution: ResolutionLookup;
+  /** A car CI fix of the PR at its head onto the commit it merges onto (carFixLookup); absent: none is looked up. */
+  fix?: CarFixLookup;
 };
 
 /**
@@ -43,6 +53,9 @@ export type BurstInput = Omit<BuildInput, "prs"> & {
   layers: readonly (readonly BuildPr[])[];
 };
 
+/** The car CI fixes (car_fixes ids) a built car merged: its Car.carFixes. */
+export const fixesOf = (merged: BuiltCar["merged"]): number[] => merged.flatMap((m) => (m.fix !== undefined ? [m.fix] : []));
+
 /** One car on `input.base`: a layered batch of one layer. */
 export async function buildCar(git: BatchGit, input: BuildInput): Promise<BuiltCar & { later: LaterPr[] }> {
   const b = await buildBurst(git, { ...input, layers: [input.prs] });
@@ -60,11 +73,18 @@ export async function buildBurst(git: BatchGit, input: BurstInput): Promise<Buil
   const deferred: BuildPr[] = [];
   let cur = input.base;
 
-  const take = async (into: BurstCar["merged"], pr: BuildPr, tree: string, via: string | null): Promise<void> => {
-    const message = `Merge pull request #${pr.number}\n${via ? `\nWith AutoCraft's conflict resolution ${short(via)}.\n` : ""}`;
+  const take = async (into: BurstCar["merged"], pr: BuildPr, merged: string, via: string | null): Promise<void> => {
+    const queued = input.authors?.get(pr.number);
+    const author = queued?.head === pr.head ? { name: queued.name, email: queued.email } : undefined;
+    const coAuthor = author && author.email !== input.who.email ? `\nCo-authored-by: ${input.who.name} <${input.who.email}>\n` : "";
+    // The car fix carries the PR's merge (and its resolution) in its tree; one that does not merge here leaves the PR as it was.
+    const fix = input.fix ? await input.fix(pr.number, pr.head, cur) : null;
+    const fixed = fix ? await git.mergeTree(cur, fix.commit) : null;
+    const tree = fixed ?? merged;
+    const message = `Merge pull request #${pr.number}\n${via ? `\nWith AutoCraft's conflict resolution ${short(via)}.\n` : ""}${fixed ? `\nWith AutoCraft's CI fix ${short(fix!.commit)} for the pull requests merged with it.\n` : ""}${coAuthor}`;
     const parents = [cur, pr.head];
-    cur = await git.mergeCommit(tree, parents, message, input.who, await git.fixedDate(parents));
-    into.push({ number: pr.number, head: pr.head, commit: cur, resolved: via !== null });
+    cur = await git.mergeCommit(tree, parents, message, input.who, await git.fixedDate(parents), author);
+    into.push({ number: pr.number, head: pr.head, commit: cur, resolved: via !== null, ...(fixed ? { fix: fix!.id } : {}) });
   };
 
   for (const [i, layer] of input.layers.entries()) {

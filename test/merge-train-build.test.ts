@@ -84,3 +84,20 @@ both("a resolution made onto a car's clean tip is reused when the car is built o
   assert.deepEqual(built.cars.map((c) => c.merged.map((m) => [m.number, m.resolved])), [[[1, false], [4, false], [2, true]]]);
   assert.deepEqual(built.unresolved, [], "no new resolution is asked for");
 });
+
+both("a merge commit names who queued the PR as its author, with AutoCraft committing it as co-author", async ({ db }) => {
+  const { git, commit } = await repo();
+  const main = await commit([], { "a.txt": "a\n" });
+  const b1 = await commit([main], { "b.txt": "b\n" });
+  const c1 = await commit([main], { "c.txt": "c\n" });
+  const d1 = await commit([main], { "d.txt": "d\n" });
+  const ann = { name: "ann", email: "7+ann@users.noreply.github.com" };
+  // ann queued #3 at another head than the one the car builds.
+  const authors = new Map([[1, { head: b1, ...ann }], [3, { head: main, ...ann }]]);
+  const built = await buildBurst(git, { repo: "app", base: main, who: WHO, authors, resolution: resolutionLookup(db, "app", git), layers: [[{ number: 1, head: b1 }, { number: 2, head: c1 }, { number: 3, head: d1 }]] });
+  const [queued, ruled, stale] = built.cars[0]!.merged.map((m) => m.commit);
+  const show = async (sha: string) => (await git.must(["show", "-s", "--format=%an <%ae>%n%cn <%ce>%n%(trailers:key=Co-authored-by,valueonly)", sha])).trim().split("\n");
+  assert.deepEqual(await show(queued!), ["ann <7+ann@users.noreply.github.com>", "AutoCraft <autocraft@invalid>", "AutoCraft <autocraft@invalid>"]);
+  assert.deepEqual(await show(ruled!), ["AutoCraft <autocraft@invalid>", "AutoCraft <autocraft@invalid>"], "a PR with no queuer stays AutoCraft's alone");
+  assert.deepEqual(await show(stale!), ["AutoCraft <autocraft@invalid>", "AutoCraft <autocraft@invalid>"], "nor does a head the queuer did not queue");
+});
