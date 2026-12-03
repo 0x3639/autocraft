@@ -1136,8 +1136,11 @@ export async function awaitCall(db: Db, id: number, opts: AwaitOptions = {}): Pr
 
 type AwaitOptions = {
   onProgress?: (line: string) => void; maxWaitMs?: number; log?: (line: string) => void; workspace?: (db: Db, workspaceId: number) => ToolSession;
-  /** Asked on each poll while the call is queued: a reason withdraws it and throws a GivenBackError (its bound runner can no longer take it). */
-  giveBack?: (nowMs: number) => Promise<string | null>;
+  /**
+   * Asked on each poll while the call is queued: a reason withdraws it, tells `gaveBack` the withdrawn call's id, and throws a
+   * GivenBackError (its bound runner can no longer take it).
+   */
+  giveBack?: ((nowMs: number) => Promise<string | null>) & { gaveBack?: (callId: number, nowMs: number) => Promise<void> };
   /**
    * False: a follow-up waits for its session's connected helper as long as `maxWaitMs` and `giveBack` let any call, with no
    * STICKY_CAP_MS (an item session's turn, whose fallback is bound to the same runner and would wait as long). Default true.
@@ -1227,7 +1230,11 @@ async function pollCall(db: Db, id: number, opts: AwaitOptions, ws: WorkspaceSer
         }
         const back = opts.giveBack ? await opts.giveBack(nowMs) : null;
         if (back !== null) {
-          if (await withdrawCall(db, id, `given back: ${back}`, ["queued"])) throw new GivenBackError(back);
+          if (await withdrawCall(db, id, `given back: ${back}`, ["queued"])) {
+            // The give-back stands whether or not its count toward a cool-off is stored.
+            await opts.giveBack!.gaveBack?.(id, nowMs).catch((e: Error) => console.error(`the give-back of remote call ${id} is not counted toward a cool-off: ${e.message}`));
+            throw new GivenBackError(back);
+          }
           continue;
         }
         // Only time in the queue counts; a helper running the call is not waiting.
