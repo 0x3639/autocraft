@@ -23,8 +23,11 @@ export const PREPARE_MS = scaled(PREPARE_MAX_S * 1000);
 /** Ended calls are kept this long, then deleted. */
 export const KEEP_MS = 24 * 3600_000;
 export const LEASE_PREFIX = "aclease_";
-/** How long claims reuse the queued calls before reading them again. */
-export const QUEUE_CACHE_MS = 2_000;
+/**
+ * How long claims reuse the queued calls before reading them again. A caller's `seen_at` stamp does not change the cache's signature,
+ * so this must stay well under CALLER_STALE_MS, under the time scale too, or a claim passes over a call whose caller still waits.
+ */
+export const QUEUE_CACHE_MS = scaled(2_000);
 /** Prompt id prefixes of calls a person waits for, which run on the interactive lane; each is withdrawn after a few seconds without a taker. */
 export const INTERACTIVE_PROMPTS: readonly string[] = ["discord.", "interactive."];
 /**
