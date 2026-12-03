@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { loadCarChecks, loadCars, loadTrain, openBurst, updateCars } from "../src/data/merge/index.ts";
 import { savePrHeadFailures, type CheckFailures } from "../src/data/merge/index.ts";
+import { REPO_SETTINGS, saveSettings } from "../src/data/control/index.ts";
 import type { ExecResult } from "../src/github/exec.ts";
 import type { Querier } from "../src/mirror.ts";
 import { githubCarCi, judgeTip, SILENT_NOTE, type TipFacts } from "../src/merge/train/ci.ts";
@@ -77,6 +78,26 @@ test("a tip is green only when every run and check on that exact commit ended an
   assert.equal((await ci.tipGreen("app", sha("f"))).green, false, "a commit nothing reported on is not green");
 });
 
+test("a repo whose optional list holds only a workflow prefix reads its car green while a shard of that workflow runs or failed", async () => {
+  const tip = sha("2");
+  const sonar = { id: 8, name: "SonarCloud", workflow_id: 2, event: "pull_request", status: "in_progress", conclusion: null, created_at: "2026-12-01T10:00:00Z" };
+  const { db, deps } = await setup({
+    [tip]: {
+      runs: [run(1, "completed", "success"), sonar],
+      checks: [check("test", "completed", "success", 1), check("sonarcloud / Tests 1/4", "in_progress", null, 8), check("sonarcloud / Tests 2/4", "completed", "failure", 8)],
+      jobs: { 8: [job("sonarcloud / Tests 1/4", "in_progress", null), job("sonarcloud / Tests 2/4", "completed", "failure")] },
+    },
+  });
+  await saveSettings(db, [{ key: REPO_SETTINGS.optionalChecks.name, repo: "app", value: JSON.stringify(["sonarcloud / *"]) }], "test");
+  const [car] = await openBurst(db, [{ repo: "app", base: sha("0"), tip, below: null, root: sha("0"), members: [{ number: 5, head: sha("5"), resolved: false }], state: "open" }], NOW, "t");
+  const reading = await githubCarCi(db, deps).read(car!);
+  assert.equal(reading.state, "green", "the shards of the optional workflow neither hold nor fail the car");
+  const roles = Object.fromEntries((await loadCarChecks(db, [car!.id])).get(car!.id)!.map((c) => [c.name, c.role]));
+  assert.equal(roles["sonarcloud / Tests 1/4"], "optional");
+  assert.equal(roles["sonarcloud / Tests 2/4"], "optional");
+  assert.notEqual(roles["test"], "optional", "a check outside the prefix stays as it is");
+});
+
 test("a car's first failed job is found while its run is still going", async () => {
   const tip = sha("1");
   const { db, deps } = await setup({
@@ -115,7 +136,7 @@ test("a failed tip has ended only when nothing on it still goes, waits for appro
   const at = "2026-12-01T10:05:00Z";
   const facts = (o: Partial<TipFacts>): TipFacts => ({ sha: sha("f"), checks: [], statuses: [], runs: [], jobs: new Map(), ...o });
   const failed = { name: "test", status: "completed", conclusion: "failure", at, runId: null };
-  const rules = { optional: new Set<string>(), required: new Set(["test", "build"]) };
+  const rules = { optional: () => false, required: new Set(["test", "build"]) };
   const judge = (o: Partial<TipFacts>) => judgeTip(facts(o), rules, NOW);
   const build = { name: "build", status: "completed", conclusion: "success", at, runId: null };
 
