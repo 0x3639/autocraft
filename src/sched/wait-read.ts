@@ -29,7 +29,8 @@ type Need =
 /** What an item waits on that has a queue: from its wait while waiting, from its run while working; null for anything else (an author, CI, a pause). */
 export function needOf(a: { row: Pick<ItemRow, "state" | "wait">; call: QueuedCall | null; workspace: WaitAsk["workspace"] }): Need | null {
   const { row } = a;
-  if (row.state === "working") return a.workspace ? { kind: "launch", workspace: a.workspace } : a.call ? { kind: "call", call: a.call } : null;
+  // A working item's other queued tasks wait in the routing pass too (aheadOf takes the tasks of working items): routeRecord gives none for an item with no task in the pass.
+  if (row.state === "working") return a.workspace ? { kind: "launch", workspace: a.workspace } : a.call ? { kind: "call", call: a.call } : { kind: "runner" };
   if (row.state !== "waiting" || !row.wait) return null;
   const w = row.wait;
   switch (w.kind) {

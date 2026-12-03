@@ -1,8 +1,8 @@
 // The wait line (scheduler 4): where a waiting task stands in the queue of the resource it waits for, read from the order each
 // dispatcher itself uses, so the line cannot disagree with what happens. The Task Runner routing pass (src/runner/core-route.ts
 // claimOrder, placeIn), the model call lease (src/remote/queue-view.ts queueViewIn), the build claim (src/build/choose.ts
-// byClaimOrder), the workspace launcher (src/build/launch-order.ts launchOrder), the claims waiting for a workspace slot (the
-// oldest wait first) and the GitHub write budget (the held writes in retry order). Pure: src/sched/wait-read.ts reads the rows.
+// byClaimOrder), the workspace launcher (src/build/launch-order.ts launchOrder), the claims waiting for a workspace slot (no
+// strict queue: a count, not a place) and the GitHub write budget (the held writes in retry order). Pure: src/sched/wait-read.ts reads the rows.
 // The line is never part of the item's state sentence (View.line): that is the status comment's too, which would be edited at
 // every move of a queue.
 import type { ItemKey } from "../item/contract.ts";
@@ -25,7 +25,7 @@ export type WaitResource = (typeof WAIT_RESOURCES)[number];
  * What the dispatcher orders the queue by, as data (the order key until scheduler 3's score parts). `route`: claim class
  * (core-route.ts claimClass) and item weight; `call`: the class the call ranks with (claim-class.ts), `gating` a running step waits
  * on it; `build`: the task's priority; `launch`: a requested workspace in id order, `leased` (with workspace_wait_park on, else null)
- * whether its call is leased, which starts first; `claim`: the oldest wait for a workspace slot first; `github`: the next try.
+ * whether its call is leased, which starts first; `claim`: a freed workspace slot goes to the first item re-checked (repo, then number) that may take it; `github`: the next try.
  */
 export type WaitOrder =
   | { kind: "route"; cls: number; weight: number }
@@ -122,9 +122,14 @@ export function launchRecord(rows: readonly LaunchRow[], workspaceId: number, bo
   return p && { resource: "workspace", place: p.place, of: p.of, room, freesAt: null, since: msOf(p.at.stateAt), order: { kind: "launch", leased: bound ? bound(p.at) === "leased" : null } };
 }
 
-/** An item waiting for a workspace slot at its claim, among the items that do, the oldest wait first. `room`: the session pool's slots and their use. */
+/**
+ * An item waiting for a workspace slot at its claim, among the items that do. A freed slot re-checks every waiting item in repo
+ * then number order (itemsWaitingOn) and the first that may take it does, a read-only task needing one slot more free than a
+ * pushing task: so this is no strict queue, and the line says how many wait (placeText), not a place. `room`: the session pool's
+ * slots and their use.
+ */
 export function claimRecord(claims: readonly WaitClaim[], item: ItemKey, room: { busy: number; total: number } | null): WaitRecord | null {
-  const ordered = [...claims].sort((a, b) => (a.since < b.since ? -1 : a.since > b.since ? 1 : a.repo < b.repo ? -1 : a.repo > b.repo ? 1 : a.number - b.number));
+  const ordered = [...claims].sort((a, b) => (a.repo < b.repo ? -1 : a.repo > b.repo ? 1 : a.number - b.number));
   const p = placeOf(ordered, sameItem(item));
   return p && { resource: "workspace", place: p.place, of: p.of, room, freesAt: null, since: msOf(p.at.since), order: { kind: "claim" } };
 }
@@ -171,6 +176,7 @@ function whatOf(r: WaitRecord): string {
 
 function placeText(r: WaitRecord): string {
   if (r.of <= 1) return t("the only one waiting");
+  if (r.order.kind === "claim") return t("{of} waiting for a slot", { of: r.of });
   return r.place === 1 ? t("next of {of}", { of: r.of }) : t("#{place} of {of}", { place: r.place, of: r.of });
 }
 
@@ -198,7 +204,7 @@ function orderParts(o: WaitOrder): string[] {
     case "call": return [o.gating ? t("a running step waits on it") : t("class {n}", { n: o.cls })];
     case "build": return [t("priority {n}", { n: o.priority })];
     case "launch": return [o.leased === null ? t("oldest request first") : o.leased ? t("its call is leased, which starts first") : t("workspaces whose call is leased start first")];
-    case "claim": return [t("oldest wait first")];
+    case "claim": return [t("a freed slot goes to the first item re-checked that may take it")];
     case "github": return [t("next try at {time} UTC", { time: hhmm(o.nextAt) })];
   }
 }

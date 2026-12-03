@@ -487,12 +487,17 @@ export function aheadOf(v: RouteView, cands: readonly RouteCand[]): AheadView {
 }
 
 /**
- * An item's place in a routing pass (AheadView `order`, the order routeTasks binds in): its first queued task's place from 1, of how
- * many, with that entry's claim class and weight; null when the pass has no task of the item. Pure.
+ * An item's place in a routing pass (AheadView `order`, the order routeTasks binds in, one entry per queued task): the place of its
+ * first queued task from 1 among the items (each counted once, at its first entry), of how many items, with that entry's claim
+ * class and weight; null when the pass has no task of the item. Pure.
  */
 export function placeIn(a: AheadView, item: string): { place: number; of: number; rank: number; weight: number } | null {
-  const at = a.order.findIndex((e) => e.item === item);
-  return at < 0 ? null : { place: at + 1, of: a.order.length, rank: a.order[at]!.rank, weight: a.order[at]!.weight };
+  const first = new Map<string, number>();
+  a.order.forEach((e, i) => { if (!first.has(e.item)) first.set(e.item, i); });
+  const at = first.get(item);
+  if (at === undefined) return null;
+  const place = [...first.values()].filter((i) => i < at).length + 1;
+  return { place, of: first.size, rank: a.order[at]!.rank, weight: a.order[at]!.weight };
 }
 
 /** How long a process's facts reuse the last routing pass (cachedAhead) instead of routing again. */

@@ -4,6 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { buildRecord, callRecord, githubRecord, launchRecord, waitLineText, type LaunchRow, type WaitRecord } from "../src/sched/wait-line.ts";
 import { needOf } from "../src/sched/wait-read.ts";
+import { placeIn, type AheadView } from "../src/runner/core-route.ts";
 import { waitFor } from "../src/dash/api/v2/common.ts";
 import type { WaitBuildTask } from "../src/data/sched/index.ts";
 import type { QueuedCall } from "../src/remote/queue-view.ts";
@@ -81,6 +82,14 @@ test("a queued call reads a place only while the queue is why it waits", () => {
   }
 });
 
+test("the routing place counts each item once, at its first queued task", () => {
+  const e = (item: string) => ({ item, rank: 2, weight: 1, route: null });
+  const a = { view: {}, order: [e("app#1"), e("app#1"), e("app#2"), e("app#3"), e("app#2")] } as unknown as AheadView;
+  assert.deepEqual([1, 2, 3].map((n) => placeIn(a, `app#${n}`)?.place), [1, 2, 3]);
+  assert.equal(placeIn(a, "app#2")?.of, 3);
+  assert.equal(placeIn(a, "app#9"), null);
+});
+
 test("only work that waits on a queue gets a record: not an author, CI or a pause", () => {
   const waiting = (wait: Wait) => needOf({ row: { state: "waiting", wait }, call: null, workspace: null });
   const since = ago(5);
@@ -89,7 +98,7 @@ test("only work that waits on a queue gets a record: not an author, CI or a paus
   assert.equal(waiting({ kind: "paused", ref: "switch:app", since, detail: { by: "switch" } }), null);
   assert.equal(waiting({ kind: "pod", ref: "workspace:app", since, detail: { pool: "workspace", unhealthy: "pods" } }), null, "an unhealthy pool is no queue");
   assert.deepEqual(waiting({ kind: "ci", ref: "head:abc", since, detail: { head: "abc", running: 0, total: 0, build: true } }), { kind: "build" });
-  assert.equal(needOf({ row: { state: "working", wait: null }, call: null, workspace: null }), null, "a run that waits on nothing");
+  assert.deepEqual(needOf({ row: { state: "working", wait: null }, call: null, workspace: null }), { kind: "runner" }, "a working item's queued task waits in the routing pass");
 });
 
 test("the order key is a staff reader's; the next unit's time is said only once it is known", () => {
