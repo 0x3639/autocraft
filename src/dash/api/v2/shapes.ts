@@ -229,7 +229,7 @@ export type QueueEntryShape = ItemFacts & {
  * CI is expected to end; null before its CI started.
  */
 export type QueueCarShape = {
-  id: number; index: number; of: number; state: string; phase: "building" | "running" | "green" | "failed" | "culprit";
+  id: number; index: number; of: number; state: string; phase: "building" | "running" | "green" | "failed" | "culprit" | "fixing";
   pr: number | null; prUrl: string | null; members: number[]; minutesLeft: number | null; ciEndsAt: string | null; failedJob: string | null;
   /** When the car was made, and when its CI started (null before). */
   openedAt: string; ciStartedAt: string | null;
@@ -254,7 +254,7 @@ export type QueueCheckShape = {
  * arrive) or `hold` (the oldest PR's hold limit) until `until`, `pace` (time between car starts) until `until`, `value` (stacking on
  * the running cars does not pay yet), `slots` (every CI run in use).
  */
-export type QueueWaitShape = { kind: "now" | "quiet" | "hold" | "pace" | "value" | "slots"; until: string | null };
+export type QueueWaitShape = { kind: "now" | "quiet" | "hold" | "pace" | "value" | "slots" | "repin"; until: string | null };
 /** A PR ejected from a car in the last day, with the one-line reason. */
 export type QueueEjectedShape = { item: ItemKey; title: string; at: string; reason: string | null };
 /** A car that landed: its integration PR, its members and when the default branch moved to its tip. */

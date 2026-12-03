@@ -1,6 +1,6 @@
 // The workspace tool host (setting workspace_tool_host `pool`): serves the tool calls of leased model calls' workspaces in a
-// long-lived process, a worker of the runner's pool (src/runner/worker-main.ts), else the runner itself, so the job waiting for
-// a model call need not run while the call does. Each workspace has one serve lease (workspaces.served_by, served_until), taken
+// long-lived process, a worker of the runner's pool (src/runner/worker-main.ts; the runner keeps one running while the setting
+// is `pool` and never serves them itself), so the job waiting for a model call need not run while the call does. Each workspace has one serve lease (workspaces.served_by, served_until), taken
 // and renewed by compare-and-set; its holder claims and runs every tool call of the workspace whichever job made the model call,
 // one WorkspaceSession per workspace as a job keeps one (src/build/workspace-relay.ts WorkspaceRows). A lease that ran out, or
 // whose holder process on this machine has exited, is taken over: the new holder re-attaches the shells the old one started
@@ -59,6 +59,8 @@ export type HostOptions = {
   sessionOf?: (db: Db, workspaceId: number) => ToolSession;
   /** Whether the host takes new leases now; leases it holds go on either way. */
   accepting: () => boolean | Promise<boolean>;
+  /** How long to wait before taking a free workspace (default 0): a host holding more waits, so one holding fewer takes it first. */
+  yieldMs?: () => number;
   log?: (line: string) => void;
 };
 
@@ -88,7 +90,11 @@ export class WorkspaceHost {
   /** One pass: renews the leases when due, takes the workspaces that need a host, serves every one held, gives idle ones up. */
   async tick(nowMs: number = Date.now()): Promise<void> {
     await this.#renew(nowMs);
-    if (await this.#o.accepting()) for (const w of await loadHostWork(this.db, this.holder)) await this.#take(w, nowMs);
+    if (await this.#o.accepting()) {
+      const work = await loadHostWork(this.db, this.holder);
+      const waited = work.length ? await this.#yield() : 0;
+      for (const w of work) await this.#take(w, nowMs + waited);
+    }
     for (const id of [...this.#held.keys()]) await this.pass(id, nowMs);
   }
 
@@ -96,6 +102,8 @@ export class WorkspaceHost {
   async wake(id: number): Promise<void> {
     if (this.#held.has(id)) return await this.pass(id);
     if ((this.#elsewhere.get(id) ?? 0) > Date.now() || !(await this.#o.accepting())) return;
+    await this.#yield();
+    if (this.#held.has(id) || (this.#elsewhere.get(id) ?? 0) > Date.now()) return;
     await this.#take({ workspaceId: id, servedBy: null, servedUntil: null }, Date.now());
   }
 
@@ -121,11 +129,22 @@ export class WorkspaceHost {
     return await h.passing;
   }
 
-  /** Gives every lease up (the process is ending); calls still running are taken over by the next holder. */
+  /**
+   * Stops hosting (the process is ending) and gives up the leases of the workspaces where nothing runs. One with calls running
+   * keeps its lease: a free lease draws a host only with a call queued, so the next holder takes it over (and re-attaches its
+   * shell commands) once this process has exited, or its lease has run out.
+   */
   async close(): Promise<void> {
-    const ids = [...this.#held.keys()];
+    const idle = [...this.#held].filter(([, h]) => !h.rows.running && !h.left.size).map(([id]) => id);
     this.#held.clear();
-    await releaseServeLeases(this.db, ids, this.holder);
+    await releaseServeLeases(this.db, idle, this.holder);
+  }
+
+  /** Waits the yieldMs option's time; returns the ms waited. */
+  async #yield(): Promise<number> {
+    const ms = this.#o.yieldMs?.() ?? 0;
+    if (ms > 0) await new Promise((r) => setTimeout(r, ms));
+    return ms;
   }
 
   async #take(w: ServeLease, nowMs: number): Promise<void> {

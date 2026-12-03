@@ -114,11 +114,14 @@ export async function loadRunningCalls(db: Db, workspaceId: number, callId: numb
     .where("run_id", "=", leasedRunOf(db, callId)).where(unhosted(db, workspaceId)).orderBy("id"));
 }
 
-/** Fails calls running past their deadline: the process that ran them died. Rows without a deadline are the relay's own. Returns the rows failed. */
+/**
+ * Fails calls running past their deadline: the process that ran them died. Rows without a deadline are the relay's own. Returns the
+ * rows failed. A row write: a compare-and-set on each call's running state, as a settle of the call is (markCalls).
+ */
 export async function failStuckCalls(db: Db, nowIso: string): Promise<number> {
   const q = queryDb(db);
-  return (await db.write(async () => await q.all(q.k.updateTable("main.workspace_calls").set({ state: "failed", result: JSON.stringify(STUCK), finished_at: nowIso })
-    .where("state", "=", "running").where("deadline_at", "is not", null).where("deadline_at", "<", nowIso).returning("id")))).length;
+  return (await retryRows(db, () => atomically(db, 1, async () => await q.all(q.k.updateTable("main.workspace_calls").set({ state: "failed", result: JSON.stringify(STUCK), finished_at: nowIso })
+    .where("state", "=", "running").where("deadline_at", "is not", null).where("deadline_at", "<", nowIso).returning("id"))))).length;
 }
 
 /** The state and result of one call (of the workspace when given), or null; callers wrap it in `db.fresh`. */

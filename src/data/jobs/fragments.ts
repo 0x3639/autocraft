@@ -56,14 +56,13 @@ export const openRunCall = (db: Db, eb: kx.AnyEb, callIdRef: kx.Ex): AliasableEx
 
 /**
  * A `remote_calls` row (unaliased in the enclosing statement) of an earlier run of a resumed job that has not ended: it waits for adoption, with
- * no caller polling it. While the job waits in the queue only a leased call counts (its Task Runner works on it, and the reply waits in the row);
- * a queued call of a queued job is left to the gone-expiry, since the job may wait without bound and its resumed run queues the call again.
+ * no caller polling it. While the job waits in the queue its queued and leased calls count (a requeue of a woken job's call must not lose it to the gone-expiry);
  * Every open call of a parked job counts: the job parked on it and its wake comes back for it.
  * So does a leased call an open task run waits on whose job ended (openRunCall): the task's next job takes it.
  */
 export const earlierRunCall = (db: Db, eb: kx.AnyEb): AliasableExpression<SqlBool> => eb.or([
   eb.exists(kx.schemaEb(eb).selectFrom("main.jobs as j").select(one(eb)).where("j.id", "=", kx.ref<number>("remote_calls.job_id")).where("j.resumes", ">", 0)
-    .where((e) => e.or([e("j.state", "=", "waiting"), e.and([e("j.state", "=", "queued"), e(kx.ref<string>("remote_calls.state"), "=", "leased")]), e.and([e("j.state", "=", "running"),
+    .where((e) => e.or([e("j.state", "=", "waiting"), e.and([e("j.state", "=", "queued"), e(kx.ref<string>("remote_calls.state"), "in", ["queued", "leased"])]), e.and([e("j.state", "=", "running"),
       e(kx.ref<number>("remote_calls.since"), "<", e(e.parens(e.fn<number>("julianday", [e.ref("j.started_at")]), "-", e.lit(2440587.5)), "*", e.lit(86400000)))])]))),
   eb.and([eb(kx.ref<string>("remote_calls.state"), "=", "leased"), jobEnded(eb, "remote_calls.job_id"), openRunCall(db, eb, "remote_calls.id")]),
 ]);
