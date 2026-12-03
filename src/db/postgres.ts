@@ -17,6 +17,7 @@ import { AnswerTimeout, ConnectionLost, isConflict, isConnectionLost, lostAfterW
 import { noteSerialFailure, noteSerialRetry } from "./lock-stats.ts";
 import { defaultWriteMode, gateSql, parseWriteMode, SERIAL_TRIES, serialBackoffMs, SerializationGaveUp, WRITE_GATE, WRITE_MODE_SETTING, type WriteMode } from "./write-mode.ts";
 import { COLUMNS } from "./types.ts";
+import { rootSection } from "../loop-sections.ts";
 
 /**
  * Connections per process role. Each process that listens holds one more outside its pool, except the runner's worker and job
@@ -994,11 +995,11 @@ export function pgListener(pg: typeof Pg.default, url: string): Listener {
     if (waits) c?.ref?.();
     else c?.unref?.();
   };
-  const dispatch = (channel: string, payload: string | null): void => {
+  const dispatch = (channel: string, payload: string | null): void => rootSection(`listen ${channel}`, () => {
     for (const fn of fns.get(channel) ?? []) {
       try { fn(payload); } catch (e) { console.warn(`db: listener of ${channel} failed: ${(e as Error).message}`); }
     }
-  };
+  });
   const lost = (c: Pg.Client, why: string): void => {
     if (client !== c) return;
     client = null;

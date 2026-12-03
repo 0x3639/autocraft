@@ -369,6 +369,19 @@ export async function infraWaitLayers(db: Db): Promise<string[]> {
   return rows.map((r) => r.wait_ref).filter((x): x is string => typeof x === "string");
 }
 
+/**
+ * How many items wait for a slot of the workspace pool: a `pod` wait on the workspace pool with no workspace of their own yet and
+ * no unhealthy pool named. 1 statement.
+ */
+export async function workspaceSlotWaiters(db: Db): Promise<number> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("item_state").select("wait_detail").where("state", "=", "waiting").where("wait_kind", "=", "pod").where("wait_ref", "like", "workspace:%"));
+  return rows.filter((r) => {
+    const d = parse<{ workspaceId?: unknown; unhealthy?: unknown }>(r.wait_detail, {});
+    return d.workspaceId == null && d.unhealthy == null;
+  }).length;
+}
+
 /** Items in any of the states that `login` started, approved or put on hold, most recently changed first. */
 export async function itemsOfLogin(db: Db, login: string, states: readonly State[], limit: number): Promise<ItemKey[]> {
   if (!states.length) return [];
