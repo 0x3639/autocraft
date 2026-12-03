@@ -606,7 +606,7 @@ async function createPod(c: EnvCtx, run: Run, stage: number, spec: (ctx: PodCtx)
   const now = c.now();
   const left = c.s.deadlineSec - (now - Date.parse(run.started_at)) / 1000;
   const name = `acb-${run.task_id}-${stage}-${randomBytes(3).toString("hex")}`;
-  const ctx: PodCtx = { s: c.s, envId: c.env.id, taskId: run.task_id, stage, name, pvc: run.pvc, deadlineSec: Math.min(deadlineSec, left), memory, cpu, node: run.node };
+  const ctx: PodCtx = { s: c.s, envId: c.env.id, taskId: run.task_id, stage, name, pvc: run.pvc, deadlineSec: Math.min(deadlineSec, left), memory, cpu, node: run.node, ...(run.reserved_cpu_m ? { cpuCap: run.reserved_cpu_m } : {}) };
   const at = new Date(now).toISOString();
   await patchRun(c.d.db, run.task_id, { stage, pod: name, pod_created_at: at });
   Object.assign(run, { stage, pod: name, pod_created_at: at });
@@ -777,7 +777,9 @@ async function advance(c: EnvCtx, run: Run): Promise<void> {
         // Later stages are pinned to the node that holds the task's volume, and so is a task pod recreated after a
         // disruption; only a first pod that never ran has an unbound volume.
         const kind = pendingKind(pod, age, run.stage !== STAGE_TASK || run.disruptions > 0);
-        if (run.stage !== STAGE_TASK && sched?.reason === "Unschedulable" && age > STUCK_STAGE_MS && run.restarts < MAX_RESTARTS) return restart(c, run, t, pod, why);
+        const stuck = sched?.reason === "Unschedulable" && age > STUCK_STAGE_MS;
+        if (stuck && shrinkable(run, t, pod, why)) return shrink(c, run, t, pod, why);
+        if (run.stage !== STAGE_TASK && stuck && run.restarts < MAX_RESTARTS) return restart(c, run, t, pod, why);
         if (kind === "capacity-wait") {
           const restarted = run.restarts >= MAX_RESTARTS ? ` after ${MAX_RESTARTS} restarts on other nodes` : "";
           c.pending.push(`Task ${t.id} waits for room on node ${pod.spec?.nodeName ?? run.node ?? "of its volume"} until its deadline${restarted}: ${why}`.slice(0, 300));
@@ -827,6 +829,35 @@ async function disrupted(c: EnvCtx, run: Run, t: TaskRow, pod: KPod | null, why:
   const disruptions = run.disruptions + 1;
   await patchRun(db, run.task_id, { pod: null, disruptions, create_tries: 0, failing_since: null, retry_at: null });
   Object.assign(run, { pod: null, disruptions, create_tries: 0, failing_since: null, retry_at: null });
+  return createStage(c, run, t, run.stage);
+}
+
+/** The largest CPU request (millicores) of a pod's containers. */
+const podCpuM = (pod: KPod): number => Math.max(0, ...[...pod.spec?.initContainers ?? [], ...pod.spec?.containers ?? []].map((x) => Math.ceil(quantity(x.resources?.requests?.cpu ?? "0") * 1000)));
+const MIN_CPU_M = 1000;
+
+/** A pinned step pod that is short of CPU only (not memory or storage) and requests more than the floor. */
+function shrinkable(run: Run, t: TaskRow, pod: KPod, why: string): boolean {
+  const n = groupsOf(json<TaskStep[]>(t.plan, [])).length;
+  return run.stage >= FIRST_GROUP && run.stage < FIRST_GROUP + n && /Insufficient cpu/.test(why) && !/Insufficient (memory|ephemeral-storage)/.test(why) && podCpuM(pod) > MIN_CPU_M;
+}
+
+/**
+ * A pinned step pod its node had no room for in CPU within STUCK_STAGE_MS runs on that node with half the CPU request (at least
+ * one core; the limit stays): CPU is compressible, and the finished earlier stages stay. The run's reservation drops to the new
+ * request, and createPod caps the step containers' requests by it. Not a failed attempt.
+ */
+async function shrink(c: EnvCtx, run: Run, t: TaskRow, pod: KPod, why: string): Promise<void> {
+  const { db } = c.d;
+  const old = podCpuM(pod), request = Math.max(MIN_CPU_M, Math.floor(old / 2));
+  const where = run.node ?? pod.spec?.nodeName ?? "its node";
+  const cores = (m: number) => String(m / 1000);
+  c.d.log(`pod launcher: task ${run.task_id}: ${where} had no room for stage ${run.stage} (${why}); running it with a CPU request of ${cores(request)}`);
+  await appendLog(db, c.env.id, run.task_id, "environment",
+    `Stage ${run.stage} ran with a smaller CPU request on ${where}: ${where} had no room for ${cores(old)} CPU for ${minutes(STUCK_STAGE_MS)} (${clean(why)}); requesting ${cores(request)}.\n`);
+  await c.api!.deletePod(c.s.namespace, pod.metadata.name).catch(() => {});
+  await patchRun(db, run.task_id, { pod: null, reserved_cpu_m: request, create_tries: 0, failing_since: null, retry_at: null });
+  Object.assign(run, { pod: null, reserved_cpu_m: request, create_tries: 0, failing_since: null, retry_at: null });
   return createStage(c, run, t, run.stage);
 }
 

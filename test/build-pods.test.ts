@@ -11,7 +11,7 @@ import { after, beforeEach, test } from "node:test";
 import { decodeManifest, encodeManifest, makeHeader } from "../src/warm/manifest.ts";
 import { authenticate, createEnv, kubeReport } from "../src/build/envs.ts";
 import type { CapacityApi, ExecResult, KNode, KPod, KResourceQuota, KubeApi } from "../src/build/kube-api.ts";
-import { launcherPass, LauncherState } from "../src/build/launcher.ts";
+import { launcherPass, LauncherState, MAX_RESTARTS } from "../src/build/launcher.ts";
 import { DEFAULT_SETTINGS, groupsOf, PREFER_WORKERS, preferWorkers, kubeCapabilities, parseSettings, quantity, stepPod, type Prepared } from "../src/build/pods.ts";
 import { claim, createTask, getTask } from "../src/build/tasks.ts";
 import { queueWarm, WARM_PRODUCER_REV } from "../src/build/warm-queue.ts";
@@ -297,6 +297,7 @@ test("a pod on a lost node loses its task", async () => {
 const capacityPass = () => launcherPass({ db, api: kube, capacity: kube, defaultImage: null, log: () => {}, now: () => clock }, state);
 const node = (name: string, cpu: string) => ({ metadata: { name, labels: { "kubernetes.io/arch": "amd64" } }, status: { conditions: [{ type: "Ready", status: "True" }], allocatable: { cpu, memory: "64Gi" } } });
 const UNSCHEDULABLE = { phase: "Pending" as const, conditions: [{ type: "PodScheduled", status: "False", reason: "Unschedulable", message: "0/1 nodes are available: 1 Insufficient cpu." }] };
+const SHORT_MEMORY = { phase: "Pending" as const, conditions: [{ type: "PodScheduled", status: "False", reason: "Unschedulable", message: "0/1 nodes are available: 1 Insufficient memory." }] };
 
 test("under cluster capacity, claims stop at the first task that does not fit and while one of our pods is unschedulable", async () => {
   kube.nodes = [node("node-a", "6")];
@@ -418,7 +419,7 @@ test("a step pod its volume's node has no room for starts the task again from it
   await pass();
   const step = kube.only(id);
   const volume = step.spec.volumes[0].persistentVolumeClaim.claimName;
-  step.status = structuredClone(UNSCHEDULABLE);
+  step.status = structuredClone(SHORT_MEMORY);
   clock += 6 * 60_000;
   await pass();
   const again = kube.only(id);
@@ -429,13 +430,39 @@ test("a step pod its volume's node has no room for starts the task again from it
   const log = (await db.all(db.k.selectFrom("build_task_logs").select("chunk").where("task_id", "=", id))).map((r) => String(r.chunk)).join("");
   assert.match(log, /Restarted on another node/);
 
-  again.status = structuredClone(UNSCHEDULABLE);
+  again.status = structuredClone(SHORT_MEMORY);
   clock += 6 * 60_000;
   await pass();
   assert.equal(kube.only(id).metadata.name, again.metadata.name, "a first pod can go to any node: it waits");
   await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", id));
   await pass();
   assert.equal(kube.pods.size, 0);
+});
+
+test("a step pod short of CPU on its volume's node, with no restarts left, runs there again with a smaller CPU request", async () => {
+  const id = await simple();
+  await pass();
+  kube.end(kube.only(id));
+  await pass();
+  kube.end(kube.only(id), { source: { exitCode: 0, message: SOURCE_OK } });
+  await pass();
+  await db.run(db.k.updateTable("build_pod_runs").set({ restarts: MAX_RESTARTS }).where("task_id", "=", id));
+  const cpuOf = (p: KPod) => Math.max(...[...p.spec?.containers ?? [], ...p.spec?.initContainers ?? []].map((x) => quantity(x.resources?.requests?.cpu ?? "0") * 1000));
+  const step = kube.only(id);
+  const before = cpuOf(step);
+  const affinity = JSON.stringify(step.spec?.affinity);
+  const reserved = async () => (await db.all(db.k.selectFrom("build_pod_runs").select("reserved_cpu_m").where("task_id", "=", id)))[0]!.reserved_cpu_m!;
+  step.status = structuredClone(UNSCHEDULABLE);
+  clock += 6 * 60_000;
+  await pass();
+  const again = kube.only(id);
+  assert.notEqual(again.metadata.name, step.metadata.name);
+  assert.equal(again.metadata.labels!["craft.build/stage"], step.metadata.labels!["craft.build/stage"], "the same stage, not a restart");
+  assert.equal(JSON.stringify(again.spec?.affinity), affinity, "pinned the same way");
+  assert.ok(cpuOf(again) < before && cpuOf(again) >= 1000);
+  assert.ok(await reserved() <= cpuOf(again) + 1);
+  const log = (await db.all(db.k.selectFrom("build_task_logs").select("chunk").where("task_id", "=", id))).map((r) => String(r.chunk)).join("");
+  assert.match(log, /smaller CPU request/);
 });
 
 test("with a compile cache, offline build steps read it at the CI runners' paths; fetch and bare steps never reach it", () => {
