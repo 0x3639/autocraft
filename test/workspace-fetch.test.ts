@@ -38,6 +38,8 @@ type Spec = { metadata: { name: string; labels: Record<string, string> }; spec: 
 
 class FakeKube implements Partial<KubeApi> {
   created: Spec[] = [];
+  /** How the fetch pods end. */
+  fetchStatus: KPod["status"] = { phase: "Succeeded", containerStatuses: [{ name: "fetch", state: { terminated: { exitCode: 0 } } }] };
   readonly live = new Map<string, Spec>();
   async listPods(_ns: string, selector: string): Promise<KPod[]> {
     if (selector.includes("craft.build/workspace=")) {
@@ -46,7 +48,7 @@ class FakeKube implements Partial<KubeApi> {
     }
     return [...this.live.values()].map((p) => ({
       metadata: { name: p.metadata.name, labels: p.metadata.labels },
-      status: { phase: "Succeeded", containerStatuses: [{ name: "fetch", state: { terminated: { exitCode: 0 } } }] },
+      status: this.fetchStatus,
     }) as KPod);
   }
   async createPod(_ns: string, pod: object): Promise<void> {
@@ -86,10 +88,14 @@ const workspace = async (envId: string): Promise<number> => {
   await moveWorkspace(db, id, ["requested"], "ready", { pod: `ws-${id}`, pvc: `ws-${id}`, base_commit: base });
   return id;
 };
-const call = async (ws: number, args: unknown) => {
+const call = async (ws: number, args: unknown) => (await callRow(ws, args)).r;
+/** A fetch_dependencies call: its result and what its row stores. */
+const callRow = async (ws: number, args: unknown) => {
   const row = Number((await db.get(db.k.insertInto("workspace_calls")
     .values({ workspace_id: ws, tool: "fetch_dependencies", args: JSON.stringify(args), state: "queued", created_at: new Date().toISOString() }).returning("id")))!.id);
-  return await new WorkspaceSession(db, api, ws).call("fetch_dependencies", args, row);
+  const r = await new WorkspaceSession(db, api, ws).call("fetch_dependencies", args, row);
+  const stored = JSON.parse((await db.get(db.k.selectFrom("workspace_calls").select("result").where("id", "=", row)))!.result!) as { infra?: boolean; layer?: string };
+  return { r, stored };
 };
 
 test("fetch_dependencies refuses without a crate mirror and returns the Cargo.lock diff through one", async () => {
@@ -108,6 +114,26 @@ test("fetch_dependencies refuses without a crate mirror and returns the Cargo.lo
   assert.equal(pod.spec.hostAliases?.[0]?.ip, "10.43.0.9");
   assert.ok(pod.spec.volumes.some((v) => v.persistentVolumeClaim?.claimName === `ws-${ws}`), "the pod mounts the workspace's volume");
   assert.equal(kube.live.size, 0, "the fetch pod is deleted afterwards");
+});
+
+test("a fetch the crate mirror failed is marked as the network's failure on its row; cargo refusing the change is not", async () => {
+  const ws = await workspace("mirrored");
+  const ok = kube.fetchStatus;
+  try {
+    kube.fetchStatus = { phase: "Failed", initContainerStatuses: [{ name: "mirror-wait", state: { terminated: { exitCode: 1 } } }] };
+    const down = await callRow(ws, {});
+    assert.ok(down.r.isError && /crate mirror did not accept connections/.test(down.r.text), down.r.text);
+    assert.equal(down.stored.infra, true);
+    assert.equal(down.stored.layer, "network");
+    assert.equal("infra" in down.r, false, "the session gets the text, the row keeps the mark");
+
+    kube.fetchStatus = { phase: "Failed", containerStatuses: [{ name: "fetch", state: { terminated: { exitCode: 101 } } }] };
+    const refused = await callRow(ws, {});
+    assert.ok(refused.r.isError && /cargo fetch exited 101/.test(refused.r.text), refused.r.text);
+    assert.equal(refused.stored.infra, undefined, "cargo's own failure is the change's");
+  } finally {
+    kube.fetchStatus = ok;
+  }
 });
 
 test("a Node workspace's seed fetches the lockfile's packages in a fetch-class pod, then installs them offline in the workspace pod", async () => {
