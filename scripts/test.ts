@@ -33,6 +33,8 @@ const { values, positionals } = parseArgs({
 const guaranteed = guaranteedCpus();
 const auto = Math.max(2, Math.min(guaranteed?.cpus ?? Infinity, availableParallelism() - 1));
 const concurrency = Number(values.concurrency ?? process.env.AUTOCRAFT_TEST_CONCURRENCY ?? auto);
+// Tests that spread work over processes of their own (test/core-property.test.ts) use as many as the container has CPUs.
+if (guaranteed) process.env.AUTOCRAFT_TEST_CPUS ??= String(guaranteed.cpus);
 const concurrencyWhy = values.concurrency ? "--concurrency" : process.env.AUTOCRAFT_TEST_CONCURRENCY ? "AUTOCRAFT_TEST_CONCURRENCY"
   : `${guaranteed ? `${guaranteed.why}, ` : ""}${availableParallelism()} CPUs seen`;
 if (!Number.isInteger(concurrency) || concurrency < 1) throw new Error("--concurrency needs a number of test files to run at once");
