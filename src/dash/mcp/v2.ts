@@ -23,7 +23,7 @@ export function viewData(v: View, staff = false): Record<string, unknown> {
     item: refOf(v.item), kind: v.kind, state: v.label, line: v.line, delayed: v.delayed, goal: v.goal, fullReview: v.fullReview, weight: v.weight,
     people: v.people,
     question: v.question ? { id: v.question.id, kind: v.question.kind, text: v.question.text, yes: v.question.yesLine, options: v.question.options } : null,
-    parts: v.parts, task: v.task, queue: v.queue, link: v.link ? refOf(v.link) : null,
+    parts: v.parts, task: v.task, queue: v.queue, wait: v.wait ? { resource: v.wait.resource, text: v.wait.text, ...(staff && { order: v.wait.order }) } : null, link: v.link ? refOf(v.link) : null,
     ...(v.plan && { plan: { revision: v.plan.rev, head: v.plan.head, current: v.plan.current, ...v.plan.plan } }), planned: v.planned,
     history: historyFor(v.history, staff).slice(-10),
   };
@@ -31,13 +31,14 @@ export function viewData(v: View, staff = false): Record<string, unknown> {
 
 /** `get_item`: the view, or null when AutoCraft has no row for the item. A quiet item shows a viewer its state only. */
 export async function getItemV2(db: Db, user: User, item: ItemKey): Promise<{ header: string; data: Record<string, unknown> } | null> {
-  const v = await view(db, item);
+  const v = await view(db, item, { waits: true });
   const ref = refOf(item);
   if (!v) return null;
   const staff = user.role === "operator" || user.role === "maintainer";
   if (!staff && (await loadQuiet(db, [ref])).has(ref)) return { header: `${ref}: ${v.label}`, data: { item: ref, kind: v.kind, state: v.label } };
   const ask = v.question ? ` ${t("{ref} waits for an answer. Show your user the recommendation; send \"yes\" with command only if they agree, or what they want instead.", { ref })}` : "";
-  return { header: `${ref}: ${v.line}${ask}`, data: viewData(v, staff) };
+  const wait = v.wait ? ` ${v.wait.text}${staff ? ` ${v.wait.order}` : ""}` : "";
+  return { header: `${ref}: ${v.line}${wait}${ask}`, data: viewData(v, staff) };
 }
 
 /** `my_items`: the open questions addressed to the user, the notes to them they have not read, and the user's own open items, newest first. */

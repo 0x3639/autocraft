@@ -1244,6 +1244,12 @@ export type View = {
    * `place` of `of` in the repo's merge queue. `batch`: the car the PR is in; `car`: that car's place in the train (CiWait `car`).
    */
   queue: { place: number; of: number; batch: number | null; car?: { index: number; of: number; minutesLeft: number | null; pr?: { number: number; url: string } } } | null;
+  /**
+   * The waiting task's place in the queue of the resource it waits for (src/sched/wait-line.ts), read only when views() is asked
+   * (ViewOptions.waits), else null: `text` for every reader, `order` the dispatcher's order key for staff. Never part of `line` or
+   * `headline`, which the status comment shows: it would be edited at every move of the queue.
+   */
+  wait: { resource: "runner" | "call" | "build" | "workspace" | "github"; text: string; order: string } | null;
   /** An issue's implementation PR; a PR's issue. */
   link: ItemKey | null;
   /** An issue's newest plan; older revisions stay with their tasks and in the history. Null for a PR and an issue never planned. */
