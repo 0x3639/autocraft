@@ -9,8 +9,8 @@ import { envVar } from "../env.ts";
 import { APP_CREDENTIAL_ARGS } from "./install-token.ts";
 import { clearLeftoverLock, FETCH_LOCK, fetchedSince, noteFetched, sweepInterruptedFetch, withFileLock } from "./fetch-lock.ts";
 
-export { exec, type Exec, type ExecOpts, type ExecResult } from "./exec.ts";
-import type { Exec, ExecResult } from "./exec.ts";
+export { exec, failReason, type Exec, type ExecOpts, type ExecResult } from "./exec.ts";
+import { failReason, type Exec, type ExecResult } from "./exec.ts";
 
 /** Largest file read whole into memory for a conflict. */
 const MAX_FILE_BYTES = 1024 * 1024;
@@ -113,7 +113,7 @@ export class Git {
   /** Like git(), failing on a non-zero exit. */
   async must(args: string[], opts: { input?: string; env?: Record<string, string> } = {}): Promise<string> {
     const r = await this.git(args, opts);
-    if (r.code !== 0) throw new Error(`git ${args[0]} failed: ${r.stderr.trim().split("\n").pop() ?? r.code}`);
+    if (r.code !== 0) throw new Error(`git ${args[0]} failed: ${failReason(r)}`);
     return r.stdout;
   }
 
@@ -216,7 +216,7 @@ export class Git {
    */
   async mergeTreeOf(head: string, base: string): Promise<{ clean: boolean; tree: string; conflicted: string[] }> {
     const r = await this.git(["-c", "merge.conflictStyle=merge", "merge-tree", "--write-tree", "--name-only", "-z", head, base]);
-    if (r.code !== 0 && r.code !== 1) throw new Error(`git merge-tree failed: ${r.stderr.trim().split("\n").pop() ?? r.code}`);
+    if (r.code !== 0 && r.code !== 1) throw new Error(`git merge-tree failed: ${failReason(r)}`);
     const parts = r.stdout.split("\0");
     const tree = parts[0]!.trim();
     const conflicted: string[] = [];
