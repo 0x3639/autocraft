@@ -488,7 +488,7 @@ export type Carry = {
   off?: string;
 };
 /** What the carrying pull request takes over from the carried one, as it was when the carry was sent. */
-export type Carried = Pick<ItemRow, "goal" | "fullReview" | "afterReview" | "started" | "approved" | "acceptedHead" | "seenHead" | "weight" | "weightAuto" | "parts" | "requests" | "updateFirst" | "droppedWork">;
+export type Carried = Pick<ItemRow, "goal" | "fullReview" | "afterReview" | "started" | "approved" | "acceptedHead" | "seenHead" | "weight" | "weightAuto" | "weightGiven" | "parts" | "requests" | "updateFirst" | "droppedWork">;
 /**
  * The PR a carrying PR carries, and its author, whom AutoCraft addresses on the carrying PR in place of itself (facts.ts prAuthor);
  * null when GitHub named none, so AutoCraft addresses no author there.
@@ -519,6 +519,11 @@ export type ItemRow = {
    * command without a weight replaces it with WEIGHT_DEFAULT; a weight a person gave clears the flag and is never replaced.
    */
   weightAuto?: boolean;
+  /**
+   * A person's `weight` command set the weight, so the automatic rule keeps it even when it equals WEIGHT_DEFAULT. False while
+   * the weight is a default, the automatic one or the person default a command without a weight left.
+   */
+  weightGiven?: boolean;
   parts: Part[];
   /** Set by an `ask author`; cleared by the reducer when the author pushes or comments after it. */
   authorAsk: AuthorAsk | null;
