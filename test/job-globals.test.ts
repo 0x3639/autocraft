@@ -156,6 +156,7 @@ const ALLOWED: Record<string, string> = {
   "merge/train/pass.ts:singleTried": PROCESS,
   "merge/train/pass.ts:placeTold": PROCESS,
   "merge/train/pass.ts:dryTold": PROCESS,
+  "merge/train/repin.ts:repinEnvs": KEYED,
   "mirror.ts:pollSeen": PROCESS,
   "mirror.ts:syncFailures": PROCESS,
   "owners.ts:cache": CACHE,
