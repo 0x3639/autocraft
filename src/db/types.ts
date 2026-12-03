@@ -2747,6 +2747,19 @@ export interface Resolutions {
   at: string;
 }
 
+export interface ResourceEstimates {
+  resource: string;
+  repo: string;
+  kind: string;
+  stage: string;
+  n: number;
+  p50: number;
+  p90: number;
+  cpu_millicores: number | null;
+  memory_bytes: number | null;
+  computed_at: string;
+}
+
 export interface ReviewBlockers {
   b_repo: string;
   b_number: number;
@@ -3591,6 +3604,7 @@ export interface DB {
   reporter_tokens: ReporterTokens;
   repos: Repos;
   resolutions: Resolutions;
+  resource_estimates: ResourceEstimates;
   review_blockers: ReviewBlockers;
   review_followups: ReviewFollowups;
   review_gates: ReviewGates;
@@ -3850,6 +3864,7 @@ export interface DB {
   "main.reporter_tokens": ReporterTokens;
   "main.repos": Repos;
   "main.resolutions": Resolutions;
+  "main.resource_estimates": ResourceEstimates;
   "main.review_blockers": ReviewBlockers;
   "main.review_followups": ReviewFollowups;
   "main.review_gates": ReviewGates;
@@ -4113,6 +4128,7 @@ export const COLUMNS = {
   reporter_tokens: ["reporter", "github_id", "login", "token_enc", "version", "updated_at", "status"],
   repos: ["name", "owner", "visibility", "default_branch", "open_prs", "open_issues", "synced_at", "high_water", "reconciled_at"],
   resolutions: ["id", "repo", "number", "head", "base", "commit_sha", "remote", "branch", "task_id", "at"],
+  resource_estimates: ["resource", "repo", "kind", "stage", "n", "p50", "p90", "cpu_millicores", "memory_bytes", "computed_at"],
   review_blockers: ["b_repo", "b_number", "repo", "number", "head_oid"],
   review_followups: ["repo", "number", "head_oid", "issue_number", "url", "state", "at", "note"],
   review_gates: ["repo", "number", "blocked", "by_login", "read_at", "failures", "reviews", "failed_at"],

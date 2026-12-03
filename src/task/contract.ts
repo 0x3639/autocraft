@@ -33,6 +33,33 @@ export function pushesOf(kind: TaskKind, scope: TaskScope | null): boolean {
 /** The kinds that run without a model: the harness does the work (a clean merge of the default branch). */
 export const HARNESS_KINDS: readonly TaskKind[] = ["update"];
 
+/**
+ * What a task's stage holds while it runs (the resource-aware scheduler): a workspace pod, Task Runner inference, a build pod,
+ * GitHub's write budget, or the repo's external CI.
+ */
+export const STAGE_RESOURCES = ["workspace", "inference", "build", "github", "ci"] as const;
+export type StageResource = (typeof STAGE_RESOURCES)[number];
+export type KindStage = { stage: string; resource: StageResource };
+
+const SEEDED: readonly KindStage[] = [{ stage: "seed", resource: "workspace" }, { stage: "session", resource: "workspace" }, { stage: "calls", resource: "inference" }];
+// The build stage names are build_tasks.step of the gate's builds (src/task/build-check.ts LINT_STEP and LICENCES_STEP,
+// src/data/build/types.ts BUILD_CHECK_STEP), repeated here so the contract imports nothing.
+const GATED: readonly KindStage[] = [
+  { stage: "gate-licences", resource: "build" }, { stage: "gate-lint", resource: "build" }, { stage: "ci-build-test", resource: "build" },
+];
+const PUSHED: readonly KindStage[] = [{ stage: "push", resource: "github" }, { stage: "ci", resource: "ci" }];
+const PUSHING: readonly KindStage[] = [...SEEDED, ...GATED, { stage: "push-check", resource: "inference" }, ...PUSHED];
+
+/**
+ * Each kind's stages in order, with the resource each holds. Shapes only, no amounts: the hourly `estimates` job measures those
+ * per (resource, repo, kind, stage) into resource_estimates (src/sched/estimates.ts). `update` runs without a workspace or a model.
+ */
+export const KIND_STAGES: Record<TaskKind, readonly KindStage[]> = {
+  review: SEEDED, plan: SEEDED,
+  fix: PUSHING, "ci-fix": PUSHING, conflict: PUSHING, implement: PUSHING, do: PUSHING,
+  update: [...GATED, ...PUSHED],
+};
+
 /** The push check's scope sentence by kind (design 3.3); a do task's is the maintainer's instructions. */
 export const SCOPE_SENTENCES: Partial<Record<TaskKind, string>> = {
   fix: "Fixes parts {parts} and nothing else.",

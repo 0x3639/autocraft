@@ -3959,3 +3959,22 @@ CREATE TABLE IF NOT EXISTS item_links (
   PRIMARY KEY (repo, number, on_repo, on_number, source)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS item_links_on ON item_links(on_repo, on_number);
+
+-- What a task's stage needs, per (resource, repo, kind, stage) of src/task/contract.ts KIND_STAGES, measured over the last days
+-- by the hourly `estimates` job (src/sched/estimates.ts), which replaces every row. repo '*': every repo's samples of the kind.
+-- n: samples; p50, p90: their percentiles, in ms for workspace, inference and build stages and in writes per task for github.
+-- cpu_millicores (the median run's average cores) and memory_bytes (the 90th percentile of the runs' peak memory): build
+-- rows only. The reader (src/data/sched/estimates.ts) takes a row only with at least AUTO_MIN_BUILDS samples.
+CREATE TABLE IF NOT EXISTS resource_estimates (
+  resource TEXT NOT NULL,
+  repo TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  stage TEXT NOT NULL,
+  n INTEGER NOT NULL,
+  p50 REAL NOT NULL,
+  p90 REAL NOT NULL,
+  cpu_millicores INTEGER,
+  memory_bytes INTEGER,
+  computed_at TEXT NOT NULL,
+  PRIMARY KEY (resource, repo, kind, stage)
+) WITHOUT ROWID;

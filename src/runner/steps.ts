@@ -572,6 +572,22 @@ export const STEPS: StepDef[] = [
       return r.note ?? `${r.did} items corrected`;
     },
   },
+  {
+    name: "estimates",
+    title: "Measure resource estimates",
+    description: "Every hour measures what each stage of a task needed over the last 7 days (workspace seeding and session time, model call time, gate build time with its CPU and memory, GitHub writes per task) per repo and task kind, and replaces the resource estimates the scheduler reads. Calls no model and writes nothing to GitHub.",
+    stage: CORE_STAGE,
+    requires: "operator",
+    priority: 1,
+    models: [],
+    params: [],
+    run: async (ctx) => {
+      const { refreshEstimates } = await import("../sched/estimates.ts");
+      const n = await refreshEstimates(ctx.db);
+      ctx.acted(n);
+      return `${n} estimate rows`;
+    },
+  },
 ];
 
 let loaded: Promise<Map<string, StepDef>> | null = null;
