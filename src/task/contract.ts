@@ -341,6 +341,8 @@ export type FailedEnd = { end: "outcome"; outcome: "failed"; why: string; result
 /** A person-only blocker found during a task. */
 export type CannotBlock = { rule: CannotRule; detail: string };
 export type InfraEnd = { end: "infra"; layer: InfraLayer; error: string };
+/** How the error of a run whose call its bound Task Runner gave back starts: such a run never counts as an infra failure (retry.ts, data/task). */
+export const GIVEN_BACK = "call given back:";
 /** The progress limit a model session was stopped at: no progress for SESSION_LIMIT_DEFAULTS.idleMinutes, or the hard cap. */
 export type SessionLimit = "idle" | "cap";
 /**

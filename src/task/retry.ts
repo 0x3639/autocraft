@@ -4,10 +4,7 @@
 // on the infra series and its third failure at one head asks cannot. A session stopped at its progress limits
 // goes on once per task from its workspace; the task's next stop is a work failure. T1.7.
 import type { Tries } from "../item/contract.ts";
-import { DIFF_UNREAD_MAX, INFRA_BACKOFF_MS, INFRA_FAILURES_MAX, STOPS_CONTINUED_MAX, WORK_TRIES_MAX, type FailedEnd, type FaultEnd, type InfraEnd, type RetryDecision, type StoppedEnd, type UnreadEnd } from "./contract.ts";
-
-/** How the error of a run whose call its bound Task Runner gave back starts (src/task/session.ts). */
-export const GIVEN_BACK = "call given back:";
+import { DIFF_UNREAD_MAX, GIVEN_BACK, INFRA_BACKOFF_MS, INFRA_FAILURES_MAX, STOPS_CONTINUED_MAX, WORK_TRIES_MAX, type FailedEnd, type FaultEnd, type InfraEnd, type RetryDecision, type StoppedEnd, type UnreadEnd } from "./contract.ts";
 
 /**
  * The rule for a run that ended without a usable outcome: `end` is the run's end (outcome `failed`, infra, or a progress
