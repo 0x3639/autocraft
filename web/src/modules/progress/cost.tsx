@@ -160,7 +160,7 @@ function StepCostPerCall({ c }: { c: CostResponse }) {
       <table className="sr-only">
         <caption>{t("Cost per call, by step")}</caption>
         <thead><tr><th scope="col">{t("Step")}</th><th scope="col">{t("Cost per call")}</th><th scope="col">{t("Calls")}</th></tr></thead>
-        <tbody>{rows.map(({ s, v }) => <tr key={s.step}><th scope="row">{s.title}</th><td>{text(v)}</td><td>{calls(s.calls)}</td></tr>)}</tbody>
+        <tbody>{rows.map(({ s, v }) => <tr key={s.step}><th scope="row">{s.title}</th><td>{text(v)}</td><td>{s.unpriced > 0 ? `${calls(s.calls)} · ${t("{n} without cost", { n: num(s.unpriced) })}` : calls(s.calls)}</td></tr>)}</tbody>
       </table>
     </section>
   );
