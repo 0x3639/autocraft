@@ -434,9 +434,15 @@ export type GateStep = (typeof GATE_STEPS)[number];
 
 export type GateProblemCode =
   | "head-moved" | "protected-path" | "symlink" | "binary" | "mode-change" | "allow-attribute" | "test-deleted" | "test-ignored"
-  | "giveaway-wording" | "dependency-kind" | "dependency-licence" | "fmt" | "clippy" | "lint-script" | "package-source" | "build-test" | "out-of-scope" | "blocking" | "push-refused" | "push-denied" | "push-workflows"
+  | "giveaway-wording" | "dependency-kind" | "dependency-licence" | "fmt" | "clippy" | "lint-script" | "package-source" | "build-test" | "too-large" | "out-of-scope" | "blocking" | "push-refused" | "push-denied" | "push-workflows"
   | "task-ended" | "item-parked" | "item-closed" | "question-open" | "no-goal" | "head-not-accepted";
 export type GateProblem = { step: GateStep; code: GateProblemCode; path?: string; line?: number; detail: string };
+
+/**
+ * A dependency licence lookup that could not run. `tooLarge`: the change is over the build layer's patch limit, a problem of the
+ * change the session can make smaller (`too-large`), not a failure of the lookup itself.
+ */
+export type LicenceFailure = { failed: string; tooLarge?: true };
 
 /** One gate pass. A refusal names every problem found up to the step that refused. */
 export type GateResult =
