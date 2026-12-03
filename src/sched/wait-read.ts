@@ -71,7 +71,7 @@ export async function waitRecords(db: Db, asks: readonly WaitAsk[], o: { nowMs: 
     has("launch") ? settled("settings", () => readConfig(db, [SETTINGS.workspaceWaitPark.name])) : null,
     budgets.length ? settled("write budgets", () => loadPaceRooms(db, budgets.flatMap((r) => budgetKey(r) ?? []), nowMs)) : null,
   ]));
-  const claimRoom = has("claim") && envs ? await settled("workspace pool", () => poolRoom(db, envs)) : null;
+  const claimRoom = has("claim") && envs ? await settled("workspace pool", () => poolRoom(db, envs, nowMs)) : null;
   const build = envs ? buildRoom(envs) : null;
   for (const { a, n } of needs) {
     const item = a.row.item;
@@ -122,9 +122,9 @@ function buildRoom(envs: readonly EnvRecord[]): BuildRoom | null {
 }
 
 /** The session pool as a claim counts it (src/item/facts.ts workspacePool): its slots, and those held; null without exactly one session environment. */
-async function poolRoom(db: Db, envs: readonly EnvRecord[]): Promise<{ busy: number; total: number } | null> {
+async function poolRoom(db: Db, envs: readonly EnvRecord[], nowMs: number): Promise<{ busy: number; total: number } | null> {
   const session = sessionEnvs(envs);
   if (session.length !== 1) return null;
-  const { active } = await workspacePool(db, envs.filter((e) => e.enabled));
+  const { active } = await workspacePool(db, envs.filter((e) => e.enabled), nowMs);
   return { busy: active, total: envSettings(session[0]!).workspaceSlots };
 }

@@ -17,6 +17,7 @@ import {
 } from "./workspace-tool-specs.ts";
 import { adoptSeedFetches, DEPENDENCIES_CALL_MS, fetchDependencies, NEEDS_DEPENDENCIES, seedFetchWait } from "./workspace-fetch.ts";
 import { READY_LIMIT_MS } from "./workspace-launch.ts";
+import { isHeavyCommand, workspaceCpu, workspaceCpuIo } from "./workspace-cpu.ts";
 import type { InfraLayer } from "../task/contract.ts";
 import { CALL_GRACE_MS, cleanOutput, execHelper, isWorkspaceInfra, resumeWorkspace, takeCallNumber, type WsHeader, type WsRaw } from "./workspaces.ts";
 
@@ -77,8 +78,9 @@ type Out = WorkspaceToolResult & { acct?: Acct; infra?: true; layer?: InfraLayer
  * A shell command whose time still counts: running ones, and background ones. Times are the job's: the pod's call files
  * are writable by the session, so what they say about a command is advisory (the pod's own limits are the hard bounds).
  * `n` is 0 until the call number is taken. `run`: the model run whose budget it uses. `killMs`: when the job killed it.
+ * `heavy`: it raised the workspace's CPU request (workspace-cpu.ts) and has not been seen ending.
  */
-type Cmd = { n: number; run: number | null; startMs: number; limitMs: number; endMs: number | null; background: boolean; killMs?: number };
+type Cmd = { n: number; run: number | null; startMs: number; limitMs: number; endMs: number | null; background: boolean; killMs?: number; heavy?: boolean };
 /** One model run's budget: its call rows that count, its finished foreground shell time, its images. */
 type Budget = { counted: Set<number>; fgMs: number; images: number };
 
@@ -162,8 +164,11 @@ export class WorkspaceSession {
     this.workspaceId = workspaceId;
   }
 
-  /** Runs tool `name` with `args` for the queued workspace_calls row `row` and returns its result; never throws for a tool error. */
-  async call(name: string, args: unknown, row: number): Promise<WorkspaceToolResult> {
+  /**
+   * Runs tool `name` with `args` for the queued workspace_calls row `row` and returns its result; never throws for a tool error.
+   * `sibling`: the row is a read-only sibling call's (a review's specialist pass), which does not wait for the seed's fetch.
+   */
+  async call(name: string, args: unknown, row: number, o: { sibling?: boolean } = {}): Promise<WorkspaceToolResult> {
     await (this.loaded ??= this.load().catch((e: unknown) => {
       this.loaded = null;
       throw e;
@@ -185,8 +190,9 @@ export class WorkspaceSession {
         if (!isToolName(name)) throw new Refused(`there is no workspace tool ${JSON.stringify(name.slice(0, 64))}`);
         const checked = checkArgs(name, args);
         await this.whenReady();
-        // A tool that needs the dependencies waits for the seed's fetch, which runs beside the model call.
-        const held = NEEDS_DEPENDENCIES.has(name) ? await seedFetchWait(this.db, this.workspaceId) : null;
+        // A tool that needs the dependencies waits for the seed's fetch, which runs beside the model call; a sibling's is told
+        // at once that the fetch still runs, so a review's passes never sit on it.
+        const held = NEEDS_DEPENDENCIES.has(name) ? await seedFetchWait(this.db, this.workspaceId, { noWait: o.sibling === true }) : null;
         out = held !== null ? { text: held, isError: true } : await this.run(name, checked, row);
       } catch (e) {
         if (e instanceof Refused || e instanceof ArgError) out = { text: `refused: ${e.message}`, isError: true };
@@ -359,7 +365,15 @@ export class WorkspaceSession {
   private ended(c: Cmd): number {
     const end = c.killMs !== undefined ? Math.min(Date.now(), c.killMs + KILL_GRACE_MS) : Date.now();
     c.endMs = Math.min(Math.max(0, end - c.startMs), c.limitMs + KILL_GRACE_MS);
+    this.heavyEnded(c);
     return c.endMs;
+  }
+
+  /** A heavy command was seen ending: the workspace's CPU request goes back to idle once none runs (workspace-cpu.ts). */
+  private heavyEnded(c: Cmd): void {
+    if (!c.heavy) return;
+    c.heavy = false;
+    workspaceCpu.end(this.workspaceId);
   }
 
   /** Background commands running in the workspace, or of one run when `run` is given. */
@@ -382,7 +396,10 @@ export class WorkspaceSession {
       if (c.endMs !== null || c.n === 0) continue;
       const r = await this.exec(["status", String(c.n), "--since", NO_OUTPUT], { maxOut: SMALL_OUT, timeoutMs: 30_000 });
       if (r.header?.kind === "status" && r.header.state !== "running") this.ended(c);
-      else if (r.header?.kind === "error" && r.header.code === "nocall") c.endMs = 0;
+      else if (r.header?.kind === "error" && r.header.code === "nocall") {
+        c.endMs = 0;
+        this.heavyEnded(c);
+      }
     }
   }
 
@@ -406,18 +423,29 @@ export class WorkspaceSession {
     try {
       cmd.n = await takeCallNumber(this.db, this.workspaceId);
       await this.begin(row, timeoutMs, cmd.n);
+      // After begin: the row is running, so the launcher's pass does not lower the raise (workspace-launch.ts cpuPass).
+      if (isHeavyCommand(a.command as string)) {
+        cmd.heavy = true;
+        await workspaceCpu.start(this.workspaceId, workspaceCpuIo(this.db, this.api, this.workspaceId));
+      }
       const argv = ["run", String(cmd.n), String(limitSec), "--cwd", cwd, ...(background ? ["--background"] : []), "--", "bash", "-c", a.command as string];
       r = await this.exec(argv, { ...(a.stdin !== undefined ? { stdin: Buffer.from(a.stdin as string) } : {}), maxOut: RUN_OUT, timeoutMs });
     } catch (e) {
       this.cmds.delete(row);
+      this.heavyEnded(cmd);
       throw e;
     }
     if (background) {
       if (r.header?.kind === "started") return { text: JSON.stringify({ id: row }), acct: { bg: 1, limit: limitSec } };
       this.cmds.delete(row);
+      this.heavyEnded(cmd);
       return helperFailure(r, "the command did not start");
     }
-    return await this.foregroundResult(row, cmd, r);
+    try {
+      return await this.foregroundResult(row, cmd, r);
+    } finally {
+      this.heavyEnded(cmd);
+    }
   }
 
   /** A shell row a restarted job already ran: picks the command up in the pod instead of running it again. */
