@@ -194,10 +194,11 @@ export function endsWithoutProgress(task: { kind: TaskKind; scope: Task["scope"]
 /**
  * A CI fix that found nothing of the PR's to fix (a nothing-to-do with no progress): the failure is the default branch's, which
  * may have fixed it since, or a flake. It is no failed try (Tries.notOurs). A red-main PR's CI fix, whose failure is its task,
- * and one for a merge car the PR failed alone in (its end sets the ejection aside) count as any task's.
+ * one for a merge car the PR failed alone in (its end sets the ejection aside), and a car's CI fix (the train goes on without
+ * it) count as any task's.
  */
 export function notOursEnd(task: { kind: TaskKind; scope: Task["scope"]; pushes: boolean; trigger: TaskTrigger }, outcome: Task["outcome"], result: TaskResult | null): boolean {
-  return task.kind === "ci-fix" && !task.trigger.redMain && !task.trigger.failedBatch && outcome === "nothing-to-do" && endsWithoutProgress(task, outcome, result);
+  return task.kind === "ci-fix" && !task.trigger.redMain && !task.trigger.failedBatch && !task.trigger.carFix && outcome === "nothing-to-do" && endsWithoutProgress(task, outcome, result);
 }
 
 /**
@@ -242,7 +243,8 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
   const triesLeft = new Map<number, number>();
   const stalledTasks = new Set<number>();
   for (const t of taskRows) {
-    const key = triesKey({ kind: t.kind as TaskKind, id: Number(t.id) }) as TriesKey;
+    const trigger = parse<TaskTrigger>(t.trigger as string | null, {});
+    const key = triesKey({ kind: t.kind as TaskKind, id: Number(t.id), trigger }) as TriesKey;
     keyOfTask.set(Number(t.id), key);
     if (t.state === "running") running.add(Number(t.id));
     const e = (out[key] ??= { head, since, work: 0, infra: 0 });
@@ -251,7 +253,6 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     e.work += Number(t.tries);
     // An end that leaves the trigger in place counts as one failed work try (design 3.4); `tries` is raised only by failed runs.
     const result = parse<TaskResult | null>(t.result as string | null, null);
-    const trigger = parse<TaskTrigger>(t.trigger as string | null, {});
     const shape = { kind: t.kind as TaskKind, scope: t.scope as Task["scope"], pushes: Number(t.pushes) === 1, trigger };
     if (t.kind === "update" && trigger.notOurs) (e.updatedFor ??= []).push(trigger.notOurs.main);
     const notOurs = t.state === "done" && notOursEnd(shape, t.outcome as Task["outcome"], result);

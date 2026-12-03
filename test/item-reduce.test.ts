@@ -771,3 +771,23 @@ test("a fix-up or a review and implement on an item whose review has ended acts 
   const other = applyCommands(issue, reviewFirst, by, ended({ text: "Ask the reporter.", commands: [{ word: "ask-author" }] })).row;
   assert.deepEqual([other.goal, other.afterReview], ["review", null], "any other recommendation comes back to the person");
 });
+
+test("a merge car's CI fix that cannot go on ends failed and asks nobody: the car goes on with no fix", () => {
+  const trigger: Task["trigger"] = { failingChecks: ["docs"], carFix: { car: 3, tip: "t1", base: "b1" } };
+  const task: Task = {
+    id: 7, item: key(1), kind: "ci-fix", scope: null, pushes: true, instruction: null, trigger, requestedBy: null, headAtStart: "h1",
+    state: "running", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: T0, endedAt: null,
+  };
+  const ended: ItemEvent = { item: key(1), at: at(1), kind: "run-ended", taskId: 7, runId: 1 };
+  const row = rowOf(1, { state: "working", goal: "merge", acceptedHead: "h1" });
+  const block = { rule: "protected-file" as const, detail: ".github/workflows/ci.yml" };
+  const refused: RunEnd = { end: "outcome", outcome: "failed", why: "the gate refused", cannot: block };
+  const fromRetry = { applyCommands, retryRule: () => ({ type: "cannot" as const, block }) };
+  for (const it of [
+    applyIntent(row, ended, { facts: null, task, end: refused }),
+    applyIntent(row, ended, { facts: null, task, end: { end: "outcome", outcome: "failed", why: "lint" }, fns: fromRetry }),
+  ]) {
+    assert.equal(it.asks.length, 0, "nobody is asked");
+    assert.ok(it.moves.some((m) => m.id === 7 && m.patch.state === "done" && m.patch.outcome === "failed"), "the fix ends failed");
+  }
+});

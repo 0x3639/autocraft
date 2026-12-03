@@ -1701,7 +1701,10 @@ CREATE TABLE IF NOT EXISTS merge_batches (
   failed_job TEXT,                    -- the name of that job
   run_ids TEXT,                       -- JSON [run id]: the workflow runs on the car's tip
   burst_id INTEGER,                   -- the layered batch the car was built in: the id of its bottom car; null: built before the train
-  split_of INTEGER                    -- the red car this one is a split part of
+  split_of INTEGER,                   -- the red car this one is a split part of
+  fix_at TEXT,                        -- when the car's triage was asked (a ci-fix of the car); null: none
+  fix_task INTEGER,                   -- the ci-fix task that makes it, once the item core started one
+  car_fixes TEXT                      -- JSON [car_fixes.id]: the car CI fixes it was built with; null: none
 );
 CREATE INDEX IF NOT EXISTS merge_batches_repo ON merge_batches(repo, state);
 CREATE TABLE IF NOT EXISTS merge_batch_prs (
@@ -1750,7 +1753,7 @@ CREATE TABLE IF NOT EXISTS merge_ejections (
   head TEXT NOT NULL,
   batch_id INTEGER,                   -- the car it left (for a hold from before the train, its failed batch)
   at TEXT NOT NULL,
-  source TEXT NOT NULL,               -- trace | model | split
+  source TEXT NOT NULL,               -- trace | triage | model | split
   reason TEXT,                        -- one line, public-safe
   outcome TEXT
 );
@@ -3865,6 +3868,27 @@ CREATE TABLE IF NOT EXISTS resolutions (
 );
 CREATE INDEX IF NOT EXISTS resolutions_item ON resolutions(repo, number, head);
 CREATE UNIQUE INDEX IF NOT EXISTS resolutions_task ON resolutions(task_id);
+-- A merge train car's CI fix: the commit on the car's tip that makes the car pass a job its PRs pass alone, kept for the PR the car
+-- ended with, at its head, onto the commit before that PR's merge in the car (`base`). The car builder merges it in that PR's place.
+-- The rows of a PR go once it merges or closes.
+CREATE TABLE IF NOT EXISTS car_fixes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  head TEXT NOT NULL,
+  base TEXT NOT NULL,
+  tip TEXT NOT NULL,                  -- the car tip the fix was made on: the fix's diff is commit_sha against it
+  commit_sha TEXT NOT NULL,
+  jobs TEXT NOT NULL DEFAULT '[]',    -- JSON [job]: the failing jobs (checkFamily) the fix was made for
+  remote TEXT,
+  branch TEXT,
+  car INTEGER NOT NULL,
+  task_id INTEGER,
+  at TEXT NOT NULL,
+  retired_at TEXT                     -- a car rebuilt with the fix failed the same job: the car builder no longer merges it
+);
+CREATE INDEX IF NOT EXISTS car_fixes_repo ON car_fixes(repo, number);
+CREATE UNIQUE INDEX IF NOT EXISTS car_fixes_task ON car_fixes(task_id);
 
 -- The outbox (design 3.6): writes that are not pushes, sent through src/github/write.ts by the effects worker.
 -- state: pending | done | failed. by_login: the person it runs as; NULL for the app.

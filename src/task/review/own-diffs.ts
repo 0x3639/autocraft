@@ -102,3 +102,21 @@ export async function cachedOrGit(repo: string, number: number, head: string, fe
 
 /** The PR's diff at `head` (the live head when none), GitHub's or git's (orGit), cached by head. */
 export const prDiffOrGit: DiffFetcher = async (repo, number, head) => (head ? await cachedOrGit(repo, number, head) : await orGit(ghDiff)(repo, number));
+
+/**
+ * The diff of AutoCraft's CI fix of a merge train car: `commit` against the car tip it was made on, from git (each commit fetched by
+ * its id when the cache lacks it), else GitHub's compare of the two.
+ */
+export async function carFixDiff(repo: string, tip: string, commit: string, git = new Git(exec, fixupDir(), repo)): Promise<DiffResult> {
+  if (!SHARED_NAME.test(repo) || !SHA.test(tip) || !SHA.test(commit)) return { ok: false, tooLarge: false, error: "unusable repository or commit name" };
+  let fromGit = "";
+  try {
+    const org = ownerOf(repo);
+    const missing = [];
+    for (const sha of [tip, commit]) if (!(await git.fetchCommit(org, repo, sha))) missing.push(sha.slice(0, 7));
+    if (!missing.length) return { ok: true, text: await git.diffText(tip, commit) };
+    fromGit = `commits ${missing.join(", ")} could not be fetched`;
+  } catch (e) { fromGit = errorOf(e); }
+  const r = await gh(["api", "-H", "Accept: application/vnd.github.diff", `repos/${slugOf(repo)}/compare/${tip}...${commit}`]);
+  return r.code === 0 ? { ok: true, text: r.out } : { ok: false, tooLarge: false, error: `git: ${fromGit}; GitHub: ${r.err.trim().slice(0, 200)}` };
+}
