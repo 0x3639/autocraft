@@ -34,7 +34,7 @@ const HOLD_LINE = new RegExp(String.raw`^\s*(?:[-*+]\s+)?(?:depends\s+on|blocked
 /** A `## Depends on` heading: the list lines under it, up to the next heading, are dependencies. */
 const HOLD_HEADING = /^\s{0,3}#{1,6}\s+depends\s+on\s*:?\s*#*\s*$/i;
 const HEADING = /^\s{0,3}#{1,6}\s/;
-const HOLD_ITEM = new RegExp(String.raw`^\s*(?:[-*+]\s+)?${HOLD_LIST}\s*$`);
+const HOLD_ITEM = new RegExp(String.raw`^\s*(?:[-*+]\s+)?(?:\[[ xX]\]\s+)?${HOLD_LIST}\s*$`);
 const ONE_REF = new RegExp(String.raw`(?:([A-Za-z0-9][A-Za-z0-9-]{0,38})\/([A-Za-z0-9][A-Za-z0-9._-]{0,99}))?#(\d{1,9})`, "g");
 
 /**

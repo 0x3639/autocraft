@@ -300,7 +300,10 @@ function readList(text: string, repo: string | undefined, titles = false): ListR
     const r = readList(after.text, repo, titles);
     if (r.kind !== "read") return r;
     if (!r.parts.some((p) => AFTER_WORK.has(p.word))) return { kind: "unread", parsed: ambiguous(describe(r.parts, r.items), `after ${after.on.map((k) => `${k.repo ?? ""}#${k.number}`).join(", ")}`) };
-    return { ...r, parts: [...r.parts, { word: "after", on: after.on }] };
+    // A second `after` earlier in the text ("merge after #3 after #4") joins this one's items: one part names them all.
+    const earlier = r.parts.flatMap((p) => (p.word === "after" ? p.on : []));
+    const on = [...earlier, ...after.on].filter((k, i, all) => all.findIndex((x) => x.repo === k.repo && x.number === k.number) === i);
+    return { ...r, parts: [...r.parts.filter((p) => p.word !== "after"), { word: "after", on }] };
   }
   const inline = pullItems(text, repo);
   const parts: CommandPart[] = [];

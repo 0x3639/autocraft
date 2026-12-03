@@ -664,6 +664,8 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
       case "after": {
         const on = [...new Map(c.on.map((k) => [itemId(k), { repo: k.repo, number: k.number }])).values()];
         r.after = on;
+        // An earlier `ignore` of the same item (a text link) would drop it from the wait: naming it again takes the ignore back.
+        r.ignored = r.ignored.filter((x) => !(x.item && on.some((k) => itemId(k) === itemId(x.item!))));
         // The tasks AutoCraft queued for the work and no run took wait too: next() queues them again once the items have landed.
         for (const x of [o.live.pushing, ...o.live.readOnly]) if (x && !x.claimed && x.task.requestedBy === null && !replaced.includes(x.task.id)) replaced.push(x.task.id);
         lines.push(t("Waits for {items} to land before the work starts.", { items: on.map(itemId).join(", ") }));

@@ -152,8 +152,10 @@ export async function emitLocal(db: Db, o: { ended?: { item: ItemKey; state: "CL
   }
   for (const b of based) if (core.has(itemId(b.item))) events.push({ item: b.item, at, key: `base:${b.base}:${b.head}`, kind: "base-changed", base: b.base });
   if (events.length) await emit(db, ...events);
-  // The items that hold their work behind a PR AutoCraft merged hear it now, not at the mirror's next read. A close is told when
-  // the mirror reads it with GitHub's close reason (an issue closed as completed lands; any other close asks).
+  // The items that hold their work behind an item a `state` patch found merged (a live read of the label sync) hear it now, not at
+  // the mirror's next read. AutoCraft's own merges are written as `merged` patches, which do not come here: the items that wait on
+  // them wake through the merged PR's own `item-moved` event. A close is told when the mirror reads it with GitHub's close reason
+  // (an issue closed as completed lands; any other close asks).
   const landed = ended.filter((e) => e.state === "MERGED");
   if (landed.length) await (await import("./deps/links.ts")).tellDependants(db, landed.map((e) => ({ item: e.item, why: `state:MERGED:` })), at);
 }
