@@ -79,6 +79,7 @@ class FakeKube implements KubeApi, CapacityApi {
   async listClusterPods() { if (this.forbidden) throw new Error("HTTP 403"); return structuredClone(this.clusterPods) as KPod[]; }
   async getQuota() { if (this.forbidden) throw new Error("HTTP 403"); return structuredClone(this.quotas) as KResourceQuota[]; }
   async canI() { return true; }
+  async resizePodCpu(_ns: string, name: string): Promise<KPod> { return { metadata: { name } }; }
   /** What the next execs return, and the argv of each call. */
   execResult: ExecResult = { exitCode: 0, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), truncated: false };
   execs: string[][] = [];

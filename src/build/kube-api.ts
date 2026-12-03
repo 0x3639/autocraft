@@ -112,6 +112,11 @@ export interface KubeApi {
    * an ExecResult.
    */
   exec(ns: string, pod: string, container: string, argv: string[], opts: ExecOptions): Promise<ExecResult>;
+  /**
+   * Sets a container's CPU request in place (the pod's `resize` subresource) and returns the pod. The kubelet applies it
+   * afterwards; one it cannot apply now shows as the pod condition PodResizePending (reason Deferred or Infeasible).
+   */
+  resizePodCpu(ns: string, name: string, container: string, cpu: string): Promise<KPod>;
 }
 
 /** `api` with `guard` awaited before every call that changes the cluster or runs a command in it (a fenced leader's check). */
@@ -123,6 +128,7 @@ export function guardedApi(api: KubeApi, guard: () => Promise<void>): KubeApi {
     createPvc: async (ns, pvc) => (await guard(), await api.createPvc(ns, pvc)),
     deletePvc: async (ns, name) => (await guard(), await api.deletePvc(ns, name)),
     exec: async (ns, pod, container, argv, opts) => (await guard(), await api.exec(ns, pod, container, argv, opts)),
+    resizePodCpu: async (ns, name, container, cpu) => (await guard(), await api.resizePodCpu(ns, name, container, cpu)),
   };
 }
 
@@ -237,6 +243,8 @@ export function kubeApi(conn: KubeConn | (() => KubeConn)): KubeApi & ConfigMapA
     listPods: async (ns, selector) => (JSON.parse(await call("GET", `${pods(ns)}?labelSelector=${enc(selector)}`)) as { items: KPod[] }).items,
     createPod: async (ns, pod) => void (await call("POST", pods(ns), pod)),
     deletePod: (ns, name) => call("DELETE", `${pods(ns)}/${enc(name)}?gracePeriodSeconds=5`).then(() => {}, gone),
+    resizePodCpu: async (ns, name, container, cpu) => JSON.parse(await call("PATCH", `${pods(ns)}/${enc(name)}/resize`,
+      { spec: { containers: [{ name: container, resources: { requests: { cpu } } }] } }, "application/json", "application/strategic-merge-patch+json")) as KPod,
     podLog: (ns, name, container, limitBytes, opts) => call("GET", `${pods(ns)}/${enc(name)}/log?container=${enc(container)}&limitBytes=${Math.max(1, limitBytes)}${opts?.timestamps ? "&timestamps=true" : ""}${opts?.sinceTime ? `&sinceTime=${enc(opts.sinceTime)}` : ""}`, undefined, "*/*"),
     listPvcs: async (ns, selector) => (JSON.parse(await call("GET", `${pvcs(ns)}?labelSelector=${enc(selector)}`)) as { items: KPvc[] }).items,
     createPvc: async (ns, pvc) => void (await call("POST", pvcs(ns), pvc)),

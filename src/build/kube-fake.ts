@@ -46,6 +46,7 @@ export function fakeKubeApi(url: string): Api {
     listNodes: call("listNodes") as Api["listNodes"],
     listClusterPods: call("listClusterPods") as Api["listClusterPods"],
     getQuota: call("getQuota") as Api["getQuota"],
+    resizePodCpu: call("resizePodCpu") as Api["resizePodCpu"],
     async exec(ns: string, pod: string, container: string, argv: string[], opts: ExecOptions): Promise<ExecResult> {
       const r = await rpc("exec", [ns, pod, container, argv, { stdin: await stdinOf(opts.stdin), maxOut: opts.maxOut }], opts.timeoutMs + 10_000) as
         { exitCode: number | null; stdout: string; stderr: string; truncated?: boolean; error?: string; transport?: true };
