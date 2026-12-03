@@ -11,9 +11,10 @@ const isBlob = (v: unknown): boolean => v instanceof Uint8Array;
 /**
  * Patches rows by id. Rows with the same columns and the same `from` go in one statement (`UPDATE ... FROM (JSON values)`); a row
  * that sets a blob or has a `where`, or the only row of its shape, has a statement of its own. Returns the ids that matched, so a `from` that no
- * longer holds is seen as a row that did not move. Joins the caller's transaction.
+ * longer holds is seen as a row that did not move. Joins the caller's transaction. `after` runs in the same transaction with the ids that
+ * moved (one more statement).
  */
-export async function patchRows(db: Db, table: "workspaces" | "workspace_sessions" | "workspace_calls", rows: RowPatch[], numeric: readonly string[]): Promise<Set<number>> {
+export async function patchRows(db: Db, table: "workspaces" | "workspace_sessions" | "workspace_calls", rows: RowPatch[], numeric: readonly string[], after?: (moved: ReadonlySet<number>) => Promise<unknown>): Promise<Set<number>> {
   const moved = new Set<number>();
   if (!rows.length) return moved;
   const q = queryDb(db);
@@ -28,7 +29,7 @@ export async function patchRows(db: Db, table: "workspaces" | "workspace_session
     const byId = [...new Map(group.map((r) => [r.id, r])).values()];
     return { byId, cols: Object.keys(byId[0]!.set).filter((c) => byId[0]!.set[c] !== undefined).sort() };
   }).filter((p) => p.cols.length);
-  const statements = plans.reduce((n, p) => n + (p.byId.length === 1 ? 1 : Math.ceil(p.byId.length / kx.JSON_CHUNK)), 0);
+  const statements = plans.reduce((n, p) => n + (p.byId.length === 1 ? 1 : Math.ceil(p.byId.length / kx.JSON_CHUNK)), 0) + (after ? 1 : 0);
   // Tried again after a deadlock or lock timeout, which committed nothing: the ids that moved are counted afresh.
   await retryRows(db, () => (moved.clear(), atomically(db, statements, async () => {
     for (const { byId, cols } of plans) {
@@ -51,6 +52,7 @@ export async function patchRows(db: Db, table: "workspaces" | "workspace_session
         for (const o of out as { id: number }[]) moved.add(Number(o.id));
       }
     }
+    if (after && moved.size) await after(moved);
   })));
   return moved;
 }
