@@ -320,11 +320,12 @@ export type HeadlineResponse = {
 
 /** Calls, tokens and reported spend in USD of a group of model calls; `unpriced` counts the calls that reported no cost. */
 export type SpendTotals = { calls: number; input: number; output: number; cacheRead: number; cacheWrite: number; usd: number; unpriced: number };
-/** One UTC day's spend, with each model's share (models with spend only, most first). */
-export type SpendDay = { day: string; usd: number; calls: number; models: { model: string; usd: number }[] };
+/** One UTC day's spend, with each model's and each step's share (those with spend only, most first). */
+export type SpendDay = { day: string; usd: number; calls: number; models: { model: string; usd: number }[]; steps: { step: string; usd: number }[] };
 /**
  * `GET /api/v2/stats/cost?days=7|30|90`, operators and maintainers: the model calls that ended since `from` (the start of the UTC day
- * `days - 1` days ago) over the repos the reader sees, per day, model, step and repo, most spend first. `repo` is null for calls without items.
+ * `days - 1` days ago) over the repos the reader sees, per day (split by model and by step), model, step and repo, most spend first.
+ * `repo` is null for calls without items.
  */
 export type CostResponse = {
   now: string; days: number; from: string; total: SpendTotals; perDay: SpendDay[];
