@@ -29,6 +29,7 @@ import type { MadePush } from "../data/control/types.ts";
 import { envSettings, sessionEnvProblem } from "../build/envs.ts";
 import { isOutsideAuthor, loadInsiders } from "../data/intake/index.ts";
 import { optionalChecksOf } from "../optional-checks.ts";
+import { optionalMatcher } from "../core/optional-checks.ts";
 import { CI_CHECK_NAME, CI_RERUN_ID } from "../autoci/report.ts";
 import { repoHasNoCi, reposWithNoCi } from "../merge/no-ci.ts";
 import { mainMark } from "../merge/ci-state.ts";
@@ -493,7 +494,8 @@ export type StoredChecksRow = { head: string; overall: string; checks: StoredChe
  */
 export function ciSummary(o: { head: string; stored: StoredChecksRow | null; optional: readonly string[]; noCi: boolean; approvedRunsPending: boolean }): Pick<CiFacts, "head" | "state" | "total" | "running" | "failing" | "failingChecks" | "failingRunIds" | "transient"> {
   if (!o.stored || o.stored.head !== o.head) return { head: o.head, state: "unreported", total: 0, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false };
-  const checks = o.stored.checks.filter((c) => !o.optional.includes(c.name));
+  const isOptional = optionalMatcher(o.optional);
+  const checks = o.stored.checks.filter((c) => !isOptional(c.name));
   const failed = checks.filter((c) => c.state === "failure");
   const running = checks.filter((c) => c.state === "pending").length;
   // Without check names (an older reading) the stored overall decides.
@@ -1141,8 +1143,9 @@ function changeOf(it: { changed_files: number | null; additions: number | null; 
  */
 function redMainChangeOf(it: { head_ref: string | null; changed_files: number | null; additions: number | null; deletions: number | null }, now: MainNow | null, fails: MainFailures | null, optional: string[]): NonNullable<PrFacts["redMainChange"]> {
   const targetChecks = fails ? [...new Set(failuresOf(fails.keys).flatMap((t) => (t.check ? [t.check] : [])))] : [];
+  const isOptional = optionalMatcher(optional);
   const main = !now ? null : !now.red || !now.at ? { sha: now.sha, red: now.red }
-    : { sha: now.sha, red: true, at: now.at, checks: targetChecks.length && fails?.headSha === now.at ? targetChecks : (now.failing ?? []).filter((c) => !optional.includes(c)) };
+    : { sha: now.sha, red: true, at: now.at, checks: targetChecks.length && fails?.headSha === now.at ? targetChecks : (now.failing ?? []).filter((c) => !isOptional(c)) };
   return { branch: it.head_ref ?? "", change: changeOf(it), main, ...(fails ? { targetsAt: fails.headSha } : {}) };
 }
 

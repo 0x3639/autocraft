@@ -22,6 +22,7 @@ import { ghCancelOwnRuns, ghClosePr, ghOpenPr, ghRerunMainFailed, pushOwnBranch,
 import { ciReportBoundMs, MERGE_CHECK_NAME, type FailingTest } from "../../item/contract.ts";
 import { headFailures, readHead, UNREAD_BOUND_MS, type HeadRead } from "../../mainci/no-new.ts";
 import { optionalChecks } from "../../optional-checks.ts";
+import { optionalMatcher } from "../../core/optional-checks.ts";
 import { slugOf } from "../../owners.ts";
 import { CAR_BUILD_MAX_MS, CAR_BUILD_RETRY_MIN } from "../../stages/registry.ts";
 import { hasKnownBuild } from "../../task/build-check.ts";
@@ -58,8 +59,11 @@ export type TipRun = { id: number; name: string; key: string; status: string; co
 /** A job of a workflow run (its newest attempt). */
 export type TipJob = { name: string; status: string; conclusion: string | null; at: string | null };
 export type TipFacts = { sha: string; checks: TipCheck[]; statuses: TipStatus[]; runs: TipRun[]; jobs: ReadonlyMap<number, TipJob[]> };
-/** `optional`: the repo's optional checks; `required`: checks the default branch's rules require (null: the rules could not be read). */
-export type TipRules = { optional: ReadonlySet<string>; required: ReadonlySet<string> | null };
+/**
+ * `optional`: whether a check is on the repo's optional list (optionalMatcher: exact names and `*` prefixes); `required`: checks the
+ * default branch's rules require (null: the rules could not be read).
+ */
+export type TipRules = { optional: (name: string) => boolean; required: ReadonlySet<string> | null };
 /**
  * The tip as judged: its state, its first failed job, and why it is not green (null when it is). `ended`: everything that counts has
  * ended (no check, status or run still going, none waiting for approval, every required check reported); a failed tip may not have.
@@ -92,7 +96,7 @@ export function latestRuns(runs: readonly TipRun[]): TipRun[] {
  */
 export function judgeTip(f: TipFacts, rules: TipRules, now: string): TipJudgement {
   const optional = rules.optional;
-  const required = new Set([...(rules.required ?? [])].filter((n) => !optional.has(n) && n !== MERGE_CHECK_NAME));
+  const required = new Set([...(rules.required ?? [])].filter((n) => !optional(n) && n !== MERGE_CHECK_NAME));
   const runs = latestRuns(f.runs);
   const current = new Set(runs.map((r) => r.id));
   const replaced = new Set(f.runs.filter((r) => !current.has(r.id)).map((r) => r.id));
@@ -105,7 +109,7 @@ export function judgeTip(f: TipFacts, rules: TipRules, now: string): TipJudgemen
   };
   let succeeded = false;
   for (const c of checks) {
-    if (optional.has(c.name)) continue;
+    if (optional(c.name)) continue;
     if (c.status !== "completed") { pending.push(`${c.name}: ${c.status || "not started"}`); continue; }
     const result = c.conclusion ?? "";
     if (result === "success") succeeded = true;
@@ -113,7 +117,7 @@ export function judgeTip(f: TipFacts, rules: TipRules, now: string): TipJudgemen
     else if (!PASSED.has(result)) fail(c.runId ?? 0, c.name, c.at);
   }
   for (const s of f.statuses) {
-    if (optional.has(s.context) || s.context === MERGE_CHECK_NAME) continue;
+    if (optional(s.context) || s.context === MERGE_CHECK_NAME) continue;
     if (s.state === "success") succeeded = true;
     else if (s.state === "pending") pending.push(`${s.context}: pending`);
     else fail(0, s.context, s.at);
@@ -122,11 +126,11 @@ export function judgeTip(f: TipFacts, rules: TipRules, now: string): TipJudgemen
     if (awaitsApproval(r)) { approval.push(r.name); continue; }
     const jobs = f.jobs.get(r.id);
     const badJobs = (jobs ?? []).filter((j) => j.status === "completed" && !PASSED.has(j.conclusion ?? ""));
-    for (const j of badJobs) if (!optional.has(j.name)) fail(r.id, j.name, j.at);
+    for (const j of badJobs) if (!optional(j.name)) fail(r.id, j.name, j.at);
     if (r.status !== "completed") {
       // A run that goes on only for optional jobs does not hold the tip.
       const open = (jobs ?? []).filter((j) => j.status !== "completed");
-      const onlyOptional = !!jobs && jobs.length > 0 && open.every((j) => optional.has(j.name));
+      const onlyOptional = !!jobs && jobs.length > 0 && open.every((j) => optional(j.name));
       if (!onlyOptional) pending.push(`${r.name}: ${r.status || "not started"}`);
       continue;
     }
@@ -134,7 +138,7 @@ export function judgeTip(f: TipFacts, rules: TipRules, now: string): TipJudgemen
     if (PASSED.has(result)) continue;
     // A failed run whose failed jobs are all optional does not fail the tip; one with no failed job read (a startup failure, a
     // cancel before any job ended) fails as the run.
-    if (badJobs.length && badJobs.every((j) => optional.has(j.name))) continue;
+    if (badJobs.length && badJobs.every((j) => optional(j.name))) continue;
     if (!badJobs.length) fail(r.id, `${r.name}: ${result || "no result"}`, r.completedAt);
   }
   const any = checks.length > 0 || f.statuses.length > 0 || f.runs.length > 0;
@@ -160,7 +164,7 @@ export function judgeTip(f: TipFacts, rules: TipRules, now: string): TipJudgemen
 /** The checks and statuses of a tip as the car's stored rows: required ones by the rules, optional ones by the repo's setting. Pure. */
 export function carChecksOf(f: TipFacts, rules: TipRules): CarCheck[] {
   const runIds = new Set(latestRuns(f.runs).map((r) => r.id));
-  const roleOf = (name: string): CarCheck["role"] => (rules.optional.has(name) ? "optional" : rules.required?.has(name) ? "required" : "other");
+  const roleOf = (name: string): CarCheck["role"] => (rules.optional(name) ? "optional" : rules.required?.has(name) ? "required" : "other");
   const out = new Map<string, CarCheck>();
   for (const c of f.checks) {
     // A check of a run a newer run replaced is not the tip's current check.
@@ -305,7 +309,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
   async function judgeAt(repo: string, sha: string): Promise<{ facts: TipFacts; judged: TipJudgement; rules: TipRules }> {
     const facts = await factsAt(repo, sha);
     const [optional, required] = await Promise.all([optionalChecks(db, repo), requiredOf(repo)]);
-    const rules = { optional: new Set(optional), required };
+    const rules = { optional: optionalMatcher(optional), required };
     return { facts, judged: judgeTip(facts, rules, at()), rules };
   }
 

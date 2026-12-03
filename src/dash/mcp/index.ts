@@ -224,7 +224,7 @@ const STEP_VALUES = Object.keys(STEPS) as StepValue[];
 export const TOOLS = [
   {
     name: "list_repos",
-    description: "The tracked storytold repositories you can see, each with its switch for automatic work (on: AutoCraft also works the items nobody started; off: only what people start runs there). For operators and maintainers also the Repositories page's settings: who approved Fix red main, the optional checks and the check names seen, the build features that are on, a paused merge breaker, and whether your user may change them.",
+    description: "The tracked storytold repositories you can see, each with its switch for automatic work (on: AutoCraft also works the items nobody started; off: only what people start runs there). For operators and maintainers also the Repositories page's settings: who approved Fix red main, the optional checks (exact names or prefixes ending in *) and the check names seen with each workflow's <workflow> / * prefix, the build features that are on, a paused merge breaker, and whether your user may change them.",
     inputSchema: { type: "object", additionalProperties: false, properties: {} },
     annotations: { readOnlyHint: true },
   },
@@ -393,10 +393,10 @@ export const REPO_CONTROL_TOOLS = [
   },
   {
     name: "set_optional_check",
-    description: "Adds or removes an optional check of one repository, as the Repositories page does: an optional check's failure does not stop a merge or turn main red. Operators, and maintainers with write access to the repository. list_repos shows the optional checks and the check names seen on the repository.",
+    description: "Adds or removes an optional check of one repository, as the Repositories page does: an optional check's failure does not stop a merge or turn main red. Operators, and maintainers with write access to the repository. list_repos shows the optional checks and the check names seen on the repository, with each workflow's <workflow> / * prefix.",
     inputSchema: {
       type: "object", additionalProperties: false, required: ["repo", "check", "optional"],
-      properties: { repo: { type: "string", description: REPO_HELP }, check: { type: "string", description: "The check's name as GitHub shows it." }, optional: { type: "boolean", description: "true adds it, false removes it." } },
+      properties: { repo: { type: "string", description: REPO_HELP }, check: { type: "string", description: "The check's name as GitHub shows it, or a prefix ending in * that matches every check starting with it (e.g. sonarcloud / * for every job of that workflow); a bare * is refused." }, optional: { type: "boolean", description: "true adds it, false removes it." } },
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
