@@ -608,6 +608,8 @@ export function nextIssue(f: IssueFacts): Next {
       return start(f, "plan", null, {}, "The issue review recommends implementing it: the issue is planned");
     }
     if (f.reviewDone) return { type: "ask", ask: issueRecommendationAsk(f), why: "The issue review is done" };
+    // A bug's review is its investigation: it reproduces the bug, finds the root cause and writes the failing test.
+    if (f.investigates) return start(f, "review", "investigate", {}, "Goal review: the bug is investigated");
     return start(f, "review", "issue", {}, "Goal review: the issue is reviewed");
   }
   const pr = f.implementationPr;

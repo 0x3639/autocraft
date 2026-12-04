@@ -33,10 +33,10 @@ const itemName = (k: { repo: string; number: number }): string => `${k.repo}#${k
 export function commandText(c: Command): string {
   switch (c.word) {
     case "yes": return "yes";
-    case "review": return "review";
+    case "review": return c.investigate ? "investigate" : "review";
     case "merge": return c.fullReview ? "review and merge" : "merge";
-    case "implement": return `${c.reviewFirst ? "review and " : ""}${c.thenMerge ? "implement and merge" : "implement"}`;
-    case "plan": return c.reviewFirst ? (c.thenMerge ? "review and plan and merge" : "review and plan") : c.instructions ? `plan ${oneLine(c.instructions, 80)}` : "plan";
+    case "implement": return `${c.investigate ? "investigate and " : c.reviewFirst ? "review and " : ""}${c.thenMerge ? "implement and merge" : "implement"}`;
+    case "plan": return c.reviewFirst ? `${c.investigate ? "investigate" : "review"} and plan${c.thenMerge ? " and merge" : ""}` : c.instructions ? `plan ${oneLine(c.instructions, 80)}` : "plan";
     case "fix": return c.parts ? `fix ${c.parts.join(", ")}` : "fix-up";
     case "drop": return `drop ${c.part}`;
     case "do": return `${c.form === "push" ? "do" : "ask"} ${oneLine(c.instructions, 80)}`;
@@ -93,6 +93,7 @@ function taskPhrase(task: Task, runner: string | null, held: string | null): Sai
           case "final": return t("Making the final check before the merge");
           case "post-merge": return t("Reviewing the merged change");
           case "issue": return t("Reviewing the issue");
+          case "investigate": return t("Investigating the bug");
           default: return t("Reviewing the PR");
         }
       case "fix": return t("Fixing the planned parts");

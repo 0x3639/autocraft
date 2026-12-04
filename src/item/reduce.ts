@@ -4,7 +4,7 @@ import type { Db } from "../db/index.ts";
 import { AUTO_RULE, itemId, proposalOf, startedByPerson, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
 import { t } from "../i18n/index.ts";
 import type { Ask, Carry, Cause, DroppedWork, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, Reduced, State, Tries, UpdateFirst, Via, Wait } from "./contract.ts";
-import { askedBy, DIFF_UNREAD_MAX, HARNESS_KINDS, INFRA_LAYERS, WORK_TRIES_MAX, type CannotBlock, type FailedEnd, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState, type TaskTrigger, type UnreadEnd } from "../task/contract.ts";
+import { askedBy, DIFF_UNREAD_MAX, HARNESS_KINDS, INFRA_LAYERS, isIssueReview, WORK_TRIES_MAX, type CannotBlock, type FailedEnd, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState, type TaskTrigger, type UnreadEnd } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import * as itemData from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
@@ -1032,7 +1032,7 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
  * runs and asks about. Any other recommendation, or a question (`asks`), comes back to the person.
  */
 function reviewEnds(row: ItemRow, task: Task, result: TaskResult, asks: boolean): void {
-  if (row.afterReview === null || task.kind !== "review" || task.scope !== (row.kind === "pr" ? "full" : "issue")) return;
+  if (row.afterReview === null || (row.kind === "pr" ? task.kind !== "review" || task.scope !== "full" : !isIssueReview(task))) return;
   const then = row.afterReview;
   row.afterReview = null;
   if (then === "fix-up" || asks || row.goal !== "review") return;

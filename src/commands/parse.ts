@@ -2,7 +2,8 @@
 // (design 5.2). Everything else comes back `ambiguous` and goes to the chat router (read.ts), which reads it in full; prose is
 // never scanned for command words.
 //
-//   merge / review and merge / hold   a skill name, alias or listed sequence: commands joined by commas, `and` or `then`;
+//   merge / review and merge / hold   a skill name, alias or listed sequence: commands joined by commas, `and` or `then`
+//   investigate and implement         (investigate, implement and merge);
 //                                     `it` after a command word is the item (plan it, then implement it)
 //   fix 1 and 3, drop 2, then merge   plan parts by number
 //   urgent / weight 8                 a weight, alone or beside commands
@@ -437,7 +438,7 @@ function bareCommand(low: string): CommandPart | null {
 }
 
 /** Work that runs before a merge, never after it. */
-const AFTER_MERGE: ReadonlySet<string> = new Set(["review", "plan", "implement", "fix-up", "fix"]);
+const AFTER_MERGE: ReadonlySet<string> = new Set(["review", "investigate", "plan", "implement", "fix-up", "fix"]);
 
 /** The item as a command word's object: "plan it", "implement it". */
 const OBJECT = /\s+it$/;

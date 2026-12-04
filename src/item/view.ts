@@ -6,6 +6,7 @@ import type { Task } from "../task/contract.ts";
 import { ciMedianMsOf, fullReviewedAtHead, issueOfPr, loadItemRow, loadItemRows, openQuestion, eventLines } from "../data/item/index.ts";
 import { liveTasks, planTasksOf, runsOf } from "../data/task/index.ts";
 import { currentPlan, planRevisions } from "../task/plan.ts";
+import { newestInvestigation } from "../task/investigate.ts";
 import { liveBoundCalls, loadWorkspaces } from "../data/build/index.ts";
 import { loadQueue } from "../data/runners/index.ts";
 import { queueViewIn, type QueuedCall } from "../remote/queue-view.ts";
@@ -163,7 +164,7 @@ export async function views(db: Db, items: ItemKey[], o: ViewOptions = {}, loade
 }
 
 /** The view from loaded rows. Pure. */
-/** `planTasks`: an issue's plan tasks and issue reviews with a result (planTasksOf), for its plan. */
+/** `planTasks`: an issue's plan tasks and issue reviews with a result (planTasksOf), for its plan and its investigation. */
 export function viewOf(o: { row: ItemRow; question: Question | null; task: Task | null; runner: string | null; held?: string | null; queue: View["queue"]; link: View["link"]; history: EventLine[]; planTasks?: Task[]; now: string; ciMedianMs: number | null; reviewed?: boolean; wait?: View["wait"] }): View {
   const { row, question, task } = o;
   const history = [...o.history].sort((a, b) => a.id - b.id);
@@ -172,6 +173,7 @@ export function viewOf(o: { row: ItemRow; question: Question | null; task: Task 
   const said = stateSaid(row, { question, task, runner: o.runner, held: o.held ?? null });
   const last = planRevisions(o.planTasks ?? []).at(-1) ?? null;
   const current = currentPlan(o.planTasks ?? []);
+  const inv = newestInvestigation(o.planTasks ?? []);
   const open = row.state !== "merged" && row.state !== "closed";
   return {
     item: row.item,
@@ -202,6 +204,7 @@ export function viewOf(o: { row: ItemRow; question: Question | null; task: Task 
     link: o.link,
     plan: last ? { rev: last.rev, head: last.head, plan: last.plan, current: current?.taskId === last.taskId } : null,
     planned: row.kind === "issue" && open && row.goal !== null && current !== null && row.prNumber === null,
+    investigation: inv ? { taskId: inv.taskId, head: o.planTasks?.find((x) => x.id === inv.taskId)?.headAtStart ?? null, investigation: inv.investigation } : null,
     history: history.map((h) => ({ at: h.at, kind: h.kind, actor: h.actor, line: h.line })),
   };
 }

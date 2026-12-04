@@ -6,7 +6,7 @@ import { trackedDep } from "../owners.ts";
 import { AUTO_RULE, itemId, proposalOf, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN, type By, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type OffDefaultPin, type Part, type Question, type Recommendation } from "../item/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import { ownedBy } from "../owners.ts";
-import { pushesOf, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
+import { isIssueReview, pushesOf, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
 import type { Command } from "./contract.ts";
 import { partsMatching } from "./parts.ts";
 
@@ -241,6 +241,9 @@ export function applicable(row: ItemRow, commands: Command[], linked: readonly L
   const words = commands.filter((c) => c.word !== "weight");
   for (const c of commands) {
     switch (c.word) {
+      case "review":
+        if (c.investigate && row.kind === "pr") return no(t("{ref} is a pull request; investigate is for issues. Send review.", { ref }));
+        break;
       case "implement":
         if (row.kind === "pr") return no(t("{ref} is a pull request; implement is for issues. Send merge or review.", { ref }));
         break;
@@ -386,6 +389,21 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
     trigger: { ...(preset ? { preset, ...repinOf(instruction, o.tracked) } : {}), replyTo, ...(o.said ? { said: o.said } : {}), ...(chose !== undefined ? { chose } : {}) },
     requestedBy: by, headAtStart: o.head,
   });
+  /**
+   * `investigate` on an issue: the investigation of the bug is queued at once, whatever the issue's classification and whether an
+   * issue review ended already; a live issue review gives way to it, and a live investigation goes on. The item's review is then
+   * that investigation (IssueFacts.investigates), so its retries investigate too.
+   */
+  const investigation = (): void => {
+    if (row.kind !== "issue") return;
+    const live = o.live.readOnly.filter((x) => isIssueReview(x.task) && !replaced.includes(x.task.id));
+    if (live.some((x) => x.task.scope === "investigate") || tasks.some((x) => x.kind === "review" && x.scope === "investigate")) return;
+    replaced.push(...live.map((x) => x.task.id));
+    tasks.push({
+      item: row.item, kind: "review", scope: "investigate", pushes: pushesOf("review", "investigate"), instruction: null,
+      trigger: { replyTo, ...(o.said ? { said: o.said } : {}) }, requestedBy: by, headAtStart: o.head,
+    });
+  };
   // A hold, backlog, release or close also stops a carry that has not ended (ItemRow.carry); an ended one stays at its head.
   const clearWork = (): void => {
     all = true;
@@ -403,6 +421,11 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         start("review");
         r.approved = null;
         r.fullReview = false;
+        if (c.investigate && row.kind === "issue") {
+          investigation();
+          lines.push(t("Investigation started by {login}: AutoCraft reproduces the bug, finds its root cause and writes a failing test; it comes back with one recommendation.", who));
+          break;
+        }
         lines.push(t("Review started by {login}; it comes back with one recommendation.", who));
         break;
       case "merge":
@@ -421,15 +444,22 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         break;
       case "implement": {
         // `review and implement`: the issue review runs first, and the reducer starts the implementation when it recommends one. A
-        // review that has ended already is acted on now: its recommendation implements, or comes back to the person.
-        const ended = c.reviewFirst === true && reviewEnded;
+        // review that has ended already is acted on now: its recommendation implements, or comes back to the person. `investigate and
+        // implement` always investigates first: the implementation goes on when the investigation reproduces the bug.
+        const investigates = c.investigate === true && c.reviewFirst === true && row.kind === "issue";
+        const ended = c.reviewFirst === true && reviewEnded && !investigates;
         const recommended = ended ? recommendedImplement(o.reviewed?.recommendation) : null;
         const reviews = c.reviewFirst === true && !recommended;
         start(reviews ? "review" : "implement");
         if (reviews && !ended) r.afterReview = "implement";
         r.approved = c.thenMerge ? keepApproval() : null;
         r.parts = withInstructions(withInstructions(r.parts, c.instructions), recommended?.instructions);
-        if (ended && !recommended) lines.push(t("The issue review is done and recommends something other than implementing it: it comes back to you with its recommendation."));
+        if (investigates) {
+          investigation();
+          lines.push(c.thenMerge
+            ? t("Investigation started by {login}; AutoCraft implements the fix if the investigation reproduces the bug, and the pull request merges when its review finds no blocker. Any other outcome comes back to you.", who)
+            : t("Investigation started by {login}; AutoCraft implements the fix if the investigation reproduces the bug, and the pull request comes back with one recommendation. Any other outcome comes back to you.", who));
+        } else if (ended && !recommended) lines.push(t("The issue review is done and recommends something other than implementing it: it comes back to you with its recommendation."));
         else if (reviews) {
           lines.push(c.thenMerge
             ? t("Review started by {login}; AutoCraft implements the issue if the review recommends it, and the pull request merges when its review finds no blocker. Any other recommendation comes back to you.", who)
@@ -448,14 +478,17 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           // `review and plan`: the issue review runs first, and the issue is planned when it recommends implementing; the plan comes
           // back to the person. A review that has ended already is acted on now, as for `review and implement`. With the merge
           // approved too, a yes to the plan implements and merges it.
-          const ended = reviewEnded;
+          const investigates = c.investigate === true && row.kind === "issue";
+          const ended = reviewEnded && !investigates;
           const recommended = ended ? recommendedImplement(o.reviewed?.recommendation) : null;
           start("review");
           r.approved = c.thenMerge ? keepApproval() : null;
           r.fullReview = false;
           if (!ended || recommended) r.afterReview = "plan";
           r.parts = withInstructions(withInstructions(r.parts, c.instructions), recommended?.instructions);
-          lines.push(!ended ? t("Review started by {login}; AutoCraft plans the issue if the review recommends implementing it, and comes back with the plan. Any other recommendation comes back to you.", who)
+          if (investigates) investigation();
+          lines.push(investigates ? t("Investigation started by {login}; AutoCraft plans the fix if the investigation reproduces the bug, and comes back with the plan. Any other outcome comes back to you.", who)
+            : !ended ? t("Review started by {login}; AutoCraft plans the issue if the review recommends implementing it, and comes back with the plan. Any other recommendation comes back to you.", who)
             : recommended ? t("The issue review recommends implementing it: AutoCraft plans it and comes back with the plan.")
             : t("The issue review is done and recommends something other than implementing it: it comes back to you with its recommendation."));
           if (c.thenMerge) lines.push(t("Approved for merge by {login}: a yes to the plan implements it, and the pull request merges when its review finds no blocker.", { login: r.approved!.login }));

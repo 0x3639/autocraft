@@ -118,7 +118,7 @@ export const STAGES: StageDef[] = [
       { model: "jev", use: "Reads free-form answers and commands first" },
     ],
     promptIds: [
-      "item.session", "task.review.full", "task.review.delta", "task.review.final", "task.review.post-merge", "task.review.issue",
+      "item.session", "task.review.full", "task.review.delta", "task.review.final", "task.review.post-merge", "task.review.issue", "task.investigate",
       "task.fix", "task.ci-fix", "task.conflict", "task.implement", "task.do", "interactive.ask", "task.push-check", "takeover.classify", "takeover.proof",
     ],
     promptStage: "Item work",
