@@ -40,7 +40,7 @@ export type KPod = {
 export type KPvc = { metadata: { name: string; labels?: Record<string, string>; deletionTimestamp?: string } };
 export type KNode = {
   metadata: { name: string; labels?: Record<string, string> };
-  spec?: { unschedulable?: boolean };
+  spec?: { unschedulable?: boolean; taints?: { key: string; value?: string; effect: string }[] };
   status?: { conditions?: { type: string; status: string; lastTransitionTime?: string }[]; allocatable?: Record<string, string> };
 };
 export type KResourceQuota = { metadata: { name: string }; status?: { hard?: Record<string, string>; used?: Record<string, string> } };
