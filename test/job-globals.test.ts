@@ -245,6 +245,7 @@ const ALLOWED: Record<string, string> = {
   "sandbox/workspace.ts:commands": TABLE,
   "task/gate.ts:gateDeps": TABLE,
   "task/kinds/autorepin.ts:repinDeps": TABLE,
+  "task/takeover.ts:takeoverDeps": TABLE,
   "task/kinds/ci-fix.ts:ciFixKind": TABLE,
   "task/kinds/conflict.ts:conflictKind": TABLE,
   "task/kinds/do.ts:doKind": TABLE,
