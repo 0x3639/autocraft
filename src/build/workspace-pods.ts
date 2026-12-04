@@ -334,14 +334,18 @@ export const buildSelector = (id: number, n?: number): string =>
  * The build pod's command, `$1` the helper, `$2` the file its stdin comes from (/dev/null without one) and the rest `ws run`'s
  * arguments. A display of its own starts first when the image has Xvfb, as the workspace pod's `ws init` starts one, so tests
  * that open a window run as they do in the workspace. `ws run` runs the call in the foreground, so the pod ends when the
- * command does; its own exit status is non-zero only when it could not run the call.
+ * command does; its own exit status is non-zero only when it could not run the call. The shell is the container's first
+ * process: SIGTERM (the pod deleted) kills the command's process group through `ws kill`, which a signal to `ws run` alone
+ * would not reach (the command runs in a session of its own).
  */
-export const BUILD_SH = `ws=$1; in=$2; shift 2
+export const BUILD_SH = `ws=$1; in=$2; n=$3; shift 2
 if command -v Xvfb >/dev/null 2>&1; then
   setsid Xvfb :0 -screen 0 2880x1800x24 -dpi 96 -nolisten tcp -noreset </dev/null >/dev/null 2>&1 &
   i=0; while [ ! -S /tmp/.X11-unix/X0 ] && [ $i -lt 40 ]; do sleep 0.05; i=$((i + 1)); done
 fi
-"$ws" run "$@" <"$in"
+trap '"$ws" kill "$n" >/dev/null 2>&1; exit 143' TERM INT
+"$ws" run "$@" <"$in" &
+wait $!
 rc=$?
 [ "$in" = /dev/null ] || rm -f "$in"
 exit $rc`;

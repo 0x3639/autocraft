@@ -92,8 +92,8 @@ export function metricsCpuM(q: string | undefined): number {
 export interface KubeApi {
   listPods(ns: string, selector: string): Promise<KPod[]>;
   createPod(ns: string, pod: object): Promise<void>;
-  /** A pod that is already gone counts as deleted. */
-  deletePod(ns: string, name: string): Promise<void>;
+  /** A pod that is already gone counts as deleted. `graceSec`: its termination grace (default 5 s; 0 kills it at once). */
+  deletePod(ns: string, name: string, opts?: { graceSec?: number }): Promise<void>;
   /**
    * A container's output, at most `limitBytes` from its start, or from `sinceTime` (RFC 3339, whole seconds: the lines
    * stamped at or after it). `timestamps` puts each line's RFC 3339 nanosecond time and a space before it.
@@ -124,7 +124,7 @@ export function guardedApi(api: KubeApi, guard: () => Promise<void>): KubeApi {
   return {
     ...api,
     createPod: async (ns, pod) => (await guard(), await api.createPod(ns, pod)),
-    deletePod: async (ns, name) => (await guard(), await api.deletePod(ns, name)),
+    deletePod: async (ns, name, opts) => (await guard(), await api.deletePod(ns, name, opts)),
     createPvc: async (ns, pvc) => (await guard(), await api.createPvc(ns, pvc)),
     deletePvc: async (ns, name) => (await guard(), await api.deletePvc(ns, name)),
     exec: async (ns, pod, container, argv, opts) => (await guard(), await api.exec(ns, pod, container, argv, opts)),
@@ -242,7 +242,7 @@ export function kubeApi(conn: KubeConn | (() => KubeConn)): KubeApi & ConfigMapA
   return {
     listPods: async (ns, selector) => (JSON.parse(await call("GET", `${pods(ns)}?labelSelector=${enc(selector)}`)) as { items: KPod[] }).items,
     createPod: async (ns, pod) => void (await call("POST", pods(ns), pod)),
-    deletePod: (ns, name) => call("DELETE", `${pods(ns)}/${enc(name)}?gracePeriodSeconds=5`).then(() => {}, gone),
+    deletePod: (ns, name, opts) => call("DELETE", `${pods(ns)}/${enc(name)}?gracePeriodSeconds=${Math.max(0, Math.floor(opts?.graceSec ?? 5))}`).then(() => {}, gone),
     resizePodCpu: async (ns, name, container, cpu) => JSON.parse(await call("PATCH", `${pods(ns)}/${enc(name)}/resize`,
       { spec: { containers: [{ name: container, resources: { requests: { cpu } } }] } }, "application/json", "application/strategic-merge-patch+json")) as KPod,
     podLog: (ns, name, container, limitBytes, opts) => call("GET", `${pods(ns)}/${enc(name)}/log?container=${enc(container)}&limitBytes=${Math.max(1, limitBytes)}${opts?.timestamps ? "&timestamps=true" : ""}${opts?.sinceTime ? `&sinceTime=${enc(opts.sinceTime)}` : ""}`, undefined, "*/*"),

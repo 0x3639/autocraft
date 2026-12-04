@@ -9,7 +9,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { createEnv, envSettings } from "../src/build/envs.ts";
-import type { ExecOptions, ExecResult, KPod, KubeApi } from "../src/build/kube-api.ts";
+import { KubeError, type ExecOptions, type ExecResult, type KPod, type KubeApi } from "../src/build/kube-api.ts";
 import { quantity } from "../src/build/pods.ts";
 import { WS_POD_PATH } from "../src/build/workspace.ts";
 import { heavyCpuM } from "../src/build/workspace-cpu.ts";
@@ -46,6 +46,8 @@ class BuildKube implements Partial<KubeApi> {
   builds = new Map<string, KPod>();
   /** List reads a build pod stays unscheduled for. */
   pendingReads = 2;
+  /** Creates the namespace's quota refuses before one goes through. */
+  quotaRefusals = 0;
   async listPods(_ns: string, selector: string): Promise<KPod[]> {
     if (!selector.includes("workspace-build")) return [{ metadata: { name: "ws-1", labels: { "craft.build/workspace": "1" } }, status: { phase: "Running" } } as KPod];
     const call = /build-call=(\d+)/.exec(selector)?.[1];
@@ -54,6 +56,7 @@ class BuildKube implements Partial<KubeApi> {
     return pods;
   }
   async createPod(_ns: string, pod: object): Promise<void> {
+    if (this.quotaRefusals > 0 && this.quotaRefusals--) throw new KubeError(403, "pods \"x\" is forbidden: exceeded quota: craft-builds, requested: cpu=4");
     const spec = pod as Spec;
     this.created.push(spec);
     this.builds.set(spec.metadata.name, {
@@ -79,7 +82,7 @@ class BuildKube implements Partial<KubeApi> {
   }
   async resizePodCpu(): Promise<KPod> {
     this.resized++;
-    throw new Error("the workspace pod must not be resized");
+    throw new Error("resize refused in this test");
   }
   async deletePod(_ns: string, name: string): Promise<void> {
     this.builds.delete(name);
@@ -172,4 +175,37 @@ test("a foreground command still waiting for room at its bound goes on in the ba
   let st = await call("shell_status", { id, wait_sec: 5 });
   for (let i = 0; i < 10 && /^(running|waiting|the build pod)/.test(st.text); i++) st = await call("shell_status", { id, wait_sec: 2 });
   assert.match(st.text, /^exited 4 after .*\nchecked/, st.text);
+});
+
+const shellCall = async (args: Record<string, unknown>) => await new WorkspaceSession(db, api, ws).call("shell", args, Number((await db.get(db.k.insertInto("workspace_calls")
+  .values({ workspace_id: ws, tool: "shell", args: JSON.stringify(args), state: "queued", created_at: new Date().toISOString() }).returning("id")))!.id));
+
+test("a background heavy command behind the workspace's other build pod is refused at once", async () => {
+  kube.builds.set("ws-1-build-9999", { metadata: { name: "ws-1-build-9999", labels: { "craft.build/workspace-build": "1", "craft.build/build-call": "9999" } }, spec: { nodeName: "node-a" }, status: { phase: "Running" } });
+  const before = kube.created.length;
+  const from = Date.now();
+  const r = await shellCall({ command: "sh ./ci.sh", background: true });
+  kube.builds.delete("ws-1-build-9999");
+  assert.ok(r.isError && /^not run: the workspace's other build command/.test(r.text), r.text);
+  assert.ok(Date.now() - from < 1500, "no wait");
+  assert.equal(kube.created.length, before);
+});
+
+test("a pod the namespace's quota refuses is a named wait, made once the quota lets it", async () => {
+  kube.quotaRefusals = 2;
+  kube.pendingReads = 0;
+  const r = await shellCall({ command: "sh ./ci.sh", timeout_sec: 60 });
+  assert.match(r.text, /^exited 3 after/, r.text);
+  assert.match(r.text, /waiting for build quota/, "the wait is named");
+  assert.equal(kube.quotaRefusals, 0);
+});
+
+test("commands that start a server, send work to the background or ask for the workspace stay in the workspace pod", async () => {
+  const before = kube.created.length;
+  for (const args of [{ command: "sh ./ci.sh & wait" }, { command: "cargo run --bin app" }, { command: "sh ./ci.sh", in_workspace: true }]) {
+    const r = await shellCall({ ...args, timeout_sec: 30 });
+    assert.ok(!/build pod/.test(r.text), r.text);
+  }
+  assert.equal(kube.created.length, before, "no build pod");
+  assert.ok(kube.resized > 0, "the heavy ones were raised in place");
 });

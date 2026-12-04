@@ -391,11 +391,9 @@ cmd_kill() {
   if [ -f "$CALLS/$n.host" ]; then
     if [ "$(cat "$CALLS/$n.host" 2>/dev/null)" = "$(host_name)" ]; then
       pf=$CALLS/$n.rpid
-    elif [ ! -f "$CALLS/$n.exit" ]; then
+    else
       # The call ran in a build pod that is gone (the job kills a live one there): it ended with that pod.
-      : >"$CALLS/$n.killed"
-      now_ms >"$CALLS/$n.end"
-      echo 137 >"$CALLS/$n.exit.tmp" && mv "$CALLS/$n.exit.tmp" "$CALLS/$n.exit"
+      mark_killed "$n"
     fi
   fi
   if [ ! -f "$CALLS/$n.exit" ]; then
@@ -632,6 +630,30 @@ stop_all() {
 }
 
 # stop: stops the calls and apps still running, `WS ok stopped`.
+# Marks call $1 killed (exit 137) unless it has an exit; a call that never started gets its start too.
+mark_killed() {
+  [ -f "$CALLS/$1.exit" ] && return 0
+  [ -f "$CALLS/$1.start" ] || now_ms >"$CALLS/$1.start"
+  : >"$CALLS/$1.killed"
+  now_ms >"$CALLS/$1.end"
+  echo 137 >"$CALLS/$1.exit.tmp" && mv "$CALLS/$1.exit.tmp" "$CALLS/$1.exit"
+}
+
+# mark-killed <n>: the job deleted the build pod that ran or was to run call n; marks it killed and prints its status.
+cmd_mark_killed() {
+  [ $# -eq 1 ] || die usage 2 "mark-killed <n>"
+  is_pos "$1" || die usage 2 "call number must be a positive integer"
+  mkdir -p "$CALLS" || die io 2 "cannot create $CALLS"
+  mark_killed "$1"
+  status_header "$1"
+}
+
+# features: what this helper supports, `WS ok <feature>...`; `build-pod`: run --build-pod, mark-killed, and kill that never
+# signals a build pod's call from another pod.
+cmd_features() {
+  printf 'WS ok build-pod\n'
+}
+
 cmd_stop() {
   [ $# -eq 0 ] || die usage 2 "stop takes no arguments"
   stop_all
@@ -949,7 +971,7 @@ EOF
   image_out "shot $app $win $wx $wy $ww $wh" "$full" "$m"
 }
 
-[ $# -ge 1 ] || die usage 2 "ws <init|run|status|kill|put|untar|reseed|stop|read|image|cat|rg|app-start|app-stop|shot>"
+[ $# -ge 1 ] || die usage 2 "ws <init|run|status|kill|put|untar|reseed|stop|mark-killed|features|read|image|cat|rg|app-start|app-stop|shot>"
 sub=$1; shift
 case $sub in
   init) cmd_init "$@" ;;
@@ -960,6 +982,8 @@ case $sub in
   untar) cmd_untar "$@" ;;
   reseed) cmd_reseed "$@" ;;
   stop) cmd_stop "$@" ;;
+  mark-killed) cmd_mark_killed "$@" ;;
+  features) cmd_features "$@" ;;
   read) cmd_read "$@" ;;
   image) cmd_image "$@" ;;
   cat) cmd_cat "$@" ;;
