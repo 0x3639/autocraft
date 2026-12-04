@@ -5410,6 +5410,7 @@ export const CLI_COMMANDS = [
   { path: ["repos", "merge-check"], tool: "set_merge_check", args: ["repo", "on"], usage: "<repo> on|off", summary: "post AutoCraft's merge check on a repository's pull requests, or stop", why: repoWhy, needs: N_REPO },
   { path: ["repos", "resume-breaker"], tool: "resume_breaker", args: ["breaker"], usage: "merge:<repo>|outside-surge", summary: "resume a tripped circuit breaker (outside-surge: operators only)", why: repoWhy, needs: N_REPO, example: `autocraft repos resume-breaker merge:designcraft` },
   { path: ["stats"], tool: "stats", usage: "", summary: "items per state and repository, tasks running now, and the last 7 days of tasks" },
+  { path: ["overview"], tool: "overview", usage: "", summary: "AutoCraft health: capacity, flow of work, throughput, merge trains, queues and service" },
   { path: ["tokens"], tool: "list_tokens", usage: "", summary: "your MCP Connector tokens" },
   { path: ["tokens", "revoke"], tool: "revoke_token", args: ["id"], usage: "<id>", summary: "revoke one of your tokens (make one on the Connect page)" },
   { path: ["runners"], tool: "list_runners", usage: "", summary: "your Task Runners: id, name, machine, readiness, last seen, Max calls at once" },

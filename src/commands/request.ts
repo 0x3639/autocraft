@@ -238,14 +238,18 @@ function trackedRepo(tracked: ReadonlySet<string>, written: string): string | nu
  * instructions, run as a `do` task, beside `implement` the implementation's instructions, and on a planned issue (`planned`) the
  * changes to its plan, a new revision of it. `review` beside `merge` is
  * `review and merge`; `implement` beside it is `implement and merge`, and after `review` it is `review and implement`. `plan` is
- * `review and plan`, and beside `merge` it carries the merge approval to the plan's question.
+ * `review and plan`, and beside `merge` it carries the merge approval to the plan's question. `investigate` is a review that
+ * investigates a bug: alone a review, beside implement or plan their review first, and beside merge alone `investigate, implement
+ * and merge`.
  */
 export function commandsOf(p: Exclude<Parsed, { kind: "ambiguous" }>, o: { repo: string; parts: readonly Part[] | null; planned?: boolean }): Command[] {
   if (p.kind === "yes") return [{ word: "yes" }, ...(p.weight === undefined ? [] : [{ word: "weight", weight: p.weight } as const])];
   const words = new Set(p.parts.map((x) => x.word));
-  const implementing = words.has("implement");
   const order = p.parts.map((x) => x.word);
-  const reviewFirst = words.has("review") && order.indexOf("review") < order.indexOf("implement");
+  const investigate = words.has("investigate");
+  // `investigate and merge` on an issue is `investigate, implement and merge`: an issue merges through its implementation.
+  const implementing = words.has("implement") || (investigate && words.has("merge") && !words.has("plan"));
+  const reviewFirst = investigate || (words.has("review") && order.indexOf("review") < order.indexOf("implement"));
   // `review and plan`: the plan takes the review, and a merge beside it the plan's approval, so the review still runs; with
   // implement beside it, implement already plans first.
   const planning = words.has("plan") && !implementing;
@@ -260,13 +264,18 @@ export function commandsOf(p: Exclude<Parsed, { kind: "ambiguous" }>, o: { repo:
   const instructions: string[] = [];
   for (const x of p.parts as CommandPart[]) {
     switch (x.word) {
-      case "review": if (!words.has("merge") && !implementing && !planning && !fixUpReviews) out.push({ word: "review" }); break;
-      case "plan": if (planning) out.push({ word: "plan", reviewFirst: true, ...(words.has("merge") ? { thenMerge: true as const } : {}) }); break;
-      case "no-merge": if (!words.has("review") && !implementing && !planning) out.push({ word: "review" }); break;
+      case "review": if (!investigate && !words.has("merge") && !implementing && !planning && !fixUpReviews) out.push({ word: "review" }); break;
+      case "investigate":
+        if (planning) break;
+        if (!implementing) out.push({ word: "review", investigate: true });
+        else if (!words.has("implement")) out.push({ word: "implement", thenMerge: true, reviewFirst: true, investigate: true });
+        break;
+      case "plan": if (planning) out.push({ word: "plan", reviewFirst: true, ...(investigate ? { investigate: true as const } : {}), ...(words.has("merge") ? { thenMerge: true as const } : {}) }); break;
+      case "no-merge": if (!words.has("review") && !investigate && !implementing && !planning) out.push({ word: "review" }); break;
       case "merge": if (!implementing && !planning) out.push({ word: "merge", fullReview: words.has("review") }); break;
       case "implement":
         if (x.args) instructions.push(x.args);
-        out.push({ word: "implement", thenMerge: words.has("merge"), ...(reviewFirst ? { reviewFirst: true as const } : {}) });
+        out.push({ word: "implement", thenMerge: words.has("merge"), ...(reviewFirst ? { reviewFirst: true as const } : {}), ...(investigate ? { investigate: true as const } : {}) });
         break;
       case "fix-up": out.push({ word: "fix", parts: null }); break;
       case "fix": {
@@ -274,7 +283,7 @@ export function commandsOf(p: Exclude<Parsed, { kind: "ambiguous" }>, o: { repo:
         // `plan: <words>`: the words are the plan's own, as `implement: <words>` are the implementation's.
         if (planning && x.colon) {
           const at = out.findIndex((c) => c.word === "plan");
-          const plan: Command = { word: "plan", instructions: x.text ?? x.part, ...(words.has("merge") ? { thenMerge: true as const } : {}) };
+          const plan: Command = { word: "plan", instructions: x.text ?? x.part, ...(investigate ? { reviewFirst: true as const, investigate: true as const } : {}), ...(words.has("merge") ? { thenMerge: true as const } : {}) };
           if (at >= 0) out[at] = plan; else out.push(plan);
           break;
         }

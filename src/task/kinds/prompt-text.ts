@@ -31,10 +31,13 @@ function treeLines(i: SessionInput, merged?: { branch: string; sha: string; batc
   ];
 }
 
+/** The catalogue prompt of a review scope: `task.review.<scope>`, and `task.investigate` for the investigation of a bug. */
+export const reviewPromptId = (scope: ReviewScope): TaskPromptId => (scope === "investigate" ? "task.investigate" : `task.review.${scope}`);
+
 /** The catalogue prompt a task's turns run: the review's scope, or the kind's own; null for a kind that runs no model. */
 export function taskPromptId(task: Pick<Task, "kind" | "scope">): TaskPromptId | null {
   switch (task.kind) {
-    case "review": return `task.review.${(REVIEW_SCOPES as readonly unknown[]).includes(task.scope) ? task.scope as ReviewScope : "full"}`;
+    case "review": return reviewPromptId((REVIEW_SCOPES as readonly unknown[]).includes(task.scope) ? task.scope as ReviewScope : "full");
     case "fix": case "ci-fix": case "conflict": case "implement": case "plan": case "do": return `task.${task.kind}`;
     case "update": return null;
   }

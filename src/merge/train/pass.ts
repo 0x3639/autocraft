@@ -204,7 +204,7 @@ async function cutOver(ctx: PassCtx, train: Train): Promise<Train> {
   for (const c of old) {
     try { await ctx.ci.close(c, CUTOVER_NOTE); } catch (e) { ctx.log(`  ${c.branch}: not closed: ${errorOf(e)}; the sweep closes it`); }
   }
-  await updateCars(ctx.db, ctx.repo, old.map((c) => ({ id: c.id, at, set: { state: "superseded", summary: CUTOVER_NOTE }, onlyIf: ACTIVE_BATCH })));
+  await updateCars(ctx.db, ctx.repo, old.map((c) => ({ id: c.id, at, set: { state: "superseded", summary: CUTOVER_NOTE, rebuildReason: "cutover" }, onlyIf: ACTIVE_BATCH })));
   for (const c of old) for (const m of c.members) await ctx.emit({ kind: "left-car", item: key(ctx.repo, m.number), car: c.id, reason: CUTOVER_NOTE });
   ctx.log(`merge ${ctx.repo}: ${old.length} car${old.length === 1 ? "" : "s"} from before the train superseded`);
   return { ...train, cars: train.cars.filter((c) => c.burstId !== null) };
@@ -229,7 +229,7 @@ async function startPending(ctx: PassCtx, train: Train, rebuild: RebuildOptions)
     if (car.state !== "checking" || car.pr || car.summary === SINGLE_NOTE || car.tip === car.base) continue;
     const gone = car.members.filter((m) => queued.get(m.number) !== m.head);
     if (gone.length) {
-      return await rebuildFrom(ctx, train, idx, car.base, `${gone.map((m) => `#${m.number}`).join(", ")} left the merge queue before the car's CI started`, { ...rebuild, drop: new Set(gone.map((m) => m.number)) });
+      return await rebuildFrom(ctx, train, idx, car.base, { text: `${gone.map((m) => `#${m.number}`).join(", ")} left the merge queue before the car's CI started`, cause: "left" }, { ...rebuild, drop: new Set(gone.map((m) => m.number)) });
     }
     // A car built with a repin waiting starts once the repin commit is its tip.
     const p = await loadCarRepin(ctx.db, ctx.repo, car.tip) ? await advanceRepin(await repinEnvFor(ctx, car.root, rebuild.who), car.tip) : { kind: "none" as const };
@@ -257,7 +257,7 @@ async function startPending(ctx: PassCtx, train: Train, rebuild: RebuildOptions)
     if (r.error === TIP_MISSING) {
       // Pushing again cannot bring the tip back; a rebuild on the same base makes the same commit again.
       const missing = await baseMissing(ctx, stackOf(train), idx);
-      if (!missing) return await rebuildFrom(ctx, train, idx, car.base, TIP_MISSING, rebuild);
+      if (!missing) return await rebuildFrom(ctx, train, idx, car.base, { text: TIP_MISSING, cause: "silent" }, rebuild);
       why = `${TIP_MISSING}, and ${missing}`;
     }
     // A member that left or lost its grant shows in the queue by the next pass, which rebuilds without it.
@@ -266,7 +266,7 @@ async function startPending(ctx: PassCtx, train: Train, rebuild: RebuildOptions)
       await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { state: "failed", summary }, onlyIf: ACTIVE_BATCH }]);
       for (const m of car.members) await ctx.emit({ kind: "left-car", item: key(ctx.repo, m.number), car: car.id, reason: summary });
       ctx.log(`  ${car.branch}: ${summary}`);
-      return await rebuildFrom(ctx, { ...train, cars: train.cars.filter((c) => c.id !== car.id) }, idx, car.base, `the car below ended: ${summary}`, rebuild);
+      return await rebuildFrom(ctx, { ...train, cars: train.cars.filter((c) => c.id !== car.id) }, idx, car.base, { text: `the car below ended: ${summary}`, cause: "below" }, rebuild);
     }
     await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { summary: `CI not started (start try ${tries + 1}): ${why}`.slice(0, 400) }, onlyIf: ACTIVE_BATCH }]);
     ctx.log(`  ${car.branch}: its CI did not start (try ${tries + 1}): ${why}`);
@@ -303,7 +303,7 @@ export async function repinFailed(ctx: PassCtx, train: Train, idx: number, car: 
   const text = repinFailedText(p.plan, p.why);
   const drop = new Set(p.plan.movers.filter((n) => car.members.some((m) => m.number === n)));
   ctx.log(`  ${car.branch}: ${text}`);
-  const after = await rebuildFrom(ctx, train, idx, car.base, text, { ...rebuild, drop });
+  const after = await rebuildFrom(ctx, train, idx, car.base, { text, cause: "left" }, { ...rebuild, drop });
   const asked = p.failures >= 2 ? car.members.find((m) => drop.has(m.number)) : undefined;
   if (asked) await ctx.emit({ kind: "refused", item: key(ctx.repo, asked.number), head: asked.head, reason: text, canClear: false, repin: true });
   return after;
@@ -334,7 +334,7 @@ async function readCars(ctx: PassCtx, train: Train, rebuild: RebuildOptions): Pr
     if (r.state === "none") {
       const v = silentCar(car, ctx.params.ciMs, ctx.now);
       if (v.kind === "wait") { await note(ctx, car, v.note); continue; }
-      if (v.kind === "rebuild") return { train: await rebuildFrom(ctx, train, idx, car.base, v.note, { ...rebuild, silent: true }), readings };
+      if (v.kind === "rebuild") return { train: await rebuildFrom(ctx, train, idx, car.base, { text: v.note, cause: "silent" }, { ...rebuild, silent: true }), readings };
       const first = { runId: 0, job: v.note, at: ctx.now.toISOString() };
       await updateCars(ctx.db, ctx.repo, [{ id: car.id, at: first.at, set: { summary: v.note, firstFailedAt: car.firstFailedAt ?? first.at, failedJob: v.note }, onlyIf: ACTIVE_BATCH }]);
       r = { ...r, state: "failed", first, ended: true };

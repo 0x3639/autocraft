@@ -15,6 +15,7 @@ import { isBotLogin } from "../github/bots.ts";
 import type { Effect } from "../effects/contract.ts";
 import { CI_CHECK_NAME, CI_RERUN_ID } from "../autoci/report.ts";
 import { REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
+import { takeoverText } from "../task/takeover-text.ts";
 
 /** The next step for any item: start a task, merge, one named wait, one question, or done (invariant I6). */
 export function next(facts: Facts): Next {
@@ -210,6 +211,9 @@ function liveTask(f: Facts, task: Task, claimed: boolean): Next {
 
 /** The trigger of the automatic autorepin next() starts: a `do` that routes as a fix-up (design 7.1). */
 export const AUTOREPIN_TRIGGER: TaskTrigger = { preset: "autorepin", routeAs: "fix" };
+
+/** The trigger of a review takeover next() starts (src/task/takeover.ts): a `do` that routes as a fix-up, with the reviews it takes over. */
+export const TAKEOVER_TRIGGER: TaskTrigger = { preset: "takeover", routeAs: "fix" };
 
 /**
  * The red-main PR that carries no change has nothing to merge (design 4.4): once the default branch is green it is closed, and
@@ -604,6 +608,8 @@ export function nextIssue(f: IssueFacts): Next {
       return start(f, "plan", null, {}, "The issue review recommends implementing it: the issue is planned");
     }
     if (f.reviewDone) return { type: "ask", ask: issueRecommendationAsk(f), why: "The issue review is done" };
+    // A bug's review is its investigation: it reproduces the bug, finds the root cause and writes the failing test.
+    if (f.investigates) return start(f, "review", "investigate", {}, "Goal review: the bug is investigated");
     return start(f, "review", "issue", {}, "Goal review: the issue is reviewed");
   }
   const pr = f.implementationPr;
@@ -836,6 +842,12 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "uncovered": return f.kind === "pr" && f.review.lastReviewTaskId === c.taskId;
         // Until a person's merge, new work or answer ends the record (src/commands/apply.ts), or the merge approval goes.
         case "dropped-work": return !!f.row.droppedWork?.length && f.row.approved !== null;
+        // Until none of the reviews the takeover read holds the PR any more: approved, dismissed, or overruled by the reviewer's
+        // own instruction.
+        case "review-objection": case "takeover-unproven": {
+          const ids = new Set((c.detail ?? "").split(",").filter(Boolean));
+          return f.kind === "pr" && (f.merge.changesRequested?.reviews ?? []).some((r) => ids.has(r.id));
+        }
         default: return true;
       }
     case "author-work":
@@ -1359,11 +1371,31 @@ function githubWait(f: Facts, detail: Extract<Wait, { kind: "github" }>["detail"
  * A writer's standing changes-requested review (MergeFacts.changesRequested) holds fix-ups, CI fixes and the merge; the merge
  * approval is kept, and conflict merges and reviews go on. The wait ends when the review is approved or dismissed, or its
  * reviewer gives a command or an answer on the item; a mirror event on the item re-checks it.
+ *
+ * Reviews nobody acts on are taken over (src/task/takeover.ts): the wait names when (`takeoverAt`, the repo's review_takeover_days
+ * after the latest of the reviews and the author's last activity), and comes due then (waitsDue). Once due, a branch far behind the
+ * default branch takes its merge first (`update` with the takeover's trigger, which merges only past TAKEOVER_BEHIND_COMMITS), then
+ * the takeover runs, once for these reviews and this clock: it makes the requested changes and proves them, and the reducer
+ * dismisses the reviews or asks the maintainers. After it the hold stays until the reviews no longer stand.
  */
 function reviewHold(f: PrFacts): Next | null {
   const cr = f.merge.changesRequested;
   if (!cr) return null;
   const reviewer = cr.by.length ? cr.by.join(", ") : undefined;
+  const at = cr.takeoverAt, reviews = cr.reviews ?? [], clock = cr.clock;
+  if (at && clock && reviews.length && !cr.takeover?.ran) {
+    if (f.now < at) {
+      return githubWait(f, { what: "changes-requested", ...(reviewer ? { reviewer } : {}), takeoverAt: at },
+        `${reviewer ?? "A maintainer"} requested changes; AutoCraft takes them over at ${at} unless the author acts first`);
+    }
+    const takeover = { reviews, clock };
+    if (!cr.takeover?.updated) return start(f, "update", null, { takeover }, `${reviewer ?? "A maintainer"}'s review stood since ${clock}: the branch takes the default branch first when it is far behind`);
+    const spec: TaskSpec = {
+      item: f.item, kind: "do", scope: "push", pushes: pushesOf("do", "push"), instruction: takeoverText(reviews),
+      trigger: { ...TAKEOVER_TRIGGER, takeover }, requestedBy: null, headAtStart: f.github.head,
+    };
+    return startSpec(f, spec, `${reviewer ?? "A maintainer"}'s review stood since ${clock} with no activity of the author: AutoCraft makes the requested changes`);
+  }
   return githubWait(f, { what: "changes-requested", ...(reviewer ? { reviewer } : {}) }, `${reviewer ?? "A maintainer"} requested changes`);
 }
 

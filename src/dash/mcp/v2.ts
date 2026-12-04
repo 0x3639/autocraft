@@ -27,6 +27,7 @@ export function viewData(v: View, staff = false): Record<string, unknown> {
     question: v.question ? { id: v.question.id, kind: v.question.kind, text: v.question.text, yes: v.question.yesLine, options: v.question.options } : null,
     parts: v.parts, task: v.task, queue: v.queue, wait: v.wait ? { resource: v.wait.resource, text: v.wait.text, ...(staff && { order: v.wait.order }) } : null, link: v.link ? refOf(v.link) : null,
     ...(v.plan && { plan: { revision: v.plan.rev, head: v.plan.head, current: v.plan.current, ...v.plan.plan } }), planned: v.planned,
+    ...(v.investigation && { investigation: { task: v.investigation.taskId, head: v.investigation.head, ...v.investigation.investigation } }),
     history: historyFor(v.history, staff).slice(-10),
   };
 }

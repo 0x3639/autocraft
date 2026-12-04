@@ -3,7 +3,7 @@ import type { Api } from "../client";
 import { nowMs } from "../../lib/format";
 import { mockRole } from "./mockApi";
 import { parseItemQuery, PRESETS } from "../../../../src/core/item-query.ts";
-import type { CostResponse, HeadlineResponse, HomeResponse, RatesResponse, SpendTotals, ItemEntry, ItemEventsResponse, ItemResponse, ItemsResponse, ItemsRow, CarFeedEntry, QueueCarShape, QueueCheckShape, QueueEntryShape, QueueResponse, QuestionShape, RequestResult, RowFacts, ViewLabel } from "../v2";
+import type { CostResponse, HeadlineResponse, HomeResponse, OverviewResponse, RatesResponse, SpendTotals, ItemEntry, ItemEventsResponse, ItemResponse, ItemsResponse, ItemsRow, CarFeedEntry, QueueCarShape, QueueCheckShape, QueueEntryShape, QueueResponse, QuestionShape, RequestResult, RowFacts, ViewLabel } from "../v2";
 
 const wait = <T,>(v: T, ms = 60) => new Promise<T>((r) => setTimeout(() => r(structuredClone(v)), ms));
 const LABELS: ViewLabel[] = ["Not started", "Working", "Waiting for author", "Waiting", "Needs answer", "On hold", "Backlog", "Merged", "Closed"];
@@ -78,9 +78,21 @@ const PLAN: NonNullable<ItemResponse["plan"]> = {
   },
 };
 
+/** An issue's investigation of its bug as the item page shows it. */
+const INVESTIGATION: NonNullable<ItemResponse["investigation"]> = {
+  taskId: 4101, head: "9c0d1e2f",
+  investigation: {
+    verdict: "confirmed",
+    reproduction: [{ command: "cargo test -p export csv_header", output: "thread 'csv_header' panicked: assertion failed: first line is the header\n  left: \"1,2\"\n right: \"a,b\"" }],
+    rootCause: { text: "The CSV writer starts at the first row and never writes the column names.", locations: [{ file: "src/export/csv.rs", line: 42, evidence: "write_rows iterates rows only; nothing writes table.columns." }] },
+    test: { path: "tests/it/export.rs", content: "#[test]\nfn csv_header() {\n    let out = export_csv(&table(&[\"a\", \"b\"], &[[1, 2]]));\n    assert_eq!(out.lines().next(), Some(\"a,b\"));\n}", command: "cargo test -p export csv_header", output: "test csv_header ... FAILED" },
+    fix: "Write the header from the column names before the first row in the CSV writer.",
+  },
+};
+
 const detail = (r: ItemsRow): ItemResponse => ({
   ...r, head: r.kind === "pr" ? "3f2a1c0" : null, parts: [{ n: 1, title: "Read the trailing byte", state: "planned" }, { n: 2, title: "Add a regression test", state: "planned" }] as never, link: null, canAct: mockRole() !== "viewer", heldOutside: r.item.number === 12040,
-  plan: r.kind === "issue" ? PLAN : null, planned: r.kind === "issue",
+  plan: r.kind === "issue" ? PLAN : null, planned: r.kind === "issue", investigation: r.kind === "issue" ? INVESTIGATION : null,
   wait: r.label === "Waiting" ? { text: "Waiting for a build pod: #7 of 31, all 80 busy.", order: mockRole() === "viewer" ? null : "Order: priority -5, waited 40 min." } : null,
   // One item of each composer state: a runner of the sender's own, other users' Interactive slots all in use, and none. Viewers get none.
   talk: mockRole() === "viewer" ? null : r.item.number === 12025 ? { state: "none", changes: false } : r.item.number === 12040 ? { state: "busy", ahead: 3, changes: false } : { state: "own", changes: true },
@@ -170,6 +182,7 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
       statsHeadline: (days) => wait(mockHeadline(days)),
       statsCost: (days) => (mockRole() === "viewer" ? Promise.reject(new Error("operators and maintainers only")) : wait(mockCost(days))),
       statsRates: (window) => wait(mockRates(window)),
+      overview: () => wait(mockOverview(mockRole() !== "viewer")),
       request: (b) => {
         const text = b.text.trim();
         // Mock: a message containing "fail" shows the failed send.
@@ -292,5 +305,64 @@ function mockRates(window: "24h" | "7d"): RatesResponse {
       const runs = Math.round(per * (hourly ? 1 : 24) * wobble(i, k));
       return { t: new Date(start + i * step).toISOString(), runs, items: Math.round(runs * (s === "triage" ? 4 : 1)), failed: (i + k) % 7 === 3 ? 1 : 0 };
     }) })),
+  };
+}
+
+/** The Overview page's read (src/dash/api/v2/overview.ts): a day with some merges, a queue on photocraft and one car job stuck queued. */
+function mockOverview(staff: boolean): OverviewResponse {
+  const now = nowMs();
+  const ago = (min: number) => new Date(now - min * 60_000).toISOString();
+  const q = (s: string) => `/items?q=${encodeURIComponent(s)}`;
+  const c = (n: number, link: string | null) => ({ n, link });
+  const slots = (total: number, busy: number, avg1h: number, avg24h: number) => ({ total, busy, avg1h, avg24h });
+  const hours = Array.from({ length: 24 }, (_, i) => ({ hour: new Date(now - (24 - i) * 3_600_000).toISOString(), ours: (i * 7) % 4, others: i % 5 === 0 ? 1 : 0 }));
+  const ours = hours.reduce((n, h) => n + h.ours, 0), others = hours.reduce((n, h) => n + h.others, 0);
+  return {
+    now: new Date(now).toISOString(),
+    capacity: {
+      runners: staff ? c(5, "/runner") : null,
+      slots: staff ? slots(40, 17, 14.2, 9.8) : null,
+      families: staff ? [{ harness: "claude", runners: 4, ...slots(32, 15, 12.6, 8.9) }, { harness: "codex", runners: 1, ...slots(8, 2, 1.6, 0.9) }] : null,
+      waiting: { ...c(3, "/agents"), oldest: ago(7) },
+    },
+    flow: {
+      stuckHours: 2,
+      states: [
+        { state: "working", count: c(17, q("autocraft:running")), oldest: { item: { repo: "photocraft", number: 12031 }, since: ago(95) }, stuck: c(0, q("autocraft:running unmoved:2h")) },
+        { state: "waiting", count: c(42, q("wait:ci,runner,pod,github,author,item,access,paused,backoff,infra")), oldest: { item: { repo: "designcraft", number: 1557 }, since: ago(3100) }, stuck: c(29, q("wait:ci,runner,pod,github,author,item,access,paused,backoff,infra unmoved:2h")) },
+        { state: "asking", count: c(6, q("autocraft:stopped")), oldest: { item: { repo: "photocraft", number: 11980 }, since: ago(1440) }, stuck: c(5, q("autocraft:stopped unmoved:2h")) },
+        { state: "held", count: c(2, q("autocraft:held")), oldest: { item: { repo: "craft-libs", number: 3217 }, since: ago(9000) }, stuck: c(2, q("autocraft:held unmoved:2h")) },
+      ],
+      waits: [
+        { kind: "author", count: c(25, q("wait:author")), oldest: { item: { repo: "designcraft", number: 1557 }, since: ago(3100) }, stuck: c(22, q("wait:author unmoved:2h")) },
+        { kind: "ci", count: c(11, q("wait:ci")), oldest: { item: { repo: "photocraft", number: 12010 }, since: ago(70) }, stuck: c(1, q("wait:ci unmoved:2h")) },
+        { kind: "runner", count: c(6, q("wait:runner")), oldest: { item: { repo: "photocraft", number: 12044 }, since: ago(150) }, stuck: c(6, q("wait:runner unmoved:2h")) },
+      ],
+      stuck: c(34, q("-autocraft:held,backlog unmoved:2h")),
+    },
+    throughput: {
+      hours, merged: { ours: c(ours, "/stats"), others: c(others, "/stats") },
+      repos: [{ repo: "photocraft", ours: ours - 4, others, link: "/items?repo=photocraft&q=is%3Apr%20is%3Amerged%20sort%3Aupdated" }, { repo: "designcraft", ours: 4, others: 0, link: "/items?repo=designcraft&q=is%3Apr%20is%3Amerged%20sort%3Aupdated" }],
+      approvalToMerge: { n: ours, p50: 48.5, p90: 182 },
+      finished: { reviews: 31, fixups: 12, implementations: 4, link: "/agents" },
+    },
+    train: [{
+      repo: "photocraft", link: "/queue?repo=photocraft", queued: 6, inCi: 2, minutesLeft: 25,
+      rebuilt: [{ reason: "outside", n: 2 }, { reason: "left", n: 1 }],
+      waitingJobs: [{ car: 812, pr: 12090, name: "build (macos-14)", since: ago(34), url: null }],
+    }],
+    jobWaitMinutes: 10,
+    queues: {
+      tasks: { queued: c(9, "/agents"), running: c(17, "/agents") },
+      jobs: { queued: 4, running: 38, ceiling: staff ? 60 : null },
+      effects: { n: 2, oldest: ago(1) },
+      writeBudget: staff ? [{ identity: "app", owner: "storytold", used: 212, limit: 500 }, { identity: "user:mira", owner: "storytold", used: 18, limit: 500 }] : null,
+      failedJobs: [{ step: "review", n: 2, link: "/pipeline?state=failed" }],
+      breakers: [],
+    },
+    service: staff ? {
+      runnerPods: { leader: true, standbys: 1 }, database: { connections: 61, max: 200 }, writerWaitP50Ms: 3, scaleAt: ago(0.2),
+      buildPods: { inUse: 5, slots: 12, link: "/envs" }, workspacePods: { inUse: 3, slots: 8, link: "/workspaces" }, runnerStarted: ago(320),
+    } : null,
   };
 }

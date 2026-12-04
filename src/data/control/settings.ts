@@ -215,6 +215,12 @@ export const REPO_SETTINGS = {
   mergeDryRun: reg("merge_dry_run", "bool", false, { owner: "merge", scope: "repo" }, (r) => r === "on"),
   /** Whether AutoCraft posts its "AutoCraft merge" check run on the repo's PRs (src/merge/check.ts): "on" is on. */
   mergeCheck: reg("merge_check", "bool", false, { owner: "merge", scope: "repo" }, (r) => r === "on"),
+  /**
+   * Days after which AutoCraft takes over a writer's standing changes-requested review on a PR in the workflow: it makes the
+   * requested changes, proves them and dismisses the review (src/task/takeover.ts). Counted from the latest of the review and the
+   * author's last activity; 0 turns the takeover off.
+   */
+  reviewTakeoverDays: reg("review_takeover_days", "int", 3, { owner: "merge", scope: "repo" }, (r) => intIn(r, 0, 90, 3)),
   testRepo: reg("test_repo", "bool", false, { owner: "control", scope: "repo" }, (r) => r !== undefined),
   buildFeature: reg("build_feature", "bool", false, { owner: "build", scope: "repo", shown: false }, (r) => r === "on"),
   /** The toolchain image the repo's builds and workspaces use, overriding the one detected at the default branch (src/build/toolchain-choice.ts). */
@@ -273,6 +279,7 @@ function repoConfig(get: Get, repo: string): RepoConfig {
     get mergeBeta() { return at(REPO_SETTINGS.mergeBeta) as number; },
     get mergeDryRun() { return at(REPO_SETTINGS.mergeDryRun) as boolean; },
     get mergeCheck() { return at(REPO_SETTINGS.mergeCheck) as boolean; },
+    get reviewTakeoverDays() { return at(REPO_SETTINGS.reviewTakeoverDays) as number; },
     get testRepo() { return at(REPO_SETTINGS.testRepo) as boolean; },
     get toolchain() { return at(REPO_SETTINGS.toolchain) as string | null; },
     get ci() { return at(REPO_SETTINGS.ci) as "autocraft" | null; },

@@ -1704,6 +1704,9 @@ CREATE TABLE IF NOT EXISTS merge_batches (
   run_ids TEXT,                       -- JSON [run id]: the workflow runs on the car's tip
   burst_id INTEGER,                   -- the layered batch the car was built in: the id of its bottom car; null: built before the train
   split_of INTEGER,                   -- the red car this one is a split part of
+  rebuild_reason TEXT,                -- superseded by a rebuild: outside (the default branch moved outside the queue), left (a PR left),
+                                      -- ejected (after an ejection), silent (no check reported), below (the car below ended, or failed and was split);
+                                      -- unlanded (it did not land) and cutover (the train's cut-over ended it) are not rebuilds; null otherwise
   fix_at TEXT,                        -- when the car's triage was asked (a ci-fix of the car); null: none
   fix_task INTEGER,                   -- the ci-fix task that makes it, once the item core started one
   car_fixes TEXT                      -- JSON [car_fixes.id]: the car CI fixes it was built with; null: none

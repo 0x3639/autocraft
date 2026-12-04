@@ -19,6 +19,7 @@ import { deniedPush, type GateInput, type GateRecord, type KindModule, type RunE
 import { gate, gateDeps, type GateDeps } from "../gate.ts";
 import { failedOf, followUpsOf, questionOf, unreadQuestionEnd } from "./report.ts";
 import { superseded } from "../session.ts";
+import { TAKEOVER_BEHIND_COMMITS } from "../takeover-text.ts";
 
 /** AutoCraft's clone with the PR head and the default branch head in it. */
 export type MergeSide = { git: Git; head: string; defaultBranch: string; defaultHead: string };
@@ -210,16 +211,30 @@ export const updateKind: KindModule = {
   run: (db, task, run, deps) => runUpdate(db, task, run, { gate: deps.gate }),
 };
 
+/** How many commits of the default branch the head lacks. */
+async function behindBy(side: MergeSide): Promise<number> {
+  return Number((await side.git.must(["rev-list", "--count", `${side.head}..${side.defaultHead}`])).trim());
+}
+
 /**
  * The harness merge of the default branch: a clean merge is pushed through the gate; a branch that already holds the default
  * branch head has nothing to do; a conflict fails the try, naming the files, so next() starts `conflict`; a branch that cannot
  * take the merge from AutoCraft (`pushTarget`) takes nothing, and the PR goes on through a merge batch. No model runs.
+ *
+ * The update a review takeover starts first (TaskTrigger.takeover) merges only a branch at least TAKEOVER_BEHIND_COMMITS behind
+ * the default branch, so the takeover's session works on a current tree; a conflict ends it with nothing to do, and the conflict
+ * takes its own course in next().
  */
 export async function runUpdate(db: Db, task: Task, run: TaskRun, deps: MergeDeps = {}): Promise<RunEnd> {
   try {
     const side = await (deps.source ?? mergeSource)(db, task);
     const m = await mergeDefault(side);
     if (m.state === "up-to-date") return upToDate(side);
+    if (task.trigger.takeover) {
+      const behind = await behindBy(side);
+      if (behind < TAKEOVER_BEHIND_COMMITS) return { end: "outcome", outcome: "nothing-to-do", result: { summary: `The branch is ${behind} commits behind ${side.defaultBranch}, fewer than ${TAKEOVER_BEHIND_COMMITS}: the review takeover works on it as it is.` } };
+      if (m.state === "conflict") return { end: "outcome", outcome: "nothing-to-do", result: { summary: `${side.defaultBranch} at ${short(side.defaultHead)} does not merge cleanly (conflicts in ${m.files.join(", ")}): the review takeover works on the branch as it is.` } };
+    }
     const target = await pushTarget(db, task, side, m.tree, deps.branch);
     if (target.to === "own-side" && target.found) return await landsOwnSide(db, task, target.found, deps.now ?? (() => new Date().toISOString()));
     if (m.state === "conflict") return failed(`${side.defaultBranch} at ${short(side.defaultHead)} does not merge cleanly: conflicts in ${m.files.join(", ")}`);

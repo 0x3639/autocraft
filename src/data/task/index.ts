@@ -129,11 +129,14 @@ export async function tasksOf(db: Db, item: ItemKey, o?: { limit?: number; atMos
   return rows.map((r) => taskOf(r as TaskDbRow));
 }
 
-/** The item's plan tasks and issue reviews that ended with a result, oldest first: what its plans and current plan read (src/task/plan.ts). */
+/**
+ * The item's plan tasks and issue reviews (investigations included) that ended with a result, oldest first: what its plans, current
+ * plan and investigation read (src/task/plan.ts, src/task/investigate.ts).
+ */
 export async function planTasksOf(db: Db, item: ItemKey): Promise<Task[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("tasks").select(TASK_COLS).where("repo", "=", item.repo).where("number", "=", item.number)
-    .where("state", "=", "done").where("outcome", "=", "replied").where((eb) => eb.or([eb("kind", "=", "plan"), eb.and([eb("kind", "=", "review"), eb("scope", "=", "issue")])])).orderBy("id"));
+    .where("state", "=", "done").where("outcome", "=", "replied").where((eb) => eb.or([eb("kind", "=", "plan"), eb.and([eb("kind", "=", "review"), eb("scope", "in", ["issue", "investigate"])])])).orderBy("id"));
   return rows.map((r) => taskOf(r as TaskDbRow));
 }
 
