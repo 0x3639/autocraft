@@ -170,6 +170,65 @@ test("a task stopped by AutoCraft's own fault waits for a deploy of new code, wi
   }
 });
 
+test("a task waiting on a cluster failure runs again when the cluster answers, without a deploy; AutoCraft's own fault still waits for one", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const { db, item } = await startedPr(t);
+    const { queryDb } = await import("../src/db/query-db.ts");
+    const q = queryDb(db);
+    await q.run(q.k.insertInto("main.items").values({ repo: "app", number: 2, kind: "pr", state: "OPEN", title: "Fix another", author: "someone", additions: 5, deletions: 0, head_oid: HEAD, head_ref: "fix2", head_repo: "someone/app", base_ref: "main", created_at: START, updated_at: START }));
+    const other = { repo: "app", number: 2 };
+    const row2 = await ensureItemRow(db, other, "pr", START);
+    assert.ok(await writeItemRow(db, { ...row2, state: "working", goal: "review", started: { login: "maint", at: START, via: "github" } }, row2.version));
+    await itemStep(db, START, { codeVersion: "v1" });
+    const at = (minutes: number) => new Date(Date.parse(START) + minutes * 60_000).toISOString();
+    const spec = { kind: "review" as const, scope: "full" as const, pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD };
+    let tryNo = 0;
+    const end = async (on: ItemKey, taskId: number, ended: string, how: { end: "infra"; layer: "cluster"; error: string } | { end: "fault"; error: string }) => {
+      assert.ok(await moveTask(db, taskId, ["queued"], { state: "running", at: ended }));
+      const run = await insertRun(db, { taskId, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: ended });
+      assert.ok(await endRun(db, run.id, how, { at: ended }));
+      await emit(db, { item: on, at: ended, kind: "run-ended", taskId, runId: run.id });
+      tryNo++;
+    };
+    const cluster = { end: "infra" as const, layer: "cluster" as const, error: "POST /api/v1/namespaces/craft/pods: HTTP 503 apiserver not ready" };
+    const task = await insertTask(db, { item, ...spec }, START);
+    for (const m of [1, 3, 5, 7]) await end(item, task.id, at(m), cluster);
+    const faulted = await insertTask(db, { item: other, ...spec }, START);
+    await end(other, faulted.id, at(7), { end: "fault", error: "AutoCraft's own fault: the seed names no commit" });
+    const wait = async (on: ItemKey) => (await loadItemRow(db, on))?.wait;
+    assert.equal((await wait(item))?.kind, "infra", JSON.stringify(await wait(item)));
+    assert.equal((await wait(item))?.ref, "cluster");
+    assert.equal((await wait(other))?.ref, "harness");
+
+    // The cluster's check passes from the first step on, under the same code.
+    const passing = { codeVersion: "v1", probe: async (_db: Db, layers: readonly string[]) => new Map(layers.filter((l) => l === "cluster").map((l) => [l as "cluster", true])) };
+    await itemStep(db, at(10), passing);
+    const early = await wait(item);
+    assert.ok(early?.kind === "infra" && early.ref === "cluster" && early.detail.until !== undefined && early.detail.until > at(10), `the backoff after the failure holds it first: ${JSON.stringify(early)}`);
+    const firstBackoff = Date.parse(early.detail.until!) - Date.parse(at(7));
+    let minute = 10;
+    // Released from the cluster, it goes on to what holds it next (here: no workspace environment in the test database).
+    while ((await wait(item))?.ref === "cluster" && minute < 60) await itemStep(db, at((minute += 6)), passing);
+    assert.notEqual((await wait(item))?.ref, "cluster", `a passing cluster check released it within the hour: ${JSON.stringify(await wait(item))}`);
+    assert.ok(minute < 60);
+    assert.equal((await loadTask(db, task.id))?.infraFailures, 4, "the failure count is kept");
+    assert.equal((await wait(other))?.ref, "harness", "a passing cluster check does not release AutoCraft's own fault");
+
+    // A fifth cluster failure waits again, with a longer backoff.
+    await end(item, task.id, at(minute + 1), cluster);
+    const again = await wait(item);
+    assert.ok(again?.kind === "infra" && again.ref === "cluster" && again.detail.until !== undefined, JSON.stringify(again));
+    assert.ok(Date.parse(again.detail.until!) - Date.parse(at(minute + 1)) > firstBackoff);
+
+    // Only new code releases AutoCraft's own fault.
+    await itemStep(db, at(minute + 6), { ...passing, codeVersion: "v2" });
+    assert.notEqual((await wait(other))?.ref, "harness");
+  } finally {
+    await t.close();
+  }
+});
+
 test("a layer's health flip is seen once across processes, and its check runs only while something needs it", async () => {
   const t = await testDatabase("", "sqlite");
   try {

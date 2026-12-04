@@ -1252,7 +1252,10 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   // The surge breaker pauses automatic work on outside authors' items only: who is outside is read only while it is tripped.
   const surgeOn = trips.has(OUTSIDE_SURGE_KEY);
   // Failed tries of AutoCraft's own fault count only under the code they failed on: new code's release of own faults ends them.
-  const releasedAt = (await loadCoreHealth(db)).releasedAt ?? null;
+  // The layers' stored health checks: a pass after a task's last infra failure ends its infra wait (next.ts queuedHold).
+  const coreHealth = await loadCoreHealth(db);
+  const releasedAt = coreHealth.releasedAt ?? null;
+  const layerChecks = coreHealth.layers;
   // A red-main PR's targets follow the default branch: while it is red, the failures stored for its settled red head; else
   // (or while that head's are unread) those of the head the branch was cut from.
   const mainNows = new Map(await db.together(() => Promise.all(redRepos.map(async (r) => [r, await mainNow(db, r, nowMs)] as const))));
@@ -1429,7 +1432,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const linkFacts = linkFactsOf(k, row, tasks, itemHead);
     const pods = podsOf(envs, { active: pool.active, holds: pool.holders.has(key), readyAt: pool.readyAt.get(k.repo) });
     const asker = question?.taskId != null ? tasks.find((x) => x.id === question.taskId) ?? null : null;
-    const base = { item: k, row, now, question, asker, live: liveTasks, tries: t, runner, ownRunners, pods, paused, infra, ...(releasedAt !== null && { released: releasedAt }), repins, links: linkFacts, paced: pacedOf(effects) };
+    const base = { item: k, row, now, question, asker, live: liveTasks, tries: t, runner, ownRunners, pods, paused, infra, ...(releasedAt !== null && { released: releasedAt }), layerChecks, repins, links: linkFacts, paced: pacedOf(effects) };
 
     if (row.kind === "issue") {
       const it = issues.get(key);
