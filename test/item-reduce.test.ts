@@ -774,6 +774,25 @@ test("a fix-up and a review and implement sent before the review carry on from i
   const after = (commands: Command[]) => applyIntent({ ...issue, state: "working" }, ended, { facts: null, task: reviewTask("issue"), end: issueReview(commands) }).row;
   assert.equal(after([{ word: "implement", thenMerge: false }]).goal, "implement");
   assert.equal(after([{ word: "close", reason: { as: "not-planned" } }]).goal, "review", "any other recommendation comes back to the person");
+  assert.equal(after([{ word: "implement", thenMerge: false }, { word: "close", reason: { as: "completed" } }]).goal, "implement", "a close beside the implementation does not stop it");
+});
+
+test("a yes on an issue review that recommends implementing starts the implementation and does not close the issue", () => {
+  const by = { login: "mira", at: T0, via: "github" as const };
+  const live = { pushing: null, readOnly: [] };
+  const row = rowOf(1, { kind: "issue", state: "asking", goal: "review", started: by });
+  // The shape a review stored before its recommendation was read as one decision: the implementation, then a close.
+  const question: Question = {
+    id: 4, item: key(1), kind: "recommendation", text: "Implement a smaller fix.", options: [], cause: { kind: "recommendation", head: null, taskId: 7 }, taskId: 7,
+    recommendation: [{ word: "implement", thenMerge: false, instructions: "(1) read the lease, (2) store the cut" }, { word: "close", reason: { as: "completed" } }],
+    askedAt: T0, inbox: ["mira"], state: "open",
+  };
+  const yes = applyCommands(row, [{ word: "yes" }], { ...by, at: at(2) }, { question, head: null, live });
+  assert.equal(yes.row.goal, "implement");
+  assert.ok(!yes.effects.some((e) => e.kind === "close"), "the issue stays open for the pull request");
+  assert.notEqual(yes.cancel, "all", "nothing started is cancelled");
+  assert.match(yes.line, /Implementation started/);
+  assert.doesNotMatch(yes.line, /Closing/);
 });
 
 test("a fix-up or a review and implement on an item whose review has ended acts on it at once, with no new review", () => {
