@@ -180,7 +180,23 @@ export class WorkerPool {
   /** Stops the job (as SIGTERM stopped its process). */
   stop(id: number): void {
     const w = this.#workerOf(id);
-    if (w) this.#send(w, { k: POOL_KIND, op: "stop", id });
+    if (w) this.#stopJob(w, id);
+  }
+
+  /**
+   * Sends the job its stop. A job whose start still waits for its worker to get ready never ran: it ends at once, as a stopped
+   * job, instead of waiting out a worker start that may take longer than the runner's kill time.
+   */
+  #stopJob(w: Worker, id: number): void {
+    const e = w.jobs.get(id);
+    if (!e) return;
+    if (!w.queue.some((m) => m.op === "start" && m.id === id)) {
+      this.#send(w, { k: POOL_KIND, op: "stop", id });
+      return;
+    }
+    w.queue = w.queue.filter((m) => !("id" in m && m.id === id));
+    w.jobs.delete(id);
+    e.onEnd({ code: 143, signal: null, spawnError: null, graceful: w.killAt !== null && !e.killed });
   }
 
   /** The job did not end within the kill time: its worker is restarted, and the job ends as a killed process did. */
@@ -200,7 +216,7 @@ export class WorkerPool {
     if (w.killAt !== null) return;
     w.killAt = Date.now() + this.#o.killAfterMs;
     this.#o.log(`runner: worker ${w.n} (pid ${w.child.pid}) restarts: ${why}; its ${w.jobs.size} jobs stop and resume${w.jobs.size ? `: ${[...w.jobs.values()].map((j) => `${j.id}${j.step ? ` ${j.step}` : ""}`).join(", ")}` : ""}`);
-    for (const id of w.jobs.keys()) this.#send(w, { k: POOL_KIND, op: "stop", id });
+    for (const id of [...w.jobs.keys()]) this.#stopJob(w, id);
     if (!w.jobs.size) this.#killWorker(w);
   }
 

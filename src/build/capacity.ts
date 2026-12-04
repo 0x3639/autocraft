@@ -70,6 +70,15 @@ export function toCapNode(n: KNode): CapNode {
   };
 }
 
+/** Why the scheduler puts no new workspace pod on a node (they carry no tolerations), or null when it may. */
+export function nodeRefusal(n: KNode): string | null {
+  const { ready, unschedulable } = toCapNode(n);
+  if (!ready) return "not ready";
+  if (unschedulable) return "cordoned";
+  const taint = n.spec?.taints?.find((t) => t.effect === "NoSchedule" || t.effect === "NoExecute");
+  return taint ? `tainted ${taint.key}:${taint.effect}` : null;
+}
+
 /** Effective request of a pod: max(largest init container, sum of regular containers and sidecars) per resource, plus overhead. */
 export function podRequest(spec: KPod["spec"]): Res {
   const req = (c: KContainerSpec) => resOf(c.resources?.requests);
