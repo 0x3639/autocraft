@@ -129,6 +129,7 @@ export async function enqueueCalls(db: Db, calls: NewCall[], now: number = Date.
           since: now, seen_at: now, queued_since: now, max_attempts: Math.max(1, c.maxAttempts), timeout_ms: (c.bundle.capSeconds ?? c.bundle.timeoutSeconds) * 1000, parent_id: c.parentId ?? null,
           sticky_login: parent?.user_login ?? null, reference_repo: c.referenceRepo ?? null, for_login: forLogin, bound_slot: boundSlot ? 1 : 0, lane,
           fallback_login: forLogin === null ? c.fallbackLogin ?? null : null, workspace_id: c.workspaceId ?? null,
+          repos: c.repos === undefined ? null : JSON.stringify([...new Set(c.repos)].sort()),
         };
       });
       const inserted: number[] = [];

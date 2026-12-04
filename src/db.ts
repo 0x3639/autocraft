@@ -666,6 +666,9 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["jobs", "held_by", "TEXT"],
   ["jobs", "held_until", "TEXT"],
   ["jobs", "hold_epoch", "INTEGER NOT NULL DEFAULT 0"],
+  // A discord.* call's repos that need write permission (src/remote/calls.ts enqueueCall): the private repos its data comes from, a
+  // JSON list; NULL: its items' repos and its job's repo (data/runners callRepos).
+  ["remote_calls", "repos", "TEXT"],
 ];
 
 const STATE_INDEXES = [

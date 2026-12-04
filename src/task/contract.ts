@@ -344,6 +344,12 @@ export type CannotBlock = { rule: CannotRule; detail: string };
 export type InfraEnd = { end: "infra"; layer: InfraLayer; error: string };
 /** How the error of a run whose call its bound Task Runner gave back starts: such a run never counts as an infra failure (retry.ts, data/task). */
 export const GIVEN_BACK = "call given back:";
+/**
+ * How the error of a run starts whose resumed try asked a session for a report it gave before, and that session is gone (its
+ * runner refused the resume, or withdrew it): the report was lost, not the work. Such a run counts as neither a work try nor an
+ * infra failure, and the task tries again at once from the item as it is (retry.ts, data/task).
+ */
+export const REPORT_LOST = "the report was lost:";
 /** The progress limit a model session was stopped at: no progress for SESSION_LIMIT_DEFAULTS.idleMinutes, or the hard cap. */
 export type SessionLimit = "idle" | "cap";
 /**
