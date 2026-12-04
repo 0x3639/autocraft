@@ -728,7 +728,7 @@ Every call carries `Authorization: Bearer <worker key>`, which identifies the en
 | `POST /worker/tasks/:id/start` | none | `{ cancel }` |
 | `POST /worker/tasks/:id/log` | `{ step, chunk }`, chunk at most 64 KB | `{ truncated }` |
 | `PUT /worker/tasks/:id/artifacts/:name` | raw bytes, at most 50 MB; the name is 1 to 100 of letters, digits, `.`, `_`, `-` | `{ bytes, contentType }` |
-| `POST /worker/tasks/:id/finish` | `{ results: [{ step, exitCode, durationMs, timedOut, peakMemBytes?, oomKilled? }], summary }` | `{ state }`; retries return the same answer |
+| `POST /worker/tasks/:id/finish` | `{ results: [{ step, exitCode, durationMs, timedOut, peakMemBytes?, cpuMs?, oomKilled? }], summary }` | `{ state }`; retries return the same answer |
 | `POST /worker/tasks/:id/heartbeat` | none (every 15 s while running) | `{ cancel }` |
 | `GET /worker/pod/task` | none; build pod keys only | `{ id, repo, headSha, baseSha, sourceUrl, patch?, steps: [{ name, artifacts }] }` |
 
