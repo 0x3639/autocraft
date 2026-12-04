@@ -576,6 +576,8 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
   // follow-up or a call taken back goes to the runner and model of its call. One given back because its runner went away is
   // routed again over a fresh view that counts the passes still placed.
   let passTurns = 0;
+  // The tree is put back at the pod's own commit; a workspace without one fails here, before the passes spend any call.
+  const podBase = async (at: WorkspaceRef, ref: string | null | undefined): Promise<string> => (w.podCommit ? await w.podCommit(db, at) : ref ?? "");
   const passContext = (at: WorkspaceRef, s: ItemSession, input: SessionInput, files: InputFile[], base: string, book: PassBook): PassCtx => {
     const docs = files.filter(isDocFile), placedFiles: InputFile[] = [];
     // The passes whose calls are queued count against a runner's room; a leased one is already in the view's leases.
@@ -721,7 +723,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       const docs = files.filter(isDocFile);
       const own = await taskPrompt(input, ws);
       // Cut off in the passes, the try takes back their calls; cut off in the plan's loop, the plan is rebuilt from its record.
-      const pc = cut.record && kind.passes ? passContext(ws, session, input, files, resumed.ref, passBook(db, run.id, cut.record, true)) : null;
+      const pc = cut.record && kind.passes ? passContext(ws, session, input, files, await podBase(ws, resumed.ref), passBook(db, run.id, cut.record, true)) : null;
       const plan = pc && kind.passes ? await kind.passes(db, pc) : null;
       return await loop(plan, pc, { task, run, kind, session, ws, seed: resumed, ...(cut.go.first && { first: cut.go.first }), quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs }, own, (p) => p);
     }
@@ -741,7 +743,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       if (kept?.plan != null && kind.passes) {
         const book = passBook(db, run.id, { plan: kept.plan, calls: {}, ...(kept.restored && { restored: true }), ...(kept.treeChanged && { treeChanged: true }) });
         await book.flush();
-        pc = passContext(ws, session, input, files, cont.seed.ref, book);
+        pc = passContext(ws, session, input, files, await podBase(ws, cont.seed.ref), book);
         plan = await kind.passes(db, pc);
       }
       return await loop(plan, pc, { task, run, kind, session, ws, seed: cont.seed, fromStop: true, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs }, own,
@@ -763,7 +765,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     // A fresh try runs the kind's passes from the start, keeping them on the run as they go; a record an earlier executor of the
     // run kept is dropped, so a later restart does not rebuild a plan the tree no longer matches.
     if (kind.passes && run.workspaceId !== null) await savePassRecord(db, run.id, null);
-    const pc = kind.passes ? passContext(ws, session, input, files, seed.ref, passBook(db, run.id, { plan: null, calls: {} })) : null;
+    const pc = kind.passes ? passContext(ws, session, input, files, await podBase(ws, seed.ref), passBook(db, run.id, { plan: null, calls: {} })) : null;
     const plan = pc && kind.passes ? await kind.passes(db, pc) : null;
     return await loop(plan, pc, { task, run, kind, session, ws, seed, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs }, prompt, (p) => p);
   } catch (e) {
