@@ -203,7 +203,7 @@ function orderParts(o: WaitOrder): string[] {
     case "route": return [ROUTE_CLASS(o.cls), t("weight {w}", { w: o.weight })];
     case "call": return [o.gating ? t("a running step waits on it") : t("class {n}", { n: o.cls })];
     case "build": return [t("priority {n}", { n: o.priority })];
-    case "launch": return [o.leased === null ? t("oldest request first") : o.leased ? t("its call is leased, which starts first") : t("workspaces whose call is leased start first")];
+    case "launch": return [t("item sessions' workspaces start first"), o.leased === null ? t("oldest request first within each group") : o.leased ? t("its call is leased, which starts first within its group") : t("workspaces whose call is leased start first within each group")];
     case "claim": return [t("a freed slot goes to the first item re-checked that may take it")];
     case "github": return [t("next try at {time} UTC", { time: hhmm(o.nextAt) })];
   }
