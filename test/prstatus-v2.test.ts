@@ -22,7 +22,7 @@ test("a move of the waiting task's place in its resource's queue does not change
 });
 
 test("an open question shows what a yes runs and how to answer", () => {
-  const v: View = { ...base, state: "asking", label: "Needs answer", question: { id: 1, kind: "recommendation", text: "Merge?", yesRuns: [{ word: "merge", fullReview: false }], yesLine: "merge", options: [] } };
+  const v: View = { ...base, state: "asking", label: "Needs answer", question: { id: 1, askedAt: "2026-12-01T00:00:00Z", kind: "recommendation", text: "Merge?", yesRuns: [{ word: "merge", fullReview: false }], yesLine: "merge", options: [] } };
   const s = statusText(v, o);
   assert.match(s.body, /@bot yes/);
   assert.ok(s.body.endsWith(MARKER));
