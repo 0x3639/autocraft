@@ -102,6 +102,8 @@ export function investigationOf(v: unknown): { ok: true; investigation: Investig
  */
 export function investigationRecommendation(inv: Investigation, owner?: string): { text: string; commands: Command[] } {
   const clean = (s: string, max = LINE_CHARS): string => cleanLine(stripLinks(s, owner), max);
+  /** `s` ended with a full stop when it has no closing punctuation, so the next sentence does not run on. */
+  const sentence = (s: string): string => (s === "" || /[.!?…]$/.test(s) ? s : `${s}.`);
   switch (inv.verdict) {
     case "confirmed": {
       const at = inv.rootCause?.locations[0];
@@ -120,11 +122,11 @@ export function investigationRecommendation(inv: Investigation, owner?: string):
       return { text: `The bug could not be reproduced. Ask the reporter: ${clean(inv.question ?? "", TEXT_CHARS)}`, commands: [{ word: "ask-author", words }] };
     }
     case "already-fixed": {
-      const by = clean(inv.fixedBy ?? "", TEXT_CHARS);
+      const by = sentence(clean(inv.fixedBy ?? "", TEXT_CHARS));
       return { text: `The default branch already fixes this: ${by} Close it as completed.`, commands: [{ word: "close", reason: { as: "completed" } }] };
     }
     case "not-a-bug": {
-      const reason = clean(inv.reason ?? "", TEXT_CHARS);
+      const reason = sentence(clean(inv.reason ?? "", TEXT_CHARS));
       return { text: `This is the intended behaviour: ${reason} Close it as not planned.`, commands: [{ word: "close", reason: { as: "not-planned" } }] };
     }
   }
