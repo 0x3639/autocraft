@@ -41,3 +41,21 @@ test("delayed: a runner wait past 30 minutes, a limit past its time, never a swi
   assert.equal(delayed(waits[7]!, "2026-11-24T00:01:00.000Z", null), true);
   assert.equal(delayed(waits[8]!, "2027-01-01T00:00:00.000Z", null), false);
 });
+
+test("a runner wait held by slots that bound runs will take, or by a Task Runner too old for workspace sessions, says so and what ends it", () => {
+  const runnerWait = (detail: Extract<Wait, { kind: "runner" }>["detail"], ref: `login:${string}` | `repo:${string}` = "login:mira"): Wait => ({ kind: "runner", ref, since, detail });
+  const lines = [
+    waitLine(runnerWait({ task: "fix", login: "mira", why: "reserved" })),
+    waitLine(runnerWait({ task: "fix", why: "reserved" }, "repo:r")),
+    waitLine(runnerWait({ task: "fix", login: "mira", why: "offline", shared: true, sharedHeld: true })),
+    waitLine(runnerWait({ task: "fix", login: "mira", shared: true, sharedHeld: true })),
+  ];
+  for (const line of lines) {
+    assert.match(line, /held for tasks starting on/);
+    assert.match(line, /ends when a runner claims the fix task/);
+    assert.doesNotMatch(line, /all slots busy|no free slot/);
+  }
+  const old = waitLine(runnerWait({ task: "fix", login: "mira", why: "version" }));
+  assert.match(old, /too old for workspace sessions/);
+  assert.match(old, /ends when a runner claims the fix task/);
+});

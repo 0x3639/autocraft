@@ -199,16 +199,18 @@ export type CiWait = WaitBase<"ci", {
   main?: { sha: string; checks: string[]; redMainPr?: true }; close?: CloseWait; car?: { index: number; of: number; minutesLeft: number | null; pr?: { number: number; url: string } };
 }>;
 /**
- * Why a runner wait waits: `busy` means every slot of a ready runner is in use; `at-limit` that its runners have free slots but its
- * own Max calls at once are used up (by calls, and by claimed runs that will make one); `no-model` that the runner offers no
- * accepted model of a tier the task needs. No `why`: a runner that may take the task has room, and the task waits for its claim.
+ * Why a runner wait waits: `busy` means no slot of a ready runner is free; `at-limit` that its runners have free slots but their
+ * own Max calls at once are used up (by calls, and by claimed runs that will make one); `reserved` that its runners report free
+ * slots, but runs already bound to them that have no call yet will take them; `no-model` that the runner offers no accepted model
+ * of a tier the task needs; `version` that its claude runners are too old for workspace sessions. No `why`: a runner that may take
+ * the task has room, and the task waits for its claim.
  */
-export type RunnerWhy = "offline" | "busy" | "at-limit" | "quota-held" | "login-refresh" | "not-ready" | "no-model" | "not-opted-in" | "manual-only";
+export type RunnerWhy = "offline" | "busy" | "at-limit" | "reserved" | "quota-held" | "login-refresh" | "not-ready" | "no-model" | "version" | "not-opted-in" | "manual-only";
 /**
- * `shared`: shared runners are tried first and are full; `login`'s runner is the fallback. `sharedAtLimit`: each of them is held by
- * their own Max calls at once, not by their slots.
+ * `shared`: shared runners are tried first and are full; `login`'s runner is the fallback. `sharedAtLimit`: one of them is held by
+ * its own Max calls at once, not by its slots; `sharedHeld`: none is, but one has free slots that runs bound to it will take.
  */
-export type RunnerWait = WaitBase<"runner", { task: TaskKind; taskId?: number; login?: string; offlineSince?: string; why?: RunnerWhy; shared?: true; sharedAtLimit?: true }>;
+export type RunnerWait = WaitBase<"runner", { task: TaskKind; taskId?: number; login?: string; offlineSince?: string; why?: RunnerWhy; shared?: true; sharedAtLimit?: true; sharedHeld?: true }>;
 export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId?: string; unhealthy?: string }>;
 /**
  * `subject`: which call GitHub refused, for `what: "refused"`. `what: "upstream"`: an autorepin's upstream pull request that only
@@ -357,9 +359,9 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
 export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-unrun" | "diff-unread" | "package-sources";
 
 /**
- * A decision about the PR's dependency links (design 5.2). `upstream-closed`: a PR it waits on (LinkFacts.waitsOn) was closed
- * without a merge; `detail` names it. `dependency-cycle`: it and the PRs it waits on wait on each other (LinkFacts.cycle);
- * `detail` names the chain.
+ * A decision about the item's dependency links (design 5.2). `upstream-closed`: an item it waits on (LinkFacts.waitsOn) was
+ * closed without landing; `detail` names it. `dependency-cycle`: it and the items it waits on wait on each other
+ * (LinkFacts.cycle); `detail` names the chain. Both are asked on issues too, for the dependencies that hold their work.
  */
 export type LinkRule = "upstream-closed" | "dependency-cycle" | "pin-off-default";
 
@@ -549,8 +551,13 @@ export type ItemRow = {
   prNumber: number | null;
   /** A red-main PR's targets, set by the reducer from `PrFacts.redMain`; null for any other item. `queueOf` reads it. */
   redMain: FailingTest[] | null;
-  /** A person's `ignore`s (design 7.1): the links to these items that the PR goes on without. */
+  /** A person's `ignore`s (design 7.1): the links to these items that the item goes on without. */
   ignored: Ignored[];
+  /**
+   * The items a person's `after #N` holds the item's work behind (design 7.1): no task starts until each has landed (a PR merged,
+   * an issue closed as completed). Goal work or pushing work sent without `after`, a release or a close clears it; absent: none.
+   */
+  after?: ItemKey[];
   /** Set while AutoCraft carries the PR to a pull request of its own (Carry); a push by someone else clears it. */
   carry: Carry | null;
   /** On a PR AutoCraft opened to carry another (ItemEvent `carried`): that PR and its author. */
@@ -616,8 +623,10 @@ export type RunnerFacts = {
   first: string | null;
   /** Some shared runner would take it but is full (its slots or its own Max calls at once): it goes to whichever runner frees first. */
   shared?: true;
-  /** With `shared`: every such runner is held by its own Max calls at once, not by its slots. */
+  /** With `shared`: some such runner is held by its own Max calls at once, not by its slots. */
   sharedAtLimit?: true;
+  /** With `shared` and no `sharedAtLimit`: some such runner has free slots that runs already bound to it will take. */
+  sharedHeld?: true;
   /** A runner that may take a model task of this item is ready now. */
   ready: boolean;
   offlineSince?: string;
@@ -958,8 +967,13 @@ export const OFF_DEFAULT_MOVES = 3;
  * move: the commit can reach another integration branch, or a pull request holding it can merge, with no event AutoCraft sees.
  */
 export const OFF_DEFAULT_RECHECK_MS = 3600_000;
-/** `head`: the PR head a manifest link was read at (null for a text link); a person's `ignore` of the link names it. */
-export type WaitLink = { item: ItemKey; source: "manifest" | "body"; state: "open" | "merged" | "closed" | "unknown"; pin: string | null; head: string | null; atHead: boolean; repinRan: boolean };
+/**
+ * `head`: the PR head a manifest link was read at (null for a text link); a person's `ignore` of the link names it. `source`
+ * `after`: a person's `after` (ItemRow.after). `hold`: the item's work waits until the other item lands (a text's `Depends on`
+ * line, or `after`), not only its merge. `state` `merged`: it landed (a PR merged, or an issue closed as completed); `closed`:
+ * it closed without landing (a PR closed unmerged; an issue closed as not planned, as a duplicate, or with no reason given).
+ */
+export type WaitLink = { item: ItemKey; source: "manifest" | "body" | "after"; state: "open" | "merged" | "closed" | "unknown"; pin: string | null; head: string | null; atHead: boolean; repinRan: boolean; hold?: true };
 
 /**
  * The upstream pull request an autorepin follows, and why the autorepin still waits on it (null: it can run). `on: "github"`:
