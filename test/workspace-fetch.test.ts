@@ -3,7 +3,7 @@
 // hostAliases, and the tool returns the Cargo.lock diff against the base commit (git run on a local checkout standing in
 // for /work/src) and deletes the pod. A Node workspace's seed fetches its packages in a pod of the fetch class, with or without a
 // crate mirror, and only then installs them offline in the workspace pod. The seed's fetch runs beside the model call: a shell
-// call waits for it and returns its failure, a read does not wait.
+// call waits for it and returns its failure, a read does not wait. A cold tree with a Cargo.lock needs its crates fetched.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync, appendFileSync } from "node:fs";
@@ -13,7 +13,7 @@ import { createEnv } from "../src/build/envs.ts";
 import type { ExecOptions, ExecResult, KPod, KubeApi } from "../src/build/kube-api.ts";
 import { WorkspaceSession } from "../src/build/workspace-tools.ts";
 import { createWorkspace, getWorkspace, moveWorkspace } from "../src/build/workspaces.ts";
-import { seedFetchWait, startSeedFetch } from "../src/build/workspace-fetch.ts";
+import { seedFetchNeed, seedFetchWait, startSeedFetch, touchesCargoLock } from "../src/build/workspace-fetch.ts";
 import { fetchIfNeeded } from "../src/task/workspace.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
@@ -21,6 +21,7 @@ import { SCRATCH } from "./scratch.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "workspace-fetch-"));
+process.env.AUTOCRAFT_FIXUP_DIR = join(dir, "fixups");
 const src = join(dir, "src");
 mkdirSync(src);
 const git = (...args: string[]) => spawnSync("git", ["-C", src, ...args], { encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" } });
@@ -30,6 +31,9 @@ writeFileSync(join(src, "Cargo.toml"), "[package]\nname = \"app\"\n");
 git("add", ".");
 git("commit", "-q", "-m", "base");
 const base = git("rev-parse", "HEAD").stdout.trim();
+// AutoCraft's clone of the repo, where whether the Cargo.lock files changed is read.
+mkdirSync(join(dir, "fixups"));
+spawnSync("git", ["clone", "-q", "--bare", src, join(dir, "fixups", "open-app")], { env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" } });
 
 const db = await connectDb(join(dir, "ws.db"));
 after(async () => await db.close());
@@ -205,4 +209,20 @@ test("a sibling call is told at once that the seed's fetch still runs while the 
 
   release();
   assert.match((await own).text, /^not run: .*dependencies failed/);
+});
+
+test("a cold tree with a Cargo.lock needs its crates fetched; one warm at the same Cargo.lock does not, unless its checkpoint changed one", async () => {
+  const cold = (await getWorkspace(db, await workspace("mirrored")))!;
+  assert.equal(cold.warm_commit, null);
+  assert.equal(await seedFetchNeed(db, cold, base), "fetch", "a cold volume holds none of the crates");
+  assert.equal(await seedFetchNeed(db, (await getWorkspace(db, await workspace("plain")))!, base), "no-mirror");
+
+  const warm = { ...cold, warm_commit: base };
+  assert.equal(await seedFetchNeed(db, warm, base), "unchanged", "the warm version's crates are the tree's");
+  const lockDiff = "diff --git a/Cargo.lock b/Cargo.lock\n--- a/Cargo.lock\n+++ b/Cargo.lock\n@@ -1 +1,2 @@\n version = 4\n+x\n";
+  const readmeDiff = "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-Cargo.lock\n+Cargo.lock\n";
+  assert.ok(touchesCargoLock(Buffer.from(lockDiff)));
+  assert.ok(touchesCargoLock("diff --git a/crates/x/Cargo.lock b/crates/x/Cargo.lock\nnew file mode 100644\n--- /dev/null\n+++ b/crates/x/Cargo.lock\n"));
+  assert.ok(!touchesCargoLock(readmeDiff), "a file that only mentions Cargo.lock is not one");
+  assert.equal(await seedFetchNeed(db, warm, base, { lockChanged: touchesCargoLock(lockDiff) }), "fetch", "a checkpoint that changed a Cargo.lock needs a fetch");
 });

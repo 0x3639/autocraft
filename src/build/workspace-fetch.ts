@@ -9,10 +9,14 @@
 // network `fetch` runs `pnpm fetch --frozen-lockfile` on a copy of the tree, scripts off and the pnpmfile removed, into the
 // pnpm store on the volume; then `pnpm install --offline --frozen-lockfile` runs in the workspace pod, which has no network.
 // When the session changed a package.json, the pod first runs `pnpm install --lockfile-only` (same hardening) and writes the
-// resolved pnpm-lock.yaml back to the tree. The harness runs the same at seed (src/task/workspace.ts fetchIfNeeded).
+// resolved pnpm-lock.yaml back to the tree. The harness runs the same at seed (src/task/workspace.ts fetchIfNeeded), and the
+// launcher when it rebuilds a parked workspace on a new volume (src/build/workspace-launch.ts seed), whose CARGO_HOME, target and
+// pnpm store start empty; both decide with seedFetchNeed.
 //
 // The seed's fetch runs beside the session's model call (startSeedFetch): the call is made once the tree and the inputs are in
-// place, and the tools that need the dependencies (NEEDS_DEPENDENCIES) wait for the fetch first (seedFetchWait). Its running
+// place, and the tools that need the dependencies (NEEDS_DEPENDENCIES) wait for the fetch first (seedFetchWait). A rebuild's
+// fetch row is recorded before the workspace counts as ready (recordSeedFetch, then startSeedFetchOn), so no call that needs
+// the dependencies runs in the rebuilt tree before it. Its running
 // `seed` row is the record that a fetch is in flight; a job that restarts takes the row over and fetches again on it
 // (adoptSeedFetches), which finds its fetch pod again when that still runs.
 import type { Db } from "../db/index.ts";
@@ -23,7 +27,8 @@ import { addWorkspaceCalls, loadEnvs, loadRunningSeeds, loadToolCalls, markCalls
 import { envSettings } from "./envs.ts";
 import { MIRROR_WAIT_CONTAINER, PULL_REASONS } from "./pods.ts";
 import { cutMiddle, seconds } from "./workspace-tool-specs.ts";
-import { ciLayoutOf, workspaceImages } from "./workspace-launch.ts";
+import { cargoLocksDiffer, ciLayoutOf, workspaceImages } from "./workspace-launch.ts";
+import { warmOf } from "./workspace-layout.ts";
 import { isNodeToolchain, LOCK_SOURCE_EXIT, NODE_OFFLINE_EXPORTS, nodeInstall, WORKSPACE_PNPM_DIRS } from "../worker/node.ts";
 import {
   FETCH_CONTAINER, FETCH_DEADLINE_SEC, FETCH_LIMIT_SEC, FETCH_LOG_TAIL, FETCH_START_MS, fetchCommand, fetchPodName, fetchSelector, NODE_COPY_EXIT, nodeFetchCommand, workspaceFetchPodSpec,
@@ -318,12 +323,38 @@ export function seedFetchDir(args: string): string | null {
 export function seedFetchFailure(text: string, node: boolean): string {
   const said = text.trim().split("\n").slice(-3).join(" / ").slice(0, 400);
   return node
-    ? `Note: fetching and installing the packages of pnpm-lock.yaml failed at seed, so node_modules may be missing or incomplete. A build, check or test that fails on a missing package is not a fault of the code. The fetch said: ${said}`
-    : `Note: fetching the crates of the changed Cargo.lock files failed at seed, so some may be missing. A build that fails on a missing crate is not a fault of the code. The fetch said: ${said}`;
+    ? `Note: fetching and installing the packages of pnpm-lock.yaml failed at seed or rebuild, so node_modules may be missing or incomplete. A build, check or test that fails on a missing package is not a fault of the code. The fetch said: ${said}`
+    : `Note: fetching the crates of the Cargo.lock files failed at seed or rebuild, so some may be missing. A build that fails on a missing crate is not a fault of the code. The fetch said: ${said}`;
 }
 
+/** Whether a seeded tree needs its dependencies fetched: yes, no (`unchanged`), or yes but there is no crate mirror to fetch through. */
+export type FetchNeed = "fetch" | "unchanged" | "no-mirror";
+
+/**
+ * Whether the tree of workspace `w` seeded at `at` (a commit in AutoCraft's clone) needs its dependencies fetched. A Node workspace
+ * always does: it has no warm version, and its packages are fetched and installed offline at every seed. A Rust one does when its
+ * Cargo.lock files differ from those of the warm version the target or CARGO_HOME came from (with no warm version, whenever it
+ * has any: a cold volume's CARGO_HOME holds no crates), or when `lockChanged` (a checkpoint applied on the tree changed a
+ * Cargo.lock); without a crate mirror it cannot be fetched (`no-mirror`).
+ */
+export async function seedFetchNeed(db: Db, w: Pick<WorkspaceRow, "repo" | "toolchain" | "env_id" | "warm_commit" | "warm">, at: string, o: { lockChanged?: boolean } = {}): Promise<FetchNeed> {
+  if (isNodeToolchain(w.toolchain)) return "fetch";
+  if (!o.lockChanged && !await cargoLocksDiffer(w.repo, w.warm_commit ?? warmOf(w)?.crates ?? null, at)) return "unchanged";
+  const s = envSettings((await loadEnvs(db, { ids: [w.env_id] }))[0] ?? { settings: null });
+  return s.crateMirror ? "fetch" : "no-mirror";
+}
+
+/** A Cargo.lock in a diff's file headers: the file a section of `git diff` changes, adds, deletes or renames. */
+const CARGO_LOCK_HEADER = /^(?:diff --git|---|\+\+\+|rename from|rename to) (?:.*[/ ])?"?Cargo\.lock"?$/m;
+
+/** Whether `diff` (a checkpoint, `git diff --binary` against the base commit) changes a Cargo.lock. */
+export const touchesCargoLock = (diff: Uint8Array | string): boolean =>
+  CARGO_LOCK_HEADER.test(typeof diff === "string" ? diff : Buffer.from(diff).toString("utf8"));
+
+type SeedFetchOptions = { now?: () => number; log?: (line: string) => void; defaultImage?: string | null };
+
 /** Runs the fetch of seed row `row` in the background and records it as this process's fetch of the workspace. */
-function runSeedFetch(db: Db, api: KubeApi, w: Pick<WorkspaceRow, "id" | "toolchain">, row: number, dir: string, o: { now?: () => number; log?: (line: string) => void }): SeedFetch {
+function runSeedFetch(db: Db, api: KubeApi, w: Pick<WorkspaceRow, "id" | "toolchain">, row: number, dir: string, o: SeedFetchOptions): SeedFetch {
   const now = o.now ?? Date.now;
   // A fetch of an earlier seed of the workspace still running finishes first: two fetches never write the same tree and store.
   const prior = seedFetches.get(w.id)?.done;
@@ -332,7 +363,7 @@ function runSeedFetch(db: Db, api: KubeApi, w: Pick<WorkspaceRow, "id" | "toolch
     await prior;
     let r: FetchResult;
     try {
-      r = await fetchDependencies(db, api, w.id, row, dir, { now });
+      r = await fetchDependencies(db, api, w.id, row, dir, { now, ...(o.defaultImage !== undefined && { defaultImage: o.defaultImage }) });
     } catch (e) {
       r = failed(`the fetch could not run: ${cleanOutput(Buffer.from((e as Error)?.message ?? String(e))).slice(0, 300)}`);
     }
@@ -350,16 +381,34 @@ function runSeedFetch(db: Db, api: KubeApi, w: Pick<WorkspaceRow, "id" | "toolch
 }
 
 /**
+ * Records the running `seed` row of a dependency fetch of the tree at `dir` in workspace `workspaceId`, before the fetch starts
+ * (startSeedFetchOn): from then on the tools that need the dependencies wait for it. Returns the row.
+ */
+export async function recordSeedFetch(db: Db, workspaceId: number, dir: string, o: { now?: () => number } = {}): Promise<number> {
+  const now = o.now ?? Date.now;
+  const iso = new Date(now()).toISOString();
+  return (await addWorkspaceCalls(db, [{
+    workspace_id: workspaceId, n: null, tool: "seed", args: JSON.stringify({ fetch: dir }), state: "running", result: null, created_at: iso, started_at: iso,
+    deadline_at: new Date(now() + DEPENDENCIES_CALL_MS + CALL_GRACE_MS).toISOString(), finished_at: null, run_id: null, held_by: holderId(),
+  }]))[0]!;
+}
+
+/** Starts the fetch of the running seed row `row` (recordSeedFetch) in the background; the workspace must be ready. */
+export function startSeedFetchOn(db: Db, api: KubeApi, w: Pick<WorkspaceRow, "id" | "toolchain">, row: number, dir: string, o: SeedFetchOptions = {}): void {
+  runSeedFetch(db, api, w, row, dir, o);
+}
+
+/** Fails a recorded seed fetch row that will not run (its workspace did not get ready), so no call waits for it. */
+export async function dropSeedFetch(db: Db, row: number, why: string, o: { now?: () => number } = {}): Promise<void> {
+  await markCalls(db, [{ id: row, where: ["running"], set: { state: "failed", result: JSON.stringify({ output: `failed: not started: ${why}` }), finished_at: new Date((o.now ?? Date.now)()).toISOString() } }]);
+}
+
+/**
  * Starts the dependency fetch of a seeded tree at `dir`: records its running `seed` row, then fetches in the background, so the
  * model call is made without waiting for it. Returns the row.
  */
-export async function startSeedFetch(db: Db, api: KubeApi, w: Pick<WorkspaceRow, "id" | "toolchain">, dir: string, o: { now?: () => number; log?: (line: string) => void } = {}): Promise<number> {
-  const now = o.now ?? Date.now;
-  const iso = new Date(now()).toISOString();
-  const row = (await addWorkspaceCalls(db, [{
-    workspace_id: w.id, n: null, tool: "seed", args: JSON.stringify({ fetch: dir }), state: "running", result: null, created_at: iso, started_at: iso,
-    deadline_at: new Date(now() + DEPENDENCIES_CALL_MS + CALL_GRACE_MS).toISOString(), finished_at: null, run_id: null, held_by: holderId(),
-  }]))[0]!;
+export async function startSeedFetch(db: Db, api: KubeApi, w: Pick<WorkspaceRow, "id" | "toolchain">, dir: string, o: SeedFetchOptions = {}): Promise<number> {
+  const row = await recordSeedFetch(db, w.id, dir, o);
   runSeedFetch(db, api, w, row, dir, o);
   return row;
 }
