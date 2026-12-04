@@ -216,6 +216,7 @@ const ALLOWED: Record<string, string> = {
   "agents/runs.ts:ends": PROCESS,
   "autoci/index.ts:commands": TABLE,
   "build/worker-update.ts:sshAdmin": TABLE,
+  "build/workspace-pods.ts:buildReseeds": KEYED,
   "build/workspace-pods.ts:podSecurity": TABLE,
   "build/workspace-tool-specs.ts:id": TABLE,
   "commands/read.ts:routerJevBodies": TABLE,

@@ -324,6 +324,12 @@ export const BUILD_CALL_LABEL = "craft.build/build-call";
 /** How far past its command's own limit a build pod's deadline lies: the helper's kill grace, the image pull and the display. */
 export const BUILD_DEADLINE_ROOM_SEC = 600;
 
+/**
+ * Per workspace id, how many times this process stopped its build pods for a reseed: a build pod not yet made when the count
+ * moves is never made, so an old command cannot start on the new tree.
+ */
+export const buildReseeds = new Map<number, number>();
+
 /** The build pod of `ws run` call `n` of the workspace whose pod is `pod`: a job that restarts finds it again by name. */
 export const buildPodName = (pod: string, n: number): string => `${pod}-build-${n}`;
 /** The build pods of workspace `id`, or the one of its call `n`. */

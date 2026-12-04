@@ -27,7 +27,7 @@ import { repoSizing } from "./sizing.ts";
 import { WS_POD_PATH } from "./workspace.ts";
 import { heavyCpuM, isHeavyCommand } from "./workspace-cpu.ts";
 import { ciLayoutOf, workspaceImages } from "./workspace-launch.ts";
-import { BUILD_CALL_LABEL, BUILD_CONTAINER, buildPodName, buildSelector, workspaceBuildPodSpec, type BuildPodSize } from "./workspace-pods.ts";
+import { BUILD_CALL_LABEL, BUILD_CONTAINER, buildPodName, buildReseeds, buildSelector, workspaceBuildPodSpec, type BuildPodSize } from "./workspace-pods.ts";
 import { cleanOutput, execHelper, getWorkspace, splitHeader, type WsRaw } from "./workspaces.ts";
 
 const POLL_MS = 2000;
@@ -155,49 +155,73 @@ export async function startBuildPod(io: BuildIo, c: BuildCommand, onWait: OnWait
     if (put.header?.kind !== "ok") return failed(`the command's stdin could not be written for its build pod: ${put.header?.kind === "error" ? put.header.message : put.error ?? "no answer"}`);
   }
   const spec = workspaceBuildPodSpec({ s, envId: w.env_id, id: w.id, ...images, toolchain: w.toolchain, name, pvc: w.pvc, ...(ciLayoutOf(w) ? { ci: ciLayoutOf(w)! } : {}), ...c, stdinFile, size });
-  let out: { ns: string; name: string } | BuildFailure | Bounded;
-  for (;;) {
-    if (stop()) {
-      out = { text: "killed before its build pod was made; it never started", isError: true };
-      break;
-    }
-    const step = await inLane(w.id, async (): Promise<{ ns: string; name: string } | BuildFailure | { others: number[] } | { quota: true }> => {
-      const pods = await io.api.listPods(ns, buildSelector(w.id));
-      if (pods.some((p) => p.metadata.name === name && !p.metadata.deletionTimestamp)) return { ns, name };
-      const held = quotaHeld.get(w.id);
-      const others = pods.filter((p) => live(p) && p.metadata.name !== name).map((p) => Number(p.metadata.labels?.[BUILD_CALL_LABEL]));
-      if (held !== undefined && held !== c.n) others.push(held);
-      if (others.length) return { others: others.filter((x) => x > 0) };
-      effect("build-launch");
-      try {
-        await io.api.createPod(ns, spec);
-      } catch (e) {
-        if (quotaRefused(e)) {
-          quotaHeld.set(w.id, c.n);
-          return { quota: true };
-        }
-        if (!(e instanceof KubeError && e.status === 409)) return failed(`the build pod could not be started: ${errText(e)}`);
+  const reseed = buildReseeds.get(w.id) ?? 0;
+  let out: { ns: string; name: string } | BuildFailure | Bounded | null = null;
+  let readFailing: number | null = null;
+  try {
+    for (;;) {
+      if (stop()) {
+        out = { text: "killed before its build pod was made; it never started", isError: true };
+        break;
       }
-      return { ns, name };
-    });
-    if ("name" in step || "text" in step) {
-      out = step;
-      break;
+      if ((buildReseeds.get(w.id) ?? 0) !== reseed) {
+        out = { text: "not run: the workspace was set to a new commit before the command's build pod was made", isError: true };
+        break;
+      }
+      let step: { ns: string; name: string } | BuildFailure | { others: number[] } | { quota: true };
+      try {
+        step = await inLane(w.id, async (): Promise<typeof step> => {
+          const pods = await io.api.listPods(ns, buildSelector(w.id));
+          if ((buildReseeds.get(w.id) ?? 0) !== reseed) return { text: "not run: the workspace was set to a new commit before the command's build pod was made", isError: true };
+          if (pods.some((p) => p.metadata.name === name && !p.metadata.deletionTimestamp)) return { ns, name };
+          const held = quotaHeld.get(w.id);
+          const others = pods.filter((p) => live(p) && p.metadata.name !== name).map((p) => Number(p.metadata.labels?.[BUILD_CALL_LABEL]));
+          if (held !== undefined && held !== c.n) others.push(held);
+          if (others.length) return { others: others.filter((x) => x > 0) };
+          effect("build-launch");
+          try {
+            await io.api.createPod(ns, spec);
+          } catch (e) {
+            if (quotaRefused(e)) {
+              quotaHeld.set(w.id, c.n);
+              return { quota: true };
+            }
+            if (!(e instanceof KubeError && e.status === 409)) return failed(`the build pod could not be started: ${errText(e)}`);
+          }
+          return { ns, name };
+        });
+        readFailing = null;
+      } catch (e) {
+        // A failed read (the API server or the database busy or restarting) is read again; ten minutes of failures end the wait.
+        readFailing ??= Date.now();
+        if (Date.now() - readFailing > 10 * 60_000) {
+          out = failed(`the build pods could not be read: ${errText(e)}`);
+          break;
+        }
+        await pause(POLL_MS);
+        continue;
+      }
+      if ("name" in step || "text" in step) {
+        out = step;
+        break;
+      }
+      const why = "quota" in step ? "waiting for build quota (the namespace's resource quota is used up)" : "waiting for the workspace's other build command to end";
+      if (Date.now() >= until) {
+        out = "quota" in step ? { bound: why, quota: true } : { bound: why, behind: step.others };
+        break;
+      }
+      await onWait(why);
+      const cur = await getWorkspace(io.db, w.id).catch(() => w);
+      if (cur?.state !== "ready" || cur.pod !== w.pod) {
+        out = failed(`the workspace was ${cur?.state ?? "removed"} while the command waited`);
+        break;
+      }
+      await pause(POLL_MS);
     }
-    const why = "quota" in step ? "waiting for build quota (the namespace's resource quota is used up)" : "waiting for the workspace's other build command to end";
-    if (Date.now() >= until) {
-      out = "quota" in step ? { bound: why, quota: true } : { bound: why, behind: step.others };
-      break;
-    }
-    await onWait(why);
-    const cur = await getWorkspace(io.db, w.id).catch(() => w);
-    if (cur?.state !== "ready" || cur.pod !== w.pod) {
-      out = failed(`the workspace was ${cur?.state ?? "removed"} while the command waited`);
-      break;
-    }
-    await pause(POLL_MS);
+  } finally {
+    // Kept only for a quota handoff, whose caller goes on creating; anything else (a result, a throw) lets the next command in.
+    if (!(out && "quota" in out) && quotaHeld.get(w.id) === c.n) quotaHeld.delete(w.id);
   }
-  if (!("quota" in out) && quotaHeld.get(w.id) === c.n) quotaHeld.delete(w.id);
   return out;
 }
 
@@ -274,7 +298,8 @@ export async function stopBuildCall(io: BuildIo, n: number): Promise<WsRaw | "no
       // Deleted below.
     }
   }
-  await io.api.deletePod(found.ns, found.pod.metadata.name, { graceSec: 0 });
+  // One second of grace: the pod object stays until its containers have stopped, so it is gone only when the command is.
+  await io.api.deletePod(found.ns, found.pod.metadata.name, { graceSec: 1 });
   return await markKilled(io, n);
 }
 

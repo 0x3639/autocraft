@@ -48,8 +48,11 @@ class BuildKube implements Partial<KubeApi> {
   pendingReads = 2;
   /** Creates the namespace's quota refuses before one goes through. */
   quotaRefusals = 0;
+  /** Reads of the build pods that fail before they answer. */
+  listFailures = 0;
   async listPods(_ns: string, selector: string): Promise<KPod[]> {
     if (!selector.includes("workspace-build")) return [{ metadata: { name: "ws-1", labels: { "craft.build/workspace": "1" } }, status: { phase: "Running" } } as KPod];
+    if (this.listFailures > 0 && this.listFailures--) throw new KubeError(503, "the API server is restarting");
     const call = /build-call=(\d+)/.exec(selector)?.[1];
     const pods = [...this.builds.values()].filter((p) => !call || p.metadata.labels?.["craft.build/build-call"] === call);
     for (const p of pods) if (p.status?.phase === "Pending" && this.pendingReads-- <= 0) this.start(p);
@@ -191,13 +194,17 @@ test("a background heavy command behind the workspace's other build pod is refus
   assert.equal(kube.created.length, before);
 });
 
-test("a pod the namespace's quota refuses is a named wait, made once the quota lets it", async () => {
+test("a pod the namespace's quota refuses is a named wait, made once the quota lets it, through a failed read", async () => {
   kube.quotaRefusals = 2;
+  kube.listFailures = 1;
   kube.pendingReads = 0;
   const r = await shellCall({ command: "sh ./ci.sh", timeout_sec: 60 });
   assert.match(r.text, /^exited 3 after/, r.text);
   assert.match(r.text, /waiting for build quota/, "the wait is named");
   assert.equal(kube.quotaRefusals, 0);
+  // The quota hold ended with the command: the next one is not kept behind it.
+  const next = await shellCall({ command: "sh ./ci.sh", timeout_sec: 60 });
+  assert.match(next.text, /^exited 3 after/, next.text);
 });
 
 test("commands that start a server, send work to the background or ask for the workspace stay in the workspace pod", async () => {

@@ -16,7 +16,7 @@ import { KubeError, passingStatus, type ExecOptions, type ExecResult, type KubeA
 import { ciCheckout } from "./pods.ts";
 import { availableToolchains, isRustToolchain, repoToolchain } from "./toolchain-choice.ts";
 import { WS_POD_PATH } from "./workspace.ts";
-import { buildSelector, WS_CONTAINER, workspaceSelector, type WorkspaceLimits } from "./workspace-pods.ts";
+import { buildReseeds, buildSelector, WS_CONTAINER, workspaceSelector, type WorkspaceLimits } from "./workspace-pods.ts";
 
 export { LIVE_STATES, POD_STATES, WORKSPACE_STATES };
 export type { WorkspaceRow, WorkspaceStateName };
@@ -138,12 +138,14 @@ async function stopBuildPods(db: Db, api: KubeApi, id: number, now: () => number
   const row = await getWorkspace(db, id);
   if (!row) return null;
   const ns = envSettings((await loadEnvs(db, { ids: [row.env_id] }))[0] ?? { settings: null }).namespace;
+  buildReseeds.set(id, (buildReseeds.get(id) ?? 0) + 1);
   const until = now() + BUILD_PODS_GONE_MS;
   for (;;) {
     const pods = await api.listPods(ns, buildSelector(id));
     if (!pods.length) return null;
     if (now() > until) return `the workspace's build pod ${pods[0]!.metadata.name} was not gone within ${BUILD_PODS_GONE_MS / 1000} s`;
-    for (const p of pods) await api.deletePod(ns, p.metadata.name, { graceSec: 0 }).catch(() => {});
+    // One second of grace, not a force delete: the pod object stays until its containers have stopped, so its absence proves it.
+    for (const p of pods) if (!p.metadata.deletionTimestamp) await api.deletePod(ns, p.metadata.name, { graceSec: 1 }).catch(() => {});
     await new Promise((r) => setTimeout(r, 1000));
   }
 }
