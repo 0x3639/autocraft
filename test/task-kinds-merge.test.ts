@@ -415,6 +415,7 @@ test("a conflicting PR whose update fails starts a conflict task and asks nothin
   const deps: Partial<ReduceDeps> = {
     itemKindOf: async () => "pr",
     loadRun: async (_db, id) => structuredClone(runs.get(id) ?? null),
+    newestRunOf: async (_db, taskId) => { const r = [...runs.values()].filter((x) => x.taskId === taskId).sort((a, b) => b.id - a.id)[0]; return r ? { id: r.id, open: r.endedAt === null } : null; },
     taskStops: async (_db, taskId, ex) => stopsOfRuns([...runs.values()].filter((r) => r.taskId === taskId), ex),
     emit: async () => {},
     loadFacts: async (db, item, now) => {

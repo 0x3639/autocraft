@@ -6,21 +6,29 @@
 // stops answering) unless its node is still up, and pods and volumes of tasks that are no longer this environment's are deleted. The launcher owns
 // the tasks it runs: reapLost leaves them alone.
 //
-// Capacity (setting `capacity`): `fixed` claims up to the slots. `cluster` reads the nodes and the namespace's quota
-// once per pass when a task waits, and claims while the next task fits node room left by our own runs' reservations
-// and the quota; the slots are the ceiling. It sees no other pod, so the scheduler is the feedback: while one of our
-// pods is Unschedulable, nothing new is claimed. A pod the cluster takes away (preemption, eviction) runs again on the
+// Capacity (setting `capacity`): `fixed` claims up to the slots. `cluster` reads the nodes, the namespace's quota and
+// its pods once per pass when a task waits, and claims while the next task fits node room left by the namespace's other
+// pods, our own runs' reservations and the quota; the slots are the ceiling. It sees no pod of another namespace, so a
+// task pod only prefers the node picked for it, the scheduler has the final say and the run follows its pod; and while
+// one of our pods is Unschedulable, nothing new is claimed. A pod the cluster takes away (preemption, eviction) runs again on the
 // same volume without using one of the task's attempts. A later stage's pod that its volume's node has no room for starts
 // the task again from its first stage on a new volume, also without using an attempt (restart).
+//
+// Volumes (src/build/volumes.ts): a pod that waits on its volume (its claim waits on the volume provisioner, or the scheduler
+// could not bind its volumes) waits for the cluster's storage, not for room: it is never lost, shrunk, restarted or placed
+// again, and at the task's deadline its claim goes back to the queue without using an attempt. While any claim of the
+// environment, build or workspace, has waited on the provisioner for over VOLUME_STALL_MS, nothing new is claimed and the
+// environment's health fails with the stall, so pod and workspace waits name it until volumes provision again.
 import { podsFailing, podsReady } from "./core-events.ts";
 import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Requires, SandboxEnv, TaskResult, TaskStep } from "../../web/src/api/types.ts";
 import { envVar } from "../env.ts";
 import { envSettings, hashKey, newPodKey, type EnvHeadWait, type EnvHealth } from "./envs.ts";
-import { computeCapacity, feedbackCapacity, overQuota, placeOrder, quotaHard, quotaRoom, toCapNode, type Capacity, type CapNode, type Res } from "./capacity.ts";
+import { computeCapacity, feedbackCapacity, overQuota, placeOrder, quotaHard, quotaRoom, toCapNode, toCapPod, type Capacity, type CapNode, type CapPod, type Res } from "./capacity.ts";
 import { classifyPodEnd, disruptionPolicy, MAX_DISRUPTIONS, pendingKind } from "./disruption.ts";
-import { guardedApi, inClusterApi, KubeError, type CapacityApi, type KResourceQuota, type ConfigMapApi, type ContainerStatus, type KPod, type KubeApi } from "./kube-api.ts";
+import { guardedApi, inClusterApi, KubeError, type CapacityApi, type KResourceQuota, type ConfigMapApi, type ContainerStatus, type KPod, type KPvc, type KubeApi } from "./kube-api.ts";
+import { volumeStall, volumeWaitText, waitsOnVolume, type VolumeStall } from "./volumes.ts";
 import { podPhases, recordPodPhases } from "./pod-phases.ts";
 import { gib, memoryOf, raiseAfterOom, repoMemory, repoSizing } from "./sizing.ts";
 import { decideCargoWarm, decideWarm, WARM_COPY_CONTAINER, type WarmUse } from "./warm-mount.ts";
@@ -31,7 +39,7 @@ import { WarmPlacer } from "./warm-place.ts";
 import { CacheReporter } from "./caches.ts";
 import { MirrorAllowlistWriter } from "./mirror-sources.ts";
 import {
-  ARCH_LABEL, DISK_CONTAINER, MIRROR_WAIT_CONTAINER, POSTGRES_CONTAINER, POSTGRES_WAIT_CONTAINER, envSelector, FIRST_GROUP, groupsOf, CREATE_TRIES, kubeCapabilities, LIST_GRACE_MS, PACKAGES_CONTAINER, parsePrepared, PENDING_LIMIT_MS, PENDING_WARN_MS, PULL_LIMIT_MS,
+  APP_LABEL, ARCH_LABEL, DISK_CONTAINER, MIRROR_WAIT_CONTAINER, POSTGRES_CONTAINER, POSTGRES_WAIT_CONTAINER, envSelector, FIRST_GROUP, groupsOf, CREATE_TRIES, kubeCapabilities, LIST_GRACE_MS, PACKAGES_CONTAINER, parsePrepared, PENDING_LIMIT_MS, PENDING_WARN_MS, PULL_LIMIT_MS,
   ciCheckout, PULL_REASONS, pvcSpec, stepMemory, warmEnvHash, quantity, sourcePod, STAGE_SOURCE, STAGE_TASK, stepCap, stepContainer, stepCpuMs, stepPod, STUCK_MS, taskLimits, taskPod, taskRequest, toolchainImage, uploadPod, uploadStage,
   stepPeak, WARM_GC_CONTAINER, WARM_PUBLISH_CONTAINER, WARM_RESTORE_CONTAINER, type Group, type KubeSettings, type PodCtx, planCpu, type StepCpu, type Prepared, type StepMemory, type WarmPod, warmCopyMemory, warmMemory,
 } from "./pods.ts";
@@ -111,11 +119,12 @@ type CapView = {
   /** Each node's CPU use in millicores from the metrics API, or null when it cannot be read. */
   cpuUse: Map<string, number> | null;
 } | { error: string };
-/** Reads made once per pass: the nodes, each namespace's quota, and the capacity views built from them. */
+/** Reads made once per pass: the nodes, each namespace's quota and pods, and the capacity views built from them. */
 class PassReads {
   nodes: Promise<CapNode[]> | null = null;
   cpuUse: Promise<Map<string, number> | null> | null = null;
   quotas = new Map<string, Promise<KResourceQuota[]>>();
+  pods = new Map<string, Promise<CapPod[]>>();
   views = new Map<string, Promise<CapView>>();
 }
 
@@ -198,6 +207,9 @@ export async function launcherPass(d: LauncherDeps, state: LauncherState): Promi
 
 type EnvCtx = {
   d: LauncherDeps; state: LauncherState; api: KubeApi | null; env: EnvRow; s: KubeSettings; image: string | null; pods: KPod[]; pending: string[]; now: () => number;
+  /** The environment's volume claims, build and workspace, and their provisioner's stall when there is one. */
+  pvcs: KPvc[];
+  stall: VolumeStall | null;
   /** Capacity `cluster` with node and quota reads available. */
   cluster: boolean;
   /** What this pass's claim read: the sizings of the queued tasks' repos and the other environments. */
@@ -226,7 +238,7 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
     else if (env.health?.state !== "fail" && health?.state === "fail") await podsFailing(db);
   };
   const image = s.image ?? d.defaultImage;
-  const ctx: EnvCtx = { d, state, api: d.api, env, s, image, pods: [], pending: [], now, cluster, inputs: null };
+  const ctx: EnvCtx = { d, state, api: d.api, env, s, image, pods: [], pending: [], now, cluster, inputs: null, pvcs: [], stall: null };
   let first: Run[] | null = firstRuns;
   const runs = async (): Promise<Run[]> => {
     if (first) {
@@ -248,12 +260,13 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
   };
   if (!api) return offline("The runner is not running in a Kubernetes cluster, so it cannot start build pods");
   const ns = s.namespace;
-  let pvcs: { metadata: { name: string } }[];
   try {
-    [ctx.pods, pvcs] = await Promise.all([api.listPods(ns, envSelector(env.id)), api.listPvcs(ns, envSelector(env.id))]);
+    // Every claim of the environment, its workspaces' too: a stalled provisioner holds both.
+    [ctx.pods, ctx.pvcs] = await Promise.all([api.listPods(ns, envSelector(env.id)), api.listPvcs(ns, `craft.build/env=${env.id}`)]);
   } catch (e) {
     return offline(`The Kubernetes API did not answer: ${(e as Error).message}`);
   }
+  const stall = ctx.stall = volumeStall(ctx.pvcs, now(), ns);
   // Claims need the capabilities, before any health is known.
   await reportKubeEnv(db, { id: env.id, caps, slots, reachable: true, at: new Date(now()).toISOString() });
 
@@ -277,7 +290,8 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
     let active = current.length;
     // Read before claiming, outside its write transaction, and only when a task waits.
     const writer = s.warmWriter ? { version: autocraftVersion(), rev: WARM_PRODUCER_REV, image: toolchainImage(s, [...WARM_TOOLCHAINS]) } : undefined;
-    const inputs = !unschedulable && active < env.slots ? await loadClaimInputs(db, env.id, now(), writer) : null;
+    // While the provisioner creates no volumes, a new task's pod could not start either.
+    const inputs = !stall && !unschedulable && active < env.slots ? await loadClaimInputs(db, env.id, now(), writer) : null;
     const cfg = await readConfig(db, [...(inputs ? claimConfigKeys(inputs) : []), "warm_min_interval_minutes"]);
     ctx.inputs = inputs;
     const view: CapView | null = cluster && inputs && inputs.candidates.length ? await capacityView(ctx) : null;
@@ -336,7 +350,7 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
     if (v && "error" in v) {
       ctx.pending.push(`Cluster capacity could not be read, so the environment runs its fixed ${env.slots} slots: ${v.error}`.slice(0, 300));
       slots = env.slots;
-    } else if (unschedulable || quotaFull) slots = active;
+    } else if (unschedulable || quotaFull || stall) slots = active;
     else if (v) {
       const w = waiting as Res | null;
       if (w) {
@@ -352,13 +366,16 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
   const owned = await runs();
   const podNames = new Set(owned.map((r) => r.pod)), pvcNames = new Set(owned.map((r) => r.pvc));
   for (const p of ctx.pods) if (!podNames.has(p.metadata.name)) await api.deletePod(ns, p.metadata.name).catch((e: Error) => d.log(`pod launcher: delete pod ${p.metadata.name}: ${e.message}`));
-  for (const v of pvcs) if (!pvcNames.has(v.metadata.name)) await api.deletePvc(ns, v.metadata.name).catch((e: Error) => d.log(`pod launcher: delete volume ${v.metadata.name}: ${e.message}`));
+  // The workspace launcher owns the workspaces' volumes.
+  const buildPvcs = ctx.pvcs.filter((v) => v.metadata.labels?.["app.kubernetes.io/name"] === APP_LABEL["app.kubernetes.io/name"]);
+  for (const v of buildPvcs) if (!pvcNames.has(v.metadata.name)) await api.deletePvc(ns, v.metadata.name).catch((e: Error) => d.log(`pod launcher: delete volume ${v.metadata.name}: ${e.message}`));
   for (const name of state.unknownSince.keys()) if (!podNames.has(name)) state.unknownSince.delete(name);
 
   const backNow = state.backoff.get(env.id);
   const health: Omit<EnvHealth, "since"> | null =
     access.missing.length ? { state: "fail", text: `The runner may not ${access.missing.join(", ")} in namespace ${ns}` }
     : !image ? { state: "fail", text: "No AutoCraft image is known for build pods: set AUTOCRAFT_IMAGE on the runner or the environment's image" }
+    : stall ? { state: "fail", text: volumeWaitText(stall.provisioner), volumes: stall }
     : backNow && backNow.until > now() && backNow.capacity ? { state: "warn", text: "New tasks wait for build pod capacity: the namespace's quota has no room" }
     : backNow && backNow.until > now() ? { state: "fail", text: `A build pod could not be created: ${backNow.why}`.slice(0, 300) }
     : ctx.pending.length ? { state: "warn", text: ctx.pending[0]!, ...(ctx.headWait?.line === ctx.pending[0] && { headWait: { cpuM: ctx.headWait.cpuM, memBytes: ctx.headWait.memBytes, fits: ctx.headWait.fits } }) }
@@ -452,8 +469,13 @@ async function readView(c: EnvCtx): Promise<CapView> {
       q = api.getQuota(ns);
       reads.quotas.set(ns, q);
     }
+    let p = reads.pods.get(ns);
+    if (!p) {
+      p = api.listNamespacePods(ns).then((ps) => ps.map(toCapPod));
+      reads.pods.set(ns, p);
+    }
     reads.cpuUse ??= nodeCpuUse(c);
-    const [nodes, quotas, cpuUse] = await Promise.all([reads.nodes, q, reads.cpuUse]);
+    const [nodes, quotas, pods, cpuUse] = await Promise.all([reads.nodes, q, p, reads.cpuUse]);
     const quota = quotaRoom(quotas), hard = quotaHard(quotas);
     const reserve: Res = { cpu: Math.round(quantity(c.s.nodeReserveCpu) * 1000) || 0, mem: Math.round(quantity(c.s.nodeReserveMemory)) || 0 };
     const archLabel = ARCH_LABEL[c.s.arch];
@@ -466,8 +488,10 @@ async function readView(c: EnvCtx): Promise<CapView> {
       reservations.set(r.node, u);
       runs.set(r.node, (runs.get(r.node) ?? 0) + 1);
     }
-    // Other pods are not visible to the runner (capacity.ts): only our own reservations are taken off.
-    const cap = computeCapacity({ nodes, pods: [], quota, reservations, settings: { archLabel, nodeReserve: reserve, buildPriority: 0 } });
+    // The build namespace's other pods (workspaces at their current, possibly raised, requests) come off their nodes' room;
+    // build pods are counted by their runs' reservations. Pods in other namespaces are not readable: the scheduler places
+    // a task pod (pods.ts taskPod: a preferred node), so a node full of those still takes no task.
+    const cap = computeCapacity({ nodes, pods, quota, reservations, settings: { archLabel, nodeReserve: reserve, buildPriority: 0 } });
     // The bound counts every node of the arch, Ready or not, cordoned or not: one that comes back may take the task.
     const arch = nodes.filter((n) => n.arch === archLabel);
     const room = arch.map((n) => ({ cpu: n.allocatable.cpu - reserve.cpu, mem: n.allocatable.mem - reserve.mem }));
@@ -553,8 +577,9 @@ async function warmTargetOf(c: EnvCtx, t: TaskRow) {
 /**
  * Places a run under cluster capacity: picks its node in placeOrder (warm nodes first unless they hold more build runs than
  * the others, then fewer build runs, less CPU in use, more free room; with `avoid`, any other node that fits before it) and
- * records node and reservation. Without a view the node is left to the scheduler, whose choice the task pod's preference
- * keeps away from heavy step pods (pods.ts AWAY_FROM_HEAVY), and learnt from the pod.
+ * records node and reservation; the task pod prefers that node, and the run moves to the node the scheduler picks (advance).
+ * Without a view the node is left to the scheduler, whose choice the task pod's preference keeps away from heavy step pods
+ * (pods.ts AWAY_FROM_HEAVY), and learnt from the pod.
  */
 async function place(c: EnvCtx, run: Run, t: TaskRow, view: CapView | null, avoid?: string | null): Promise<void> {
   const { res } = await requestOf(c, t.repo, t.step, json<Requires>(t.requires, {}), json<TaskStep[]>(t.plan, []));
@@ -579,7 +604,7 @@ async function start(c: EnvCtx, run: Run, taskId: number, key: string, view: Cap
     await place(c, run, t, c.cluster ? view : null);
     await c.api!.createPvc(c.s.namespace, pvcSpec(c.s, c.env.id, taskId, pvc));
     await createPod(c, run, STAGE_TASK, (ctx) => taskPod(ctx, runImage(c, run), key));
-    c.d.log(`pod launcher: task ${taskId} started on ${c.env.id}${run.node ? ` (node ${run.node})` : ""}`);
+    c.d.log(`pod launcher: task ${taskId} started on ${c.env.id}${run.node ? ` (prefers node ${run.node})` : ""}`);
     return null;
   } catch (e) {
     const msg = (e as Error).message;
@@ -596,7 +621,7 @@ async function createPod(c: EnvCtx, run: Run, stage: number, spec: (ctx: PodCtx)
   const now = c.now();
   const left = c.s.deadlineSec - (now - Date.parse(run.started_at)) / 1000;
   const name = `acb-${run.task_id}-${stage}-${randomBytes(3).toString("hex")}`;
-  const ctx: PodCtx = { s: c.s, envId: c.env.id, taskId: run.task_id, stage, name, pvc: run.pvc, deadlineSec: Math.min(deadlineSec, left), memory, cpu, node: run.node };
+  const ctx: PodCtx = { s: c.s, envId: c.env.id, taskId: run.task_id, stage, name, pvc: run.pvc, deadlineSec: Math.min(deadlineSec, left), memory, cpu, node: run.node, ...(run.reserved_cpu_m ? { cpuCap: run.reserved_cpu_m } : {}) };
   const at = new Date(now).toISOString();
   await patchRun(c.d.db, run.task_id, { stage, pod: name, pod_created_at: at });
   Object.assign(run, { stage, pod: name, pod_created_at: at });
@@ -611,6 +636,13 @@ async function removeRun(c: EnvCtx, run: Run): Promise<void> {
     await c.api.deletePvc(c.s.namespace, run.pvc).catch(() => {});
   }
   await removePodRuns(c.d.db, [run.task_id]);
+}
+
+/** Removes a run and its pod and volume and queues its task again without using an attempt, as start() does when a claim cannot start. */
+async function giveBack(c: EnvCtx, run: Run, why: string): Promise<void> {
+  c.d.log(`pod launcher: task ${run.task_id}: ${why}; queued again without using an attempt`);
+  await removeRun(c, run);
+  await releaseClaims(c.d.db, c.env.id, [run.task_id]);
 }
 
 async function lose(c: EnvCtx, run: Run, reason: string): Promise<void> {
@@ -713,7 +745,11 @@ async function advance(c: EnvCtx, run: Run): Promise<void> {
   const now = c.now();
   const t = await taskOf(db, run.task_id);
   if (!t || t.env_id !== c.env.id || (t.state !== "claimed" && t.state !== "running")) return removeRun(c, run);
+  const listed = run.pod ? c.pods.find((p) => p.metadata.name === run.pod) : undefined;
+  const onVolume = !!listed && waitsOnVolume(listed, c.pvcs.find((v) => v.metadata.name === run.pvc));
   if (overdue(c, run)) {
+    // Its time went waiting on the cluster's storage: queued again without using an attempt (it waits for the layer).
+    if (onVolume) return giveBack(c, run, "its build pod waited on its volume until the task's deadline");
     // A run that spent its time waiting for room ends as failed: requeued, it would wait again with a fresh deadline.
     const pending = c.pods.find((p) => p.metadata.name === run.pod);
     const unscheduled = pending?.status?.phase === "Pending" && pending.status.conditions?.some((x) => x.type === "PodScheduled" && x.status === "False");
@@ -735,8 +771,9 @@ async function advance(c: EnvCtx, run: Run): Promise<void> {
     if (classifyPodEnd(null, run.node ? await nodeReady(c, run.node) : null) === "disruption") return disrupted(c, run, t, null, "it disappeared while its node stayed up");
     return lose(c, run, "The build pod disappeared before it finished (deleted, or its node went away).");
   }
-  // A run the scheduler placed (fixed capacity, or no node fitted) reserves on the node its pod went to.
-  if (!run.node && pod.spec?.nodeName) {
+  // A run reserves on the node its pod went to: the scheduler places a task pod (fixed capacity, no node fitted, or another
+  // node than the preferred one), and later stages follow it there.
+  if (pod.spec?.nodeName && pod.spec.nodeName !== run.node) {
     run.node = pod.spec.nodeName;
     await patchRun(db, run.task_id, { node: run.node });
   }
@@ -755,18 +792,25 @@ async function advance(c: EnvCtx, run: Run): Promise<void> {
   const limit = pod.spec?.activeDeadlineSeconds;
   const sched = pod.status?.conditions?.find((x) => x.type === "PodScheduled");
   const unscheduled = phase === "Pending" && sched?.status === "False";
-  if (limit !== undefined && !unscheduled && ran > limit * 1000 + PENDING_LIMIT_MS + DEADLINE_MARGIN_MS) return lose(c, run, "The build pod ran past its deadline without stopping.");
+  if (limit !== undefined && !unscheduled && !onVolume && ran > limit * 1000 + PENDING_LIMIT_MS + DEADLINE_MARGIN_MS) return lose(c, run, "The build pod ran past its deadline without stopping.");
   if (phase !== "Succeeded" && phase !== "Failed") {
     const statuses = [...(pod.status?.initContainerStatuses ?? []), ...(pod.status?.containerStatuses ?? [])];
     const pull = statuses.find((s) => PULL_REASONS.has(s.state?.waiting?.reason ?? ""));
     if (pull && ran > PULL_LIMIT_MS) return lose(c, run, `The build pod's container ${pull.name} could not start: ${pull.state!.waiting!.reason}${pull.state!.waiting!.message ? ` (${pull.state!.waiting!.message})` : ""}`.slice(0, 300));
     if (phase === "Pending" && !statuses.some((s) => s.state?.running || s.state?.terminated)) {
       const why = sched?.status === "False" ? sched.message ?? sched.reason ?? "not scheduled" : pull ? `${pull.state!.waiting!.reason}` : "starting";
+      if (onVolume) {
+        // No node's room is short: the volume is not there yet. The text stays the same so the health check's `since` holds.
+        if (age > PENDING_WARN_MS) c.pending.push(`The build pod of task ${t.id} is waiting for its volume`);
+        return;
+      }
       if (unscheduled) {
         // Later stages are pinned to the node that holds the task's volume, and so is a task pod recreated after a
         // disruption; only a first pod that never ran has an unbound volume.
         const kind = pendingKind(pod, age, run.stage !== STAGE_TASK || run.disruptions > 0);
-        if (run.stage !== STAGE_TASK && sched?.reason === "Unschedulable" && age > STUCK_STAGE_MS && run.restarts < MAX_RESTARTS) return restart(c, run, t, pod, why);
+        const stuck = sched?.reason === "Unschedulable" && age > STUCK_STAGE_MS;
+        if (stuck && shrinkable(run, t, pod, why)) return shrink(c, run, t, pod, why);
+        if (run.stage !== STAGE_TASK && stuck && run.restarts < MAX_RESTARTS) return restart(c, run, t, pod, why);
         if (kind === "capacity-wait") {
           const restarted = run.restarts >= MAX_RESTARTS ? ` after ${MAX_RESTARTS} restarts on other nodes` : "";
           c.pending.push(`Task ${t.id} waits for room on node ${pod.spec?.nodeName ?? run.node ?? "of its volume"} until its deadline${restarted}: ${why}`.slice(0, 300));
@@ -816,6 +860,35 @@ async function disrupted(c: EnvCtx, run: Run, t: TaskRow, pod: KPod | null, why:
   const disruptions = run.disruptions + 1;
   await patchRun(db, run.task_id, { pod: null, disruptions, create_tries: 0, failing_since: null, retry_at: null });
   Object.assign(run, { pod: null, disruptions, create_tries: 0, failing_since: null, retry_at: null });
+  return createStage(c, run, t, run.stage);
+}
+
+/** The largest CPU request (millicores) of a pod's containers. */
+const podCpuM = (pod: KPod): number => Math.max(0, ...[...pod.spec?.initContainers ?? [], ...pod.spec?.containers ?? []].map((x) => Math.ceil(quantity(x.resources?.requests?.cpu ?? "0") * 1000)));
+const MIN_CPU_M = 1000;
+
+/** A pinned step pod that is short of CPU only (not memory or storage) and requests more than the floor. */
+function shrinkable(run: Run, t: TaskRow, pod: KPod, why: string): boolean {
+  const n = groupsOf(json<TaskStep[]>(t.plan, [])).length;
+  return run.stage >= FIRST_GROUP && run.stage < FIRST_GROUP + n && /Insufficient cpu/.test(why) && !/Insufficient (memory|ephemeral-storage)/.test(why) && podCpuM(pod) > MIN_CPU_M;
+}
+
+/**
+ * A pinned step pod its node had no room for in CPU within STUCK_STAGE_MS runs on that node with half the CPU request (at least
+ * one core; the limit stays): CPU is compressible, and the finished earlier stages stay. The run's reservation drops to the new
+ * request, and createPod caps the step containers' requests by it. Not a failed attempt.
+ */
+async function shrink(c: EnvCtx, run: Run, t: TaskRow, pod: KPod, why: string): Promise<void> {
+  const { db } = c.d;
+  const old = podCpuM(pod), request = Math.max(MIN_CPU_M, Math.floor(old / 2));
+  const where = run.node ?? pod.spec?.nodeName ?? "its node";
+  const cores = (m: number) => String(m / 1000);
+  c.d.log(`pod launcher: task ${run.task_id}: ${where} had no room for stage ${run.stage} (${why}); running it with a CPU request of ${cores(request)}`);
+  await appendLog(db, c.env.id, run.task_id, "environment",
+    `Stage ${run.stage} ran with a smaller CPU request on ${where}: ${where} had no room for ${cores(old)} CPU for ${minutes(STUCK_STAGE_MS)} (${clean(why)}); requesting ${cores(request)}.\n`);
+  await c.api!.deletePod(c.s.namespace, pod.metadata.name).catch(() => {});
+  await patchRun(db, run.task_id, { pod: null, reserved_cpu_m: request, create_tries: 0, failing_since: null, retry_at: null });
+  Object.assign(run, { pod: null, reserved_cpu_m: request, create_tries: 0, failing_since: null, retry_at: null });
   return createStage(c, run, t, run.stage);
 }
 

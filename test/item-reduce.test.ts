@@ -14,7 +14,7 @@ import { applyCommands } from "../src/commands/apply.ts";
 import { afterUpdateOf, ownEdges, reviewFacts } from "../src/item/facts.ts";
 import { next } from "../src/item/next.ts";
 import { loadItemRow, openQuestion, questionsOf, writeItemRow } from "../src/data/item/index.ts";
-import { endRun, insertRun, insertTask, loadRun, moveTask, runsOf, stopsOfRuns, tasksOf, triesAt } from "../src/data/task/index.ts";
+import { endRun, insertRun, insertTask, loadRun, moveTask, newestRunOf, runsOf, stopsOfRuns, tasksOf, triesAt } from "../src/data/task/index.ts";
 import { loadCoreHealth, releaseFaults } from "../src/runner/core-health.ts";
 import { ask } from "../src/item/questions.ts";
 import { testDatabase, testDb } from "./test-db.ts";
@@ -80,6 +80,7 @@ function world(rows: ItemRow[], decide: (f: Facts) => Next) {
     },
     loadTask: async (_db, id) => structuredClone(s.tasks.get(id) ?? null),
     loadRun: async (_db, id) => structuredClone(s.runs.get(id) ?? null),
+    newestRunOf: async (_db, taskId) => { const r = [...s.runs.values()].filter((x) => x.taskId === taskId).sort((a, b) => b.id - a.id)[0]; return r ? { id: r.id, open: r.endedAt === null } : null; },
     taskStops: async (_db, taskId, ex) => stopsOfRuns([...s.runs.values()].filter((r) => r.taskId === taskId), ex),
     moveTask: async (_db, id, from, patch) => {
       const t = s.tasks.get(id);
@@ -215,6 +216,7 @@ function realDeps(o: { optedIn: boolean; runs: Map<number, TaskRun>; conflicting
   return {
     itemKindOf: async () => "pr",
     loadRun: async (_db, id) => structuredClone(o.runs.get(id) ?? null),
+    newestRunOf: async (_db, taskId) => { const r = [...o.runs.values()].filter((x) => x.taskId === taskId).sort((a, b) => b.id - a.id)[0]; return r ? { id: r.id, open: r.endedAt === null } : null; },
     taskStops: async (_db, taskId, ex) => stopsOfRuns([...o.runs.values()].filter((r) => r.taskId === taskId), ex),
     emit: async () => {},
     loadFacts: async (db, item, now) => {
@@ -313,6 +315,7 @@ test("a person's push request that fails twice asks, even when the review's reco
     const request = await insertTask(db, { item: key(1), kind: "do", scope: "push", pushes: true, instruction: "rename the flag", trigger: {}, requestedBy: by, headAtStart: "h1" }, at(1));
     await moveTask(db, review.id, ["queued", "running"], { state: "done", at: at(1), outcome: "replied", result: { summary: "fine", recommendation: { text: "Merge it.", commands: [{ word: "merge", fullReview: false }] } } });
     const fail = async (runId: number, min: number) => {
+      assert.ok(await moveTask(db, request.id, ["queued"], { state: "running", at: at(min) }), "a Task Runner claims the request");
       runs.set(runId, { id: runId, taskId: request.id, try: 1, runner: { login: "mira", helper: null }, callId: null, workspaceId: null, claimedAt: at(min), endedAt: at(min), end: { end: "outcome", outcome: "failed", why: "the gate refused" }, gate: [], turns: 1, cost: 0, transcript: null });
       return await reduceItem(db, { item: key(1), at: at(min), kind: "run-ended", taskId: request.id, runId }, deps);
     };
@@ -343,6 +346,7 @@ test("two failed tries at one head ask once, and nothing more starts", async () 
     assert.ok(fix, "a fix starts for the planned part");
 
     const fail = async (runId: number, min: number) => {
+      assert.ok(await moveTask(db, fix.id, ["queued"], { state: "running", at: at(min) }), "a Task Runner claims the fix");
       runs.set(runId, { id: runId, taskId: fix.id, try: 1, runner: { login: "mira", helper: null }, callId: null, workspaceId: null, claimedAt: at(min), endedAt: at(min), end: { end: "outcome", outcome: "failed", why: "the gate refused" }, gate: [], turns: 1, cost: 0, transcript: null });
       return await reduceItem(db, { item: key(1), at: at(min), kind: "run-ended", taskId: fix.id, runId }, deps);
     };
@@ -373,7 +377,7 @@ test("two failed tries at one head ask once, and nothing more starts", async () 
 test("a weight keeps the tries window, and a task queued before a reset still reaches failed-twice", async () => {
   const db = await connectDb(":memory:");
   try {
-    const deps = { ...realDeps({ optedIn: true, runs: new Map() }), loadRun };
+    const deps = { ...realDeps({ optedIn: true, runs: new Map() }), loadRun, newestRunOf };
     const by = (min: number) => ({ login: "mira", at: at(min), via: "github" as const });
     const command = (min: number, commands: Command[], text: string) =>
       reduceItem(db, { item: key(1), at: at(min), key: `comment:c${min}`, kind: "command", by: by(min), commands, text }, deps);
@@ -410,7 +414,7 @@ test("a weight keeps the tries window, and a task queued before a reset still re
 test("new code tries again what failed for AutoCraft's own fault and what waits on an infra layer; the work's failures keep asking", async () => {
   const db = await connectDb(":memory:");
   try {
-    const deps = { ...realDeps({ optedIn: true, runs: new Map(), conflicting: true }), loadRun };
+    const deps = { ...realDeps({ optedIn: true, runs: new Map(), conflicting: true }), loadRun, newestRunOf };
     // Approved for merge at h1 with a final review covering it, while the branch conflicts with the default branch.
     const approve = async (n: number) => {
       await reduceItem(db, { item: key(n), at: T0, key: `comment:m${n}`, kind: "command", by: { login: "mira", at: T0, via: "github" }, commands: [{ word: "merge", fullReview: false }], text: "merge" }, deps);
@@ -774,6 +778,25 @@ test("a fix-up and a review and implement sent before the review carry on from i
   const after = (commands: Command[]) => applyIntent({ ...issue, state: "working" }, ended, { facts: null, task: reviewTask("issue"), end: issueReview(commands) }).row;
   assert.equal(after([{ word: "implement", thenMerge: false }]).goal, "implement");
   assert.equal(after([{ word: "close", reason: { as: "not-planned" } }]).goal, "review", "any other recommendation comes back to the person");
+  assert.equal(after([{ word: "implement", thenMerge: false }, { word: "close", reason: { as: "completed" } }]).goal, "implement", "a close beside the implementation does not stop it");
+});
+
+test("a yes on an issue review that recommends implementing starts the implementation and does not close the issue", () => {
+  const by = { login: "mira", at: T0, via: "github" as const };
+  const live = { pushing: null, readOnly: [] };
+  const row = rowOf(1, { kind: "issue", state: "asking", goal: "review", started: by });
+  // The shape a review stored before its recommendation was read as one decision: the implementation, then a close.
+  const question: Question = {
+    id: 4, item: key(1), kind: "recommendation", text: "Implement a smaller fix.", options: [], cause: { kind: "recommendation", head: null, taskId: 7 }, taskId: 7,
+    recommendation: [{ word: "implement", thenMerge: false, instructions: "(1) read the lease, (2) store the cut" }, { word: "close", reason: { as: "completed" } }],
+    askedAt: T0, inbox: ["mira"], state: "open",
+  };
+  const yes = applyCommands(row, [{ word: "yes" }], { ...by, at: at(2) }, { question, head: null, live });
+  assert.equal(yes.row.goal, "implement");
+  assert.ok(!yes.effects.some((e) => e.kind === "close"), "the issue stays open for the pull request");
+  assert.notEqual(yes.cancel, "all", "nothing started is cancelled");
+  assert.match(yes.line, /Implementation started/);
+  assert.doesNotMatch(yes.line, /Closing/);
 });
 
 test("a fix-up or a review and implement on an item whose review has ended acts on it at once, with no new review", () => {

@@ -726,7 +726,7 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
   // A read-only task leaves one slot free for pushing tasks; the workspace that frees a slot re-checks both (capacity-freed).
   if (!(task.pushes ? f.pods.workspace : f.pods.readOnly ?? f.pods.workspace)) {
     const ref = refs.pool("workspace", f.item.repo);
-    return { kind: "pod", ref, since: since(f, "pod", ref), detail: { pool: "workspace", ...(f.pods.unhealthy ? { unhealthy: f.pods.unhealthy } : {}) } };
+    return { kind: "pod", ref, since: since(f, "pod", ref), detail: { pool: "workspace", ...(f.pods.unhealthy ? { unhealthy: f.pods.unhealthy } : {}), ...(f.pods.volumes ? { volumes: f.pods.volumes } : {}) } };
   }
   if (HARNESS_KINDS.includes(task.kind)) return "harness";
   // runner: a person's `do` goes to their own runner (or a question on another user's Interactive slots, which ownRunners
@@ -1386,10 +1386,12 @@ function requestBuild(f: PrFacts, b: BuildCheck): Next {
 
 const iso = (ms: number): string => new Date(ms).toISOString();
 
+/** On the pod or workspace layer, a stalled volume provisioner (PodFacts.volumes) is named: the wait is for build volumes. */
 function infraWait(f: Facts, layer: HealthLayer, taskId: number | undefined, error: string, o?: { ends: "check" | "deploy" | "time"; until?: string }): Wait {
+  const volumes = (layer === "pod" || layer === "workspace") && f.pods.volumes ? { volumes: f.pods.volumes } : {};
   return {
     kind: "infra", ref: layer, since: f.infra[layer] ?? since(f, "infra", layer),
-    detail: { layer, taskId, error, ...(o && { ends: o.ends }), ...(o?.until !== undefined && { until: o.until }) },
+    detail: { layer, taskId, error, ...volumes, ...(o && { ends: o.ends }), ...(o?.until !== undefined && { until: o.until }) },
   };
 }
 

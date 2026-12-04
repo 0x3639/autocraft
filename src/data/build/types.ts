@@ -134,7 +134,10 @@ export type EnvRecord = Omit<BuildEnv, "settings"> & {
   keyHash: string; settings: unknown; health: EnvHealth | null; confidentialOnlineAt: string | null; operatorSlots: number; reportedSlots: number | null;
   confidentialSince: string | null; updatedBy: string | null; updatedAt: string | null; createdAt: string;
 };
-export type EnvHealth = { state: string; text: string; since: string; /** src/build/envs.ts EnvHeadWait. */ headWait?: { cpuM: number; memBytes: number; fits: number } };
+export type EnvHealth = {
+  state: string; text: string; since: string; /** src/build/envs.ts EnvHeadWait. */ headWait?: { cpuM: number; memBytes: number; fits: number };
+  /** src/build/volumes.ts VolumeStall. */ volumes?: { provisioner: string; claims: number; since: string; namespace: string };
+};
 export type HealthPatch = { state: string; text: string };
 export type EnvPatch = { id: string; label?: string; kind?: string; enabled?: boolean; confidential?: boolean; settings?: unknown; keyHash?: string; slots?: number };
 export type ClaimPick = { id: number; head?: string; base?: string; plan?: TaskStep[] };

@@ -7,6 +7,8 @@
 //                          running task; no bound remote call queued or leased and no background command running:
 //                          checkpoint, pod deleted, volume kept (PARKED_VOLUME_MS, then deleted). With workspace_wait_park, also
 //                          an item session's workspace whose run waits on something that does not use it (waitParks).
+//   ready      → parked    a requested workspace waits for a slot and this one is idle (src/build/workspace-idle.ts holdsSlot):
+//                          as many as wait, least recently used first, the same way
 //   parked     → requested its bound remote call is queued or leased, or a session asks for it (resumeWorkspace). With
 //                          workspace_wait_park, an item session's workspace whose call is only queued waits while the pool has
 //                          requests waiting (waitHolds), and comes back when the call is leased. The new
@@ -36,8 +38,10 @@ import { ownerOf, slugOf } from "../owners.ts";
 import { loadJobs } from "../data/jobs/index.ts";
 import { failStuckCalls, loadEnvPass, loadWorkspaces, loadWorkspacePass, patchWorkspaces, reviewWorkspaceJob } from "../data/build/index.ts";
 import type { WorkspacePass } from "../data/build/index.ts";
+import { nodeRefusal } from "./capacity.ts";
 import { envSettings } from "./envs.ts";
-import { KubeError, type KPod, type KubeApi } from "./kube-api.ts";
+import { KubeError, type KPod, type KPvc, type KubeApi } from "./kube-api.ts";
+import { waitsOnVolume } from "./volumes.ts";
 import { podPhases, recordPodPhases, SEEDED_PHASE } from "./pod-phases.ts";
 import type { LauncherDeps } from "./launcher.ts";
 import { CREATE_TRIES, ciCheckout, LIST_GRACE_MS, PENDING_LIMIT_MS, PULL_LIMIT_MS, PULL_REASONS, quantity, STUCK_MS, type KubeSettings } from "./pods.ts";
@@ -62,6 +66,7 @@ import { readConfig, SETTINGS } from "../data/control/index.ts";
 import { workspaceSlotWaiters } from "../data/item/index.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
 import { workspaceFreed, workspaceReady } from "./core-events.ts";
+import { backgroundRunning, boundCall, callRunning, idleReady, lastActive } from "./workspace-idle.ts";
 
 export const SEED_LIMIT_MS = 10 * 60_000;
 export const IDLE_PARK_MS = 30 * 60_000;
@@ -90,10 +95,10 @@ const RESUME_FILE = "/work/.ws/resume.diff";
 /** Reads of a layout-2 workspace's CI gate before it fails, and the wait between them. */
 export const PREPARE_TRIES = 3;
 const PREPARE_RETRY_MS = 30_000;
-/** A pod pinned to a warm node that the scheduler cannot place there for this long starts again cold, on any node. */
+/** A pod pinned to a warm node that the scheduler cannot place there for this long starts again on another warm node, or cold on any node. */
 export const WARM_PLACE_MS = 3 * 60_000;
-/** Grace past a background command's own limit before the launcher stops counting it as running (the helper's kill -k 5). */
-const BACKGROUND_GRACE_MS = 30_000;
+/** Warm nodes a start tries before it goes cold: each takes WARM_PLACE_MS of the READY_LIMIT_MS a session waits. */
+export const WARM_NODE_TRIES = 3;
 /**
  * The script that writes the workspace's diff against the commit in `$1` to `/work/.ws/<name>.diff`, with its own index copy and
  * temporary files per name. `flags` go before the commit. The diff is cut one byte past the cap, so an oversized one shows as such;
@@ -123,10 +128,14 @@ export class WorkspaceState {
   counts = new Map<string, string>();
   /** Failed reads of each requested workspace's CI gate: how many, and when the next may start. */
   prepareTries = new Map<number, { tries: number; next: number }>();
+  /** The idle ready workspaces being parked for a requested one that waits for their slot. */
+  yielding = new Set<number>();
   /** Per workspace, the pod resize the kubelet reported it cannot apply now that the log already has. */
   resizeNoted = new Map<number, string>();
   /** Per workspace, the last failure of lowering its CPU request that the log has. */
   lowerFailed = new Map<number, string>();
+  /** Why the nodes could not be read for the warm choice, logged when it changes. */
+  nodesError: string | null = null;
   /** The nodes' warm status, shared with the build-task launcher (it refreshes it); null: no workspace starts warm. */
   warm: WarmStatus | null = null;
   /** Resolves when nothing runs in the background (tests). */
@@ -153,7 +162,9 @@ type Release = { kind: "ended" } | { kind: "idle"; item: ItemKey };
  * holds an idle ready workspace its open gate build tasks: when the first was queued, and whether one is still queued.
  */
 type WaitPark = { graceMs: number; when: "pool" | "pool-or-long"; pressure: boolean; items: Map<number, ItemKey>; gate: Map<string, { since: number; queued: boolean }> };
-type Ctx = { d: LauncherDeps; state: WorkspaceState; api: KubeApi; env: EnvRow; s: KubeSettings; now: () => number; pass: WorkspacePass; release: Map<number, Release>; waitPark: WaitPark | null };
+type Ctx = { d: LauncherDeps; state: WorkspaceState; api: KubeApi; env: EnvRow; s: KubeSettings; now: () => number; pass: WorkspacePass; release: Map<number, Release>; waitPark: WaitPark | null;
+  /** The pass's unusableNodes, once read. */
+  unusable: Promise<ReadonlyMap<string, string>> | null };
 
 const clean = (s: string | undefined): string => (s ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 300);
 const errText = (e: unknown): string => clean(e instanceof Error ? e.message : String(e));
@@ -178,7 +189,7 @@ export async function workspacePass(d: LauncherDeps, state: WorkspaceState): Pro
     const s = envSettings(env);
     if (s.warmWriter) continue;
     try {
-      await envPass({ d, state, api, env, s, now: d.now ?? Date.now, pass: { rows: [], calls: new Map(), bound: new Map(), queuedSince: new Map() }, release: new Map(), waitPark: null });
+      await envPass({ d, state, api, env, s, now: d.now ?? Date.now, pass: { rows: [], calls: new Map(), bound: new Map(), queuedSince: new Map() }, release: new Map(), waitPark: null, unusable: null });
     } catch (e) {
       d.log(`workspace launcher: ${env.id}: ${(e as Error).stack ?? e}`);
     }
@@ -200,7 +211,7 @@ async function envPass(c: Ctx): Promise<void> {
   c.pass = await loadWorkspacePass(c.d.db, c.env.id, c.now());
   c.release = await sessionRelease(c);
   c.waitPark = await waitParkOf(c);
-  for (const w of c.pass.rows) if (!c.state.busy.has(w.id)) await advance(c, w, pods);
+  for (const w of c.pass.rows) if (!c.state.busy.has(w.id)) await advance(c, w, pods, pvcs);
   for (const w of c.pass.rows) if (w.state === "ready" && !c.state.busy.has(w.id)) await cpuPass(c, w, pods);
 
   const back = c.state.backoff.get(c.env.id);
@@ -208,10 +219,16 @@ async function envPass(c: Ctx): Promise<void> {
     const rows = await liveRows(c);
     let active = rows.filter((w) => POD_STATES.includes(w.state as WorkspaceStateName)).length;
     // With workspace_wait_park, a workspace whose call a Task Runner already leased starts first: its session waits for it.
-    const order = c.waitPark ? [...rows].sort((a, b) => Number(boundCall(c, b) === "leased") - Number(boundCall(c, a) === "leased")) : rows;
+    const order = c.waitPark ? [...rows].sort((a, b) => Number(boundCall(c.pass, b) === "leased") - Number(boundCall(c.pass, a) === "leased")) : rows;
+    // The requested workspaces left without a slot, a CI layout whose gate is still unread included: it starts once one is free.
+    let waiting = 0;
     for (const w of order) {
-      if (w.state !== "requested" || c.state.busy.has(w.id)) continue;
-      if (active >= s.workspaceSlots) break;
+      if (w.state !== "requested") continue;
+      if (active >= s.workspaceSlots) {
+        waiting++;
+        continue;
+      }
+      if (c.state.busy.has(w.id)) continue;
       if (w.layout === LAYOUT_CI && w.prepared === null) {
         if ((c.state.prepareTries.get(w.id)?.next ?? 0) <= c.now()) background(c, w.id, () => prepare(c, w.id));
         continue;
@@ -219,6 +236,7 @@ async function envPass(c: Ctx): Promise<void> {
       if (!await start(c, w)) break;
       active++;
     }
+    if (waiting) await yieldSlots(c, rows, waiting);
   }
 
   // Pods and volumes no live row owns: ended and failed workspaces, a parked one's old pod, a create that failed late, and
@@ -263,6 +281,25 @@ async function sessionRelease(c: Ctx): Promise<Map<number, Release>> {
     for (const [id, item] of pushing) if (!tasks.get(`${item.repo}#${item.number}`)?.length) out.set(id, { kind: "idle", item });
   }
   return out;
+}
+
+/**
+ * Parks idle ready workspaces (workspace-idle.ts) for the `waiting` requested ones that found no free slot, least recently used
+ * first, less those already being parked for them. Each park checks again, after its checkpoint, that the workspace is still idle:
+ * one that got a call or a running task meanwhile keeps its pod. Its capacity-freed re-check lets the next pass start a waiting one.
+ */
+async function yieldSlots(c: Ctx, rows: readonly WorkspaceRow[], waiting: number): Promise<void> {
+  for (const id of c.state.yielding) if (!c.state.busy.has(id)) c.state.yielding.delete(id);
+  const need = waiting - c.state.yielding.size;
+  if (need <= 0) return;
+  // Ready by the rows read after this pass's moves, not only by the pass's own read.
+  const ready = new Set(rows.filter((w) => w.state === "ready").map((w) => w.id));
+  const idle = await idleReady(c.d.db, c.env.id, c.now(), c.pass);
+  const take = c.pass.rows.filter((w) => ready.has(w.id) && idle.has(w.id) && !c.state.busy.has(w.id)).sort((a, b) => lastActive(a) - lastActive(b)).slice(0, need);
+  for (const w of take) {
+    c.state.yielding.add(w.id);
+    background(c, w.id, () => park(c, w.id, "another workspace waits for its slot", async () => (await idleReady(c.d.db, c.env.id, c.now())).has(w.id)));
+  }
 }
 
 /** The gate's build steps on a build pod (src/task/build-check.ts), loaded here: that module reaches this one through its imports. */
@@ -313,7 +350,7 @@ const lastCallOf = (w: WorkspaceRow): number => Math.max(Date.parse(w.state_at),
 function waitParks(c: Ctx, w: WorkspaceRow, now: number, bound: "queued" | "leased" | null): string | null {
   const wp = c.waitPark;
   if (!wp || itemSessionOf(w) === null || bound === "leased" || now - lastCallOf(w) < wp.graceMs) return null;
-  if (callRunning(c, w.id, now) || backgroundRunning(c, w, now)) return null;
+  if (callRunning(c.pass, w.id, now) || backgroundRunning(c.pass, w, now)) return null;
   const pool = "the workspace pool has requests waiting";
   if (bound === "queued") {
     const since = c.pass.queuedSince.get(w.id);
@@ -485,27 +522,72 @@ async function planWarm(c: Ctx, w: WorkspaceRow, fresh: boolean, image: string):
   const checkout = ciCheckout(w.repo);
   if (!prepared || !checkout) return { target, storageBytes, use: null, why: "the workspace has no CI layout" };
   if (!fresh) return { target, storageBytes, use: null, why: null, ...(prev?.crates && { crates: prev.crates }) };
+  const d = await pickWarm(c, w, target, image, prepared, checkout);
+  return { target, storageBytes, use: d.use, why: d.why };
+}
+
+/**
+ * The nodes that take no new workspace pod (nodeRefusal) and why, read at most once per pass. Empty when the nodes cannot be
+ * read: the scheduler's answer decides then.
+ */
+function unusableNodes(c: Ctx): Promise<ReadonlyMap<string, string>> {
+  return c.unusable ??= (async () => {
+    try {
+      const nodes = await c.d.capacity?.listNodes() ?? [];
+      c.state.nodesError = null;
+      return new Map(nodes.flatMap((n) => {
+        const why = nodeRefusal(n);
+        return why ? [[n.metadata.name, why] as const] : [];
+      }));
+    } catch (e) {
+      const why = errText(e);
+      if (c.state.nodesError !== why) c.d.log(`workspace launcher: the nodes cannot be read (${why}); a workspace may be placed on a warm node that takes no pods`);
+      c.state.nodesError = why;
+      return new Map<string, string>();
+    }
+  })();
+}
+
+/** The warm choice for a fresh volume, without the nodes that take no pods and those this start has `tried`. */
+async function pickWarm(c: Ctx, w: WorkspaceRow, target: WarmTarget, image: string, prepared: WorkspacePrepared, checkout: string, tried: readonly string[] = []): Promise<ReturnType<typeof chooseWarm>> {
+  const key = warmKeyOf(w.repo);
   const nodes = c.state.warm?.warmNodesFor(key) ?? [];
+  const skip = new Map(nodes.length ? await unusableNodes(c) : []);
+  for (const n of tried) skip.set(n, "had no room");
   const load = new Map<string, number>();
   for (const r of await liveRows(c)) {
     const n = r.node ?? warmOf(r)?.use?.node;
     if (n && r.id !== w.id) load.set(n, (load.get(n) ?? 0) + 1);
   }
-  const d = chooseWarm({
-    target, key, image, toolchain: c.state.warm?.toolchainOf(image) ?? null, prepared, checkout, nodes, load, memoryLimitBytes: quantity(c.s.workspaceMemoryLimit),
+  return chooseWarm({
+    target, key, image, toolchain: c.state.warm?.toolchainOf(image) ?? null, prepared, checkout, nodes, skip, load, memoryLimitBytes: quantity(c.s.workspaceMemoryLimit),
   });
-  return { target, storageBytes, use: d.use, why: d.why };
 }
 
-/** A starting pod pinned to its warm node that the scheduler cannot place there: it starts again cold, wherever it fits. */
-async function coldInstead(c: Ctx, w: WorkspaceRow, warm: WorkspaceWarm, why: string): Promise<void> {
+/**
+ * A starting pod pinned to its warm node that the scheduler cannot place there: it starts again on another warm node, or
+ * once WARM_NODE_TRIES had no room or none is left, cold wherever it fits. The new pod gets a new volume: an earlier pod of
+ * this start that was placed and then deleted has bound the old one to the node that now has no room.
+ */
+async function warmElsewhere(c: Ctx, w: WorkspaceRow, warm: WorkspaceWarm, use: WarmUse, message: string): Promise<void> {
   const name = workspaceName(w.id, c.now().toString(36));
   const { crates: _crates, ...rest } = warm;
-  const next: WorkspaceWarm = { ...rest, use: null, why: `node ${warm.use?.node} had no room for it (${why})` };
+  const tried = [...(warm.tried ?? []), use.node];
+  const noRoom = `${tried.length > 1 ? `nodes ${tried.join(", ")}` : `node ${use.node}`} had no room for it (${message})`;
+  const images = imagesOf(c, w);
+  const prepared = preparedOf(w);
+  const checkout = ciCheckout(w.repo);
+  const d = tried.length < WARM_NODE_TRIES && typeof images !== "string" && prepared && checkout
+    ? await pickWarm(c, w, warm.target, images.toolchainImage, prepared, checkout, tried) : null;
+  const full = d?.use && !d.use.cargoOnly ? d.use : null;
+  // The target starts cold when only a node's CARGO_HOME is left to copy: a full copy had no room, or no version ever fitted.
+  const cold = !d?.use ? noRoom : use.cargoOnly ? warm.why : `${noRoom}; ${d.why}`;
+  const next: WorkspaceWarm = { ...rest, use: d?.use ?? null, why: full ? null : cold, tried };
   const at = new Date(c.now()).toISOString();
-  if (!await patchIf(c, w, ["starting"], { pod: w.pod }, { pod: name, warm: JSON.stringify(next), warm_commit: null, create_tries: 0, pod_created_at: null, state_at: at, updated_at: at })) return;
-  c.d.log(`workspace launcher: workspace ${w.id}: ${next.why}; starting cold on another node`);
+  if (!await patchIf(c, w, ["starting"], { pod: w.pod }, { pod: name, pvc: name, warm: JSON.stringify(next), warm_commit: full?.commit ?? null, create_tries: 0, pod_created_at: null, state_at: at, updated_at: at })) return;
+  c.d.log(`workspace launcher: workspace ${w.id}: ${noRoom}; ${d?.use ? `trying warm node ${d.use.node}${full ? "" : " (CARGO_HOME only)"}` : "starting cold on another node"}`);
   if (w.pod) await c.api.deletePod(c.s.namespace, w.pod).catch(() => {});
+  if (w.pvc) await c.api.deletePvc(c.s.namespace, w.pvc).catch(() => {});
 }
 
 /** The row's warm plan once its volume is replaced by an empty one: nothing to copy from the old node, and no crates on the new volume. */
@@ -585,7 +667,7 @@ async function reviewWorkspaceDone(c: Ctx, w: WorkspaceRow): Promise<string | nu
   return !j || !(j.state === "running" || (j.state === "queued" && j.resumes > 0)) ? "its job is gone" : null;
 }
 
-async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[]): Promise<void> {
+async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[], pvcs: KPvc[]): Promise<void> {
   const now = c.now();
   const age = now - Date.parse(w.state_at);
   const done = await reviewWorkspaceDone(c, w);
@@ -663,7 +745,7 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[]): Promise<void> {
     const sched = pod.status?.conditions?.find((x) => x.type === "PodScheduled");
     const warm = warmOf(w);
     if (warm?.use && w.volume_fresh === 1 && sched?.status === "False" && now - Date.parse(w.pod_created_at ?? w.state_at) > WARM_PLACE_MS) {
-      return coldInstead(c, w, warm, clean(sched.message ?? sched.reason ?? "not scheduled"));
+      return warmElsewhere(c, w, warm, warm.use, clean(sched.message ?? sched.reason ?? "not scheduled"));
     }
     // A resume onto a kept volume, which local-path pins to its node (`node`): a pod that cannot go there may mean the node is gone.
     if (w.volume_fresh === 0 && w.node !== null && sched?.status === "False" && now - Date.parse(w.pod_created_at ?? w.state_at) > RESUME_PENDING_MS) {
@@ -671,6 +753,9 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[]): Promise<void> {
       if (gone && w.checkpoint_error !== null) return giveUp(c, w, `${gone}, and the last checkpoint failed (${w.checkpoint_error}): the latest work is only on its volume`);
       if (gone) return dropVolume(c, w, gone);
     }
+    // Its volume waits on the cluster's storage, not on room: given up, it would use a resume try. The build launcher's
+    // health names a stalled provisioner (src/build/volumes.ts), and the workspace waits until the volume is there.
+    if (waitsOnVolume(pod, pvcs.find((v) => v.metadata.name === w.pvc))) return;
     if (age > PENDING_LIMIT_MS) {
       const unscheduled = sched?.status === "False";
       const why = unscheduled ? clean(sched.message ?? sched.reason ?? "not scheduled") : pull ? pull.state!.waiting!.reason! : "its container did not become ready";
@@ -685,8 +770,8 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[]): Promise<void> {
     return;
   }
   // ready
-  const lastCall = lastCallOf(w);
-  const bound = boundCall(c, w);
+  const lastCall = lastActive(w);
+  const bound = boundCall(c.pass, w);
   const waiting = waitParks(c, w, now, bound);
   if (waiting) {
     // Parked only if nothing started using it while the checkpoint ran: no call, no lease, no tool call since this look.
@@ -697,7 +782,7 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[]): Promise<void> {
   if (bound === "leased" && now - lastCall > LEASE_TOUCH_MS) {
     const at = new Date(now).toISOString();
     await patchWorkspaces(c.d.db, [{ id: w.id, whereState: ["ready"], set: { last_call_at: at, updated_at: at } }]);
-  } else if (!bound && (release?.kind === "idle" || now - lastCall > IDLE_PARK_MS) && !callRunning(c, w.id, now) && !backgroundRunning(c, w, now)) {
+  } else if (!bound && (release?.kind === "idle" || now - lastCall > IDLE_PARK_MS) && !callRunning(c.pass, w.id, now) && !backgroundRunning(c.pass, w, now)) {
     if (release?.kind !== "idle") return background(c, w.id, () => park(c, w.id, `${IDLE_PARK_MS / 60_000} min without a call`));
     // A task queued while the checkpoint ran takes the workspace as it is.
     const { item } = release;
@@ -709,36 +794,14 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[]): Promise<void> {
   const requeued = bound === "queued" && w.last_call_at !== null && (w.checkpoint_at === null || w.last_call_at > w.checkpoint_at) && now - tried > REQUEUE_CHECKPOINT_MS;
   // A checkpoint waits for a dependency fetch, which rewrites Cargo.lock, and for a seed call (a fix session's reseed, restore
   // or dependency fetch), which replaces the tree: the next pass takes it. (a fix session's reseed, restore or dependency fetch) replaces the tree: the next pass takes it.
-  if ((now - lastCheckpoint > CHECKPOINT_EVERY_MS || requeued) && !callRunning(c, w.id, now, "fetch_dependencies") && !callRunning(c, w.id, now, "seed") && !callRunning(c, w.id, now, UPSTREAM_CLONE_TOOL)) {
+  if ((now - lastCheckpoint > CHECKPOINT_EVERY_MS || requeued) && !callRunning(c.pass, w.id, now, "fetch_dependencies") && !callRunning(c.pass, w.id, now, "seed") && !callRunning(c.pass, w.id, now, UPSTREAM_CLONE_TOOL)) {
     c.state.checkpointTried.set(w.id, now);
     background(c, w.id, async () => void await checkpoint(c, w.id));
   }
 }
 
-/** Whether a call (of `tool`, when given) is running in the workspace within its time limit (plus CALL_GRACE_MS); a row past it no longer holds the pod. */
-function callRunning(c: Ctx, id: number, now: number, tool?: string): boolean {
-  const at = new Date(now).toISOString();
-  return !!c.pass.calls.get(id)?.running.some((r) => r.deadlineAt > at && (!tool || r.tool === tool));
-}
-
-/** The state of the remote call bound to the workspace while it is queued or leased (its session may still make tool calls), else null. */
-function boundCall(c: Ctx, w: WorkspaceRow): "queued" | "leased" | null {
-  return c.pass.bound.get(w.id) ?? null;
-}
-
 /** The state of the call a parked workspace resumes for, while it has resumes left, or null. */
-const resumesFor = (c: Ctx, w: WorkspaceRow): "queued" | "leased" | null => w.resume_tries < RESUME_TRIES ? boundCall(c, w) : null;
-
-/**
- * Whether a background shell command the session started in the current pod may still run, by the session's bookkeeping
- * on its rows (WorkspaceSession): started, not seen ending by a shell_status or shell_kill, and within its own limit.
- */
-function backgroundRunning(c: Ctx, w: WorkspaceRow, now: number): boolean {
-  const rows = c.pass.calls.get(w.id)?.background ?? [];
-  const ended = new Set(rows.filter((r) => r.tool !== "shell" && r.ended === 1).map((r) => r.ref));
-  return rows.some((r) => r.tool === "shell" && r.bg === 1 && !ended.has(r.id) && r.startedAt !== null
-    && Date.parse(r.startedAt) + (r.limit ?? 0) * 1000 + BACKGROUND_GRACE_MS > now);
-}
+const resumesFor = (c: Ctx, w: WorkspaceRow): "queued" | "leased" | null => w.resume_tries < RESUME_TRIES ? boundCall(c.pass, w) : null;
 
 /**
  * The CPU request of a ready workspace's pod (workspace-cpu.ts). Logs once a resize the kubelet reports it cannot apply now.
@@ -759,7 +822,7 @@ async function cpuPass(c: Ctx, w: WorkspaceRow, pods: KPod[]): Promise<void> {
   const requested = pod.spec?.containers?.find((x) => x.name === WS_CONTAINER)?.resources?.requests?.cpu;
   if (!requested || !(quantity(requested) > quantity(c.s.workspaceCpuRequest))) return;
   const now = c.now();
-  if (workspaceCpu.busy(w.id) || callRunning(c, w.id, now) || backgroundRunning(c, w, now)) return;
+  if (workspaceCpu.busy(w.id) || callRunning(c.pass, w.id, now) || backgroundRunning(c.pass, w, now)) return;
   const lastShell = Math.max(0, ...(c.pass.calls.get(w.id)?.background ?? []).map((r) => r.finishedAt ? Date.parse(r.finishedAt) : 0));
   if (now - lastShell < RESIZE_HOLD_MS) return;
   try {

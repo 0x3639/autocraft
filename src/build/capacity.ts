@@ -1,6 +1,6 @@
 /**
  * Cluster capacity for build pods: a pure model over what the cluster reports. Free room on a node is
- * its allocatable minus the requests of every pod that is not a build pod, minus our own runs'
+ * its allocatable minus the requests of every pod it is given that is not a build pod, minus our own runs'
  * reservations there, minus a per-node reserve. Build pods are excluded because each run reserves its
  * largest stage's request for its whole life, so the pod itself would count twice.
  */
@@ -67,6 +67,15 @@ export function toCapNode(n: KNode): CapNode {
   };
 }
 
+/** Why the scheduler puts no new workspace pod on a node (they carry no tolerations), or null when it may. */
+export function nodeRefusal(n: KNode): string | null {
+  const { ready, unschedulable } = toCapNode(n);
+  if (!ready) return "not ready";
+  if (unschedulable) return "cordoned";
+  const taint = n.spec?.taints?.find((t) => t.effect === "NoSchedule" || t.effect === "NoExecute");
+  return taint ? `tainted ${taint.key}:${taint.effect}` : null;
+}
+
 /** Effective request of a pod: max(largest init container, sum of regular containers and sidecars) per resource, plus overhead. */
 export function podRequest(spec: KPod["spec"]): Res {
   const req = (c: KContainerSpec) => resOf(c.resources?.requests);
@@ -126,7 +135,7 @@ export function overQuota(room: Res, r: Res): QuotaKey[] {
 
 export type CapacityInput = {
   nodes: readonly CapNode[];
-  /** Every pod in the cluster; finished pods are ignored. */
+  /** The pods the runner can read (the build namespace's); finished pods are ignored. */
   pods: readonly CapPod[];
   /** Quota room (see quotaRoom), or null for none. */
   quota: Res | null;
@@ -206,7 +215,7 @@ export function computeCapacity(input: CapacityInput): Capacity {
 }
 
 /**
- * Fallback when the cluster pod list is forbidden: the quota is the only capacity figure, and claiming
+ * The scheduler's answer for the pods the runner cannot read: the quota is the only capacity figure, and claiming
  * stops while the last pod we created sits Unschedulable (the scheduler told us there is no room).
  */
 export type FeedbackCapacity = { quota: Res | null; stop: boolean; fit(request: Res): boolean };

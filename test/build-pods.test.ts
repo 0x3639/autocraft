@@ -10,9 +10,10 @@ import { join } from "node:path";
 import { after, beforeEach, test } from "node:test";
 import { decodeManifest, encodeManifest, makeHeader } from "../src/warm/manifest.ts";
 import { authenticate, createEnv, kubeReport } from "../src/build/envs.ts";
-import type { CapacityApi, ExecResult, KNode, KPod, KResourceQuota, KubeApi } from "../src/build/kube-api.ts";
-import { launcherPass, LauncherState } from "../src/build/launcher.ts";
-import { DEFAULT_SETTINGS, groupsOf, PREFER_WORKERS, preferWorkers, kubeCapabilities, parseSettings, quantity, stepPod, type Prepared } from "../src/build/pods.ts";
+import type { CapacityApi, ExecResult, KNode, KPod, KPvc, KResourceQuota, KubeApi } from "../src/build/kube-api.ts";
+import { launcherPass, LauncherState, MAX_RESTARTS } from "../src/build/launcher.ts";
+import { computeChecks } from "../src/health-checks.ts";
+import { DEFAULT_SETTINGS, groupsOf, PENDING_LIMIT_MS, PREFER_WORKERS, preferWorkers, kubeCapabilities, parseSettings, quantity, stepPod, type Prepared } from "../src/build/pods.ts";
 import { claim, createTask, getTask } from "../src/build/tasks.ts";
 import { queueWarm, WARM_PRODUCER_REV } from "../src/build/warm-queue.ts";
 import { createWorkspace } from "../src/build/workspaces.ts";
@@ -41,7 +42,7 @@ const matches = (labels: Record<string, string> | undefined, selector: string) =
 
 class FakeKube implements KubeApi, CapacityApi {
   pods = new Map<string, Pod>();
-  pvcs = new Map<string, { metadata: { name: string; labels?: Record<string, string> } }>();
+  pvcs = new Map<string, KPvc>();
   /** Makes the next creates that match throw, as a rate limit or quota would. */
   refuse: ((kind: "pod" | "pvc", labels: Record<string, string>) => boolean) | null = null;
   #refused(kind: "pod" | "pvc", o: object) {
@@ -67,16 +68,18 @@ class FakeKube implements KubeApi, CapacityApi {
     return Buffer.from(lines.join("")).subarray(0, limitBytes).toString("utf8");
   }
   async listPvcs(_ns: string, sel: string) { return [...this.pvcs.values()].filter((v) => matches(v.metadata.labels, sel)); }
-  async createPvc(_ns: string, pvc: object) { this.#refused("pvc", pvc); const v = structuredClone(pvc) as { metadata: { name: string } }; this.pvcs.set(v.metadata.name, v); }
+  async createPvc(_ns: string, pvc: object) { this.#refused("pvc", pvc); const v = structuredClone(pvc) as KPvc; this.pvcs.set(v.metadata.name, v); }
   async deletePvc(_ns: string, name: string) { this.pvcs.delete(name); }
   async getNode() { return null; }
-  /** What the capacity reads return; `forbidden` makes the cluster-wide reads throw as a 403 would. */
+  /** What the capacity reads return; `forbidden` makes them throw as a 403 would. */
   nodes: object[] = [];
-  clusterPods: object[] = [];
   quotas: object[] = [];
   forbidden = false;
   async listNodes() { if (this.forbidden) throw new Error("HTTP 403"); return structuredClone(this.nodes) as KNode[]; }
-  async listClusterPods() { if (this.forbidden) throw new Error("HTTP 403"); return structuredClone(this.clusterPods) as KPod[]; }
+  async listNamespacePods() {
+    if (this.forbidden) throw new Error("HTTP 403");
+    return structuredClone([...this.pods.values()].filter((p) => p.status?.phase !== "Succeeded" && p.status?.phase !== "Failed")) as KPod[];
+  }
   async getQuota() { if (this.forbidden) throw new Error("HTTP 403"); return structuredClone(this.quotas) as KResourceQuota[]; }
   async canI() { return true; }
   async resizePodCpu(_ns: string, name: string): Promise<KPod> { return { metadata: { name } }; }
@@ -174,7 +177,7 @@ test("a task runs through its pods and its results come from pod status", async 
   assert.deepEqual(offline.spec.containers.map((x: { name: string }) => x.name), ["step-2"]);
   assert.equal(envOf(offline.spec.containers[0]).GATE_FLAG, "1");
 
-  kube.end(offline);
+  kube.end(offline, { "step-1": { exitCode: 0, message: "autocraft-peak-anon 123456789\nautocraft-cpu-usec 2500000\n" } });
   await pass();
   const upload = kube.only(id);
   assert.equal(upload.metadata.labels!["craft.build/network"], "api");
@@ -185,6 +188,7 @@ test("a task runs through its pods and its results come from pod status", async 
   const t = (await getTask(db, id))!;
   assert.equal(t.state, "done");
   assert.deepEqual(t.results.map((r) => [r.step, r.exitCode]), [["fetch deps", 0], ["build", 0], ["test", 0]]);
+  assert.deepEqual(t.results.map((r) => [r.peakMemBytes, r.cpuMs]), [[undefined, undefined], [123456789, 2500], [undefined, undefined]], "a step's memory and CPU time come from its termination message");
   assert.equal(kube.pods.size, 0);
   assert.equal(kube.pvcs.size, 0);
   assert.equal(await authenticate(db, envOf(upload.spec.containers[0]).AUTOCRAFT_POD_KEY!), null);
@@ -250,6 +254,41 @@ test("claims that cannot start go back to the queue without using an attempt", a
   assert.equal(kube.pods.size, 0);
 });
 
+test("a build pod whose claim times out on volume binding leaves the task waiting, with its attempt count unchanged, and re-runs it once the claim binds", async () => {
+  const id = await simple();
+  await pass();
+  const pod = kube.only(id);
+  const claim = [...kube.pvcs.values()].find((v) => v.metadata.labels?.["craft.build/task"] === String(id))!;
+  const attempts = (await queued(id)).attempts;
+  pod.status = { phase: "Pending", conditions: [{ type: "PodScheduled", status: "False", reason: "SchedulerError", message: 'running PreBind plugin "VolumeBinding": binding volumes: context deadline exceeded' }] };
+  claim.metadata.annotations = { "volume.kubernetes.io/storage-provisioner": "rancher.io/local-path" };
+  claim.metadata.creationTimestamp = new Date(clock).toISOString();
+  claim.status = { phase: "Pending" };
+  clock += PENDING_LIMIT_MS + 60_000;
+  await pass();
+  assert.equal(kube.only(id).metadata.name, pod.metadata.name, "the pod keeps waiting for its volume");
+  assert.deepEqual({ ...await queued(id) }, { state: "running", attempts });
+  const other = await simple();
+  await pass();
+  assert.equal((await queued(other)).state, "queued", "no new task is claimed while the provisioner creates no volumes");
+  const volumes = async () => (await computeChecks(db, clock)).find((c) => c.id === "build-volumes")!;
+  const stalled = await volumes();
+  assert.equal(stalled.state, "fail");
+  assert.match(stalled.text, /rancher\.io\/local-path/);
+
+  claim.status = { phase: "Bound" };
+  pod.status = { phase: "Running" };
+  for (let i = 0; i < 5 && (await queued(id)).state !== "done"; i++) {
+    kube.end(kube.only(id), { source: { exitCode: 0, message: SOURCE_OK } });
+    await pass();
+  }
+  assert.deepEqual({ ...await queued(id) }, { state: "done", attempts });
+  assert.equal((await volumes()).state, "ok");
+  await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", other));
+  await pass();
+  assert.equal(kube.pods.size, 0);
+});
+
 test("a stage's pod that cannot be created is retried, not given up at once", async () => {
   const id = await simple();
   await pass();
@@ -295,6 +334,7 @@ test("a pod on a lost node loses its task", async () => {
 const capacityPass = () => launcherPass({ db, api: kube, capacity: kube, defaultImage: null, log: () => {}, now: () => clock }, state);
 const node = (name: string, cpu: string) => ({ metadata: { name, labels: { "kubernetes.io/arch": "amd64" } }, status: { conditions: [{ type: "Ready", status: "True" }], allocatable: { cpu, memory: "64Gi" } } });
 const UNSCHEDULABLE = { phase: "Pending" as const, conditions: [{ type: "PodScheduled", status: "False", reason: "Unschedulable", message: "0/1 nodes are available: 1 Insufficient cpu." }] };
+const SHORT_MEMORY = { phase: "Pending" as const, conditions: [{ type: "PodScheduled", status: "False", reason: "Unschedulable", message: "0/1 nodes are available: 1 Insufficient memory." }] };
 
 test("under cluster capacity, claims stop at the first task that does not fit and while one of our pods is unschedulable", async () => {
   kube.nodes = [node("node-a", "6")];
@@ -303,8 +343,9 @@ test("under cluster capacity, claims stop at the first task that does not fit an
   assert.equal((await queued(a)).state, "running");
   assert.equal((await queued(b)).state, "queued", "the node has no room left for a second step pod");
   const first = kube.only(a);
-  assert.deepEqual(first.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].values, ["node-a"]);
-  assert.deepEqual(first.spec.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution, [PREFER_WORKERS], "a chosen node keeps its required term and still carries the worker preference");
+  const prefs = first.spec.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution;
+  assert.deepEqual(prefs[0].preference.matchExpressions[0].values, ["node-a"]);
+  assert.deepEqual(prefs.slice(1), [PREFER_WORKERS], "a chosen node is a preference next to the worker preference");
   const slots = async () => (await db.get(db.k.selectFrom("build_envs").select("reported_slots").where("id", "=", "pods")))!.reported_slots;
   assert.equal(await slots(), 1);
 
@@ -319,6 +360,37 @@ test("under cluster capacity, claims stop at the first task that does not fit an
 
   await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "in", [a, b]));
   await capacityPass();
+  assert.equal(kube.pods.size, 0);
+  kube.nodes = [];
+});
+
+test("under cluster capacity, a node the build namespace's other pods fill is not picked; the run follows the node its task pod lands on", async () => {
+  kube.nodes = [node("node-a", "16"), node("node-b", "8")];
+  const workspace: Pod = {
+    metadata: { name: "ws-1", labels: { "app.kubernetes.io/name": "autocraft-workspace" } },
+    spec: { nodeName: "node-a", containers: [{ name: "ws", resources: { requests: { cpu: "14", memory: "1Gi" } } }] },
+    status: { phase: "Running" },
+  };
+  kube.pods.set("ws-1", workspace);
+  const id = await simple();
+  await capacityPass();
+  const first = kube.only(id);
+  assert.deepEqual(first.spec.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].preference.matchExpressions[0].values, ["node-b"], "the workspace's request leaves node-a less room than node-b");
+  assert.equal(first.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution, undefined, "the scheduler may place the task pod elsewhere");
+
+  first.spec.nodeName = "node-a";
+  first.status = { phase: "Running" };
+  await capacityPass();
+  const reserved = await db.get(db.k.selectFrom("build_pod_runs").select("node").where("task_id", "=", id));
+  assert.equal(reserved?.node, "node-a", "the reservation moves to the node the scheduler picked");
+  kube.end(first);
+  await capacityPass();
+  const source = kube.only(id);
+  assert.deepEqual(source.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].values, ["node-a"], "later stages follow the volume");
+
+  await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", id));
+  await capacityPass();
+  kube.pods.delete("ws-1");
   assert.equal(kube.pods.size, 0);
   kube.nodes = [];
 });
@@ -384,7 +456,7 @@ test("a step pod its volume's node has no room for starts the task again from it
   await pass();
   const step = kube.only(id);
   const volume = step.spec.volumes[0].persistentVolumeClaim.claimName;
-  step.status = structuredClone(UNSCHEDULABLE);
+  step.status = structuredClone(SHORT_MEMORY);
   clock += 6 * 60_000;
   await pass();
   const again = kube.only(id);
@@ -395,13 +467,39 @@ test("a step pod its volume's node has no room for starts the task again from it
   const log = (await db.all(db.k.selectFrom("build_task_logs").select("chunk").where("task_id", "=", id))).map((r) => String(r.chunk)).join("");
   assert.match(log, /Restarted on another node/);
 
-  again.status = structuredClone(UNSCHEDULABLE);
+  again.status = structuredClone(SHORT_MEMORY);
   clock += 6 * 60_000;
   await pass();
   assert.equal(kube.only(id).metadata.name, again.metadata.name, "a first pod can go to any node: it waits");
   await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", id));
   await pass();
   assert.equal(kube.pods.size, 0);
+});
+
+test("a step pod short of CPU on its volume's node, with no restarts left, runs there again with a smaller CPU request", async () => {
+  const id = await simple();
+  await pass();
+  kube.end(kube.only(id));
+  await pass();
+  kube.end(kube.only(id), { source: { exitCode: 0, message: SOURCE_OK } });
+  await pass();
+  await db.run(db.k.updateTable("build_pod_runs").set({ restarts: MAX_RESTARTS }).where("task_id", "=", id));
+  const cpuOf = (p: KPod) => Math.max(...[...p.spec?.containers ?? [], ...p.spec?.initContainers ?? []].map((x) => quantity(x.resources?.requests?.cpu ?? "0") * 1000));
+  const step = kube.only(id);
+  const before = cpuOf(step);
+  const affinity = JSON.stringify(step.spec?.affinity);
+  const reserved = async () => (await db.all(db.k.selectFrom("build_pod_runs").select("reserved_cpu_m").where("task_id", "=", id)))[0]!.reserved_cpu_m!;
+  step.status = structuredClone(UNSCHEDULABLE);
+  clock += 6 * 60_000;
+  await pass();
+  const again = kube.only(id);
+  assert.notEqual(again.metadata.name, step.metadata.name);
+  assert.equal(again.metadata.labels!["craft.build/stage"], step.metadata.labels!["craft.build/stage"], "the same stage, not a restart");
+  assert.equal(JSON.stringify(again.spec?.affinity), affinity, "pinned the same way");
+  assert.ok(cpuOf(again) < before && cpuOf(again) >= 1000);
+  assert.ok(await reserved() <= cpuOf(again) + 1);
+  const log = (await db.all(db.k.selectFrom("build_task_logs").select("chunk").where("task_id", "=", id))).map((r) => String(r.chunk)).join("");
+  assert.match(log, /smaller CPU request/);
 });
 
 test("with a compile cache, offline build steps read it at the CI runners' paths; fetch and bare steps never reach it", () => {
