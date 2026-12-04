@@ -116,6 +116,8 @@ export type LiveLease = {
   leasedAt: number | null; parentId: number | null; forLogin: string | null; refusals: number; setupRetries: number;
   /** The lease's own time limit when it was cut below the call's (LeaseRequest.timeoutMs), and when its run started. */
   leaseTimeoutMs: number | null; startedAt: number | null;
+  /** The call's own time limit (`timeout_ms`, the bundle's cap). */
+  timeoutMs: number;
 };
 export type HelperInfo = {
   tokenId: number; label: string | null; readiness: Readiness | null; until: string | null; reason: string | null; fresh: boolean; lastSeen: string | null;

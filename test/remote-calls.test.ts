@@ -771,6 +771,20 @@ describe("user-local remote calls", async () => {
     await submitCall(db, l1.secret, capped);
     assert.deepEqual(await row(login), { state: "failed", stop: JSON.stringify({ limit: "login", lastText: "The build is half way." }) });
 
+    // The same cut after a dashboard outage: the gap moved `started_at` forward up to now, and the helper's cap still ends it as a cut.
+    const gapped = await turn(true);
+    const l4 = await leased(gapped);
+    await cut(gapped);
+    const at = Date.now();
+    await db.run(db.k.insertInto("remote_liveness").values({ id: 1, alive_at: at - 10 * 60_000, since: at - 3600_000 }).onConflict((oc) => oc.column("id").doUpdateSet(excluded(["alive_at", "since"]))));
+    await stampAlive(db, at);
+    await db.run(db.k.deleteFrom("remote_liveness"));
+    await submitCall(db, l4.secret, capped);
+    const g = (await db.get(db.k.selectFrom("remote_calls").select(["stop", "error"]).where("id", "=", gapped)))!;
+    assert.equal((JSON.parse(g.stop ?? "{}") as { limit?: string }).limit, "login");
+    assert.match(g.error ?? "", /cut at bob's Task Runner login refresh/);
+    assert.doesNotMatch(g.error ?? "", /timed out/);
+
     // An item session's turn that used every turn.
     const turns = await turn(true);
     const l2 = await leased(turns);
