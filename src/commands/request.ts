@@ -27,6 +27,7 @@ import { loadTrackedRepos, setting, SETTINGS } from "../data/control/index.ts";
 import { addNotes, eventApplied, loadMessage, saidEventOf, noteAudience, questionsOf, loadQuestion } from "../data/item/index.ts";
 import { enqueueJobs } from "../data/jobs/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
+import { commentLines } from "../github/comment-lines.ts";
 import { actRefusal } from "../github/identity.ts";
 import { mentionNames } from "../github/slugs.ts";
 import { ownedBy } from "../owners.ts";
@@ -330,9 +331,12 @@ export function planAsked(f: Facts): boolean {
   return plannedIssue(f) && q?.cause.kind === "recommendation" && q.cause.plan !== undefined;
 }
 
-/** Text that answers a plan's question as the change to the plan it is: the text without the app's mention, as written. */
+/**
+ * Text that answers a plan's question as the change to the plan it is: the sender's own words without the app's mention. Quoted
+ * lines, code and HTML comments are not their words (commentLines) and are left out, as the parser leaves them out.
+ */
 export function planChange(text: string, slug?: string | readonly string[]): Command[] {
-  const said = (slug ? withoutMention(text, slug) : text).trim().slice(0, COMMAND_TEXT_MAX);
+  const said = commentLines(slug ? withoutMention(text, slug) : text).filter(Boolean).join("\n").trim().slice(0, COMMAND_TEXT_MAX);
   return said ? [{ word: "plan", instructions: said }] : [];
 }
 
@@ -541,6 +545,8 @@ export async function request(db: Db, req: Request, o: RequestOptions = {}): Pro
   // A surface that takes a late reply never waits on a model reading: the message is recorded now and its `read` job reads it.
   // Feedback on a plan needs no model and applies at once.
   if (o.replyLater && o.readers !== false && !req.commands && classifyOf(req.text, { ...o, notes: false }, targets[0]!.key.repo).kind === "ambiguous" && !planFeedback(req, o, targets)) {
+    // A copy of a message whose plan change applied already (its plan question is answered now) is not recorded as a new message.
+    if (req.replyTo && await s.applied(db, targets[0]!.key, saidKey(req, "said"))) return refused("already-answered", t("This message was applied already. Nothing runs again."));
     const talk = await s.talk(db, login, targets.map((x) => x.key));
     const key = `${MESSAGE_PREFIX}${messageId(req)}`;
     const first = targets[0]!.key;

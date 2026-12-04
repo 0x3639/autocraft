@@ -585,6 +585,22 @@ test("free text answering a plan question changes the plan on every surface, wit
   assert.equal(dash.queued.length, 0);
   assert.deepEqual(dash.tasks.map((x) => x.kind), ["plan"]);
 
+  // The same message delivered again (a gateway resume, a second replica) is not recorded as a new message or read.
+  const again = async () => await request(null as never, { actor: { login: "mira", githubId: 1 }, on: ITEM, items: [], text: words, via: "discord", replyTo: "discord:1/2/3" }, { ...DASHBOARD, store: dash2.store, now: () => AT, readers });
+  const dash2 = planned();
+  assert.equal((await again()).kind, "applied");
+  const copy = await again();
+  assert.equal(copy.kind, "refused");
+  assert.deepEqual(dash2.events.map((x) => x.kind), ["answer"]);
+  assert.equal(dash2.queued.length, 0);
+  assert.deepEqual(dash2.tasks.map((x) => x.kind), ["plan"]);
+
+  // Quoted lines, code and HTML comments are not the sender's words: they stay out of the plan change.
+  const quoted = planned();
+  const said = "> Someone else's idea: rewrite everything.\n<!-- hidden note -->\nKeep the parser where it is.\n```\ncode block\n```";
+  const qd = await send(said, quoted, {}, { readers });
+  assert.deepEqual(qd.kind === "applied" && qd.reading.commands, [{ word: "plan", instructions: "Keep the parser where it is." }]);
+
   // A plain command and a question read as they always did.
   const yes = planned();
   await send("implement", yes, {}, { readers });
