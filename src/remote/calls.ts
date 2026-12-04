@@ -18,7 +18,7 @@ import { setting } from "../data/control/index.ts";
 import { CALL_WAIT_LIMIT } from "../data/jobs/index.ts";
 import * as runners from "../data/runners/index.ts";
 import { LEASE_IDLE_MS } from "../data/runners/index.ts";
-import { ERROR_MAX } from "../data/inference/types.ts";
+import { ERROR_MAX, LOGIN_CUT_SUMMARY } from "../data/inference/types.ts";
 import type { ClaimFacts, LiveLease, PollRow, QueueSnapshot, RefusalRetry, RunnerSnapshot } from "../data/runners/index.ts";
 import { familyOf, isEffort, isTier, meetsEffort, modelsOf, REMOTE_MODELS_KEY, TIERS } from "./mode.ts";
 import { expectTranscript, storeCallTranscript, takeTranscript, transcriptAwaited, transcriptsOn } from "../transcripts/index.ts";
@@ -791,7 +791,8 @@ const storedTokens = (v: unknown): { input: number; output: number; cacheRead: n
  * answer was lost) is accepted again. A reply from another model than the claim declared for the tier, and a failed reply
  * (`ok: false`), send the call back to the queue with its next attempt, not offered to that Task Runner for a while, and count
  * toward the Task Runner's cool-off; the call fails once its attempts are used up. A lease cut to its login's room (LOGIN_CUT_MIN_MS)
- * that fails at its cut goes back to the queue without any of these. A result for a call whose items all merged or closed while it
+ * that fails at its cut (the helper reports its cap, or, from a helper that reports no limit, the run lasted to the cut) goes back to
+ * the queue without any of these, or ends an item session's turn as a `login` cut. A result for a call whose items all merged or closed while it
  * ran is accepted and discarded (runners.discardGoneLease): its job skips the item, and the call is neither applied nor asked again.
  */
 export async function submitCall(db: Db, secret: string | undefined, raw: unknown, nowMs: number = Date.now()): Promise<SubmitReply | null> {
@@ -861,16 +862,23 @@ export async function submitCall(db: Db, secret: string | undefined, raw: unknow
   }
   const lastText = typeof s.lastText === "string" ? scrub(unrooted(s.lastText, l.root)).slice(-LAST_TEXT_CAP) : "";
   /** Ends the call with `stop` for its caller to go on from (src/task/session.ts): no retry of its own, no cool-off strike. */
-  const stopped = async (limit: TurnStopLimit): Promise<SubmitReply> => {
-    if (await runners.stopLease(db, l, { error, stop: JSON.stringify({ limit, ...(lastText && { lastText }) } satisfies CallStop), usage, duration, output }, nowMs)) await keep("failed");
+  const stopped = async (limit: TurnStopLimit, o: { error?: string; summary?: string } = {}): Promise<SubmitReply> => {
+    const stop = JSON.stringify({ limit, ...(lastText && { lastText }) } satisfies CallStop);
+    if (await runners.stopLease(db, l, { error: o.error ?? error, stop, usage, duration, output, ...(o.summary && { summary: o.summary }) }, nowMs)) await keep("failed");
     return { accepted: true };
   };
-  // A lease cut to its login's room that ran out: an item session's turn ends with a `login` stop, and the session goes on in the
-  // same tree; any other call goes back to the queue without using an attempt or a cool-off strike, and runs with its own time
-  // limit after the login's refresh.
-  if (l.leaseTimeoutMs !== null && l.startedAt !== null && nowMs - l.startedAt >= l.leaseTimeoutMs - CUT_END_MARGIN_MS) {
-    if (await runners.loadItemSession(db, l.id)) return await stopped("login");
-    if (await runners.returnLease(db, l, `returned to the queue: the run reached the ${Math.round(l.leaseTimeoutMs / 60_000)} min its Task Runner's harness login had before its refresh`, { usage, output }, nowMs)) await keep("failed");
+  // A lease cut to its login's room (below the call's own cap) that ran out: an item session's turn ends with a `login` stop, and the
+  // session goes on in the same tree; any other call goes back to the queue without using an attempt or a cool-off strike, and runs
+  // with its own time limit after the login's refresh. A helper that reports its cap (`limit`, helpers from 1.6.0) ran out at the cut,
+  // whatever the time since `started_at` (a liveness gap after a restart moves it forward); only a run that reports no limit is judged
+  // by that time.
+  const cutMs = l.leaseTimeoutMs !== null && l.leaseTimeoutMs < l.timeoutMs ? l.leaseTimeoutMs : null;
+  if (cutMs !== null && (s.limit === "cap" || (s.limit === undefined && l.startedAt !== null && nowMs - l.startedAt >= cutMs - CUT_END_MARGIN_MS))) {
+    if (await runners.loadItemSession(db, l.id)) {
+      const cutError = scrubError(`helper${stopNote(s, usage)}: cut at ${l.login}'s Task Runner login refresh after ${Math.round(cutMs / 1000)} s`, ERROR_MAX);
+      return await stopped("login", { error: cutError, summary: LOGIN_CUT_SUMMARY });
+    }
+    if (await runners.returnLease(db, l, `returned to the queue: the run reached the ${Math.round(cutMs / 60_000)} min its Task Runner's harness login had before its refresh`, { usage, output }, nowMs)) await keep("failed");
     return { accepted: true };
   }
   // A run stopped at its progress limits ends the call: the item session goes on from its workspace (src/task/session.ts).
