@@ -459,18 +459,24 @@ test("on macOS the runner keeps the Mac awake from the first running call to the
   assert.equal(notes.at(-1), null);
   mac.acquire();
   assert.equal(started.length, 2, "the next call holds it again");
-  // caffeinate exiting on its own: the hold is gone, and the next first call starts another.
+  // caffeinate exiting on its own: the hold is gone, and the next call to start, even while another still runs, starts another.
   started[1]!.emit("exit", 1, null);
   assert.ok(!mac.held());
-  mac.release();
   mac.acquire();
-  assert.equal(started.length, 3);
+  assert.equal(started.length, 3, "a busy runner holds again at its next call");
+  assert.ok(mac.held());
+  mac.release();
+  assert.ok(mac.held(), "one call still runs");
+  mac.release();
+  assert.ok(!mac.held());
+  mac.acquire();
+  assert.equal(started.length, 4);
   mac.stop();
-  assert.ok(!mac.held() && started[2]!.killed !== undefined, "stopping the runner ends the hold");
+  assert.ok(!mac.held() && started[3]!.killed !== undefined, "stopping the runner ends the hold");
 
   const linux = helper.stayAwake({ platform: "linux", start, log: () => {} });
   linux.acquire();
-  assert.equal(started.length, 3, "other platforms start nothing");
+  assert.equal(started.length, 4, "other platforms start nothing");
   assert.ok(!linux.held());
 
   // A caffeinate that cannot start: calls run on without the hold, and it is logged.
