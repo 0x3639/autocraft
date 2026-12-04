@@ -47,6 +47,7 @@ repo-docs.test.ts
 runner-sec3.test.ts
 rustc-wrapper.test.ts
 sched-idle.test.ts
+sched-wait-line.test.ts
 search-github-url.test.ts
 sensitive.test.ts
 tarball-symlink.test.ts

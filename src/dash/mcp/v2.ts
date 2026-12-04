@@ -26,7 +26,7 @@ export function viewData(v: View, staff = false): Record<string, unknown> {
     item: refOf(v.item), kind: v.kind, state: v.label, line: v.line, delayed: v.delayed, goal: v.goal, fullReview: v.fullReview, weight: v.weight,
     people: v.people,
     question: v.question ? { id: v.question.id, kind: v.question.kind, text: v.question.text, yes: v.question.yesLine, options: v.question.options } : null,
-    parts: v.parts, task: v.task, queue: v.queue, link: v.link ? refOf(v.link) : null,
+    parts: v.parts, task: v.task, queue: v.queue, wait: v.wait ? { resource: v.wait.resource, text: v.wait.text, ...(staff && { order: v.wait.order }) } : null, link: v.link ? refOf(v.link) : null,
     ...(v.plan && { plan: { revision: v.plan.rev, head: v.plan.head, current: v.plan.current, ...v.plan.plan } }), planned: v.planned,
     history: historyFor(v.history, staff).slice(-10),
   };
@@ -54,18 +54,19 @@ async function triesOf(db: Db, taskId: number, link: (path: string) => string): 
  * path a URL), and the running try's link in the header.
  */
 export async function getItemV2(db: Db, user: User, item: ItemKey, o: { link: (path: string) => string }): Promise<{ header: string; data: Record<string, unknown> } | null> {
-  const v = await view(db, item);
+  const v = await view(db, item, { waits: true });
   const ref = refOf(item);
   if (!v) return null;
   const staff = user.role === "operator" || user.role === "maintainer";
   if (!staff && (await loadQuiet(db, [ref])).has(ref)) return { header: `${ref}: ${v.label}`, data: { item: ref, kind: v.kind, state: v.label } };
   const ask = v.question ? ` ${t("{ref} waits for an answer. Show your user the recommendation; send \"yes\" with command only if they agree, or what they want instead.", { ref })}` : "";
+  const wait = v.wait ? ` ${v.wait.text}${staff ? ` ${v.wait.order}` : ""}` : "";
   const data = viewData(v, staff);
-  if (!staff || !v.task) return { header: `${ref}: ${v.line}${ask}`, data };
+  if (!staff || !v.task) return { header: `${ref}: ${v.line}${wait}${ask}`, data };
   const tries = await triesOf(db, v.task.id, o.link);
   const live = tries.findLast((x) => x.endedAt === null && x.transcript !== null);
   const transcript = live ? `\n${t("Transcript of try {n} (live): {url}", { n: live.try, url: live.transcript! })}` : "";
-  return { header: `${ref}: ${v.line}${ask}${transcript}`, data: { ...data, task: { ...v.task, tries } } };
+  return { header: `${ref}: ${v.line}${wait}${ask}${transcript}`, data: { ...data, task: { ...v.task, tries } } };
 }
 
 /** `my_items`: the open questions addressed to the user, the notes to them they have not read, and the user's own open items, newest first. */

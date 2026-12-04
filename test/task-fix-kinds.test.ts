@@ -57,6 +57,7 @@ function world(kind: Task["kind"], trigger: TaskTrigger) {
     insertTask: async (_db, sp, createdAt) => structuredClone(add(sp, createdAt)),
     loadTask: async (_db, id) => structuredClone(s.tasks.get(id) ?? null),
     loadRun: async (_db, id) => structuredClone(s.runs.get(id) ?? null),
+    newestRunOf: async (_db, taskId) => { const r = [...s.runs.values()].filter((x) => x.taskId === taskId).sort((a, b) => b.id - a.id)[0]; return r ? { id: r.id, open: r.endedAt === null } : null; },
     taskStops: async (_db, taskId, ex) => stopsOfRuns([...s.runs.values()].filter((r) => r.taskId === taskId), ex),
     moveTask: async (_db, id, from, patch) => {
       const t = s.tasks.get(id);

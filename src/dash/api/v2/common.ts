@@ -60,12 +60,18 @@ export function veilRow(r: Reader, x: { v: View; card: ItemCardFacts | undefined
 /** The item page's response for the reader: in full, or veiled (a quiet pull request for a reader without internals). */
 export function veilItem(r: Reader, x: { v: View; card: ItemCardFacts | undefined; canAct: boolean; talk: Talk | null; duplicates: ItemDuplicate[]; heldOutside: boolean }): ItemResponse {
   const { v } = x;
-  if (veiled(r, v.item)) return { ...veiledBase(v.item, v.kind, v.label), parts: [], link: null, plan: null, planned: false, canAct: false, talk: null, duplicates: [], heldOutside: false };
+  if (veiled(r, v.item)) return { ...veiledBase(v.item, v.kind, v.label), parts: [], link: null, plan: null, planned: false, canAct: false, talk: null, duplicates: [], heldOutside: false, wait: null };
   return {
     item: v.item, kind: v.kind, ...factsOf(x.card), ...stateFor(stateFields(v), r),
     question: v.question ? questionShape(v.question) : null, head: headOf(x.card), parts: v.parts, link: v.link, plan: v.plan, planned: v.planned, canAct: x.canAct, talk: x.talk,
-    duplicates: x.duplicates.filter((d) => !veiled(r, d.item)), heldOutside: x.heldOutside,
+    duplicates: x.duplicates.filter((d) => !veiled(r, d.item)), heldOutside: x.heldOutside, wait: waitFor(v.wait, r),
   };
+}
+
+/** The wait line as the reader may read it: the order key for staff only, and none that names a repo hidden from the reader. */
+export function waitFor(w: View["wait"], r: Pick<Reader, "staff" | "sees">): ItemResponse["wait"] {
+  if (!w || !r.sees(w.text)) return null;
+  return { text: w.text, order: r.staff && r.sees(w.order) ? w.order : null };
 }
 
 /** The facts and state of a list entry elsewhere (Home, the merge queue) as the reader may see them: blank for a veiled item. */

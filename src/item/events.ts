@@ -100,6 +100,7 @@ export function eventKeyOf(event: ItemEvent): string | null {
     case "run-claimed": return `run-claimed:${event.runId}`;
     case "run-ended": return `run-ended:${event.runId}`;
     case "run-lost": return `run-lost:${event.runId}`;
+    case "task-stranded": return `task-stranded:${event.taskId}:${event.runId ?? "none"}`;
     case "answer": return `answer:${event.questionId}`;
     case "merged": return "merged";
     case "closed": return `closed:${event.at}`;
@@ -180,6 +181,7 @@ function what(event: ItemEvent): string {
     case "run-claimed": return event.runner ? `Task ${event.taskId} claimed by ${event.runner}'s Task Runner` : `Task ${event.taskId} started`;
     case "run-ended": return `Task ${event.taskId} ended`;
     case "run-lost": return `Task ${event.taskId} lost (${event.layer}): ${event.error}`;
+    case "task-stranded": return `Task ${event.taskId} was running with no run; the sweep ended its try`;
     case "effect-failed": return `Could not ${event.effect.replace(/-/g, " ")}: ${event.error}`;
     case "sweep": return "Re-checked by the sweep";
     case "migrated": return "Moved to the new core";
