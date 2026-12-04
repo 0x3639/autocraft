@@ -208,6 +208,7 @@ test("the check of an MCP server that did not start says what the server answere
     busy: { status: 429, body: "too many requests", headers: { "retry-after": "17" } },
     refused: { status: 403, body: '{"error":{"message":"this call has no refused tools"}}' },
     items: { status: 200, body: '{"jsonrpc":"2.0","id":0,"result":{}}' },
+    login: { status: 200, body: "<html>sign in</html>" },
   };
   const seen: { auth?: string, method?: string }[] = [];
   const srv = createServer((req, res) => {
@@ -234,6 +235,11 @@ test("the check of an MCP server that did not start says what the server answere
     const fine = await helper.probeMcp(base, "items", "s");
     assert.match(fine.text, /^answered/);
     assert.ok(!fine.final);
+    const login = await helper.probeMcp(base, "login", "s");
+    assert.match(login.text, /proxy/, "a 2xx HTML page is a proxy's, not the server's answer");
+    const stop = new AbortController();
+    stop.abort();
+    assert.equal((await helper.probeMcp(base, "items", "s", 30_000, stop.signal)).status, null, "a stopped check does not wait for an answer");
   } finally {
     srv.closeAllConnections();
     await new Promise((r) => srv.close(r));
@@ -260,7 +266,7 @@ test("a run whose MCP server did not start runs once more, unless the check says
   const twice = await attempt([down, down], [check({}), check({ text: "answered in 40 ms", status: 200 })]);
   assert.equal(twice.started, 2);
   assert.ok("fail" in twice.out);
-  assert.match("fail" in twice.out ? twice.out.fail : "", /no items tools.*failed twice.*HTTP 503 upstream restarting.*answered in 40 ms.*MCP error -32000/);
+  assert.match("fail" in twice.out ? twice.out.fail : "", /no items tools.*failed twice.*answered in 40 ms.*MCP error -32000.*first .*HTTP 503 upstream restarting/);
   const forbidden = await attempt([{ ...up, unexpected: "unexpected tool: Bash" }, up], [check({})]);
   assert.equal(forbidden.started, 1, "a forbidden tool never starts the harness again");
   const gone = await attempt([down, up], [check({ status: 410, gone: true })]);
