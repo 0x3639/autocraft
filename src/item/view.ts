@@ -192,7 +192,7 @@ export function viewOf(o: { row: ItemRow; question: Question | null; task: Task 
       answeredBy: answered?.actor ?? null,
     },
     question: question ? {
-      id: question.id, kind: question.kind, text: question.text, yesRuns: yes, yesLine: commandsText(yes), options: question.options,
+      id: question.id, askedAt: question.askedAt, kind: question.kind, text: question.text, yesRuns: yes, yesLine: commandsText(yes), options: question.options,
       ...(proposalOf(question) && proposalOf(question)!.via !== "github" ? { offGithub: true as const } : {}),
     } : null,
     parts: row.parts,

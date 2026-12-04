@@ -9,7 +9,7 @@ const wait = <T,>(v: T, ms = 60) => new Promise<T>((r) => setTimeout(() => r(str
 const LABELS: ViewLabel[] = ["Not started", "Working", "Waiting for author", "Waiting", "Needs answer", "On hold", "Backlog", "Merged", "Closed"];
 
 const question: QuestionShape = {
-  id: 7, kind: "decision", text: "The review found one blocking problem in src/parse.ts: the new branch never reads the trailing byte.",
+  id: 7, askedAt: "2026-11-29T01:00:00Z", kind: "decision", text: "The review found one blocking problem in src/parse.ts: the new branch never reads the trailing byte.",
   yesRuns: [{ word: "fix", parts: null }, { word: "merge", fullReview: false }], yesLine: "Fix the parser, then merge it when CI is green.", options: [],
 };
 const base = { head: null, goal: null, fullReview: false, weight: 5, people: { startedBy: null, approvedBy: null, heldBy: null, answeredBy: null }, queue: null, task: null, delayed: false };

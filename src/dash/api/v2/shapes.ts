@@ -11,7 +11,7 @@ import type { CarFeedEntry, CarWait } from "../../../merge/car-feed.ts";
 export type StateFields = Pick<View, "label" | "line" | "delayed" | "state" | "goal" | "fullReview" | "weight" | "people" | "queue" | "task">;
 
 /** A person's question as the pages draw it; `yesLine` is the sentence of what a yes runs. */
-export type QuestionShape = { id: number; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; options: QuestionOption[] };
+export type QuestionShape = { id: number; askedAt: string; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; options: QuestionOption[] };
 
 /** The mirror's facts about the item that the core row does not hold. */
 export type ItemFacts = { title: string; author: string | null; url: string | null; githubState: string; draft: boolean; createdAt: string | null; updatedAt: string | null };
@@ -81,7 +81,7 @@ export type ItemTaskShape = {
   conflicts: { statement: string; reason: string }[];
   runs: ItemRunShape[];
 };
-export type ItemQuestionShape = QuestionShape & { state: "open" | "answered" | "withdrawn"; askedAt: string; answeredBy: string | null; answerText: string | null; withdrawnWhy: string | null };
+export type ItemQuestionShape = QuestionShape & { state: "open" | "answered" | "withdrawn"; answeredBy: string | null; answerText: string | null; withdrawnWhy: string | null };
 
 /**
  * `GET /api/v2/items/:repo/:n`: the item's state, its open question and what the reader may do. Its log (tasks, runs, questions,
