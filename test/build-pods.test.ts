@@ -176,7 +176,7 @@ test("a task runs through its pods and its results come from pod status", async 
   assert.deepEqual(offline.spec.containers.map((x: { name: string }) => x.name), ["step-2"]);
   assert.equal(envOf(offline.spec.containers[0]).GATE_FLAG, "1");
 
-  kube.end(offline);
+  kube.end(offline, { "step-1": { exitCode: 0, message: "autocraft-peak-anon 123456789\nautocraft-cpu-usec 2500000\n" } });
   await pass();
   const upload = kube.only(id);
   assert.equal(upload.metadata.labels!["craft.build/network"], "api");
@@ -187,6 +187,7 @@ test("a task runs through its pods and its results come from pod status", async 
   const t = (await getTask(db, id))!;
   assert.equal(t.state, "done");
   assert.deepEqual(t.results.map((r) => [r.step, r.exitCode]), [["fetch deps", 0], ["build", 0], ["test", 0]]);
+  assert.deepEqual(t.results.map((r) => [r.peakMemBytes, r.cpuMs]), [[undefined, undefined], [123456789, 2500], [undefined, undefined]], "a step's memory and CPU time come from its termination message");
   assert.equal(kube.pods.size, 0);
   assert.equal(kube.pvcs.size, 0);
   assert.equal(await authenticate(db, envOf(upload.spec.containers[0]).AUTOCRAFT_POD_KEY!), null);
