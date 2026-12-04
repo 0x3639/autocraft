@@ -287,9 +287,10 @@ export function parsePrepared(message: string | undefined): { ok: true; prepared
 /**
  * `memory`: the repository's step memory (src/build/sizing.ts); absent, the environment's. `cpu`: the cores the repository's plan
  * steps typically use (stepCpu). `node`: the node the run is placed on. A later stage's pod may run only there (its volume is
- * bound there); the task pod prefers it (nodeAffinity).
+ * bound there); the task pod prefers it (nodeAffinity). `cpuCap`: millicores no step container requests more than (a pod that
+ * shrank its request because its node had no room for more).
  */
-export type PodCtx = { s: KubeSettings; envId: string; taskId: number; stage: number; name: string; pvc: string; deadlineSec: number; memory?: StepMemory | null; cpu?: StepCpu; node?: string | null };
+export type PodCtx = { s: KubeSettings; envId: string; taskId: number; stage: number; name: string; pvc: string; deadlineSec: number; memory?: StepMemory | null; cpu?: StepCpu; node?: string | null; cpuCap?: number };
 
 /**
  * Each step copies the pristine tree into its own /src (the container runtime's "writes are dropped after the step") and runs
@@ -516,8 +517,9 @@ export const planCpu = (s: KubeSettings, cpu: StepCpu | null | undefined, plan: 
  * A step container's resources; `extraMemory` bytes (the in-memory warm target) are added to its memory request and limit.
  * `cpuM`: its CPU request in millicores (stepCpu); the environment's cpuRequest without one.
  */
-function stepResources(s: KubeSettings, m: StepMemory | null | undefined, extraMemory = 0, cpuM?: number): Resources {
+function stepResources(s: KubeSettings, m: StepMemory | null | undefined, extraMemory = 0, cpuM?: number, cap?: number): Resources {
   const mem = stepMemory(s, m);
+  if (cap !== undefined) cpuM = Math.min(cap, cpuM ?? Math.ceil(quantity(s.cpuRequest) * 1000));
   const memory = (q: string) => (extraMemory ? String(Math.ceil(quantity(q) + extraMemory)) : q);
   return {
     requests: { cpu: cpuM === undefined ? s.cpuRequest : `${cpuM}m`, memory: memory(mem.request), "ephemeral-storage": s.ephemeralRequest },
@@ -822,7 +824,7 @@ export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskSt
       : { ...(offline ? prepared.env : {}), ...(mp ? mp.env : {}), HOME: "/tmp", CARGO_HOME: "/cache/cargo", CARGO_TARGET_DIR: "/target", CI: "1" };
     if (c.s.display && !writing) Object.assign(env, renderEnv(c.s.arch));
     if (step.postgres) Object.assign(env, POSTGRES_ENV);
-    return container(stepContainer(i), image, stepResources(c.s, c.memory, extraMemory ?? copyMemory ?? 0, stepCpu(c.s, c.cpu, step.name)), {
+    return container(stepContainer(i), image, stepResources(c.s, c.memory, extraMemory ?? copyMemory ?? 0, stepCpu(c.s, c.cpu, step.name), c.cpuCap), {
       command: ["/bin/sh", "-c", writing && ci ? WARM_STEP_WRAPPER : cached(step) ? CACHE_STEP_WRAPPER : STEP_WRAPPER, "step", String(stepCap(c.s, step)), ...step.cmd],
       workingDir: ci ? checkout : "/src",
       env: [...envList(env), ...(writing && cached(step) ? writerEnv(c.s.writerSecret!, "SCCACHE_WEBDAV_USERNAME", "SCCACHE_WEBDAV_PASSWORD") : [])],
@@ -849,7 +851,7 @@ export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskSt
     const copy = starting || seeding
       ? [
         container(TOOLCHAIN_ID_CONTAINER, image, appResources(c.s), toolchainIdParts([{ name: "check-tmp", mountPath: "/tmp" }])),
-        container(WARM_COPY_CONTAINER, appImage, stepResources(c.s, c.memory, copyMemory ?? 0), warmCopyParts(use!, { checkout: checkout!, image, envHash: warmEnvHash(prepared), targetVolume, tmpVolume: "check-tmp", cargoOnly: seeding })),
+        container(WARM_COPY_CONTAINER, appImage, stepResources(c.s, c.memory, copyMemory ?? 0, undefined, c.cpuCap), warmCopyParts(use!, { checkout: checkout!, image, envHash: warmEnvHash(prepared), targetVolume, tmpVolume: "check-tmp", cargoOnly: seeding })),
       ]
       : [];
     return pod(c, group.network, volumes, [disk, ...wait, ...check, ...copy, ...run.slice(0, -1)], run.slice(-1), labels, spec);

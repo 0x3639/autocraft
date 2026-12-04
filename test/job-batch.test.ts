@@ -35,7 +35,7 @@ test("the job lifecycle's writes: one round trip each on Postgres, the same rows
       tasks.set(id, task);
       return id;
     };
-    const claim = async (id: number) => await claimJob(db, { id, step: "task", repo: "o/r", number: null, task: tasks.get(id)!, lane: null, cap: null, mutexSteps: [], logPath: `/tmp/job-${id}.log` });
+    const claim = async (id: number) => await claimJob(db, { id, holder: "test:1", step: "task", repo: "o/r", number: null, task: tasks.get(id)!, lane: null, cap: null, mutexSteps: [], logPath: `/tmp/job-${id}.log` });
     // The domain setting's read, once per 5 s, goes before the first declared write.
     await claim(await job("queued", -1));
 
@@ -64,7 +64,7 @@ test("the job lifecycle's writes: one round trip each on Postgres, the same rows
     assert.ok(!events.some((e) => e.kind === "query" && e.sql.includes("exited with code")), "the error text is in no statement's text");
     // A claim the queue's rules refuse changes nothing: the same task already runs.
     const twin = await job("queued", -1);
-    assert.equal(await claim(twin), false);
+    assert.equal(await claim(twin), null);
 
     const task = await insertTask(db, { item: { repo: "o/r", number: 1 }, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "h" }, T0);
     assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: T0 }));

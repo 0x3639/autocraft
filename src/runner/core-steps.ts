@@ -66,6 +66,11 @@ export type StepOptions = {
   /** A task job's task; without it the task step claims and runs every task it may (the simulator's one lane). */
   taskId?: number;
   log?: (line: string) => void;
+  /**
+   * True once the job used its slice of its deadline (src/runner/steps.ts StepContext.timeUp): the effects step then starts no
+   * further write or merge pass and leaves them to the next job.
+   */
+  timeUp?: () => Promise<boolean>;
 };
 
 const OFF: StepReport = { did: 0, note: "the core is off" };
@@ -102,8 +107,9 @@ export async function itemStep(db: Db, now: string, deps?: Partial<CoreDeps>, _o
 /**
  * `health-changed` for each layer whose health changed, as stored in the database (src/runner/core-health.ts), so a flip is
  * seen once whichever job finds it. The first item step under new code releases AutoCraft's own faults and re-checks every
- * item that waits on an infra layer or asks failed-twice or cannot; a restart of the same code does not. Then the checks due (layersToProbe) run, and an
- * infra wait on a layer whose result flipped is re-checked.
+ * item that waits on an infra layer or asks failed-twice or cannot; a restart of the same code does not. Then the checks due
+ * (layersToProbe) run, and the infra waits on a layer are re-checked when its check passed (whether or not that changed what was
+ * stored) or flipped to failing. Checks run at most every LAYER_PROBE_MS per layer, and only while something needs them.
  */
 async function healthFlips(db: Db, now: string, deps?: Partial<CoreDeps>): Promise<number> {
   let n = 0;
@@ -117,7 +123,12 @@ async function healthFlips(db: Db, now: string, deps?: Partial<CoreDeps>): Promi
   if (!probe) return n;
   const layers = await layersToProbe(db, Date.parse(now));
   if (!layers.length) return n;
-  for (const { layer, healthy } of await storeLayerHealth(db, await probe(db, layers), now)) {
+  const found = await probe(db, layers);
+  const flips = await storeLayerHealth(db, found, now);
+  // A flip to failing re-checks the layer's waits; so does every pass, also one that changes nothing stored: a task past its
+  // infra retries waits for a pass after its last failure (next.ts queuedHold).
+  const sent = new Map<InfraLayer, boolean>([...flips.filter((x) => !x.healthy).map((x) => [x.layer, false] as const), ...[...found].filter(([, ok]) => ok)]);
+  for (const [layer, healthy] of sent) {
     await emit(db, { kind: "health-changed", layer, healthy, at: now, keys: [{ kind: "infra", ref: layer }] });
     n++;
   }
@@ -423,7 +434,9 @@ export async function taskWork(db: Db, now: string): Promise<Task[]> {
  * through `querier`, then runs a merge pass for each repo whose queue a `request-merge` woke, or that has a queue or an active
  * batch (whose CI may have moved), through `merge`. What the merge mechanics did comes back as item events and batch
  * re-checks. A repo whose CI read or merge pass fails is logged and listed on health until that pass succeeds there
- * (src/runner/core-pass-faults.ts); the other repos and the status comments go on.
+ * (src/runner/core-pass-faults.ts); the other repos and the status comments go on. Once `o.timeUp` is true no further write is
+ * sent, and each merge-pass worker starts no repo after its first (so up to MERGE_PASSES_AT_ONCE passes may still start):
+ * what is left stays due, so the next job carries on, and nothing is sent twice.
  */
 export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
   if (!(await coreOn(db))) return OFF;
@@ -437,9 +450,9 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
   const touched = new Map<string, ItemKey>();
   const touch = (item: ItemKey) => { if (item.number !== 0) touched.set(itemId(item), item); };
   // A request-merge only wakes the repo's pass; its outcome never reports a refusal (design 3.6).
-  const wrapped: EffectSender = async (d, row) => {
+  const wrapped: EffectSender = async (d, row, batch) => {
     if (row.effect.kind !== "status-comment" && row.effect.kind !== "merge-check") touch(row.effect.item);
-    if (row.effect.kind !== "request-merge") return await send(d, row);
+    if (row.effect.kind !== "request-merge") return await send(d, row, batch);
     woken.add(row.effect.item.repo);
     return { ok: true, result: null };
   };
@@ -452,7 +465,9 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
     queued += await queueStatusEffects(db, now, since !== undefined ? { changedSince: since } : {});
     await saveLaneState(db, [{ kind: "mark", step: STATUS_MARK, value: now }]);
   }
-  const sent = await runOutbox(db, now, { send: wrapped });
+  const timeUp = o.timeUp;
+  const sent = await runOutbox(db, now, { send: wrapped, ...(timeUp && { timeUp }) });
+  if (sent.left) log(`effects: ${sent.left} due writes left for the next job (time is up)`);
   let did = queued + sent.sent + sent.failed + sent.retried;
   const faults = await loadPassFaults(db, marks);
   const passes: { pass: PassKind; repo: string; error: string }[] = [];
@@ -494,12 +509,19 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
       passes.push({ pass: "merge", repo, error });
     }
   };
+  // Once time is up a worker starts no repo past its first; the repos left keep the next job due (effectsWork).
   const mergePasses = async (): Promise<void> => {
     const repos = await queueRepos(db, woken);
     let nextRepo = 0;
+    let late = false;
     await Promise.all(Array.from({ length: Math.min(MERGE_PASSES_AT_ONCE, repos.length) }, async () => {
-      while (!stopped && nextRepo < repos.length) await passOf(repos[nextRepo++]!);
+      for (let first = true; ; first = false) {
+        if (!first && !late && timeUp && (await timeUp())) late = true;
+        if (stopped || late || nextRepo >= repos.length) break;
+        await passOf(repos[nextRepo++]!);
+      }
     }));
+    if (late && nextRepo < repos.length) log(`merge passes: ${repos.length - nextRepo} repos left for the next job (time is up)`);
   };
   // Both end before the job goes on, also when one fails: a merge pass never outlives its job.
   const [ci, merged] = await Promise.allSettled([ciRead(), mergePasses()]);

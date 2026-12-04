@@ -1,9 +1,9 @@
 // The pipeline's stages in one place: runner steps, lanes, limits, models and prompts. Plain data with type-only imports,
 // so the dashboard bundle and the runner both load it. No Node imports, no prompt texts. What an item waits for is the
 // item core's (src/item/contract.ts WAIT_TABLE); the support steps here retry on the runner's own failure backoff.
-import { CI_REPORT_MIN_MS, INBOX_LEASE_MS, INFRA_RECHECK_MS, OFF_DEFAULT_RECHECK_MS, OWN_CI_BACKOFF_MS, UPSTREAM_POLL_MS } from "../item/contract.ts";
+import { CI_REPORT_MIN_MS, INBOX_LEASE_MS, INFRA_RECHECK_MS, infraRetryMs, OFF_DEFAULT_RECHECK_MS, OWN_CI_BACKOFF_MS, UPSTREAM_POLL_MS } from "../item/contract.ts";
 import { RATE_LIMIT_RETRY_MS } from "../effects/contract.ts";
-import { INFRA_BACKOFF_MS } from "../task/contract.ts";
+import { INFRA_BACKOFF_MS, INFRA_FAILURES_MAX } from "../task/contract.ts";
 import { SOON_RETRY_MIN, TRANSIENT_BACKOFF_MIN, UNCLEAR_BACKOFF_MIN } from "../merge/retry.ts";
 
 /** Why a frozen feature's steps and commands refuse: the item core replaced the machinery they ran on. */
@@ -107,7 +107,7 @@ export const STAGES: StageDef[] = [
   {
     id: "core", title: "Item work", order: 6, runStage: 6, docSection: "Item work", mode: "steps",
     description: "Carries every item a maintainer started or approved, and every item the automatic merge rule takes, through to merge: one state per item, tasks (review, fix, CI fix, conflict, update, implement, free-form requests) in a workspace session on the item's own branch, one gate for every push, and the merge queue. It stops only for a hard blocker, with one question to the repo's maintainers.",
-    steps: [{ name: "item", maxMin: 10 }, { name: "task", maxMin: 60 }, { name: "effects", maxMin: 15 }, { name: "sweep", maxMin: 15 }, { name: "read", maxMin: 10 }, { name: "workspace-try", maxMin: 160 }],
+    steps: [{ name: "item", maxMin: 10 }, { name: "task", maxMin: 60 }, { name: "effects", maxMin: 15 }, { name: "sweep", maxMin: 15 }, { name: "estimates", maxMin: 15 }, { name: "read", maxMin: 10 }, { name: "workspace-try", maxMin: 160 }],
     lanes: [],
     models: [
       { model: "opus", use: "Reviews, fixes and implements in the item's workspace session", remark: "Every claim of a review needs path:line" },
@@ -213,6 +213,12 @@ export function zeroOnlySteps(): string[] {
  * while the shared runners report room; then the person's own runner may take it too (src/remote/calls.ts claimOrder).
  */
 export const POOL_ROOM_WAIT_MS = 60_000;
+/**
+ * A Discord call (discord.*) goes to a shared Task Runner's Interactive slot first: a runner whose settings take the call but not
+ * everything passes it over this long while a shared runner reports a free Interactive slot for it (src/remote/calls.ts claimOrder).
+ * Short: the bot withdraws a Discord call no runner took within seconds (src/discord/limits.ts DISCORD_TAKE_WAIT_MS).
+ */
+export const DISCORD_SHARED_FIRST_MS = 2_000;
 
 // The bounded merge train's timers (src/merge/train). Quiet time and the hold limit are per-repo settings (merge_quiet_minutes,
 // merge_hold_minutes), approved by the owner as timed waits; the values here are their defaults and bounds.
@@ -263,8 +269,9 @@ export const CORE_TIMERS: CoreTimer[] = [
   { name: "Car tip build wait", why: "In a repo with no CI, AutoCraft's build and test of a car's tip is its check: a build not finished this long after it was queued counts as lost. A build lost to a build-environment error is queued again at once, then after each further period in turn, up to three tries", everyMs: [CAR_BUILD_MAX_MS, ...CAR_BUILD_RETRY_MIN.map((m) => m * 60_000)], showsAs: "The car's summary; the item's `ci` wait on the car" },
   { name: "Car repin lockfile wait", why: "A car whose members pin one upstream at different commits waits for the build task that rebuilds its lockfile for the repin before its CI starts: a task not finished this long after it was queued is cancelled and the repin counts as failed, so the car is rebuilt without the PRs that moved those pins", everyMs: REPIN_LOCK_MAX_MS, showsAs: "The car's summary; the item's `ci` wait on the car" },
   { name: "Sweep", why: "The sweep re-reads every non-terminal item against GitHub and the mirror, and sends the overdue notices", everyMs: 10 * 60_000, showsAs: "Health check `core`" },
+  { name: "Resource estimates", why: "What each stage of a task needs (workspace, model calls, builds, GitHub writes) moves with the repos and the load: the estimates job measures the last 7 days again and replaces the estimates the scheduler reads", everyMs: 3600_000, showsAs: "Job log of the estimates job" },
   { name: "Runner stale check", why: "A Task Runner that stops reporting sends nothing: each minute the runner maintenance finds the runners whose last status went stale since its last pass and re-checks the items waiting on their login", everyMs: 60_000, showsAs: "The item's `runner` wait (offline since …)" },
-  { name: "Infra re-check", why: "A task waiting on an unhealthy layer is checked again after each period at the layer's health check", everyMs: INFRA_RECHECK_MS, showsAs: "The item's `infra` wait" },
+  { name: "Infra re-check", why: "A task past its infra retries runs again once its layer's health check passed after its last failure (checked every 5 minutes while it waits) and at least this long after that failure: the fourth failure at a head, then the fifth, then each later one. A layer with no health check of its own (runner, call) is tried again an hour after the last failure. AutoCraft's own fault waits for a deploy", everyMs: [infraRetryMs(INFRA_FAILURES_MAX), infraRetryMs(INFRA_FAILURES_MAX + 1), INFRA_RECHECK_MS], showsAs: "The item's `infra` wait" },
   { name: "Upstream poll", why: "An autorepin's upstream PR merged and its commit must reach a `via` branch, or the mirror does not have it: no event marks either, so the item step reads GitHub at the wait's start and after each period", everyMs: UPSTREAM_POLL_MS, showsAs: "The item's `github` wait (upstream)" },
   { name: "Pinned commit re-check", why: "A PR head pins an upstream commit that is on none of the upstream's integration branches (its default branch, or a branch at least 3 of its pull requests merged into in 30 days). The sync checks it again when the default branch moves, and after each period in any case: the commit can reach another integration branch, or a pull request holding it can merge by a squash or rebase (then an autorepin moves the pin to that merge commit), with no event the mirror sees", everyMs: OFF_DEFAULT_RECHECK_MS, showsAs: "The item's `github` wait (dep-default)" },
   { name: "CI report bound", why: "No check reported at a PR's head: at twice the repo's median CI time (at least 30 minutes) after the head was seen the item step restarts the head's workflow runs once, and at the same bound after the restart (or with no run to restart) it asks the approver `cannot` (CI never started); a yes restarts the runs once more", everyMs: CI_REPORT_MIN_MS, showsAs: "The item's `ci` wait; then its `cannot` question (ci-silent)" },
@@ -273,5 +280,6 @@ export const CORE_TIMERS: CoreTimer[] = [
   { name: "Event inbox", why: "An event a write transaction stored and its commit did not apply (a crash, a failed reduce) is applied by the item step after this period, then on the effect retry series; past the series it waits for new code", everyMs: INBOX_LEASE_MS, showsAs: "Job log of the item step" },
   { name: "AutoCraft CI retry", why: "AutoCraft CI that ended without a verdict at a head (a lost pod, a failed networked fetch, a cancelled build) never starts a CI fix: after its two reruns there it runs once more after each period from its last end; past the last period a PR waits `infra` on the layer it failed on while that layer's health check fails and runs once more when it passes, and asks a person (`cannot`, ci-unrun) only when it keeps failing so with the layer healthy; the default branch's head stays red. A step that timed out or ran out of memory on its third run reports a failure, which a CI fix takes. A new head ends the wait", everyMs: OWN_CI_BACKOFF_MS, showsAs: "The item's `backoff` wait; then its `infra` wait or `cannot` question (ci-unrun)" },
   { name: "Shared runner room wait", why: "A call of a person's work goes to a shared Task Runner first and to the person's own when no shared runner has room. When the shared runners report room and none takes the call within this period (its settings, harness or login refresh keep it from claiming), the person's own Task Runner may take it as well", everyMs: POOL_ROOM_WAIT_MS, showsAs: "The model queue's wait text of the call" },
+  { name: "Discord shared runner first", why: "A Discord call goes to a shared Task Runner's Interactive slot first. While a shared runner reports a free Interactive slot for it, other Task Runners whose settings take the call pass it over for this period; then any of them may take it", everyMs: DISCORD_SHARED_FIRST_MS, showsAs: "The call stays queued in the model queue" },
   { name: "Effect retry series", why: "A write that failed is retried after each period in turn; the next failure after the last is final and health lists it", everyMs: INFRA_BACKOFF_MS, showsAs: "History line; health check `core`" },
 ];

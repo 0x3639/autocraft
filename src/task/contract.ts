@@ -33,6 +33,33 @@ export function pushesOf(kind: TaskKind, scope: TaskScope | null): boolean {
 /** The kinds that run without a model: the harness does the work (a clean merge of the default branch). */
 export const HARNESS_KINDS: readonly TaskKind[] = ["update"];
 
+/**
+ * What a task's stage holds while it runs (the resource-aware scheduler): a workspace pod, Task Runner inference, a build pod,
+ * GitHub's write budget, or the repo's external CI.
+ */
+export const STAGE_RESOURCES = ["workspace", "inference", "build", "github", "ci"] as const;
+export type StageResource = (typeof STAGE_RESOURCES)[number];
+export type KindStage = { stage: string; resource: StageResource };
+
+const SEEDED: readonly KindStage[] = [{ stage: "seed", resource: "workspace" }, { stage: "session", resource: "workspace" }, { stage: "calls", resource: "inference" }];
+// The build stage names are build_tasks.step of the gate's builds (src/task/build-check.ts LINT_STEP and LICENCES_STEP,
+// src/data/build/types.ts BUILD_CHECK_STEP), repeated here so the contract imports nothing.
+const GATED: readonly KindStage[] = [
+  { stage: "gate-licences", resource: "build" }, { stage: "gate-lint", resource: "build" }, { stage: "ci-build-test", resource: "build" },
+];
+const PUSHED: readonly KindStage[] = [{ stage: "push", resource: "github" }, { stage: "ci", resource: "ci" }];
+const PUSHING: readonly KindStage[] = [...SEEDED, ...GATED, { stage: "push-check", resource: "inference" }, ...PUSHED];
+
+/**
+ * Each kind's stages in order, with the resource each holds. Shapes only, no amounts: the hourly `estimates` job measures those
+ * per (resource, repo, kind, stage) into resource_estimates (src/sched/estimates.ts). `update` runs without a workspace or a model.
+ */
+export const KIND_STAGES: Record<TaskKind, readonly KindStage[]> = {
+  review: SEEDED, plan: SEEDED,
+  fix: PUSHING, "ci-fix": PUSHING, conflict: PUSHING, implement: PUSHING, do: PUSHING,
+  update: [...GATED, ...PUSHED],
+};
+
 /** The push check's scope sentence by kind (design 3.3); a do task's is the maintainer's instructions. */
 export const SCOPE_SENTENCES: Partial<Record<TaskKind, string>> = {
   fix: "Fixes parts {parts} and nothing else.",
@@ -190,9 +217,10 @@ export type FollowUp = { title: string; body: string };
 
 /**
  * One model call of a review variant: its step, lens and area (a number of the plan's areas), model and effort, time, cost (null:
- * none reported), candidates it gave, and why it gave none.
+ * none reported), candidates it gave, and why it gave none. `late`: a parallel pass that had not ended when the passes' time
+ * bound ran out; its call was withdrawn and `error` says what it was waiting on.
  */
-export type PassCall = { step: "specialist" | "integrator"; lens?: string; area?: number; model: string; effort: string; ms: number; cost: number | null; candidates?: number; stopped?: string; error?: string };
+export type PassCall = { step: "specialist" | "integrator"; lens?: string; area?: number; model: string; effort: string; ms: number; cost: number | null; candidates?: number; stopped?: string; error?: string; late?: true };
 /** A review variant's run: the variant and its configuration, every call, the totals per step and model, and what the integrator did with the candidates. */
 export type ReviewPasses = {
   variant: string; config: unknown; calls: PassCall[];
@@ -366,6 +394,12 @@ export type CannotBlock = { rule: CannotRule; detail: string };
 export type InfraEnd = { end: "infra"; layer: InfraLayer; error: string };
 /** How the error of a run whose call its bound Task Runner gave back starts: such a run never counts as an infra failure (retry.ts, data/task). */
 export const GIVEN_BACK = "call given back:";
+/**
+ * How the error of a run starts whose resumed try asked a session for a report it gave before, and that session is gone (its
+ * runner refused the resume, or withdrew it): the report was lost, not the work. Such a run counts as neither a work try nor an
+ * infra failure, and the task tries again at once from the item as it is (retry.ts, data/task).
+ */
+export const REPORT_LOST = "the report was lost:";
 /** The progress limit a model session was stopped at: no progress for SESSION_LIMIT_DEFAULTS.idleMinutes, or the hard cap. */
 export type SessionLimit = "idle" | "cap";
 /**
@@ -654,6 +688,17 @@ export type PassContext = {
    * inputs again (the try's and those `place` added), once per try whose passes ran; the record keeps what it found.
    */
   treeChanged(): boolean;
+  /**
+   * What the keyed pass `key` is stuck on, in words, for a pass cut at the passes' time bound: how long its call has waited in
+   * the queue for its Task Runner, or its last workspace tool call and how long that has been open, or how long it has made
+   * no tool call. Null when the key has no call.
+   */
+  stalled(key: string): Promise<string | null>;
+  /**
+   * Withdraws the open calls of the keyed passes `keys` with `reason`, so their turns end (the call fails) and their
+   * workspace calls are refused or killed.
+   */
+  withdraw(keys: readonly string[], reason: string): Promise<void>;
 };
 /** `as` absent: the plan's turns run with the task's own prompt, model and effort. */
 export type PassPlan = { prompt: string; kind: KindModule; as?: TurnAs; onTurn?(reply: TurnReply, ms: number): void | Promise<void>; finish?(end: RunEnd): RunEnd } | { end: RunEnd };

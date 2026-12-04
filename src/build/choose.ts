@@ -14,6 +14,12 @@ import { warmClaim } from "./warm-queue.ts";
  */
 export type ClaimFit = (t: { id: number; repo: string; step: string; warmKey: string | null; requires: Requires; plan: TaskStep[] }) => Promise<"fit" | "stop" | "skip" | { fail: string }>;
 
+/**
+ * The build claim's order: the highest priority first, then the oldest task (lowest id). The claim reads its candidates in this
+ * order (src/data/build/claim.ts, index build_tasks_queue) and chooseTasks takes them in it; the wait line places a queued task by it.
+ */
+export const byClaimOrder = (a: Pick<TaskRecord, "id" | "priority">, b: Pick<TaskRecord, "id" | "priority">): number => b.priority - a.priority || a.id - b.id;
+
 export type ChooseOptions = { free: number; nowMs: number; fit?: ClaimFit; config: Config; warmMinIntervalMinutes: number };
 export type Chosen = { picks: ClaimPick[]; failed: { id: number; summary: string }[] };
 
@@ -61,7 +67,7 @@ export async function chooseTasks(inputs: ClaimInputs, o: ChooseOptions): Promis
   const kube = env.kind === "kubernetes" ? envSettings(env) : null;
   const room = Math.min(o.free, (o.fit ? env.operatorSlots : env.slots) - inputs.running);
   if (room <= 0) return out;
-  for (const t of inputs.candidates) {
+  for (const t of [...inputs.candidates].sort(byClaimOrder)) {
     if (out.picks.length >= room) break;
     if (!satisfies(caps, t.requires)) continue;
     // The warm producer builds trusted default-branch heads with the cache's write credentials: it takes nothing else, and nothing else takes its builds.

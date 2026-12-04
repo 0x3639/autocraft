@@ -41,7 +41,13 @@ type StateDbRow = {
   merge_started_head: string | null; merge_started_at: string | null; merge_started_call: string | null; merge_refused: string | null; merge_held: string | null; update_first: string | null; dropped_work: string | null;
   tries_since: string | null; wait_kind: string | null; wait_ref: string | null; wait_since: string | null; wait_until: string | null;
   wait_detail: string | null; parked_kind: string | null; parked_by: string | null; parked_at: string | null;
-  pr_number: number | string | null; red_main: string | null; ignored: string | null; carry: string | null; carried_from: string | null; version: number | string; updated_at: string;
+  pr_number: number | string | null; red_main: string | null; ignored: string | null; after_items?: string | null; carry: string | null; carried_from: string | null; version: number | string; updated_at: string;
+};
+
+/** ItemRow.after as stored: absent when it names nothing. */
+const afterOf = (text: string | null | undefined): { after?: ItemKey[] } => {
+  const after = parse<ItemKey[]>(text ?? null, []);
+  return after.length ? { after } : {};
 };
 
 const by = (login: string | null, at: string | null, via: string | null, head?: string | null): By | null =>
@@ -84,6 +90,7 @@ function itemRowOf(r: StateDbRow): ItemRow {
     prNumber: r.pr_number === null ? null : Number(r.pr_number),
     redMain: parse<FailingTest[] | null>(r.red_main, null),
     ignored: parse<Ignored[]>(r.ignored, []),
+    ...afterOf(r.after_items),
     carry: parse<Carry | null>(r.carry ?? null, null),
     carriedFrom: parse<CarriedFrom | null>(r.carried_from ?? null, null),
     version: Number(r.version),
@@ -114,7 +121,7 @@ function stateCols(row: ItemRow) {
     wait_kind: w?.kind ?? null, wait_ref: w?.ref ?? null, wait_since: w?.since ?? null, wait_until: w?.until ?? null,
     wait_detail: w ? json(w.detail) : null,
     parked_kind: row.parked?.kind ?? null, parked_by: row.parked?.by ?? null, parked_at: row.parked?.at ?? null,
-    pr_number: row.prNumber, red_main: jsonOrNull(row.redMain), ignored: json(row.ignored), carry: jsonOrNull(row.carry), carried_from: jsonOrNull(row.carriedFrom ?? null), updated_at: row.updatedAt,
+    pr_number: row.prNumber, red_main: jsonOrNull(row.redMain), ignored: json(row.ignored), after_items: json(row.after ?? []), carry: jsonOrNull(row.carry), carried_from: jsonOrNull(row.carriedFrom ?? null), updated_at: row.updatedAt,
   };
 }
 
@@ -398,11 +405,11 @@ export async function itemsOfLogin(db: Db, login: string, states: readonly State
 }
 
 /**
- * Waits that come due in (`after`, `now`]: backoff and paused with a limit at their `until`, infra waits at each
- * INFRA_RECHECK_MS mark after their `wait_since`, `github` waits on an autorepin's upstream at their start and each
- * UPSTREAM_POLL_MS mark after it, `ci` waits at their report bound (`reportBy`, CORE_TIMERS "CI report bound"), and `github`
- * waits on a changes-requested review at its takeover (`takeoverAt`, CORE_TIMERS "Review takeover"). `after` is the previous
- * call's `now`; without it only `until` waits due by `now` are returned.
+ * Waits that come due in (`after`, `now`]: backoff and paused with a limit at their `until`, infra waits at their detail's
+ * `until` (the end of a task's backoff, when it has one) and at each INFRA_RECHECK_MS mark after their `wait_since`, `github`
+ * waits on an autorepin's upstream at their start and each UPSTREAM_POLL_MS mark after it, `ci` waits at their report bound
+ * (`reportBy`, CORE_TIMERS "CI report bound"), and `github` waits on a changes-requested review at its takeover (`takeoverAt`,
+ * CORE_TIMERS "Review takeover"). `after` is the previous call's `now`; without it only `until` waits due by `now` are returned.
  */
 export async function waitsDue(db: Db, now: string, o?: { after?: string; limit?: number }): Promise<ItemKey[]> {
   const q = queryDb(db);
@@ -411,14 +418,17 @@ export async function waitsDue(db: Db, now: string, o?: { after?: string; limit?
   if (after !== undefined) timed = timed.where("wait_until", ">", after);
   const out: ItemKey[] = (await q.all(timed.orderBy("wait_until").orderBy("repo").orderBy("number"))).map((r) => ({ repo: r.repo, number: Number(r.number) }));
   if (after !== undefined) {
-    const infra = await q.all(q.k.selectFrom("item_state").select(["repo", "number", "wait_since"]).where("state", "=", "waiting").where("wait_kind", "=", "infra"));
+    const infra = await q.all(q.k.selectFrom("item_state").select(["repo", "number", "wait_since", "wait_detail"]).where("state", "=", "waiting").where("wait_kind", "=", "infra"));
     const nowMs = Date.parse(now);
     const afterMs = Date.parse(after);
     for (const r of infra) {
       const since = Date.parse(r.wait_since as string);
       // A mark falls in (after, now] when the count of whole periods since `since` is higher at `now` than at `after`.
       const marks = (t: number): number => Math.max(0, Math.floor((t - since) / INFRA_RECHECK_MS));
-      if (marks(nowMs) > marks(afterMs)) out.push({ repo: r.repo, number: Number(r.number) });
+      // A task's backoff ends at the detail's `until` (InfraWait).
+      const until = parse<{ until?: unknown }>(r.wait_detail as string | null, {}).until;
+      const ends = typeof until === "string" ? Date.parse(until) : NaN;
+      if (marks(nowMs) > marks(afterMs) || (ends > afterMs && ends <= nowMs)) out.push({ repo: r.repo, number: Number(r.number) });
     }
     const upstream = await q.all(q.k.selectFrom("item_state").select(["repo", "number", "wait_since", "wait_detail"]).where("state", "=", "waiting").where("wait_kind", "=", "github"));
     for (const r of upstream) {

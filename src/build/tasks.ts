@@ -334,7 +334,9 @@ export function parseResults(v: unknown): TaskResult[] {
     }
     const mem = o.peakMemBytes;
     const peakMemBytes = typeof mem === "number" && Number.isFinite(mem) && mem >= 0 ? Math.round(mem) : undefined;
-    return { step, exitCode: code as number | null, durationMs: Math.round(ms), timedOut: o.timedOut, ...(peakMemBytes !== undefined ? { peakMemBytes } : {}), ...(typeof o.oomKilled === "boolean" ? { oomKilled: o.oomKilled } : {}) };
+    const cpu = o.cpuMs;
+    const cpuMs = typeof cpu === "number" && Number.isFinite(cpu) && cpu > 0 ? Math.round(cpu) : undefined;
+    return { step, exitCode: code as number | null, durationMs: Math.round(ms), timedOut: o.timedOut, ...(peakMemBytes !== undefined ? { peakMemBytes } : {}), ...(cpuMs !== undefined ? { cpuMs } : {}), ...(typeof o.oomKilled === "boolean" ? { oomKilled: o.oomKilled } : {}) };
   });
 }
 

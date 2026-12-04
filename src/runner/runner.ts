@@ -25,7 +25,8 @@ import { pruneBench } from "../nightly/index.ts";
 import { drainCommands, pruneCommands } from "../github/commands.ts";
 import { checkPendingUpdate } from "../build/worker-update.ts";
 import { now, pruneJobs, scrub } from "./jobs.ts";
-import { endJob, noteStopped, noteStopping, recoverJobs } from "./lifecycle.ts";
+import { endJob, noteStopped, noteStopping, reclaimExpired, recoverJobs } from "./lifecycle.ts";
+import { holderId } from "../build/holder.ts";
 import { OffThread } from "./offthread.ts";
 import { rootSection, section } from "../loop-sections.ts";
 import { laneOf, loadSteps, modelsOf, usesClaude, type Params, type StepDef } from "./steps.ts";
@@ -50,7 +51,7 @@ const IDLE_KEEP_MS = 2 * SCALE_EVERY_MS;
 import { wakeDueJobs } from "./park.ts";
 import { jobsWithLeasedCalls } from "../data/runners/index.ts";
 import { toolHostMode } from "../build/workspace-host.ts";
-import { claimJob, failQueued, loadLiveJobs, loadRunnerTick, markDeadlineStops, saveLaneState, setPids, taskJobItems, type LogCursor, type QueuedJob, type RunningState } from "../data/jobs/index.ts";
+import { claimJob, failQueued, JOB_HOLD_MS, loadLiveJobs, loadRunnerTick, markDeadlineStops, renewJobHolds, saveLaneState, setPids, taskJobItems, type LogCursor, type QueuedJob, type RunningState } from "../data/jobs/index.ts";
 import { AUTO_RULE } from "../item/contract.ts";
 import { loadSyncState, hasSyncRequests } from "../data/mirror/index.ts";
 import { exclusive } from "../async-seq.ts";
@@ -73,6 +74,9 @@ export const HEARTBEAT_MARK = "heartbeat";
 export const TICK_FAILURE_MARK = "tick_failure";
 /** How often queued webhook items are read again from GitHub. */
 export const WEBHOOK_DRAIN_MS = 5_000;
+/** How long one webhook drain reads items from GitHub at most, and how many rows it takes at most. */
+const WEBHOOK_BUDGET_MS = 20_000;
+const WEBHOOK_ROWS = 100;
 /** How often the runner checks for a repo due for its daily reconcile. */
 export const RECONCILE_CHECK_MS = 5 * 60_000;
 /** How often AutoCraft CI's pass runs (src/autoci); the module's CI_EVERY_MS, kept here so the tick does not load it. */
@@ -88,6 +92,8 @@ export const DEFAULT_MAX_JOBS = 32;
 export const CORE_EVERY_MS = 5_000;
 /** How often the tick wakes parked jobs whose time has come (src/runner/park.ts). */
 const WAKE_EVERY_MS = 5_000;
+/** How often the tick takes back running jobs whose lease ran out (src/runner/lifecycle.ts reclaimExpired). */
+const RECLAIM_EVERY_MS = 5_000;
 /** The job capacity mark: the cap startJobs keeps and where it comes from (JSON JobCapacity). */
 export const JOB_CAPACITY_MARK = "job_capacity";
 /** A Claude job started this recently that has no call queued or leased yet is still preparing its call: it takes room the queue does not show yet. */
@@ -119,7 +125,7 @@ export type RunnerOptions = {
 /** A running job's process: its own (`runner exec`), or a worker of the pool. `term` stops it as SIGTERM did; `kill` ends it now. */
 type JobProc = { pid: number | undefined; pooled: boolean; term(): void; kill(): void };
 
-type Running = { proc: JobProc; termAt: number | null; exited: Promise<void>; startedAt: number; deadlineMin: number; logPath: string; logCopy: JobLogCopy; /** When the job was told to finish its current item and stop. */ flaggedAt: number | null; noProgressMin: number; /** Why it was told to stop. */ stopMsg: string | null; /** Time in which a user-local call of the job waited for a helper, summed over the checks that saw one waiting. */ remoteWaitMs: number; remoteSeen: { at: number; queued: boolean } | null };
+type Running = { proc: JobProc; /** The claim number of the job's lease (src/data/jobs/leases.ts). */ epoch: number; /** Its lease went to another process: it is stopped, and its end is not recorded. */ lost: boolean; termAt: number | null; exited: Promise<void>; startedAt: number; deadlineMin: number; logPath: string; logCopy: JobLogCopy; /** When the job was told to finish its current item and stop. */ flaggedAt: number | null; noProgressMin: number; /** Why it was told to stop. */ stopMsg: string | null; /** Time in which a user-local call of the job waited for a helper, summed over the checks that saw one waiting. */ remoteWaitMs: number; remoteSeen: { at: number; queued: boolean } | null };
 
 /** The error of a job the runner stopped for running past its step's limit. */
 export const deadlineError = (min: number): string => `stopped: ran past ${min} min`;
@@ -176,8 +182,13 @@ const READS = "the pass's reads, now made one by one";
 export class Runner {
   readonly db: Db;
   readonly running = new Map<number, Running>();
-  /** Ended jobs whose end could not be recorded: every tick records them again, so their rows reach a final state. */
-  private readonly unrecorded = new Map<number, PoolEnd>();
+  /** Ended jobs whose end could not be recorded, with the claim number of their lease: every tick records them again, so their rows reach a final state. */
+  private readonly unrecorded = new Map<number, { e: PoolEnd; epoch: number }>();
+  /** This process as the holder of its jobs' leases (src/build/holder.ts). */
+  readonly holder = holderId();
+  /** Renews the leases of the running jobs every third of JOB_HOLD_MS, from the first start until the stop. */
+  private holdTimer: NodeJS.Timeout | null = null;
+  private renewing = false;
   /** The worker pool, once a job ran in it. */
   private pool: WorkerPool | null = null;
   private stopping = false;
@@ -242,16 +253,60 @@ export class Runner {
    * resuming jobs and of open task runs stay; other calls of jobs, model-queue waits and work leases of the gone runner end.
    */
   async recover(): Promise<number> {
-    return await recoverJobs(this.db, {
-      skip: (id) => this.running.has(id),
-      stop: (r) => {
-        if (!r.pid || !isJobProcess(r.pid, r.id)) return;
-        killGroup(r.pid, "SIGKILL");
-        // A command-line run's process leads no group of its own.
-        try { process.kill(r.pid, "SIGKILL"); } catch { /* gone with its group */ }
-      },
-      log: this.o.log,
-    });
+    return await recoverJobs(this.db, { skip: (id) => this.mine(id), stop: (r) => this.stopLeft(r), log: this.o.log });
+  }
+
+  /** A job this process runs, or ran and has yet to record the end of. */
+  private mine(id: number): boolean {
+    return this.running.has(id) || this.unrecorded.has(id);
+  }
+
+  /** Ends what is left on this machine of the process of a job taken back from a runner that is gone. */
+  private stopLeft(r: { id: number; pid: number | null }): void {
+    if (!r.pid || !isJobProcess(r.pid, r.id)) return;
+    killGroup(r.pid, "SIGKILL");
+    // A command-line run's process leads no group of its own.
+    try { process.kill(r.pid, "SIGKILL"); } catch { /* gone with its group */ }
+  }
+
+  /**
+   * Renews the leases of the running jobs (src/data/jobs/leases.ts). A job whose lease another process holds now is stopped as a
+   * cancelled one is (checkRunning), and its end is left to that process.
+   */
+  private async renewHolds(): Promise<void> {
+    const holds = [...this.running].filter(([, r]) => !r.lost).map(([id, r]) => ({ id, epoch: r.epoch }));
+    if (this.renewing || !holds.length) return;
+    const sent = new Map(holds.map((h) => [h.id, h.epoch]));
+    this.renewing = true;
+    try {
+      for (const id of await renewJobHolds(this.db, this.holder, holds)) {
+        const r = this.running.get(id);
+        // The answer is for the claim number sent: a newer run of the job (parked, resumed, claimed again meanwhile) is not lost by it.
+        if (!r || r.lost || r.epoch !== sent.get(id)) continue;
+        r.lost = true;
+        this.o.log(`job ${id}: its lease is held by another process now; stopping it`);
+      }
+    } catch (e) {
+      this.o.log(`runner: job leases not renewed: ${(e as Error)?.message ?? String(e)}`);
+    } finally {
+      this.renewing = false;
+    }
+  }
+
+  private reclaimedAt = 0;
+
+  /** Takes back the running jobs whose lease ran out (reclaimExpired), every RECLAIM_EVERY_MS; true when it took one. */
+  private async reclaimTick(): Promise<boolean> {
+    if (Date.now() - this.reclaimedAt < RECLAIM_EVERY_MS) return false;
+    this.reclaimedAt = Date.now();
+    try {
+      const ids = await reclaimExpired(this.db, { skip: (id) => this.mine(id), stop: (r) => this.stopLeft(r), log: this.o.log });
+      this.passed("expired job leases");
+      return ids.length > 0;
+    } catch (e) {
+      this.fault("expired job leases", e);
+      return false;
+    }
   }
 
   /**
@@ -360,6 +415,7 @@ export class Runner {
     this.workerUpdateTick();
     await section("plan-apply", () => this.autopilot(read));
     await section("core", () => this.coreTick(read));
+    if (await section("expired", () => this.reclaimTick())) read.stale = true;
     if (await section("parked", () => this.wakeParked(read))) read.stale = true;
     await section("start", () => this.startJobs(read));
   }
@@ -454,8 +510,8 @@ export class Runner {
 
   /**
    * Reads the items GitHub App webhooks named again from GitHub, then carries out the commands in comments (each drain reads its
-   * own rows and stops at once when none wait), off the tick. It runs beside a sync run: both write an item under its item domain
-   * (writePage), so a webhook's item never waits for the poll. The poll covers any that fail.
+   * own rows and stops at once when none wait), off the tick, for at most WEBHOOK_BUDGET_MS of reads. It runs beside a sync run:
+   * both write an item under its item domain (writePage), so a webhook's item never waits for the poll. The poll covers any that fail.
    */
   private webhookTick(requests: boolean): void {
     this.webhooking = rootSection("webhooks", async () => {
@@ -463,7 +519,7 @@ export class Runner {
       const c = this.webhookClient = await this.seedRate(this.webhookClient ?? new Client(SYNC_RESERVE));
       if (requests) {
         const { drainSyncRequests } = await import("../github/webhooks.ts");
-        const n = await section("reads", () => drainSyncRequests(this.db, c, { limit: 25, log: this.o.log }));
+        const n = await section("reads", () => drainSyncRequests(this.db, c, { limit: WEBHOOK_ROWS, budgetMs: WEBHOOK_BUDGET_MS, log: this.o.log }));
         if (n) this.o.log(`webhooks: read ${n} items again`);
       }
       // Commands in comments after the re-reads, so the item is read at its current head.
@@ -660,7 +716,7 @@ export class Runner {
       // Up to REMOTE_WAIT_CAP_MS of it; past that a call nobody takes no longer holds the job and its item.
       const waiting = remote.queued && r.remoteWaitMs < REMOTE_WAIT_CAP_MS;
       const late = nowMs - r.startedAt - Math.min(r.remoteWaitMs, REMOTE_WAIT_CAP_MS) >= r.deadlineMin * 60_000;
-      const cancel = !!row?.cancel_requested_at || this.stopping;
+      const cancel = !!row?.cancel_requested_at || this.stopping || r.lost;
       // Progress is a new line in the job's log (the job's own output: progress lines, check-tool notes, results); reading its mtime costs one stat.
       let lastLine = Math.max(r.startedAt, waiting ? nowMs : remote.lastLeaseAt ?? 0);
       try { lastLine = Math.max(lastLine, statSync(r.logPath).mtimeMs); } catch { /* no log yet */ }
@@ -685,7 +741,7 @@ export class Runner {
         }
         // The job alone: it lets its GitHub writes in flight finish, then stops what it started (src/runner/exec.ts).
         r.proc.term();
-        this.o.log(`job ${id}: stopping (${this.stopping ? "runner stopping" : deadline ? `${r.stopMsg} grace over` : "cancel requested"})`);
+        this.o.log(`job ${id}: stopping (${this.stopping ? "runner stopping" : deadline ? `${r.stopMsg} grace over` : r.lost ? "lease lost" : "cancel requested"})`);
       } else if (Date.now() - r.termAt >= this.o.killAfterMs) {
         r.proc.kill();
       }
@@ -850,14 +906,15 @@ export class Runner {
     const deadlineMin = this.maxMin(stepName, q.limit ?? undefined, limits);
     const mutexSteps = step.exclusive ? [...steps.values()].filter((x) => x.exclusive === step.exclusive).map((x) => x.name) : [];
     // One guarded statement: a command-line run cannot take the step in between.
-    const claimed = await claimJob(this.db, { id, step: stepName, repo: q.repo, number: numberOfParams(q.params), task: taskOfParams(q.params), lane: laneOf(q.params), cap: cap === Infinity ? null : cap, mutexSteps, logPath });
-    if (!claimed) return null;
+    const epoch = await claimJob(this.db, { id, holder: this.holder, step: stepName, repo: q.repo, number: numberOfParams(q.params), task: taskOfParams(q.params), lane: laneOf(q.params), cap: cap === Infinity ? null : cap, mutexSteps, logPath });
+    if (epoch === null) return null;
+    this.holdTimer ??= setInterval(() => void this.renewHolds(), JOB_HOLD_MS / 3).unref();
     let ended = (_e: PoolEnd): void => {};
     const exited = new Promise<void>((resolve) => {
       ended = (e) => {
-        void rootSection("job-end", () => this.finish(id, e))
+        void rootSection("job-end", () => this.finish(id, e, epoch))
           .catch((err) => {
-            this.unrecorded.set(id, e);
+            this.unrecorded.set(id, { e, epoch });
             this.o.log(`job ${id}: end not recorded: ${(err as Error).message}`);
           })
           // After the end is recorded (or not): resumeJob and the deadline notes append to the file first.
@@ -891,7 +948,7 @@ export class Runner {
         kill: () => { if (child.pid) killGroup(child.pid, "SIGKILL"); },
       };
     }
-    this.running.set(id, { proc, termAt: null, exited, startedAt: Date.now(), deadlineMin, logPath, logCopy, flaggedAt: null, noProgressMin: this.noProgressMin(stepName, limits), stopMsg: null, remoteWaitMs: 0, remoteSeen: null });
+    this.running.set(id, { proc, epoch, lost: false, termAt: null, exited, startedAt: Date.now(), deadlineMin, logPath, logCopy, flaggedAt: null, noProgressMin: this.noProgressMin(stepName, limits), stopMsg: null, remoteWaitMs: 0, remoteSeen: null });
     this.o.log(`job ${id}: started (${proc.pooled ? "worker pool, " : ""}pid ${proc.pid})`);
     return { pid: proc.pid ?? null };
   }
@@ -921,18 +978,21 @@ export class Runner {
     return this.pool;
   }
 
-  /** Records the end; a pooled job whose worker went away under it (`graceful`) resumes as after a runner stop. */
-  private async finish(id: number, e: PoolEnd): Promise<void> {
-    const r = await endJob(this.db, id, e.code, e.signal, e.spawnError, this.stopping || e.graceful);
+  /**
+   * Records the end; a pooled job whose worker went away under it (`graceful`) resumes as after a runner stop. Nothing is recorded
+   * once another process holds the job's lease (`epoch`: the claim number this process ran it under).
+   */
+  private async finish(id: number, e: PoolEnd, epoch: number): Promise<void> {
+    const r = await endJob(this.db, id, e.code, e.signal, e.spawnError, this.stopping || e.graceful, { holder: this.holder, epoch });
     if (r) this.o.log(`job ${id}: ${r.state === "queued" ? "queued to resume" : r.state === "waiting" ? "parked" : r.state}${r.state === "failed" && r.error ? `: ${r.error}` : ""}`);
   }
 
   /** True when it recorded one. */
   private async recordEnds(): Promise<boolean> {
     let some = false;
-    for (const [id, e] of [...this.unrecorded]) {
+    for (const [id, { e, epoch }] of [...this.unrecorded]) {
       try {
-        await this.finish(id, e);
+        await this.finish(id, e, epoch);
         this.unrecorded.delete(id);
         some = true;
       } catch (err) {
@@ -948,8 +1008,15 @@ export class Runner {
    */
   abandon(): void {
     this.stopping = true;
+    this.stopRenewing();
     for (const r of this.running.values()) if (r.proc.pid && !r.proc.pooled) killGroup(r.proc.pid, "SIGKILL");
     this.pool?.abandon();
+  }
+
+  /** No more lease renewals: the jobs have ended, or their leases are left to run out (abandon). */
+  private stopRenewing(): void {
+    if (this.holdTimer) clearInterval(this.holdTimer);
+    this.holdTimer = null;
   }
 
   /** Resolves when every running job has ended. */
@@ -972,6 +1039,7 @@ export class Runner {
     clearInterval(timer);
     await this.pool?.close();
     await this.recordEnds();
+    this.stopRenewing();
     if (await noted && !this.unrecorded.size) await noteStopped(this.db).catch((e: unknown) => this.o.log(`runner: the stop's mark is not removed: ${(e as Error).message}`));
     await this.planThread.close();
   }

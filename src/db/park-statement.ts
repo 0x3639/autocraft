@@ -47,7 +47,7 @@ export function parkStatement(db: Db, id: number, o: { wakeAt: number; wakeText:
     state = CASE WHEN look.ready THEN 'queued' ELSE 'waiting' END,
     wake_key = CASE WHEN look.ready THEN NULL ELSE ${o.wakeText} || coalesce(look.more || '|', '') END,
     wake_at = CASE WHEN look.ready THEN NULL ELSE ${new Date(o.wakeAt).toISOString()} END,
-    waits = j.waits + 1, resumes = j.resumes + 1, pid = NULL, progress = NULL
+    waits = j.waits + 1, resumes = j.resumes + 1, pid = NULL, progress = NULL, held_by = NULL, held_until = NULL
     FROM look WHERE j.id = ${sql.lit(id)} AND j.state = 'running' AND j.cancel_requested_at IS NULL AND j.error IS NULL RETURNING j.state)`);
   ctes.push(sql`released AS (DELETE FROM ${T("work_leases")} WHERE job_id = ${sql.lit(id)} AND EXISTS (SELECT 1 FROM parked) RETURNING key)`);
   const named = w.calls.length ? sql` OR ${inList(w.calls)}` : sql``;
