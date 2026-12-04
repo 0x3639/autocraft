@@ -8,6 +8,7 @@ import type { Db } from "../db/index.ts";
 import { authenticateEnv, createEnv as saveNewEnv, helloEnv, loadEnvs, loadEnvTasks, reportKubeEnv, rotateEnvKey, saveEnv, StatusError, touchEnv } from "../data/build/index.ts";
 import type { EnvRecord } from "../data/build/index.ts";
 import { podsReady } from "./core-events.ts";
+import type { VolumeStall } from "./volumes.ts";
 
 export class BuildError extends Error {
   status: number;
@@ -190,7 +191,8 @@ export async function hello(db: Db, id: string, body: unknown): Promise<{ envId:
   return { envId: id, label: r.label, slots: r.slots };
 }
 
-export type EnvHealth = { state: "warn" | "fail"; text: string; since: string; headWait?: EnvHeadWait };
+/** `volumes`: claims wait on a stalled volume provisioner (src/build/volumes.ts); the text then says so. */
+export type EnvHealth = { state: "warn" | "fail"; text: string; since: string; headWait?: EnvHeadWait; volumes?: VolumeStall };
 /**
  * Under cluster capacity, the head of the build queue that no node had room for (its CPU and memory request) and how many build
  * pods of the environment's default size would fit beside it: the idle-while-waiting check (src/sched/idle.ts) reads it.

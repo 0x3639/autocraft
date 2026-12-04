@@ -3,13 +3,13 @@ import type { Api } from "../client";
 import { nowMs } from "../../lib/format";
 import { mockRole } from "./mockApi";
 import { parseItemQuery, PRESETS } from "../../../../src/core/item-query.ts";
-import type { CostResponse, HeadlineResponse, HomeResponse, RatesResponse, SpendTotals, ItemEntry, ItemEventsResponse, ItemResponse, ItemsResponse, ItemsRow, CarFeedEntry, QueueCarShape, QueueCheckShape, QueueEntryShape, QueueResponse, QuestionShape, RequestResult, RowFacts, ViewLabel } from "../v2";
+import type { CostResponse, HeadlineResponse, HomeResponse, OverviewResponse, RatesResponse, SpendTotals, ItemEntry, ItemEventsResponse, ItemResponse, ItemsResponse, ItemsRow, CarFeedEntry, QueueCarShape, QueueCheckShape, QueueEntryShape, QueueResponse, QuestionShape, RequestResult, RowFacts, ViewLabel } from "../v2";
 
 const wait = <T,>(v: T, ms = 60) => new Promise<T>((r) => setTimeout(() => r(structuredClone(v)), ms));
 const LABELS: ViewLabel[] = ["Not started", "Working", "Waiting for author", "Waiting", "Needs answer", "On hold", "Backlog", "Merged", "Closed"];
 
 const question: QuestionShape = {
-  id: 7, kind: "decision", text: "The review found one blocking problem in src/parse.ts: the new branch never reads the trailing byte.",
+  id: 7, askedAt: "2026-11-29T01:00:00Z", kind: "decision", text: "The review found one blocking problem in src/parse.ts: the new branch never reads the trailing byte.",
   yesRuns: [{ word: "fix", parts: null }, { word: "merge", fullReview: false }], yesLine: "Fix the parser, then merge it when CI is green.", options: [],
 };
 const base = { head: null, goal: null, fullReview: false, weight: 5, people: { startedBy: null, approvedBy: null, heldBy: null, answeredBy: null }, queue: null, task: null, delayed: false };
@@ -78,9 +78,22 @@ const PLAN: NonNullable<ItemResponse["plan"]> = {
   },
 };
 
+/** An issue's investigation of its bug as the item page shows it. */
+const INVESTIGATION: NonNullable<ItemResponse["investigation"]> = {
+  taskId: 4101, head: "9c0d1e2f",
+  investigation: {
+    verdict: "confirmed",
+    reproduction: [{ command: "cargo test -p export csv_header", output: "thread 'csv_header' panicked: assertion failed: first line is the header\n  left: \"1,2\"\n right: \"a,b\"" }],
+    rootCause: { text: "The CSV writer starts at the first row and never writes the column names.", locations: [{ file: "src/export/csv.rs", line: 42, evidence: "write_rows iterates rows only; nothing writes table.columns." }] },
+    test: { path: "tests/it/export.rs", content: "#[test]\nfn csv_header() {\n    let out = export_csv(&table(&[\"a\", \"b\"], &[[1, 2]]));\n    assert_eq!(out.lines().next(), Some(\"a,b\"));\n}", command: "cargo test -p export csv_header", output: "test csv_header ... FAILED" },
+    fix: "Write the header from the column names before the first row in the CSV writer.",
+  },
+};
+
 const detail = (r: ItemsRow): ItemResponse => ({
   ...r, head: r.kind === "pr" ? "3f2a1c0" : null, parts: [{ n: 1, title: "Read the trailing byte", state: "planned" }, { n: 2, title: "Add a regression test", state: "planned" }] as never, link: null, canAct: mockRole() !== "viewer", heldOutside: r.item.number === 12040,
-  plan: r.kind === "issue" ? PLAN : null, planned: r.kind === "issue",
+  plan: r.kind === "issue" ? PLAN : null, planned: r.kind === "issue", investigation: r.kind === "issue" ? INVESTIGATION : null,
+  wait: r.label === "Waiting" ? { text: "Waiting for a build pod: #7 of 31, all 80 busy.", order: mockRole() === "viewer" ? null : "Order: priority -5, waited 40 min." } : null,
   // One item of each composer state: a runner of the sender's own, other users' Interactive slots all in use, and none. Viewers get none.
   talk: mockRole() === "viewer" ? null : r.item.number === 12025 ? { state: "none", changes: false } : r.item.number === 12040 ? { state: "busy", ahead: 3, changes: false } : { state: "own", changes: true },
   duplicates: r.item.number === 12031 ? [
@@ -169,6 +182,7 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
       statsHeadline: (days) => wait(mockHeadline(days)),
       statsCost: (days) => (mockRole() === "viewer" ? Promise.reject(new Error("operators and maintainers only")) : wait(mockCost(days))),
       statsRates: (window) => wait(mockRates(window)),
+      overview: () => wait(mockOverview(mockRole() !== "viewer")),
       request: (b) => {
         const text = b.text.trim();
         // Mock: a message containing "fail" shows the failed send.
@@ -247,6 +261,8 @@ function mockHeadline(days: number): HeadlineResponse {
   return { now: new Date().toISOString(), days, from: new Date(start).toISOString(), perDay, merged: ours + perDay.reduce((a, d) => a + d.others, 0), mergedOurs: ours, reviewed: 14 * days, implemented: 3 * days, backlog: 25_308, backlogChange: days === 7 ? -38 : 21 };
 }
 
+const MOCK_STEPS = [["review", "Review", 0.41], ["fixup", "Fix-up", 0.27], ["implement", "Implement", 0.18], ["premerge", "Pre-merge check", 0.08], ["read", "Read a message", 0.04], ["triage", "Triage", 0.02]] as const;
+
 function mockCost(days: number): CostResponse {
   const DAY = 86_400_000;
   const start = Math.floor(Date.now() / DAY) * DAY - (days - 1) * DAY;
@@ -257,18 +273,22 @@ function mockCost(days: number): CostResponse {
       m.calls += calls;
       return { model: m.model, usd: Math.round(calls * m.usd * 100) / 100, calls };
     });
-    return { day: new Date(start + i * DAY).toISOString().slice(0, 10), usd: models.reduce((a, m) => a + m.usd, 0), calls: models.reduce((a, m) => a + m.calls, 0), models: models.filter((m) => m.usd > 0).map(({ model, usd }) => ({ model, usd })).sort((a, b) => b.usd - a.usd) };
+    const usd = models.reduce((a, m) => a + m.usd, 0);
+    // That day's spend spread over the steps, with some wobble so the stack changes from day to day.
+    const weights = MOCK_STEPS.map(([, , f], k) => f * wobble(i, k + 4));
+    const w = weights.reduce((a, x) => a + x, 0);
+    const steps = MOCK_STEPS.map(([step], k) => ({ step: step as string, usd: Math.round((usd * weights[k]!) / w * 100) / 100 })).filter((x) => x.usd > 0).sort((a, b) => b.usd - a.usd);
+    return { day: new Date(start + i * DAY).toISOString().slice(0, 10), usd, calls: models.reduce((a, m) => a + m.calls, 0), models: models.filter((m) => m.usd > 0).map(({ model, usd }) => ({ model, usd })).sort((a, b) => b.usd - a.usd), steps };
   });
   const models = perModel.map((m) => ({ model: m.model, ...spend(m.calls, m.usd, m.tok, m.model === "jev-1" ? 12 : 0) }));
   const sum = (rows: SpendTotals[]): SpendTotals => rows.reduce((a, r) => ({ calls: a.calls + r.calls, input: a.input + r.input, output: a.output + r.output, cacheRead: a.cacheRead + r.cacheRead, cacheWrite: a.cacheWrite + r.cacheWrite, usd: a.usd + r.usd, unpriced: a.unpriced + r.unpriced }), { calls: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, usd: 0, unpriced: 0 });
   const total = sum(models);
   const share = (f: number): SpendTotals => ({ calls: Math.round(total.calls * f), input: Math.round(total.input * f), output: Math.round(total.output * f), cacheRead: Math.round(total.cacheRead * f), cacheWrite: Math.round(total.cacheWrite * f), usd: Math.round(total.usd * f * 100) / 100, unpriced: 0 });
-  const steps = [["review", "Review", 0.41], ["fixup", "Fix-up", 0.27], ["implement", "Implement", 0.18], ["premerge", "Pre-merge check", 0.08], ["read", "Read a message", 0.04], ["triage", "Triage", 0.02]] as const;
   const repos = [["photocraft", 0.46], ["designcraft", 0.22], ["craft-libs", 0.17], ["wordcraft", 0.1], [null, 0.05]] as const;
   return {
     now: new Date().toISOString(), days, from: new Date(start).toISOString(), total, perDay,
     models: models.sort((a, b) => b.usd - a.usd),
-    steps: steps.map(([step, title, f]) => ({ step, title, ...share(f) })),
+    steps: MOCK_STEPS.map(([step, title, f]) => ({ step, title, ...share(f) })),
     repos: repos.map(([repo, f]) => ({ repo, ...share(f) })),
   };
 }
@@ -285,5 +305,64 @@ function mockRates(window: "24h" | "7d"): RatesResponse {
       const runs = Math.round(per * (hourly ? 1 : 24) * wobble(i, k));
       return { t: new Date(start + i * step).toISOString(), runs, items: Math.round(runs * (s === "triage" ? 4 : 1)), failed: (i + k) % 7 === 3 ? 1 : 0 };
     }) })),
+  };
+}
+
+/** The Overview page's read (src/dash/api/v2/overview.ts): a day with some merges, a queue on photocraft and one car job stuck queued. */
+function mockOverview(staff: boolean): OverviewResponse {
+  const now = nowMs();
+  const ago = (min: number) => new Date(now - min * 60_000).toISOString();
+  const q = (s: string) => `/items?q=${encodeURIComponent(s)}`;
+  const c = (n: number, link: string | null) => ({ n, link });
+  const slots = (total: number, busy: number, avg1h: number, avg24h: number) => ({ total, busy, avg1h, avg24h });
+  const hours = Array.from({ length: 24 }, (_, i) => ({ hour: new Date(now - (24 - i) * 3_600_000).toISOString(), ours: (i * 7) % 4, others: i % 5 === 0 ? 1 : 0 }));
+  const ours = hours.reduce((n, h) => n + h.ours, 0), others = hours.reduce((n, h) => n + h.others, 0);
+  return {
+    now: new Date(now).toISOString(),
+    capacity: {
+      runners: staff ? c(5, "/runner") : null,
+      slots: staff ? slots(40, 17, 14.2, 9.8) : null,
+      families: staff ? [{ harness: "claude", runners: 4, ...slots(32, 15, 12.6, 8.9) }, { harness: "codex", runners: 1, ...slots(8, 2, 1.6, 0.9) }] : null,
+      waiting: { ...c(3, "/agents"), oldest: ago(7) },
+    },
+    flow: {
+      stuckHours: 2,
+      states: [
+        { state: "working", count: c(17, q("autocraft:running")), oldest: { item: { repo: "photocraft", number: 12031 }, since: ago(95) }, stuck: c(0, q("autocraft:running unmoved:2h")) },
+        { state: "waiting", count: c(42, q("wait:ci,runner,pod,github,author,item,access,paused,backoff,infra")), oldest: { item: { repo: "designcraft", number: 1557 }, since: ago(3100) }, stuck: c(29, q("wait:ci,runner,pod,github,author,item,access,paused,backoff,infra unmoved:2h")) },
+        { state: "asking", count: c(6, q("autocraft:stopped")), oldest: { item: { repo: "photocraft", number: 11980 }, since: ago(1440) }, stuck: c(5, q("autocraft:stopped unmoved:2h")) },
+        { state: "held", count: c(2, q("autocraft:held")), oldest: { item: { repo: "craft-libs", number: 3217 }, since: ago(9000) }, stuck: c(2, q("autocraft:held unmoved:2h")) },
+      ],
+      waits: [
+        { kind: "author", count: c(25, q("wait:author")), oldest: { item: { repo: "designcraft", number: 1557 }, since: ago(3100) }, stuck: c(22, q("wait:author unmoved:2h")) },
+        { kind: "ci", count: c(11, q("wait:ci")), oldest: { item: { repo: "photocraft", number: 12010 }, since: ago(70) }, stuck: c(1, q("wait:ci unmoved:2h")) },
+        { kind: "runner", count: c(6, q("wait:runner")), oldest: { item: { repo: "photocraft", number: 12044 }, since: ago(150) }, stuck: c(6, q("wait:runner unmoved:2h")) },
+      ],
+      stuck: c(34, q("-autocraft:held,backlog unmoved:2h")),
+    },
+    throughput: {
+      hours, merged: { ours: c(ours, "/stats"), others: c(others, "/stats") },
+      repos: [{ repo: "photocraft", ours: ours - 4, others, link: "/items?repo=photocraft&q=is%3Apr%20is%3Amerged%20sort%3Aupdated" }, { repo: "designcraft", ours: 4, others: 0, link: "/items?repo=designcraft&q=is%3Apr%20is%3Amerged%20sort%3Aupdated" }],
+      approvalToMerge: { n: ours, p50: 48.5, p90: 182 },
+      finished: { reviews: 31, fixups: 12, implementations: 4, link: "/agents" },
+    },
+    train: [{
+      repo: "photocraft", link: "/queue?repo=photocraft", queued: 6, inCi: 2, minutesLeft: 25,
+      rebuilt: [{ reason: "outside", n: 2 }, { reason: "left", n: 1 }],
+      waitingJobs: [{ car: 812, pr: 12090, name: "build (macos-14)", since: ago(34), url: null }],
+    }],
+    jobWaitMinutes: 10,
+    queues: {
+      tasks: { queued: c(9, "/agents"), running: c(17, "/agents") },
+      jobs: { queued: 4, running: 38, ceiling: staff ? 60 : null },
+      effects: { n: 2, oldest: ago(1) },
+      writeBudget: staff ? [{ identity: "app", owner: "storytold", used: 212, limit: 500 }, { identity: "user:mira", owner: "storytold", used: 18, limit: 500 }] : null,
+      failedJobs: [{ step: "review", n: 2, link: "/pipeline?state=failed" }],
+      breakers: [],
+    },
+    service: staff ? {
+      runnerPods: { leader: true, standbys: 1 }, database: { connections: 61, max: 200 }, writerWaitP50Ms: 3, scaleAt: ago(0.2),
+      buildPods: { inUse: 5, slots: 12, link: "/envs" }, workspacePods: { inUse: 3, slots: 8, link: "/workspaces" }, runnerStarted: ago(320),
+    } : null,
   };
 }

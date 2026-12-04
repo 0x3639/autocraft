@@ -16,7 +16,7 @@ import { KubeError, passingStatus, type ExecOptions, type ExecResult, type KubeA
 import { ciCheckout } from "./pods.ts";
 import { availableToolchains, isRustToolchain, repoToolchain } from "./toolchain-choice.ts";
 import { WS_POD_PATH } from "./workspace.ts";
-import { WS_CONTAINER, workspaceSelector, type WorkspaceLimits } from "./workspace-pods.ts";
+import { buildReseeds, buildSelector, WS_CONTAINER, workspaceSelector, type WorkspaceLimits } from "./workspace-pods.ts";
 
 export { LIVE_STATES, POD_STATES, WORKSPACE_STATES };
 export type { WorkspaceRow, WorkspaceStateName };
@@ -115,6 +115,8 @@ export type ReseedResult = { ok: true; baseCommit: string } | { ok: false; outda
  * time, which a checkpoint read before it compares against. Throws when the pod check fails or the exec never started.
  */
 export async function reseedWorkspace(db: Db, api: KubeApi, id: number, sha: string, src: { bytes: number; open: () => AsyncIterable<Buffer> }, timeoutMs: number, now = Date.now): Promise<ReseedResult> {
+  const busy = await stopBuildPods(db, api, id, now);
+  if (busy) return { ok: false, outdated: false, reason: busy };
   const r = await execWs(db, api, id, ["reseed"], { tool: "seed", args: { reseed: sha, bytes: src.bytes }, stdin: src.open(), timeoutMs, touch: true }, now);
   const h = r.header;
   if (h?.kind === "error") return { ok: false, outdated: h.code === "usage" && /^unknown subcommand/.test(h.message), reason: `ws reseed: ${describeHeader(h)}` };
@@ -123,6 +125,29 @@ export async function reseedWorkspace(db: Db, api: KubeApi, id: number, sha: str
   const at = new Date(now()).toISOString();
   const moved = await patchWorkspaces(db, [{ id, whereState: ["ready"], set: { base_sha: sha, base_commit: commit, checkpoint: null, checkpoint_at: null, checkpoint_error: null, error: null, restored: "reseed", restored_at: at, updated_at: at } }]);
   return moved ? { ok: true, baseCommit: commit } : { ok: false, outdated: false, reason: `workspace ${id} left ready during the reseed` };
+}
+
+/** How long a reseed waits for the workspace's build pods to be gone. */
+const BUILD_PODS_GONE_MS = 60_000;
+
+/**
+ * Deletes the workspace's build pods (src/build/workspace-build.ts) at once and waits until they are gone: the commands they run
+ * work on a tree that is about to go. Null, or why they are not gone.
+ */
+async function stopBuildPods(db: Db, api: KubeApi, id: number, now: () => number): Promise<string | null> {
+  const row = await getWorkspace(db, id);
+  if (!row) return null;
+  const ns = envSettings((await loadEnvs(db, { ids: [row.env_id] }))[0] ?? { settings: null }).namespace;
+  buildReseeds.set(id, (buildReseeds.get(id) ?? 0) + 1);
+  const until = now() + BUILD_PODS_GONE_MS;
+  for (;;) {
+    const pods = await api.listPods(ns, buildSelector(id));
+    if (!pods.length) return null;
+    if (now() > until) return `the workspace's build pod ${pods[0]!.metadata.name} was not gone within ${BUILD_PODS_GONE_MS / 1000} s`;
+    // One second of grace, not a force delete: the pod object stays until its containers have stopped, so its absence proves it.
+    for (const p of pods) if (!p.metadata.deletionTimestamp) await api.deletePod(ns, p.metadata.name, { graceSec: 1 }).catch(() => {});
+    await new Promise((r) => setTimeout(r, 1000));
+  }
 }
 
 /**

@@ -2,7 +2,8 @@
 // clone over exec stdin, parks after it sits idle (checkpoint stored, pod deleted, volume kept), and its parked volume
 // goes after the keep time while the checkpoint stays. The build-task launcher leaves workspace pods alone. A background
 // command keeps a workspace from parking; a parked one comes back for its bound call, on its volume or rebuilt from the
-// base and the checkpoint. The cargo config seeding writes names only the workspace's own crates.
+// base and the checkpoint; on a new volume, at its first start or rebuilt, it fetches its crates through the crate mirror before a
+// call that needs them runs. The cargo config seeding writes names only the workspace's own crates.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -15,7 +16,8 @@ import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
 import { IDLE_PARK_MS, NODE_LOST_MS, PARKED_VOLUME_MS, RESUME_PENDING_MS, workspacePass, WorkspaceState } from "../src/build/workspace-launch.ts";
 import { createWorkspace, getCheckpoint, getWorkspace, RESUME_TRIES, resumeWorkspace } from "../src/build/workspaces.ts";
 import { WS_POD_PATH } from "../src/build/workspace.ts";
-import { memberOptConfig } from "../src/build/workspace-pods.ts";
+import { FETCH_LABEL, memberOptConfig } from "../src/build/workspace-pods.ts";
+import { seedFetchDir, seedFetchWait } from "../src/build/workspace-fetch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -40,6 +42,11 @@ writeFileSync(join(src, "README.md"), "hello\n");
 git(src, "add", "-A");
 git(src, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "base");
 const SHA = git(src, "rev-parse", "HEAD");
+// A later commit that has a Cargo.lock: its tree's crates are not on a new volume.
+writeFileSync(join(src, "Cargo.lock"), "version = 4\n");
+git(src, "add", "-A");
+git(src, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "crates");
+const LOCK_SHA = git(src, "rev-parse", "HEAD");
 mkdirSync(join(dir, "fixups"));
 git(dir, "clone", "-q", "--bare", src, join(dir, "fixups", "open-app"));
 
@@ -90,6 +97,8 @@ class FakeKube implements KubeApi {
       this.put = Buffer.isBuffer(opts.stdin) ? opts.stdin : null;
       return ok(`WS ok ${this.put?.length ?? 0} ${"d".repeat(64)}\n`);
     }
+    // The Cargo.lock diff a fetch returns.
+    if (argv[0] === "git" && argv.includes("diff")) return ok("");
     if (argv[0] === "head") return this.checkpointFails ? { exitCode: 1, stdout: Buffer.alloc(0), stderr: Buffer.from("no"), truncated: false } : ok(DIFF);
     return { exitCode: 2, stdout: Buffer.from("WS error usage unknown\n"), stderr: Buffer.alloc(0), truncated: false };
   }
@@ -115,6 +124,7 @@ const pass = async () => {
 };
 
 await createEnv(db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 2, settings: { image: "autocraft:test", toolchainImages: { "rust-stable": "rust-stable:test" } } }, "op");
+await createEnv(db, { id: "mirrored", label: "Mirrored", kind: "kubernetes", slots: 2, settings: { image: "autocraft:test", toolchainImages: { "rust-stable": "rust-stable:test" }, crateMirror: "10.43.0.9" } }, "op");
 
 test("a workspace starts, is seeded, parks when idle and keeps its checkpoint after its volume goes", async () => {
   const id = await createWorkspace(db, { repo: "open-app", baseSha: SHA, envId: "pods", owner: "cli" }, clock);
@@ -182,8 +192,8 @@ test("a workspace starts, is seeded, parks when idle and keeps its checkpoint af
 const iso = (t: number) => new Date(t).toISOString();
 
 /** A new workspace, started and seeded. */
-async function readyWorkspace(): Promise<number> {
-  const id = await createWorkspace(db, { repo: "open-app", baseSha: SHA, envId: "pods", owner: "cli" }, clock);
+async function readyWorkspace(o: { baseSha?: string; envId?: string } = {}): Promise<number> {
+  const id = await createWorkspace(db, { repo: "open-app", baseSha: o.baseSha ?? SHA, envId: o.envId ?? "pods", owner: "cli" }, clock);
   await pass();
   kube.run(`ws-${id}`);
   await pass();
@@ -258,6 +268,60 @@ test("a parked workspace comes back for its bound call: on its volume, else rebu
   assert.deepEqual(kube.put, DIFF, "the checkpoint goes into the pod");
   assert.ok(kube.execs.some((a) => a.includes("apply") && a.includes("--binary")), "and is applied");
   assert.equal(w.restored?.split(" ")[0], "checkpoint");
+  assert.equal(fetchPods(id).length, 0, "a tree without a Cargo.lock fetches nothing");
+  assert.deepEqual(await seedFetchRows(id), []);
+});
+
+/** The fetch pods of workspace `id`. */
+const fetchPods = (id: number) => [...kube.pods.values()].filter((p) => p.metadata.labels?.[FETCH_LABEL] === String(id));
+/** The workspace's seed rows of a dependency fetch, oldest first. */
+const seedFetchRows = async (id: number) =>
+  (await db.all(db.k.selectFrom("workspace_calls").select(["id", "state", "args"]).where("workspace_id", "=", id).where("tool", "=", "seed").orderBy("id")))
+    .filter((r) => seedFetchDir(r.args ?? "") !== null).map((r) => ({ id: r.id, state: r.state }));
+
+/** Lets the fetch pod of workspace `id` (which its seed fetch makes in the background) succeed, and returns it. */
+async function fetchSucceeds(id: number) {
+  for (let i = 0; i < 200 && !fetchPods(id).length; i++) await new Promise((r) => setTimeout(r, 25));
+  const [pod] = fetchPods(id);
+  assert.ok(pod, "a fetch pod was made");
+  pod.status = { phase: "Succeeded", containerStatuses: [{ name: "fetch", state: { terminated: { exitCode: 0 } } }] };
+  assert.equal(await seedFetchWait(db, id), null, "a call that waited runs once the fetch succeeded");
+  return pod;
+}
+
+test("a workspace on a new volume, at its first start and rebuilt, fetches its crates through the crate mirror before a call that needs them runs", async () => {
+  // Started as the CLI starts one, with no item session to fetch for it.
+  const id = await readyWorkspace({ baseSha: LOCK_SHA, envId: "mirrored" });
+  assert.deepEqual((await seedFetchRows(id)).map((r) => r.state), ["running"], "the first seed's fetch is in flight once the workspace is ready");
+  assert.match(await seedFetchWait(db, id, { noWait: true }) ?? "", /still running/, "a call that needs the crates does not run in the cold tree before the fetch");
+  await fetchSucceeds(id);
+  assert.deepEqual((await seedFetchRows(id)).map((r) => r.state), ["done"]);
+
+  clock += IDLE_PARK_MS + 60_000;
+  await pass();
+  clock += PARKED_VOLUME_MS + 60_000;
+  await pass();
+  let w = (await getWorkspace(db, id))!;
+  assert.equal(w.state, "parked");
+  assert.equal(w.pvc, null, "the volume, with the crates it had, is gone");
+
+  await queueWorkspaceCall(db, { workspaceId: id, promptId: "workspace.try", promptVersion: "1", model: "opus", tier: "top", effort: "medium", stdin: "x", timeoutSeconds: 600, maxTurns: 5, items: [] });
+  await pass();
+  await pass();
+  w = (await getWorkspace(db, id))!;
+  assert.equal(w.state, "starting");
+  kube.run(w.pod!);
+  await pass();
+  w = (await getWorkspace(db, id))!;
+  assert.equal(w.state, "ready");
+  assert.deepEqual((await seedFetchRows(id)).map((r) => r.state), ["done", "running"], "the rebuild's fetch is in flight once the workspace is ready");
+  assert.match(await seedFetchWait(db, id, { noWait: true }) ?? "", /still running/, "a call that needs the crates does not run in the rebuilt tree before the fetch");
+
+  const pod = await fetchSucceeds(id);
+  assert.equal(pod.metadata.labels!["craft.build/network"], "mirror");
+  assert.ok((pod.spec.volumes as { persistentVolumeClaim?: { claimName: string } }[]).some((v) => v.persistentVolumeClaim?.claimName === w.pvc), "on the new volume");
+  assert.deepEqual((await seedFetchRows(id)).map((r) => r.state), ["done", "done"]);
+  assert.equal(fetchPods(id).length, 0, "the fetch pods are deleted");
 });
 
 /** A workspace parked after it sat idle, with a session call queued for it (so the launcher resumes it). */

@@ -35,15 +35,15 @@ Open items count by their label (Not started, Working, Waiting, Waiting for auth
 
 ## Pages
 
-The rail lists Home, Items, Work queue, Agents and Stats for everyone; Runner for operators and maintainers; a Reference group (Prompts, Environments, Downloads, Audit log); an Admin group (Users and access, Repos, Health, Instance settings, Inference, Storage, GitHub App, Discord, Limits), where Repos shows to everyone and the other pages to operators; and Help. A page the reader may not open is left out, and so is a group with no page left.
+The rail lists Home, Overview, Items, Work queue, Agents and Stats for everyone; Runner for operators and maintainers; a Reference group (Prompts, Environments, Downloads, Audit log); an Admin group (Users and access, Repos, Health, Instance settings, Inference, Storage, GitHub App, Discord, Limits), where Repos shows to everyone and the other pages to operators; and Help. A page the reader may not open is left out, and so is a group with no page left.
 
-The project picker at the top of the rail (in the phone's navigation drawer) lists every repo the reader may see, and "All projects". The pick is kept in the browser and narrows the scoped pages only: Home, Items, Work queue and Stats. A scoped page keeps its project in its URL (`?repo=`), so a copied link shows the same list; opening a link with `?repo=X` shows X and leaves the pick as it is. The server applies the project only on routes marked `scoped` (`x-autocraft-scope`), and only to hide more. Pages reached by their own link, settings and every write show every repo the reader may see.
+The project picker at the top of the rail (in the phone's navigation drawer) lists every repo the reader may see, and "All projects". The pick is kept in the browser and narrows the scoped pages only: Home, Overview, Items, Work queue and Stats. A scoped page keeps its project in its URL (`?repo=`), so a copied link shows the same list; opening a link with `?repo=X` shows X and leaves the pick as it is. The server applies the project only on routes marked `scoped` (`x-autocraft-scope`), and only to hide more. Pages reached by their own link, settings and every write show every repo the reader may see.
 
 ### Home (`/`)
 
 One response, `GET /api/v2/home`, in this order:
 
-- A Task Runner line that links to the Runner page: "0 Task Runners connected · Set up a Task Runner", or how many Task Runners are connected (each runner credential with a fresh status, so one person's several runners each count) and how many calls they run (runner counts for operators and maintainers only).
+- A Task Runner line that links to the Overview page: "0 Task Runners connected · Set up a Task Runner" (that part links to the Runner page), or how many Task Runners are connected (each runner credential with a fresh status, so one person's several runners each count) and how many calls they run (runner counts for operators and maintainers only).
 - **Needs your answer**: the open questions in the reader's inbox, up to 20, each with its item and state line. The rail's Home entry counts them together with unread notes.
 - **Notes to you**: unread notes written to the reader, with who wrote them and when (shown only when there are some). A note leaves the inbox when the reader opens its item.
 - **Waiting longer than expected**: items whose wait is past its bound, up to 20.
@@ -53,9 +53,37 @@ One response, `GET /api/v2/home`, in this order:
 
 Problems of the instance (breakers, limits, sync, workers) are on Health, not on Home.
 
+### Overview (`/overview`)
+
+Whether AutoCraft is healthy or stuck, from one response, `GET /api/v2/overview`, in six cards (one column on a phone, two or three on a
+wide screen). It reads again when its live topics move and every 15 seconds, for the numbers that change only with time. Each number
+links to the list behind it; a part only operators and maintainers may see says so to other readers.
+
+- **Capacity**: the connected Task Runners (links to Runner), their call slots in total, in use now and on average over the last hour
+  and 24 hours (the overlap of the runner model calls with each window), the same per model family the runner reports (Claude,
+  Codex); the model calls waiting for a slot and the oldest wait (links to Agents). Runners and slots: operators and maintainers.
+- **Flow of work**: items working, waiting, needing an answer and on hold, each with its oldest item and how many have not changed
+  for 2 hours; the waiting ones per wait kind; and the stuck count (working, waiting and asking items unchanged for 2 hours). The
+  counts link to Items with `autocraft:`, `wait:` and `unmoved:2h` searches.
+- **Throughput** (last 24 hours): PRs merged by AutoCraft (a person started or approved it) and by hand, per hour as columns and per
+  repo (links to Items' merged PRs of the repo); approval to merge p50 and p90; reviews, fix-ups and implementations that ended done
+  (links to Agents).
+- **Merge trains**, per repo with a queue (links to its Work queue): PRs queued, cars in CI and about how many minutes the last has
+  left, cars rebuilt in 24 hours by reason (default branch moved outside the queue, a PR left, a PR was ejected, no check reported,
+  the car below ended), and the car CI jobs and runs still queued more than 10 minutes, each named.
+- **AutoCraft queues**: tasks queued and running (links to Agents), pipeline jobs running against the job ceiling, pending GitHub
+  writes and the oldest, the GitHub write budget used per identity and owner in the last hour against its limit (operators and
+  maintainers), the jobs that failed in the last hour per step (links to Pipeline's failed jobs), tripped breakers (links to
+  Pipeline).
+- **Service** (operators and maintainers): runner copies (the leader and its standbys), database connections against the limit and
+  the writer-lock wait p50 from the runner's latest scale reading, build and workspace pods in use against their slots (links to
+  Environments and Workspaces), and when the leading runner copy started (a deploy or a failover).
+
+`g o` opens it. The CLI and MCP `overview` return the same response.
+
 ### Items (`/items`)
 
-One list over every tracked item of the visible repos, each row with its label and state line from `view()` (`GET /api/v2/items?q=&label=&repo=&kind=&mine=&cursor=&limit=`, 50 rows a page with a cursor; the browser never holds more than the pages it showed). The query grammar is `src/core/item-query.ts`; the query is the URL (`/items?q=is:open+label:bug`).
+One list over every tracked item of the visible repos, each row with its label and state line from `view()` (`GET /api/v2/items?q=&label=&repo=&kind=&mine=&cursor=&limit=`, 50 rows a page with a cursor; the browser never holds more than the pages it showed). The query grammar is `src/core/item-query.ts`; the query is the URL (`/items?q=is:open+label:bug`). `wait:ci,runner` lists the waiting items by what they wait on, and `unmoved:2h` the working, waiting, asking and held items whose item has not been updated for that long (the Overview links to both).
 
 - **Quick views** (operators and maintainers): Needs you (`is:open is:asked`, the default), Mine (`is:open is:mine`) and All (`is:open`), each with its count. Viewers start at `is:open`.
 - **Search box.** Text with item references in it (`repo#n`, `owner/repo#n`, GitHub issue or pull request links) lists exactly those items, so a pasted list is a filter like any other (its other words are dropped, qualifiers kept); other text lists the items whose title holds it. Pasting never sends a command.
@@ -113,7 +141,7 @@ One page from `GET /api/progress`, `GET /api/v2/stats`, `GET /api/v2/stats/headl
 - **Items closed or merged per hour, by anyone**: the last 24 hours, with how many AutoCraft did.
 - **By repo**: a sortable table (cards on phones); repo names link to Items for that repo.
 - **Work of the last 7 days**: per task kind, how many tasks ended and how (pushed, replied, nothing to do, needs decision, failed, cancelled) and the tries lost to infrastructure; staff also see the cost, and how many turns reported none.
-- **Inference cost** (operators and maintainers): a 7, 30 or 90 day period; tiles for spend (and calls that reported no cost), calls and tokens; spend per UTC day stacked by model (the four models with the most spend, the rest as other models); a table by model, by step or by repo with calls, input, output, cache read, cache write and spend.
+- **Inference cost** (operators and maintainers): a 7, 30 or 90 day period; tiles for spend (and calls that reported no cost), calls and tokens; spend per UTC day stacked by step (the default) or by model (the four with the most spend, the rest as other steps or other models); cost per call by step (over the calls that reported a cost; "not reported" when none did); input and output tokens by step; a table by model, by step or by repo with calls, input, output, cache read, cache write and spend.
 - **Details**, folded: model calls per step per hour (last 24 hours) or day (last 7 days), one chart per step with a dot on buckets with failed calls, and the totals as a table. Read only while open.
 
 Charts are drawn by the app (no chart library) and give their numbers as text beside them.

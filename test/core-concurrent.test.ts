@@ -571,7 +571,7 @@ test("under `jobs` the job queue's writes wait for each other, so clashing claim
     const job = (step: string, params: Record<string, unknown>, repo: string | null): NewJob => ({ step, params, repo, by: "test" });
     // Keeps the job queue's transaction open after `fn`, while the other connection's write starts.
     const held = <T>(db: Db, fn: () => Promise<T>) => db.write(async () => { const v = await fn(); await sleep(300); return v; }, { locks: [JOBS_DOMAIN] });
-    const claim = (db: Db, id: number, step: string, repo: string | null) => claimJob(db, { id, step, repo, number: null, lane: null, cap: null, mutexSteps: [], logPath: `/tmp/job-${id}.log` });
+    const claim = async (db: Db, id: number, step: string, repo: string | null) => (await claimJob(db, { id, holder: "test:1", step, repo, number: null, lane: null, cap: null, mutexSteps: [], logPath: `/tmp/job-${id}.log` })) !== null;
     const running = async (ids: number[]) => [...(await loadJobs(a, ids)).values()].filter((r) => r.state === "running").length;
 
     // Two claims of the same step in one repo: the second reads the first's job as running, not as still queued.
@@ -686,8 +686,8 @@ test("calls domains: a submit and a withdrawal of one leased call end it once, a
       const id = await seedCall(check, { state: "leased", tokenId: tokenId!, userLogin: "u0" });
       await check.prepare("UPDATE remote_calls SET lease_secret_hash = ? WHERE id = ?").run(sha256hex(secret), id);
       const lease: LiveLease = {
-        id, jobId: null, runId: null, login: "u0", promptId: "classify.item", items: [], repo: null, root: null, secretHash: sha256hex(secret), tokenId: tokenId!, tier: "small",
-        model: "m", askedModel: "haiku", step: "classify", attempt: 1, maxAttempts: 3, leasedAt: CALL_NOW - 5000, parentId: null, forLogin: null, refusals: 0, setupRetries: 0, leaseTimeoutMs: null, startedAt: null,
+        id, jobId: null, runId: null, login: "u0", promptId: "classify.item", items: [], repo: null, repos: [], root: null, secretHash: sha256hex(secret), tokenId: tokenId!, tier: "small",
+        model: "m", askedModel: "haiku", step: "classify", attempt: 1, maxAttempts: 3, leasedAt: CALL_NOW - 5000, parentId: null, forLogin: null, refusals: 0, setupRetries: 0, leaseTimeoutMs: null, startedAt: null, timeoutMs: 60_000,
       };
       const [a, b] = [workers[round % WORKERS]!, workers[(round + 1) % WORKERS]!];
       const submit = submitLease(a, lease, { reply: "ok", model: "m", usage: null, turns: 1, sessionId: null, tools: [], durationMs: 10 }, CALL_NOW);
@@ -1207,7 +1207,7 @@ test("with every class enabled, writes of one class nested in another's join or 
         const outbox = Promise.all(outboxes.map((r) => runOutbox(r, new Date().toISOString(), { send: recorder(sent) })));
         for (let i = 0; i < 3; i++) {
           const id = (await enqueueJobs(db, [job(++jobs)])).queued.get(0)!;
-          assert.ok(await claimJob(db, { id, step: "review", repo: REPO, number: null, lane: null, cap: null, mutexSteps: [], logPath: `/tmp/job-${id}.log` }), `round ${round}: job ${id} claimed`);
+          assert.ok(await claimJob(db, { id, holder: "test:1", step: "review", repo: REPO, number: null, lane: null, cap: null, mutexSteps: [], logPath: `/tmp/job-${id}.log` }), `round ${round}: job ${id} claimed`);
           const call = await seedCall(db, { state: "queued" });
           await db.prepare("UPDATE remote_calls SET job_id = ? WHERE id = ?").run(id, call);
           assert.equal((await endJob(db, id, 0, null, null))?.state, "done", `round ${round}: job ${id} ended`);

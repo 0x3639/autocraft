@@ -1,4 +1,5 @@
-// Task kind `review` (design 3.3): five scopes on a read-only session. Findings come back as parts (the reducer numbers them:
+// Task kind `review` (design 3.3): six scopes on a read-only session; `investigate` is the issue review of a bug, whose
+// recommendation the harness builds from its verdict (src/task/investigate.ts). Findings come back as parts (the reducer numbers them:
 // on an item approved for merge the blocking ones and those the full review's recommendation names for fixing are planned, the
 // rest listed and filed as follow-ups at the merge); a delta
 // review says whether the new commits are accepted; a full or issue review ends with one recommendation; a named question of
@@ -7,6 +8,7 @@ import { REVIEW_SCOPES, type FailedEnd, type Finding, type FindingClass, type Ki
 import type { Command } from "../../commands/contract.ts";
 import { parse } from "../../commands/parse.ts";
 import { commandsOf } from "../../commands/request.ts";
+import { issueDecision } from "../../commands/apply.ts";
 import { RECOMMENDED } from "./report.ts";
 import { t } from "../../i18n/index.ts";
 import { knownOwner } from "../../owners.ts";
@@ -18,6 +20,7 @@ import { classifyPostMerge } from "../review/classify.ts";
 import { findingClassOf } from "../review/blocking-ask.ts";
 import { runTask } from "../session.ts";
 import { reviewPasses } from "../review/variant.ts";
+import { investigationOf, investigationRecommendation } from "../investigate.ts";
 
 export const FINDINGS_MAX = 30;
 export const OPTIONS_MAX = 4;
@@ -136,12 +139,28 @@ export function commandsFrom(v: unknown, repo: string): Command[] | null {
   return c.length && !c.some((x) => x.word === "yes") ? c : null;
 }
 
-function recommendationOf(v: unknown, repo: string): TaskResult["recommendation"] | undefined {
+/**
+ * The report's recommendation: its text and the commands a yes runs. An issue review's is read as one decision (issueDecision:
+ * no close beside the work it recommends).
+ */
+function recommendationOf(v: unknown, repo: string, scope: ReviewScope): TaskResult["recommendation"] | undefined {
   const o = v as Record<string, unknown> | null;
   if (!o || typeof o !== "object") return undefined;
-  const commands = commandsFrom(o.commands ?? o.command, repo);
+  const read = commandsFrom(o.commands ?? o.command, repo);
+  const commands = read && scope === "issue" ? issueDecision(read) : read;
   const words = text(o.text, TEXT_CHARS);
-  return commands && words ? { text: words, commands } : undefined;
+  return commands?.length && words ? { text: words, commands } : undefined;
+}
+
+/** Commands of an issue review's recommendation that start work on the issue. */
+const ISSUE_WORK: ReadonlySet<Command["word"]> = new Set(["implement", "plan"]);
+/** Commands that say not to work on an issue now: beside work in one recommendation, a yes could not run both. */
+const ISSUE_NOT_NOW: ReadonlySet<Command["word"]> = new Set(["backlog", "ask-author", "hold", "release"]);
+
+/** The command that an issue review's recommendation names beside the work it recommends and that contradicts it, if any. */
+function mixedIssueDecision(commands: readonly Command[]): Command["word"] | null {
+  if (!commands.some((c) => ISSUE_WORK.has(c.word))) return null;
+  return commands.find((c) => ISSUE_NOT_NOW.has(c.word))?.word ?? null;
 }
 
 /**
@@ -168,7 +187,7 @@ function questionOf(v: unknown, repo: string, kind: "decision" | "author-work"):
 /** Whether a review's text is posted on the item: a full or issue review always; others when they found something or did not accept. */
 function posts(scope: ReviewScope, r: TaskResult): boolean {
   switch (scope) {
-    case "full": case "issue": return true;
+    case "full": case "issue": case "investigate": return true;
     case "final": return !!r.findings?.length;
     case "delta": return r.accepted === false || !!r.findings?.length;
     case "post-merge": return false;
@@ -177,6 +196,15 @@ function posts(scope: ReviewScope, r: TaskResult): boolean {
 
 function verdictLine(scope: ReviewScope, task: Task, r: TaskResult): string {
   if (scope === "issue") return t("Issue review.");
+  if (scope === "investigate") {
+    switch (r.investigation?.verdict) {
+      case "confirmed": return t("Bug investigation: reproduced.");
+      case "cannot-reproduce": return t("Bug investigation: could not reproduce.");
+      case "already-fixed": return t("Bug investigation: already fixed.");
+      case "not-a-bug": return t("Bug investigation: not a bug.");
+      default: return t("Bug investigation.");
+    }
+  }
   if (scope === "delta" && r.accepted === false) return t("The commits after {from} need a maintainer's decision.", { from: short(task.trigger.from) || t("the reviewed head") });
   if ((r.findings ?? []).some((f) => f.blocking)) return t("Blocking problems found:");
   return r.findings?.length ? t("Nothing found that blocks the merge. Other findings:") : t("No blocking problems found.");
@@ -214,7 +242,14 @@ export function reviewPost(task: Task, r: TaskResult): string {
   const findings = r.findings ?? [];
   const blocking = findings.filter((f) => f.blocking), later = findings.filter((f) => !f.blocking);
   const both = blocking.length > 0 && later.length > 0;
-  const lists = [...(both ? [t("Blocking:")] : []), ...blocking.map(line), ...(both ? ["", t("Not blocking:")] : []), ...later.map(line)];
+  // An investigation names where the bug goes wrong, and the test that shows it.
+  const inv = r.investigation;
+  const cause = inv?.rootCause ? [
+    clean(t("Root cause: {text}", { text: inv.rootCause.text }), 600),
+    ...inv.rootCause.locations.map((l) => `- ${clean(`${l.file}:${l.line}${l.evidence ? `: ${l.evidence}` : ""}`, 500)}`),
+    ...(inv.test ? ["", clean(t("Failing test: {path}", { path: inv.test.path }), 300)] : []),
+  ] : [];
+  const lists = [...cause, ...(both ? [t("Blocking:")] : []), ...blocking.map(line), ...(both ? ["", t("Not blocking:")] : []), ...later.map(line)];
   const kept: string[] = [];
   let used = head.length + summary.length + foot.length + rec.length + 120;
   for (const l of lists) {
@@ -228,7 +263,8 @@ export function reviewPost(task: Task, r: TaskResult): string {
 /**
  * The run's end from the session's report. A review never pushes. `nothing-to-do` is read as a reply (a review that found
  * nothing has replied; for a delta review, unless it says otherwise, the commits are accepted). A delta review that does not
- * say whether the commits are accepted, or a decision without a readable question, fails the try.
+ * say whether the commits are accepted, a decision without a readable question, or an issue review whose recommendation names
+ * work beside a backlog, ask-author, hold or release, fails the try.
  */
 export function reviewEnd(task: Task, report: SessionReport, input?: SessionInput): RunEnd {
   const scope = scopeOf(task);
@@ -237,19 +273,22 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
   const summary = typeof report.summary === "string" ? report.summary.trim().slice(0, 4000) : "";
   if (report.outcome === "failed") return { ...failed(summary || "the review could not be done"), ...(report.cannot && { cannot: report.cannot }) };
   if (report.outcome === "pushed") return failed("a review reported a push");
-  const findings = scope === "issue" ? [] : findingsOf(raw.findings, input ? firstNewPart(input.parts) : undefined, input?.context?.upstreams ?? []);
+  const ofIssue = scope === "issue" || scope === "investigate";
+  const findings = ofIssue ? [] : findingsOf(raw.findings, input ? firstNewPart(input.parts) : undefined, input?.context?.upstreams ?? []);
   const accepted = typeof raw.accepted === "boolean" ? raw.accepted : report.outcome === "nothing-to-do" ? true : undefined;
   const conflicts = conflictsOf(raw.conflicts, input?.ownerStatements ?? []);
-  const uncovered = scope === "issue" ? [] : uncoveredOf(raw.uncovered);
+  const uncovered = ofIssue ? [] : uncoveredOf(raw.uncovered);
   const result: TaskResult = {
     summary, ...(findings.length && { findings }), ...(scope === "delta" && accepted !== undefined && { accepted }), ...(conflicts.length && { conflicts }), ...(uncovered.length && { uncovered }),
   };
   if (scope === "full" || scope === "issue") {
-    const rec = recommendationOf(raw.recommendation, repo);
+    const rec = recommendationOf(raw.recommendation, repo, scope);
+    const mixed = scope === "issue" && rec ? mixedIssueDecision(rec.commands) : null;
+    if (mixed) return failed(`an issue review recommended both implementing and ${mixed}`, result);
     if (rec) result.recommendation = rec;
   }
   if (report.outcome === "needs-decision") {
-    if (scope === "issue" || scope === "post-merge") return failed(`a ${scope} review asked for a decision`, result);
+    if (ofIssue || scope === "post-merge") return failed(`a ${scope} review asked for a decision`, result);
     const q = questionOf(raw.question, repo, scope === "delta" && accepted === false ? "author-work" : "decision");
     if (!q) return failed("the review asked for a decision without a readable question", result);
     result.question = q;
@@ -257,13 +296,20 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
     return { end: "outcome", outcome: "needs-decision", result };
   }
   if (scope === "delta" && accepted === undefined) return failed("the review of the new commits did not say whether they are accepted", result);
+  // An investigation's recommendation is the harness's, built from its verdict; one it cannot read fails the try.
+  if (scope === "investigate") {
+    const read = investigationOf(raw.investigation);
+    if (!read.ok) return failed(read.why, result);
+    result.investigation = read.investigation;
+    result.recommendation = investigationRecommendation(read.investigation, knownOwner(repo) ?? undefined);
+  }
   if (posts(scope, result)) result.reply = reviewPost(task, result);
   return { end: "outcome", outcome: "replied", result };
 }
 
 export const reviewKind: KindModule & { context: typeof reviewContext } = {
   kind: "review",
-  seed: (task) => (scopeOf(task) === "issue" ? { at: "default-head", ref: null } : { at: "head", ref: task.headAtStart }),
+  seed: (task) => (scopeOf(task) === "issue" || scopeOf(task) === "investigate" ? { at: "default-head", ref: null } : { at: "head", ref: task.headAtStart }),
   prompt: (input) => reviewPrompt(scopeOf(input.task), input, input.context?.text ?? null),
   scopeSentence: () => null,
   end: reviewEnd,

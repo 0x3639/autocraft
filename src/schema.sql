@@ -970,6 +970,7 @@ CREATE TABLE IF NOT EXISTS remote_calls (
   state TEXT NOT NULL,                -- queued | leased | done | failed
   items TEXT NOT NULL DEFAULT '[]',   -- JSON [{repo, number}]: eligibility and the lease title
   repo TEXT,                          -- the job's repo: queue fairness and eligibility
+  repos TEXT,                         -- a discord.* call: JSON list of the repos a Task Runner's user needs write permission on (the private repos its data comes from); NULL: its items' repos and its job's repo
   class INTEGER NOT NULL DEFAULT 0,   -- queue class, as model_waits
   level INTEGER NOT NULL DEFAULT 2,   -- urgency band, as model_waits
   since INTEGER NOT NULL,             -- when the call was made
@@ -1703,6 +1704,9 @@ CREATE TABLE IF NOT EXISTS merge_batches (
   run_ids TEXT,                       -- JSON [run id]: the workflow runs on the car's tip
   burst_id INTEGER,                   -- the layered batch the car was built in: the id of its bottom car; null: built before the train
   split_of INTEGER,                   -- the red car this one is a split part of
+  rebuild_reason TEXT,                -- superseded by a rebuild: outside (the default branch moved outside the queue), left (a PR left),
+                                      -- ejected (after an ejection), silent (no check reported), below (the car below ended, or failed and was split);
+                                      -- unlanded (it did not land) and cutover (the train's cut-over ended it) are not rebuilds; null otherwise
   fix_at TEXT,                        -- when the car's triage was asked (a ci-fix of the car); null: none
   fix_task INTEGER,                   -- the ci-fix task that makes it, once the item core started one
   car_fixes TEXT                      -- JSON [car_fixes.id]: the car CI fixes it was built with; null: none
@@ -3964,7 +3968,9 @@ CREATE TABLE IF NOT EXISTS pr_deps (
 
 -- Item-to-item relations the mirror found (src/deps/links.ts): the item (repo, number) waits on (on_repo, on_number) until
 -- that one merges or closes. source: manifest (the PR head pins a commit or branch of the other PR; head and pin say which) |
--- body (the PR's text says it depends on the other). A person's `ignore` is kept on the item's row (item_state.ignored).
+-- body (the item's text says it depends on the other). hold (added column, src/db.ts): 1 when the text states it on a line of its
+-- own (`Depends on #N`, `Blocked by owner/repo#N`, a `## Depends on` list), which holds the item's work until the other item lands
+-- (a PR merged, an issue closed as completed), not only its merge. A person's `ignore` is kept on the item's row (item_state.ignored).
 CREATE TABLE IF NOT EXISTS item_links (
   repo TEXT NOT NULL,
   number INTEGER NOT NULL,
@@ -3977,3 +3983,22 @@ CREATE TABLE IF NOT EXISTS item_links (
   PRIMARY KEY (repo, number, on_repo, on_number, source)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS item_links_on ON item_links(on_repo, on_number);
+
+-- What a task's stage needs, per (resource, repo, kind, stage) of src/task/contract.ts KIND_STAGES, measured over the last days
+-- by the hourly `estimates` job (src/sched/estimates.ts), which replaces every row. repo '*': every repo's samples of the kind.
+-- n: samples; p50, p90: their percentiles, in ms for workspace, inference and build stages and in writes per task for github.
+-- cpu_millicores (the median run's average cores) and memory_bytes (the 90th percentile of the runs' peak memory): build
+-- rows only. The reader (src/data/sched/estimates.ts) takes a row only with at least AUTO_MIN_BUILDS samples.
+CREATE TABLE IF NOT EXISTS resource_estimates (
+  resource TEXT NOT NULL,
+  repo TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  stage TEXT NOT NULL,
+  n INTEGER NOT NULL,
+  p50 REAL NOT NULL,
+  p90 REAL NOT NULL,
+  cpu_millicores INTEGER,
+  memory_bytes INTEGER,
+  computed_at TEXT NOT NULL,
+  PRIMARY KEY (resource, repo, kind, stage)
+) WITHOUT ROWID;

@@ -46,11 +46,14 @@ export type ToolSession = Pick<WorkspaceSession, "call"> & Partial<Pick<Workspac
 const refusal = (why: string): WorkspaceToolResult => ({ text: `refused: ${why}`, isError: true });
 const iso = (): string => new Date().toISOString();
 
-/** The live workspace whose tools a remote call uses (the session's own call, or a read-only sibling beside it), if any. */
-async function boundWorkspace(db: Db, callId: number): Promise<{ id: number } | undefined> {
+/**
+ * The live workspace whose tools a remote call uses (the session's own call, or a read-only sibling beside it), if any;
+ * `sibling` when the call is not the one the workspace names as its own (workspaces.remote_call_id).
+ */
+async function boundWorkspace(db: Db, callId: number): Promise<{ id: number; sibling: boolean } | undefined> {
   const id = await callWorkspaceId(db, callId);
   const w = id === null ? undefined : (await loadWorkspaces(db, { ids: [id] })).get(id);
-  return w && (LIVE_STATES as readonly string[]).includes(w.state) ? w : undefined;
+  return w && (LIVE_STATES as readonly string[]).includes(w.state) ? { id: w.id, sibling: w.remote_call_id === null || Number(w.remote_call_id) !== callId } : undefined;
 }
 
 /** Resolves a waiter early: `poke` before `wait` makes the next wait return at once. */
@@ -342,11 +345,12 @@ export class WorkspaceRows {
 
   /**
    * Claims with `claim` (in one transaction: a call claimed by a pass that then fails would stay running with nothing that runs
-   * it) and starts the rows; `callOf` names the model call of a run. The claim writes `deadlineAt` on the rows it claims: the
-   * call's wait limit (WAIT_LIMIT) and CALL_GRACE_MS, which the session moves on once the call's exec starts. Each row waits for
-   * the kill of an earlier run's shells within its own wait limit, so nothing here waits for an exec.
+   * it) and starts the rows; `callOf` names the model call of a run. `siblingOf` says whether a model call is a read-only
+   * sibling's, whose tool calls do not wait for the seed's fetch (WorkspaceSession.call). The claim writes `deadlineAt` on the
+   * rows it claims: the call's wait limit (WAIT_LIMIT) and CALL_GRACE_MS, which the session moves on once the call's exec starts.
+   * Each row waits for the kill of an earlier run's shells within its own wait limit, so nothing here waits for an exec.
    */
-  async serve(claim: (deadlineAt: string) => Promise<{ id: number; tool: string; args: string; runId: number | null }[]>, callOf: (runId: number) => number | undefined): Promise<void> {
+  async serve(claim: (deadlineAt: string) => Promise<{ id: number; tool: string; args: string; runId: number | null }[]>, callOf: (runId: number) => number | undefined, siblingOf?: (callId: number) => boolean | Promise<boolean>): Promise<void> {
     const { db } = this;
     const waitUntil = Date.now() + WAIT_LIMIT.ms;
     const deadlineAt = new Date(waitUntil + CALL_GRACE_MS).toISOString();
@@ -368,7 +372,11 @@ export class WorkspaceRows {
       if (old !== undefined) this.#stopInBackground(old);
     }
     const before = this.#stopping ?? undefined;
-    for (const r of parsed) this.#run(r.id, r.tool, r.parsed, { waitUntil, before });
+    for (const r of parsed) {
+      const call = r.runId === null ? undefined : callOf(r.runId);
+      const sibling = call !== undefined && siblingOf !== undefined && await siblingOf(call);
+      this.#run(r.id, r.tool, r.parsed, { waitUntil, before, sibling });
+    }
   }
 
   /** Starts the kill of run `runId`'s shells (#stopRun) without waiting for it; the calls started after it wait for it (#stopping). */
@@ -403,7 +411,7 @@ export class WorkspaceRows {
    * `before`: the kill of an earlier run's shells, waited for until `waitUntil` (the call's wait limit, which the session's own
    * waits share); past it the call is not run.
    */
-  #run(id: number, tool: string, args: unknown, o: { waitUntil?: number; before?: Promise<void> } = {}): void {
+  #run(id: number, tool: string, args: unknown, o: { waitUntil?: number; before?: Promise<void>; sibling?: boolean } = {}): void {
     this.#running.add(id);
     const waitUntil = o.waitUntil ?? Date.now() + WAIT_LIMIT.ms;
     let state: "done" | "failed" = "done";
@@ -412,7 +420,7 @@ export class WorkspaceRows {
         state = "failed";
         return { text: `not run: the shell commands of the model call's earlier run are still being stopped (it waited ${Math.round(WAIT_LIMIT.ms / 1000)} s); call it again`, isError: true };
       }
-      return await this.session.call(tool, args, id, { waitUntil });
+      return await this.session.call(tool, args, id, { waitUntil, ...(o.sibling && { sibling: true }) });
     })()
       .then(async (res) => { await this.#settle(id, state, res); }, async (e: unknown) => {
         await this.#settle(id, "failed", { text: `failed: ${String((e as Error)?.message ?? e).slice(0, 200)}`, isError: true, ...(isWorkspaceInfra(e) && { infra: true as const }) });
@@ -457,14 +465,17 @@ export class WorkspaceServer {
   readonly callId: number;
   readonly workspaceId: number;
   readonly session: ToolSession;
+  /** The call is a read-only sibling's, whose tool calls do not wait for the seed's fetch (WorkspaceSession.call). */
+  readonly sibling: boolean;
   readonly #rows: WorkspaceRows;
   #sub: { off(): void } | null = null;
 
-  private constructor(db: Db, callId: number, workspaceId: number, session: ToolSession) {
+  private constructor(db: Db, callId: number, workspaceId: number, session: ToolSession, sibling: boolean) {
     this.db = db;
     this.callId = callId;
     this.workspaceId = workspaceId;
     this.session = session;
+    this.sibling = sibling;
     this.#rows = new WorkspaceRows(db, workspaceId, session);
   }
 
@@ -476,7 +487,7 @@ export class WorkspaceServer {
   static async open(db: Db, callId: number, sessionOf: (db: Db, workspaceId: number) => ToolSession = jobSession): Promise<WorkspaceServer | null> {
     const ws = await boundWorkspace(db, callId);
     if (!ws) return null;
-    const s = new WorkspaceServer(db, callId, ws.id, sessionOf(db, ws.id));
+    const s = new WorkspaceServer(db, callId, ws.id, sessionOf(db, ws.id), ws.sibling);
     await s.#rows.takeOver((await loadRunningCalls(db, ws.id, callId)).filter((r) => mayTakeOver(r.held_by)));
     s.#sub = db.listen(CALL_CHANNEL, (p) => { if (p === null || p === String(ws.id)) void s.serve().catch(() => { /* the next poll serves */ }); });
     return s;
@@ -488,7 +499,7 @@ export class WorkspaceServer {
   }
 
   async serve(): Promise<void> {
-    await this.#rows.serve(async (deadlineAt) => await claimQueuedCalls(this.db, this.workspaceId, this.callId, holderId(), deadlineAt), () => this.callId);
+    await this.#rows.serve(async (deadlineAt) => await claimQueuedCalls(this.db, this.workspaceId, this.callId, holderId(), deadlineAt), () => this.callId, () => this.sibling);
   }
 
   /** The call has ended: stops listening and answers what is still queued (WorkspaceRows.endCall). */

@@ -1,6 +1,6 @@
 // Core v2 contract: tasks (design 3). Every model step is a task on one primitive, the item session; eight kinds; five
 // outcomes; one gate for every push; one retry rule. Types only, plus the constant tables the design fixes.
-import type { By, CannotRule, ItemKey, ItemRow, Part, Question } from "../item/contract.ts";
+import type { By, CannotRule, ItemKey, ItemRow, Part, Question, StandingReview } from "../item/contract.ts";
 import type { Command } from "../commands/contract.ts";
 import type { Db } from "../db/index.ts";
 import type { GateDeps } from "./gate.ts";
@@ -12,8 +12,14 @@ import type { UpstreamClones } from "./upstreams.ts";
 export const TASK_KINDS = ["review", "fix", "ci-fix", "conflict", "update", "implement", "plan", "do"] as const;
 export type TaskKind = (typeof TASK_KINDS)[number];
 
-export const REVIEW_SCOPES = ["full", "delta", "final", "post-merge", "issue"] as const;
+/**
+ * `investigate`: the issue review of a bug (task.investigate): it reproduces the bug at the default branch's head, finds its root
+ * cause and writes a test that fails there. It is an issue review in every other respect (isIssueReview).
+ */
+export const REVIEW_SCOPES = ["full", "delta", "final", "post-merge", "issue", "investigate"] as const;
 export type ReviewScope = (typeof REVIEW_SCOPES)[number];
+/** A review of an issue against its default branch: the issue review, or the investigation of a bug. */
+export const isIssueReview = (task: { kind: TaskKind; scope: TaskScope | null }): boolean => task.kind === "review" && (task.scope === "issue" || task.scope === "investigate");
 /** A do task pushes when its instructions ask for a change; `ask` and questions run read-only. */
 export type DoForm = "push" | "read-only";
 export type TaskScope = ReviewScope | DoForm;
@@ -32,6 +38,33 @@ export function pushesOf(kind: TaskKind, scope: TaskScope | null): boolean {
 
 /** The kinds that run without a model: the harness does the work (a clean merge of the default branch). */
 export const HARNESS_KINDS: readonly TaskKind[] = ["update"];
+
+/**
+ * What a task's stage holds while it runs (the resource-aware scheduler): a workspace pod, Task Runner inference, a build pod,
+ * GitHub's write budget, or the repo's external CI.
+ */
+export const STAGE_RESOURCES = ["workspace", "inference", "build", "github", "ci"] as const;
+export type StageResource = (typeof STAGE_RESOURCES)[number];
+export type KindStage = { stage: string; resource: StageResource };
+
+const SEEDED: readonly KindStage[] = [{ stage: "seed", resource: "workspace" }, { stage: "session", resource: "workspace" }, { stage: "calls", resource: "inference" }];
+// The build stage names are build_tasks.step of the gate's builds (src/task/build-check.ts LINT_STEP and LICENCES_STEP,
+// src/data/build/types.ts BUILD_CHECK_STEP), repeated here so the contract imports nothing.
+const GATED: readonly KindStage[] = [
+  { stage: "gate-licences", resource: "build" }, { stage: "gate-lint", resource: "build" }, { stage: "ci-build-test", resource: "build" },
+];
+const PUSHED: readonly KindStage[] = [{ stage: "push", resource: "github" }, { stage: "ci", resource: "ci" }];
+const PUSHING: readonly KindStage[] = [...SEEDED, ...GATED, { stage: "push-check", resource: "inference" }, ...PUSHED];
+
+/**
+ * Each kind's stages in order, with the resource each holds. Shapes only, no amounts: the hourly `estimates` job measures those
+ * per (resource, repo, kind, stage) into resource_estimates (src/sched/estimates.ts). `update` runs without a workspace or a model.
+ */
+export const KIND_STAGES: Record<TaskKind, readonly KindStage[]> = {
+  review: SEEDED, plan: SEEDED,
+  fix: PUSHING, "ci-fix": PUSHING, conflict: PUSHING, implement: PUSHING, do: PUSHING,
+  update: [...GATED, ...PUSHED],
+};
 
 /** The push check's scope sentence by kind (design 3.3); a do task's is the maintainer's instructions. */
 export const SCOPE_SENTENCES: Partial<Record<TaskKind, string>> = {
@@ -86,8 +119,8 @@ export type TaskTrigger = {
   redMain?: true;
   /** `implement`: the plan task whose plan the implementation follows (IssueFacts.plan). */
   plan?: number;
-  /** A preset of `do` (autorepin). */
-  preset?: "autorepin";
+  /** A preset of `do`: autorepin, or the takeover of a standing changes-requested review (src/task/takeover.ts). */
+  preset?: "autorepin" | "takeover";
   /**
    * An autorepin's upstream pull request in a tracked repo and the branch its merge must reach (`via`), set where the task is
    * made: from the command's target, or by next() for a found link. Absent: the target names no tracked repo, or is `off`.
@@ -122,6 +155,11 @@ export type TaskTrigger = {
    * (PrFacts.afterUpdate, src/item/reduce.ts afterUpdateDropped).
    */
   afterUpdate?: string;
+  /**
+   * A review takeover (src/task/takeover.ts): the standing changes-requested reviews it takes over and the clock they were due by
+   * (MergeFacts.changesRequested). On the `update` next() starts first, and on the `do` with preset `takeover` after it.
+   */
+  takeover?: { reviews: StandingReview[]; clock: string };
   /** The surface and message a `do` reply goes back to. */
   replyTo?: { via: By["via"]; ref?: string };
   /** The event key of the person's command or answer that asked for the task (`read:<message key>` for a message read later): a withdraw of it names it. */
@@ -185,9 +223,10 @@ export type FollowUp = { title: string; body: string };
 
 /**
  * One model call of a review variant: its step, lens and area (a number of the plan's areas), model and effort, time, cost (null:
- * none reported), candidates it gave, and why it gave none.
+ * none reported), candidates it gave, and why it gave none. `late`: a parallel pass that had not ended when the passes' time
+ * bound ran out; its call was withdrawn and `error` says what it was waiting on.
  */
-export type PassCall = { step: "specialist" | "integrator"; lens?: string; area?: number; model: string; effort: string; ms: number; cost: number | null; candidates?: number; stopped?: string; error?: string };
+export type PassCall = { step: "specialist" | "integrator"; lens?: string; area?: number; model: string; effort: string; ms: number; cost: number | null; candidates?: number; stopped?: string; error?: string; late?: true };
 /** A review variant's run: the variant and its configuration, every call, the totals per step and model, and what the integrator did with the candidates. */
 export type ReviewPasses = {
   variant: string; config: unknown; calls: PassCall[];
@@ -216,6 +255,29 @@ export type Plan = {
   size: PlanSize;
 };
 
+export const INVESTIGATION_VERDICTS = ["confirmed", "cannot-reproduce", "already-fixed", "not-a-bug"] as const;
+export type InvestigationVerdict = (typeof INVESTIGATION_VERDICTS)[number];
+/** A place in the code the investigation names, with what it read or ran that shows it. */
+export type InvestigationLocation = { file: string; line: number; evidence: string };
+/**
+ * The report of a bug's investigation (review scope `investigate`), as src/task/investigate.ts keeps it. `confirmed` has the test
+ * that fails at the default branch's head (its path, content, the command that runs it and what it printed), the root cause with
+ * at least one location and a one-sentence `fix` direction. `cannot-reproduce` has the steps `tried` and the one `question` for the
+ * reporter; `already-fixed` the commit or code that fixes it (`fixedBy`); `not-a-bug` the `reason` with what shows it is intended.
+ * `reproduction`: the commands run to reproduce it and the lines they printed.
+ */
+export type Investigation = {
+  verdict: InvestigationVerdict;
+  reproduction: { command: string; output: string }[];
+  rootCause?: { text: string; locations: InvestigationLocation[] };
+  test?: { path: string; content: string; command: string; output: string };
+  fix?: string;
+  tried?: string[];
+  question?: string;
+  fixedBy?: string;
+  reason?: string;
+};
+
 /** What a task's session reported, as kept (tasks.result). The harness reads the diff from the pod; claims about it count for nothing. */
 export type TaskResult = {
   summary: string;
@@ -242,6 +304,8 @@ export type TaskResult = {
   openedPr?: number;
   /** `plan`: the implementation plan. */
   plan?: Plan;
+  /** Review scope `investigate`: the bug's investigation, from which the harness builds the recommendation. */
+  investigation?: Investigation;
   /** The model the session ran on (`SessionPrompt.model`), for the note line of a reply posted on GitHub. */
   model?: string;
   /** `ci-fix`: the session says the failure is not the PR's. */
@@ -278,12 +342,30 @@ export type TaskResult = {
   unreadQuestion?: unknown;
   /** Outcome `failed` on a person-only blocker (`FailedEnd.cannot`), kept for the reducer's `cannot` question. */
   cannot?: CannotBlock;
+  /** A review takeover's `do` (TaskTrigger.takeover): how it read the reviews, and what its proof found (TakeoverResult). */
+  takeover?: TakeoverResult;
   /**
    * `update`, `conflict` on the PR's branch: the default branch's head the branch holds after this try, which it held already
    * (`nothing-to-do`, at the start head) or the pushed merge commit holds (`pushed`).
    */
   mergedDefault?: string;
 };
+
+/**
+ * What a review takeover found (src/task/takeover.ts). `classification`: the reviews asked for concrete code changes, or object to
+ * the scope or design (`why`). For changes: the points they asked for, each proven or not with path:line evidence at `commit`, the
+ * head the proof read (the pushed head, or the start head when nothing needed a push), and `error` when the proof could not run.
+ */
+export type TakeoverResult = {
+  reviews: StandingReview[];
+  classification: "changes" | "objection";
+  why?: string;
+  points: TakeoverPoint[];
+  commit: string | null;
+  error?: string;
+};
+/** One requested change and its proof: `evidence` are the places at the head that show it made, each checked to exist there. */
+export type TakeoverPoint = { text: string; proven: boolean; evidence: { path: string; line: number }[]; why?: string };
 
 export type Task = {
   id: number;
@@ -343,6 +425,12 @@ export type CannotBlock = { rule: CannotRule; detail: string };
 export type InfraEnd = { end: "infra"; layer: InfraLayer; error: string };
 /** How the error of a run whose call its bound Task Runner gave back starts: such a run never counts as an infra failure (retry.ts, data/task). */
 export const GIVEN_BACK = "call given back:";
+/**
+ * How the error of a run starts whose resumed try asked a session for a report it gave before, and that session is gone (its
+ * runner refused the resume, or withdrew it): the report was lost, not the work. Such a run counts as neither a work try nor an
+ * infra failure, and the task tries again at once from the item as it is (retry.ts, data/task).
+ */
+export const REPORT_LOST = "the report was lost:";
 /** The progress limit a model session was stopped at: no progress for SESSION_LIMIT_DEFAULTS.idleMinutes, or the hard cap. */
 export type SessionLimit = "idle" | "cap";
 /**
@@ -572,6 +660,11 @@ export type KindContext = {
   upstreams?: string[];
   /** An implementation's: the maintainer who approved the plan it follows (src/task/kinds/plan.ts planApprover); null: AutoCraft's own plan. */
   planApprovedBy?: string | null;
+  /**
+   * A plan's, an implementation's and a full or final review's of the implementation PR: the newest confirmed investigation of the
+   * bug (src/task/investigate.ts investigationLines), its root cause and the test that failed before the fix.
+   */
+  investigation?: string;
 };
 
 /** A task kind: a prompt, a seed and a scope sentence (design 3.3), plus how its report becomes an outcome. */
@@ -631,6 +724,17 @@ export type PassContext = {
    * inputs again (the try's and those `place` added), once per try whose passes ran; the record keeps what it found.
    */
   treeChanged(): boolean;
+  /**
+   * What the keyed pass `key` is stuck on, in words, for a pass cut at the passes' time bound: how long its call has waited in
+   * the queue for its Task Runner, or its last workspace tool call and how long that has been open, or how long it has made
+   * no tool call. Null when the key has no call.
+   */
+  stalled(key: string): Promise<string | null>;
+  /**
+   * Withdraws the open calls of the keyed passes `keys` with `reason`, so their turns end (the call fails) and their
+   * workspace calls are refused or killed.
+   */
+  withdraw(keys: readonly string[], reason: string): Promise<void>;
 };
 /** `as` absent: the plan's turns run with the task's own prompt, model and effort. */
 export type PassPlan = { prompt: string; kind: KindModule; as?: TurnAs; onTurn?(reply: TurnReply, ms: number): void | Promise<void>; finish?(end: RunEnd): RunEnd } | { end: RunEnd };

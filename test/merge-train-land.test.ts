@@ -220,6 +220,8 @@ test("a maintainer's changes-requested review read live at the landing keeps its
   assert.deepEqual(left.map((e) => e.item.number), [1], "the reviewed PR leaves its car");
   assert.ok(left[0]!.kind === "left-car" && left[0]!.reason.includes("dana"), "the reason names the reviewer");
   assert.ok(events.some((e) => e.kind === "joined-car" && e.item.number === 2), "the PR behind it rides a rebuilt car");
+  const rebuilt = await w.db.k.selectFrom("merge_batches").select("rebuild_reason").where("id", "in", cars.map((c) => c.id)).where("state", "=", "superseded").execute();
+  assert.ok(rebuilt.length > 0 && rebuilt.every((r) => r.rebuild_reason === "left"), "the cars it left are superseded as rebuilt because a PR left");
   const gate = await w.db.k.selectFrom("review_gates").select(["blocked", "by_login"]).where("number", "=", 1).executeTakeFirst();
   assert.deepEqual(gate, { blocked: 1, by_login: "dana" }, "the read is stored for the planner");
   await w.db.close();
@@ -328,8 +330,9 @@ test("an outside push cancels the cars and rebuilds every queued PR on the new h
   const after = await handleOutside(ctx, train, outside, { build: build as never, who: { name: "t", email: "t@example.com" } });
 
   assert.deepEqual(calls.filter((c) => c.op === "close").map((c) => c.car).sort(), cars.map((c) => c.id).sort(), "both old cars are closed");
-  const old = await w.db.k.selectFrom("merge_batches").select(["id", "state"]).where("id", "in", cars.map((c) => c.id)).execute();
+  const old = await w.db.k.selectFrom("merge_batches").select(["id", "state", "rebuild_reason"]).where("id", "in", cars.map((c) => c.id)).execute();
   assert.ok(old.every((r) => r.state === "superseded"));
+  assert.ok(old.every((r) => r.rebuild_reason === "outside"), "the Overview counts them as rebuilt for a push outside the queue");
   assert.equal(built[0]!.base, outside, "the rebuild starts on the new head");
   assert.deepEqual(after.cars.map((c) => c.members.map((m) => m.number)), [[1]]);
   assert.equal(after.cars[0]!.base, outside);

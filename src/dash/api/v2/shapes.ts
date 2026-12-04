@@ -2,7 +2,7 @@
 // "why isn't this moving" is `line` on every page. Pages that showed jobs, lanes and plans read `tasks` and `task_runs`.
 // Types only; the web app (T2.11) reads this file. It imports contract types and nothing from the old core.
 import type { Command, RequestResult } from "../../../commands/contract.ts";
-import type { EventKind, Goal, ItemKey, ItemKind, Part, QuestionKind, QuestionOption, State, Talk, Via, View, ViewLabel, ViewPlan } from "../../../item/contract.ts";
+import type { EventKind, Goal, ItemKey, ItemKind, Part, QuestionKind, QuestionOption, State, Talk, Via, View, ViewInvestigation, ViewLabel, ViewPlan, WaitKind } from "../../../item/contract.ts";
 import type { InfraLayer, Outcome, TaskKind, TaskState } from "../../../task/contract.ts";
 import type { Rates } from "../../../../web/src/api/types.ts";
 import type { CarFeedEntry, CarWait } from "../../../merge/car-feed.ts";
@@ -11,7 +11,7 @@ import type { CarFeedEntry, CarWait } from "../../../merge/car-feed.ts";
 export type StateFields = Pick<View, "label" | "line" | "delayed" | "state" | "goal" | "fullReview" | "weight" | "people" | "queue" | "task">;
 
 /** A person's question as the pages draw it; `yesLine` is the sentence of what a yes runs. */
-export type QuestionShape = { id: number; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; options: QuestionOption[] };
+export type QuestionShape = { id: number; askedAt: string; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; options: QuestionOption[] };
 
 /** The mirror's facts about the item that the core row does not hold. */
 export type ItemFacts = { title: string; author: string | null; url: string | null; githubState: string; draft: boolean; createdAt: string | null; updatedAt: string | null };
@@ -81,7 +81,7 @@ export type ItemTaskShape = {
   conflicts: { statement: string; reason: string }[];
   runs: ItemRunShape[];
 };
-export type ItemQuestionShape = QuestionShape & { state: "open" | "answered" | "withdrawn"; askedAt: string; answeredBy: string | null; answerText: string | null; withdrawnWhy: string | null };
+export type ItemQuestionShape = QuestionShape & { state: "open" | "answered" | "withdrawn"; answeredBy: string | null; answerText: string | null; withdrawnWhy: string | null };
 
 /**
  * `GET /api/v2/items/:repo/:n`: the item's state, its open question and what the reader may do. Its log (tasks, runs, questions,
@@ -99,6 +99,8 @@ export type ItemResponse = ItemFacts & StateFields & {
   plan: ViewPlan | null;
   /** A started issue whose plan waits for implement or for changes to it (View.planned). */
   planned: boolean;
+  /** An issue's newest investigation of its bug (View.investigation); null when it has none or is veiled. */
+  investigation: ViewInvestigation | null;
   /** The reader may answer and command in this repo. */
   canAct: boolean;
   /** For a reader who may act: whether a model can read what they write here now (own, opted-in, busy, none), and whether a change can run. */
@@ -107,6 +109,11 @@ export type ItemResponse = ItemFacts & StateFields & {
   duplicates: ItemDuplicate[];
   /** The outside-author budget holds the item: its author is over the daily limit or it came in during a surge, and no operator released it. */
   heldOutside: boolean;
+  /**
+   * The waiting task's place in its resource's queue (View.wait): `text` the line, `order` the dispatcher's order key for staff (null
+   * for other readers). Null when nothing it waits for has a queue, or the item is veiled.
+   */
+  wait: { text: string; order: string | null } | null;
 };
 
 /** A duplicate of an item; `main`: the duplicate check keeps it as the main item of the pair. */
@@ -320,11 +327,12 @@ export type HeadlineResponse = {
 
 /** Calls, tokens and reported spend in USD of a group of model calls; `unpriced` counts the calls that reported no cost. */
 export type SpendTotals = { calls: number; input: number; output: number; cacheRead: number; cacheWrite: number; usd: number; unpriced: number };
-/** One UTC day's spend, with each model's share (models with spend only, most first). */
-export type SpendDay = { day: string; usd: number; calls: number; models: { model: string; usd: number }[] };
+/** One UTC day's spend, with each model's and each step's share (those with spend only, most first). */
+export type SpendDay = { day: string; usd: number; calls: number; models: { model: string; usd: number }[]; steps: { step: string; usd: number }[] };
 /**
  * `GET /api/v2/stats/cost?days=7|30|90`, operators and maintainers: the model calls that ended since `from` (the start of the UTC day
- * `days - 1` days ago) over the repos the reader sees, per day, model, step and repo, most spend first. `repo` is null for calls without items.
+ * `days - 1` days ago) over the repos the reader sees, per day (split by model and by step), model, step and repo, most spend first.
+ * `repo` is null for calls without items.
  */
 export type CostResponse = {
   now: string; days: number; from: string; total: SpendTotals; perDay: SpendDay[];
@@ -338,3 +346,98 @@ export type RatesResponse = Rates;
 export type GithubComment = { id: string; kind: string | null; author: string | null; at: string | null; body: string; /** A review's verdict. */ reviewState: string | null };
 /** `GET /api/v2/items/:repo/:n/github`: the item's text and conversation as GitHub shows them, from the mirror. Empty text for a reader who may not see the item's text. */
 export type ItemGithubResponse = { item: ItemKey; url: string | null; author: string | null; body: string; /** The mirror's CI summary of the head; pull requests only. */ ci: string | null; /** The path of the head's AutoCraft CI log, in a public repo whose CI AutoCraft runs. */ ciLog: string | null; comments: GithubComment[] };
+
+// ---- Overview ------------------------------------------------------------------------------------------------------------------
+
+/**
+ * A count and the dashboard list behind it: `link` is a page path with its query (`/items?q=wait%3Aci`), null when no list shows
+ * exactly these.
+ */
+export type OverviewCount = { n: number; link: string | null };
+/** The oldest item of a group and since when it is there. */
+export type OverviewOldest = { item: ItemKey; since: string } | null;
+/** Call slots: reported now (`total`, `busy`) and the average in use over the last hour and day, from the runner model calls in each window. */
+export type OverviewSlots = { total: number; busy: number; avg1h: number; avg24h: number };
+/** A wait kind of item_state (src/item/contract.ts). */
+export type OverviewWaitKind = WaitKind;
+/** Why a train rebuild superseded a car (src/data/merge/types.ts RebuildReason); `other`: no reason stored (cars superseded before it was; cars that did not land and cut-over cars are not counted). */
+export type OverviewRebuildReason = "outside" | "left" | "ejected" | "silent" | "below" | "other";
+
+/**
+ * `GET /api/v2/overview`: whether AutoCraft is healthy or stuck, in one read over the repos the reader sees. Parts that only
+ * operators and maintainers see are null for other readers: the Task Runner counts and slots, the GitHub write budget and the
+ * Service part.
+ */
+export type OverviewResponse = {
+  now: string;
+  capacity: {
+    /** Staff only: the connected Task Runners of maintainers and operators. */
+    runners: OverviewCount | null;
+    /** Staff only. */
+    slots: OverviewSlots | null;
+    /** Staff only: the same per model family (the harness each runner reports: claude, codex). */
+    families: ({ harness: string; runners: number } & OverviewSlots)[] | null;
+    /** Model calls queued for a slot, and since when the oldest waits. */
+    waiting: OverviewCount & { oldest: string | null };
+  };
+  flow: {
+    /** The hours an item may stay in its state before it counts as not moving. */
+    stuckHours: number;
+    /** Working, waiting, needing an answer (`asking`) and held: how many, the oldest and how many did not move for `stuckHours`. */
+    states: { state: "working" | "waiting" | "asking" | "held"; count: OverviewCount; oldest: OverviewOldest; stuck: OverviewCount }[];
+    /** The waiting items per wait kind, most first. */
+    waits: { kind: OverviewWaitKind; count: OverviewCount; oldest: OverviewOldest; stuck: OverviewCount }[];
+    /** Working, waiting and asking items that did not move for `stuckHours` (held ones are left out: a person holds them). */
+    stuck: OverviewCount;
+  };
+  throughput: {
+    /** The last 24 hours, oldest first: PRs merged that AutoCraft carried (a person started or approved it) and the others. */
+    hours: { hour: string; ours: number; others: number }[];
+    merged: { ours: OverviewCount; others: OverviewCount };
+    /** Per repo with a merge in the day, most first. */
+    repos: { repo: string; ours: number; others: number; link: string }[];
+    /** Approval to merge of the day's merges that were approved first, in minutes. */
+    approvalToMerge: { n: number; p50: number | null; p90: number | null };
+    /** Tasks that ended done (not failed) in the day: reviews, fix-ups (fix, CI fix, conflict) and implementations. */
+    finished: { reviews: number; fixups: number; implementations: number; link: string };
+  };
+  /** Per repo with a merge queue. */
+  train: {
+    repo: string; link: string; queued: number;
+    /** Cars whose CI runs, and about how many minutes the last of them has left (null: none runs). */
+    inCi: number; minutesLeft: number | null;
+    /** Cars rebuilt in the last day, per reason. */
+    rebuilt: { reason: OverviewRebuildReason; n: number }[];
+    /** Car CI jobs queued for more than `jobWaitMinutes` that never started. */
+    waitingJobs: { car: number; pr: number | null; name: string; since: string; url: string | null }[];
+  }[];
+  /** The minutes after which a car's queued CI job counts as waiting for a runner. */
+  jobWaitMinutes: number;
+  queues: {
+    /** Item tasks queued and running. */
+    tasks: { queued: OverviewCount; running: OverviewCount };
+    /** Pipeline jobs queued and running against the job ceiling (staff only; null when the runner stored none). */
+    jobs: { queued: number; running: number; ceiling: number | null };
+    /** Pending GitHub writes and the oldest. */
+    effects: { n: number; oldest: string | null };
+    /** Staff only: the last hour's GitHub writes per identity and owner against the hourly budget, most used first. */
+    writeBudget: { identity: string; owner: string; used: number; limit: number }[] | null;
+    /** Jobs that failed in the last hour, per step, most first. */
+    failedJobs: { step: string; n: number; link: string }[];
+    /** Tripped breakers, oldest first; `reason` is blank where it names a repo hidden from the reader. */
+    breakers: { key: string; reason: string; since: string; link: string }[];
+  };
+  /** Staff only. */
+  service: {
+    /** The runner copies: whether one holds the leader lease, and its fresh standbys; null on SQLite, where none is elected. */
+    runnerPods: { leader: boolean; standbys: number } | null;
+    /** From the runner's latest scale reading; null when it stored none or sampled none (SQLite). */
+    database: { connections: number; max: number } | null;
+    writerWaitP50Ms: number | null;
+    scaleAt: string | null;
+    buildPods: { inUse: number; slots: number; link: string };
+    workspacePods: { inUse: number; slots: number; link: string };
+    /** When the runner copy that leads now took the lease: its start, which a deploy and a failover move. */
+    runnerStarted: string | null;
+  } | null;
+};

@@ -5,6 +5,7 @@ import { retryRule, resetTries } from "../src/task/retry.ts";
 import { enqueue, runOutbox } from "../src/effects/outbox.ts";
 import { writeSetting } from "../src/data/control/index.ts";
 import type { Effect } from "../src/effects/contract.ts";
+import { REPORT_LOST } from "../src/task/contract.ts";
 
 const T0 = "2026-01-01T00:00:00.000Z";
 const infra = { end: "infra", layer: "pod", error: "lost" } as const;
@@ -30,6 +31,14 @@ test("a call given back by its bound Task Runner is bound again at once and does
   const d = retryRule(t, givenBack, T0);
   assert.ok(d.type === "backoff" && d.until === T0 && d.infraFailures === t.infra);
   assert.equal(retryRule(t, { ...givenBack, error: "no user-local helper took the call in time" }, T0).type, "infra");
+});
+
+test("a report lost with its session after a restart tries again at once and counts as neither a work try nor an infra failure", () => {
+  const lost = { end: "infra", layer: "runner", error: `${REPORT_LOST} the session of call 7 cannot be resumed` } as const;
+  for (const t of [resetTries("h1", null), { ...resetTries("h1", null), infra: 3, work: 1 }]) {
+    const d = retryRule(t, lost, T0);
+    assert.ok(d.type === "backoff" && d.until === T0 && d.infraFailures === t.infra, JSON.stringify(d));
+  }
 });
 
 test("a progress stop goes on once per task; the task's next stop is a failed try", () => {

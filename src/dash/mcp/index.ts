@@ -15,7 +15,7 @@ import { MAX_CALLS_MAX } from "../../remote/max-calls.ts";
 import { parseItemRef } from "../api/item-ref.ts";
 import * as v2Queue from "../api/v2/queue.ts";
 import * as adm from "../api/admin.ts";
-import { mergeSettingsOf } from "../../merge/settings.ts";
+import { mergeSettingsOf, takeoverDaysText } from "../../merge/settings.ts";
 import { MERGE_CHECK_NAME } from "../../item/contract.ts";
 import { allVisibleRepos, needVisible, visibleTo } from "../api/visible.ts";
 import { mayRunRepo } from "../repo-access.ts";
@@ -23,12 +23,12 @@ import { AUTOCRAFT_STATES, PRESETS, STEPS, withTerm, type StepValue } from "../.
 import * as v2Items from "../api/v2/items.ts";
 import type { ItemsRow } from "../api/v2/shapes.ts";
 import { loadItemRows } from "../../data/item/index.ts";
-import { hasSyncRequests, loadComments, loadItemReads, loadItems, loadPrMirror, requestReadsAfter } from "../../data/mirror/index.ts";
+import { loadComments, loadItemReads, loadItems, loadPrMirror } from "../../data/mirror/index.ts";
+import { MISSING_READ_WAIT_MS, readAfter, readMissing } from "../../github/read-after.ts";
 import { reader, veiled } from "../api/v2/common.ts";
 import { loadLaneState } from "../../data/jobs/index.ts";
 import { scaleOf, scaleText, SCALE_MARK } from "../../runner/scale.ts";
 import { idleText } from "../../sched/idle.ts";
-import { setTimeout as sleep } from "node:timers/promises";
 import { callStatus, claimableCalls } from "../../remote/calls.ts";
 import { BuildError } from "../../build/envs.ts";
 import * as aw from "../../build/agent-workspaces.ts";
@@ -60,6 +60,7 @@ import * as v2Request from "../api/v2/request.ts";
 import { ITEMS_MAX } from "../api/v2/request.ts";
 import * as v2Github from "../api/v2/github.ts";
 import * as v2Home from "../api/v2/home.ts";
+import * as v2Overview from "../api/v2/overview.ts";
 import * as v2Stats from "../api/v2/stats.ts";
 import * as tokenApi from "../api/mcp.ts";
 import * as pipelineApi from "../api/pipeline.ts";
@@ -105,7 +106,7 @@ export type ToolResult = { text: string; isError?: boolean; images?: readonly To
 const INSTRUCTIONS = `AutoCraft's MCP Connector. AutoCraft carries GitHub issues and pull requests of the tracked repos through review, fix-ups, implementation and merge. A maintainer starts or approves work with a command in plain words, the same on GitHub, Discord, the dashboard and here. You act as the signed-in dashboard user who made this token, with their role and permissions. An item is an issue or pull request, written repo#number. For builds and tests, prefer the workspace tools (workspace_open, workspace_build, ...) over building locally, when your user has the workspaces permission.
 
 The loop:
-1. Find work: my_items lists your user's items and the ones waiting for an answer, search_items lists issues and PRs as the Items page does (by view, state, step, label, author, since or words in the title); list_repos gives an overview, stats the counts and the work of the last days, list_merge_queue shows the merge queue.
+1. Find work: my_items lists your user's items and the ones waiting for an answer, search_items lists issues and PRs as the Items page does (by view, state, step, label, author, since or words in the title); list_repos gives an overview, stats the counts and the work of the last days, overview whether AutoCraft is healthy or stuck, list_merge_queue shows the merge queue.
 2. Read one: get_item gives an item's state, the open recommendation, who it asks and how to answer it; item_history gives its whole history, or with github its GitHub conversation; read_item gives it as GitHub shows it (body, comments, CI), with refresh or max_age_minutes read from GitHub again first.
 3. Act: command sends your user's own words to the item ("review and merge", or "yes" to accept the open recommendation). A command runs only on an unambiguous instruction; an unclear text runs nothing and the reply says what was understood. Pass asked with the question id get_item showed when you answer a question. Send a command only when your user asked for it.
 4. Follow up: call get_item again to see what the command started.
@@ -244,6 +245,12 @@ export const TOOLS = [
   {
     name: "stats",
     description: "The overview of Home and the Stats page over the repositories you can see: items per state, each repository's queued, working, asking and waiting items, the tasks running now (and on whose Task Runner, staff only), the connected Task Runners (staff only), and the last 7 days of tasks per kind with how they ended (cost: staff only); for staff also the runner's latest scale reading (writer-lock waits and holds, connections per role, task runs, job memory).",
+    inputSchema: { type: "object", additionalProperties: false, properties: {} },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "overview",
+    description: "Whether AutoCraft is healthy or stuck, as on the dashboard's Overview page, over the repositories you can see: capacity (connected Task Runners, call slots in total, in use now and on average over the last hour and day, per model family, staff only; model calls waiting for a slot and the oldest wait), the flow of work (items working, waiting by wait kind, needing an answer and held, the oldest of each and how many did not move for 2 hours), the last 24 hours' throughput (PRs merged by AutoCraft and by others per hour and repo, approval-to-merge p50 and p90 in minutes, reviews, fix-ups and implementations finished), each merge train (PRs queued, cars in CI and minutes left, cars rebuilt by reason, car CI jobs waiting for a runner over 10 minutes), AutoCraft's queues (tasks, jobs against the job ceiling, pending GitHub writes, the write budget per owner (staff only), failed jobs of the last hour by step, tripped breakers) and, for staff, the service (runner copies, database connections, writer-lock wait, build and workspace pods, when the runner started). Each count comes with the dashboard link of the list behind it.",
     inputSchema: { type: "object", additionalProperties: false, properties: {} },
     annotations: { readOnlyHint: true },
   },
@@ -413,7 +420,7 @@ export const REPO_CONTROL_TOOLS = [
   },
   {
     name: "set_merge_settings",
-    description: "Sets a repository's merge train settings. quiet_minutes (0 to 30, default 2): a car closes once no PR was approved for this long. hold_minutes (1 to 120), or hold_auto true for the default of its CI time / 6 clamped to 5 to 15 minutes: the oldest waiting PR waits at most this long. runs (1 to 8, default 4): the most car CI runs in flight. beta (0 to 10, default 1): how readily a car stacks on a running one. Operators, and maintainers with write access to the repository. list_repos shows the settings.",
+    description: "Sets a repository's merge train settings. quiet_minutes (0 to 30, default 2): a car closes once no PR was approved for this long. hold_minutes (1 to 120), or hold_auto true for the default of its CI time / 6 clamped to 5 to 15 minutes: the oldest waiting PR waits at most this long. runs (1 to 8, default 4): the most car CI runs in flight. beta (0 to 10, default 1): how readily a car stacks on a running one. takeover_days (0 to 90, default 3): the days a maintainer's changes-requested review stands with no activity of the author before AutoCraft makes the requested changes, proves them and dismisses the review; 0 turns that off. Operators, and maintainers with write access to the repository. list_repos shows the settings.",
     inputSchema: {
       type: "object", additionalProperties: false, required: ["repo"],
       properties: {
@@ -421,6 +428,7 @@ export const REPO_CONTROL_TOOLS = [
         quiet_minutes: { type: "integer", minimum: 0, maximum: 30 }, hold_minutes: { type: "integer", minimum: 1, maximum: 120 },
         hold_auto: { type: "boolean", description: "true: the hold limit follows the repository's CI time again." },
         runs: { type: "integer", minimum: 1, maximum: 8 }, beta: { type: "number", minimum: 0, maximum: 10 },
+        takeover_days: { type: "integer", minimum: 0, maximum: 90 },
       },
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -1088,8 +1096,18 @@ async function getWorkflowItem(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const r = itemArg(args(raw, { item: "item" }, ["item"]).item);
   const ref = refText(r);
   await needWorkflowItem(env, r);
-  const got = await getItemV2(env.db, await env.user(false), r);
-  if (!got) throw new HttpError(404, t("{ref} is not an item AutoCraft has read.", { ref }));
+  const user = await env.user(false);
+  // An item the mirror has not caught up with yet (just opened) is read from GitHub first.
+  let got = await getItemV2(env.db, user, r);
+  if (!got) {
+    const m = await readMissing(env.db, r, () => getItemV2(env.db, user, r), MISSING_READ_WAIT_MS);
+    got = m.found;
+    if (!got) {
+      throw new HttpError(404, m.pending
+        ? t("{ref} is not an item AutoCraft has read yet: a read from GitHub is asked for and did not finish in time. Call again shortly.", { ref })
+        : t("{ref} is not an item AutoCraft has read.", { ref }));
+    }
+  }
   return show(got.header, "item", { ...got.data, link: link(env, itemPath(r.repo, r.number)) });
 }
 
@@ -1103,7 +1121,7 @@ function helpText(): ToolResult {
   const lines = listed().map((e) => `${e.usage}${e.kind === "skill" && e.answer ? " (answer to a plan only)" : ""}: ${t(e.does)} ${t(e.back)} Example: ${e.example}`);
   return { text: [t("Reply to go ahead with an open recommendation, or write what to do instead. AutoCraft waits for an unambiguous instruction."), ...lines, "",
     "To see what a command or a skill would run without sending it, add dry_run to command or run_skill (--dry-run on autocraft do and autocraft skill). run_skill with only the item (autocraft skill <item>) lists the skills that fit it now, with their arguments and an example each.",
-    "The other tools do what the dashboard's pages do: get_item, item_history, read_item and mark_notes_read for an item; my_items, search_items, list_repos, stats and list_merge_queue to find work; get_merge_report for a repository's merge report; set_repo_switch, set_fix_red_main, set_optional_check, set_build_feature, set_merge_settings, set_merge_dry_run, set_merge_check and resume_breaker for a repository's settings; list_jobs, cancel_job, list_tasks and cancel_task for pipeline jobs and build tasks; list_prompts, get_prompt, check_prompt and edit_prompt for prompts; my_settings and the model call tools for Task Runners; list_tokens, create_token and revoke_token for your user's tokens; list_runners, rename_runner, set_runner_settings and revoke_runner for their Task Runners. The tools your user's role and credential may not use are not listed."].join("\n") };
+    "The other tools do what the dashboard's pages do: get_item, item_history, read_item and mark_notes_read for an item; my_items, search_items, list_repos, stats, overview and list_merge_queue to find work; get_merge_report for a repository's merge report; set_repo_switch, set_fix_red_main, set_optional_check, set_build_feature, set_merge_settings, set_merge_dry_run, set_merge_check and resume_breaker for a repository's settings; list_jobs, cancel_job, list_tasks and cancel_task for pipeline jobs and build tasks; list_prompts, get_prompt, check_prompt and edit_prompt for prompts; my_settings and the model call tools for Task Runners; list_tokens, create_token and revoke_token for your user's tokens; list_runners, rename_runner, set_runner_settings and revoke_runner for their Task Runners. The tools your user's role and credential may not use are not listed."].join("\n") };
 }
 
 async function setRepoSwitch(env: McpEnv, raw: unknown): Promise<ToolResult> {
@@ -1448,36 +1466,6 @@ const jsonList = (s: string | null | undefined): unknown[] => {
 };
 
 /**
- * Queues a read of the item from GitHub that starts after `after` unless one is queued (the runner's webhook drain reads it), and waits
- * up to `waitMs` for it. A request that was there before may be a read under way at the call, which started too early: once it is
- * gone, another is queued. A call queues at most one: the drain also drops a read that gave no copy, so once that one is gone the
- * wait ends. The item's last read, whether it is that new, and `queued`: a read is still asked for.
- */
-async function readAfter(db: Db, r: { repo: string; number: number }, after: Date, waitMs: number): Promise<{ readAt: string | null; fresh: boolean; queued: boolean }> {
-  const ref = refText(r);
-  const ask = () => db.fresh(() => requestReadsAfter(db, [{ ref, after: after.toISOString() }], new Date().toISOString()));
-  const lastRead = async (): Promise<string | null> => (await db.fresh(() => loadItemReads(db, [r]))).get(ref) ?? null;
-  // Freshness is by requestReadsAfter's rule: a read that started after `after`.
-  const isFresh = (at: string | null): boolean => at !== null && Date.parse(at) > after.getTime();
-  const until = Date.now() + waitMs;
-  const first = await ask();
-  let queued = first.stale.length > 0, own = first.asked.length > 0;
-  while (queued && Date.now() < until) {
-    await sleep(Math.min(500, until - Date.now()));
-    if (own) {
-      queued = (await db.fresh(() => hasSyncRequests(db, r))) && !isFresh(await lastRead());
-    } else {
-      const next = await ask();
-      queued = next.stale.length > 0;
-      own = next.asked.length > 0;
-    }
-  }
-  const readAt = await lastRead();
-  const fresh = isFresh(readAt);
-  return { readAt, fresh, queued: !fresh && queued };
-}
-
-/**
  * read_item: the item as GitHub shows it, from the mirror. With refresh (a read that started in this second or later) or max_age_minutes
  * (a read newer than that), it first asks for a read from GitHub and waits for it. A quiet item shows a viewer its state only, as the
  * GitHub tab does.
@@ -1538,7 +1526,7 @@ function stepOfRow(row: ItemsRow): StepValue | null {
   if (t) {
     switch (t.kind) {
       case "implement": return "implement";
-      case "review": return t.scope === "full" || t.scope === "issue" ? "review" : t.scope === "delta" || t.scope === "final" ? "review-again" : null;
+      case "review": return t.scope === "full" || t.scope === "issue" || t.scope === "investigate" ? "review" : t.scope === "delta" || t.scope === "final" ? "review-again" : null;
       case "fix": case "do": return "fix-up";
       case "update": return "update";
       case "ci-fix": case "conflict": return "fix-ci";
@@ -1634,6 +1622,21 @@ async function stats(env: McpEnv, raw: unknown): Promise<ToolResult> {
   return show(header, "stats", { counts: home.counts, repos: home.repos, running: home.running, runners: home.runnerCount, lastDays: work, ...(scale && { scale }) });
 }
 
+/** overview: GET /api/v2/overview. */
+async function overview(env: McpEnv, raw: unknown): Promise<ToolResult> {
+  args(raw, {});
+  spend(env);
+  const o = await v2Overview.get(env.db, reqOf(await env.user(false)));
+  const working = o.flow.states.find((s) => s.state === "working")?.count.n ?? 0;
+  const waiting = o.flow.states.find((s) => s.state === "waiting")?.count.n ?? 0;
+  const merged = o.throughput.merged.ours.n + o.throughput.merged.others.n;
+  const slots = o.capacity.slots ? ` ${o.capacity.slots.busy} of ${o.capacity.slots.total} call slots in use.` : "";
+  const header = `${working} item${working === 1 ? "" : "s"} working, ${waiting} waiting, ${o.flow.stuck.n} not moved for ${o.flow.stuckHours} hours; ${merged} PR${merged === 1 ? "" : "s"} merged in 24 hours (${o.throughput.merged.ours.n} by AutoCraft).`
+    + `${slots} ${o.capacity.waiting.n} model call${o.capacity.waiting.n === 1 ? "" : "s"} waiting for a slot.${o.queues.breakers.length ? ` ${o.queues.breakers.length} breaker${o.queues.breakers.length === 1 ? "" : "s"} tripped.` : ""}`
+    + " Links are dashboard paths.";
+  return show(header, "overview", { ...o, link: link(env, "/overview") });
+}
+
 // ---- repository settings ------------------------------------------------------------
 
 /** The repo argument of a settings tool: a repository the user can see. */
@@ -1670,14 +1673,14 @@ async function setBuildFeature(env: McpEnv, raw: unknown): Promise<ToolResult> {
 
 /** set_merge_settings: POST /api/repos/merge-settings. */
 async function setMergeSettingsTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
-  const { a, user, repo } = await settingsRepo(env, raw, { repo: "repo", quiet_minutes: "count", hold_minutes: "count", hold_auto: "flag", runs: "count", beta: "number" }, ["repo"]);
+  const { a, user, repo } = await settingsRepo(env, raw, { repo: "repo", quiet_minutes: "count", hold_minutes: "count", hold_auto: "flag", runs: "count", beta: "number", takeover_days: "count" }, ["repo"]);
   if (a.hold_minutes !== undefined && a.hold_auto === true) throw new BadArgs(`give "hold_minutes" or "hold_auto", not both`);
   const json = {
-    name: repo, quietMinutes: a.quiet_minutes, runs: a.runs, beta: a.beta,
+    name: repo, quietMinutes: a.quiet_minutes, runs: a.runs, beta: a.beta, takeoverDays: a.takeover_days,
     holdMinutes: a.hold_auto === true ? "auto" : a.hold_minutes,
   };
   const r = await adm.setMergeSettings(env.db, reqOf(user, { method: "POST", json }));
-  const text = (x: typeof r.now) => `quiet ${x.quietMinutes} min, hold ${x.holdMinutes === null ? "auto" : `${x.holdMinutes} min`}, runs ${x.runs}, beta ${x.beta}`;
+  const text = (x: typeof r.now) => `quiet ${x.quietMinutes} min, hold ${x.holdMinutes === null ? "auto" : `${x.holdMinutes} min`}, runs ${x.runs}, beta ${x.beta}, review takeover ${takeoverDaysText(x.takeoverDays)}`;
   return { text: `The merge train of ${repo}: ${text(r.now)} (was ${text(r.was)}).` };
 }
 
@@ -1915,6 +1918,7 @@ async function callTool(env: McpEnv, name: unknown, raw: unknown): Promise<ToolR
       case "item_history": return await itemHistory(env, raw);
       case "mark_notes_read": return await markNotesRead(env, raw);
       case "stats": return await stats(env, raw);
+      case "overview": return await overview(env, raw);
       case "set_fix_red_main": return await setFixRedMain(env, raw);
       case "set_optional_check": return await setOptionalCheck(env, raw);
       case "set_build_feature": return await setBuildFeature(env, raw);

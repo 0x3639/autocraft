@@ -2,8 +2,8 @@
 // result is one of the five variants, and a wait always names its kind, ref and start.
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { AUTO_RULE, WAIT_KINDS, type Facts, type IssueFacts, type ItemRow, type Next, type PrFacts, type Question } from "../src/item/contract.ts";
-import { causeHolds, next } from "../src/item/next.ts";
+import { AUTO_RULE, INFRA_RECHECK_MS, WAIT_KINDS, type Facts, type IssueFacts, type ItemRow, type Next, type PrFacts, type Question } from "../src/item/contract.ts";
+import { causeHolds, next, queuedHold } from "../src/item/next.ts";
 import { pausesOf, podsOf, pushesBetween, reviewFacts } from "../src/item/facts.ts";
 import type { EnvRecord } from "../src/data/build/index.ts";
 import { applyIntent } from "../src/item/reduce.ts";
@@ -49,7 +49,7 @@ function issue(over: Partial<IssueFacts> = {}): IssueFacts {
     question: null, live: { pushing: null, readOnly: [] }, tries: {}, runner: { review: ready, implement: ready, plan: ready }, ownRunners: {}, repins: {},
     pods: { workspace: true, build: true }, paused: {}, infra: {},
     github: { state: "open", author: "lee", authorActiveAt: null, defaultBranch: "main", defaultHead: "fff0000" },
-    reviewDone: false, reviewEnded: false, review: null, implementationPr: null, plan: null, closeRefused: null,
+    reviewDone: false, reviewEnded: false, review: null, investigates: false, implementationPr: null, plan: null, closeRefused: null,
   };
   return { ...base, ...over };
 }
@@ -733,6 +733,89 @@ describe("next() on a pull request", () => {
     await db.close();
   });
 
+  test("a review nobody acts on is taken over at its time, the branch updated first and the takeover run once; author activity moves the time, and a repo set to 0 or an automatic item in a repo that is off keep the plain hold", async () => {
+    const { connectDb } = await import("./helpers/raw-db.ts");
+    const { loadFacts } = await import("../src/item/facts.ts");
+    const { ensureItemRow, loadItemRow, writeItemRow } = await import("../src/data/item/index.ts");
+    const { insertTask, moveTask } = await import("../src/data/task/index.ts");
+    const { saveGates } = await import("../src/data/mirror/index.ts");
+    const { gateRow, writerReviews } = await import("../src/merge/writer-reviews.ts");
+    const db = await connectDb(":memory:");
+    const HEAD = "a".repeat(40);
+    const REVIEWED = "2026-11-20T09:00:00.000Z", BEFORE = "2026-11-22T09:00:00.000Z", AFTER = "2026-11-23T10:00:00.000Z";
+    await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('off', 0);
+      INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main'), ('off', 'acme', 'public', 'main');
+      INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body, author) VALUES
+        ('app', 5, 'pr', 'OPEN', '${HEAD}', 'five', 'acme/app', '', 'lee'), ('app', 6, 'pr', 'OPEN', '${HEAD}', 'six', 'acme/app', '', 'lee'),
+        ('off', 7, 'pr', 'OPEN', '${HEAD}', 'seven', 'acme/off', '', 'lee');`);
+    const review = (item: { repo: string; number: number }, id: string) =>
+      saveGates(db, [gateRow(item.repo, item.number, writerReviews([{ id, author: { login: "dana" }, state: "CHANGES_REQUESTED", createdAt: REVIEWED, submittedAt: REVIEWED }]), REVIEWED)]);
+    const start = async (item: { repo: string; number: number }, by: typeof MIRA) => {
+      await ensureItemRow(db, item, "pr", REVIEWED);
+      const r = (await loadItemRow(db, item))!;
+      await writeItemRow(db, { ...r, state: "working", goal: "merge", approved: by, started: by }, r.version);
+    };
+    const covered = { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: null, recommendation: null };
+    const decideAt = async (item: { repo: string; number: number }, now: string) => {
+      const facts = await loadFacts(db, item, now);
+      assert.ok(facts?.kind === "pr");
+      return { n: decide(pr({ item, now, row: approved({ item }), github: { ...pr().github, head: HEAD }, ci: { ...pr().ci, head: HEAD }, review: covered, merge: { ...pr().merge, changesRequested: facts.merge.changesRequested } })), cr: facts.merge.changesRequested };
+    };
+    const held = (n: Next) => (n.type === "wait" && n.wait.kind === "github" && n.wait.detail.what === "changes-requested" ? n.wait.detail : null);
+
+    const app5 = { repo: "app", number: 5 };
+    await start(app5, MIRA);
+    await review(app5, "PRR_5");
+    // Before its time the hold names when AutoCraft takes over.
+    const before = held((await decideAt(app5, BEFORE)).n);
+    assert.ok(before?.takeoverAt && before.takeoverAt > BEFORE && before.takeoverAt < AFTER && before.takeoverAt > REVIEWED, JSON.stringify(before));
+    // At its time the branch takes the default branch first, when it is far behind.
+    const due = (await decideAt(app5, AFTER)).n;
+    assert.ok(due.type === "start-task" && due.task.kind === "update" && due.task.trigger.takeover?.reviews[0]?.id === "PRR_5", JSON.stringify(due));
+    const ran = async (spec: NonNullable<typeof due & { type: "start-task" }>["task"]) => {
+      const t = await insertTask(db, { ...spec, headAtStart: HEAD }, AFTER);
+      await moveTask(db, t.id, ["queued"], { state: "done", at: AFTER, outcome: "nothing-to-do", result: { summary: "done" } });
+    };
+    await ran(due.task);
+    // Then the takeover itself: AutoCraft's own `do`, routed as a fix-up.
+    const take = (await decideAt(app5, AFTER)).n;
+    assert.ok(take.type === "start-task" && take.task.kind === "do" && take.task.trigger.preset === "takeover" && take.task.trigger.routeAs === "fix" && take.task.pushes && take.task.requestedBy === null, JSON.stringify(take));
+    // Once it ran for these reviews and this clock, the hold stays as it was until the review no longer stands.
+    await ran(take.task);
+    const after = held((await decideAt(app5, AFTER)).n);
+    assert.ok(after && !after.takeoverAt, "it runs once");
+
+    // The author replied on a review thread after the review: the clock starts again from the reply, and nothing starts yet.
+    const app6 = { repo: "app", number: 6 };
+    await start(app6, MIRA);
+    await review(app6, "PRR_6");
+    await db.script(`INSERT INTO comments (repo, number, id, kind, author, created_at, body, review_state) VALUES ('app', 6, 'C_1', 'review', 'lee', '2026-11-22T12:00:00.000Z', 'Will do.', 'COMMENTED');`);
+    const moved = held((await decideAt(app6, AFTER)).n);
+    assert.ok(moved?.takeoverAt && moved.takeoverAt > AFTER && before.takeoverAt && moved.takeoverAt > before.takeoverAt, JSON.stringify(moved));
+
+    // The automatic rule's item in a repo whose switch is off is not in the workflow: no takeover.
+    const off7 = { repo: "off", number: 7 };
+    await start(off7, { login: AUTO_RULE, at: REVIEWED, via: "github" });
+    await review(off7, "PRR_7");
+    const offCr = (await decideAt(off7, AFTER)).cr;
+    assert.ok(offCr && offCr.by.includes("dana") && offCr.takeoverAt === null);
+
+    // A repo with review_takeover_days 0 takes nothing over.
+    await db.script(`INSERT INTO settings (key, value) VALUES ('review_takeover_days:app', '0');`);
+    const zero = await decideAt(app6, "2026-12-30T10:00:00.000Z");
+    assert.ok(zero.cr?.takeoverAt === null && held(zero.n) && !held(zero.n)!.takeoverAt);
+
+    // A question the takeover asked holds while one of its reviews still holds the PR.
+    const q: Question = {
+      id: 3, item: app5, kind: "decision", text: "x", recommendation: [], options: [], taskId: 9, askedAt: AFTER, inbox: ["mira"], state: "open",
+      cause: { kind: "decision", head: null, taskId: 9, rule: "review-objection", detail: "PRR_5" },
+    };
+    const cr5 = (await decideAt(app5, AFTER)).cr;
+    assert.equal(causeHolds(q, pr({ item: app5, row: approved({ item: app5 }), merge: { ...pr().merge, changesRequested: cr5 } })), true);
+    assert.equal(causeHolds(q, pr({ item: app5, row: approved({ item: app5 }), merge: { ...pr().merge, changesRequested: null } })), false, "dismissed or approved: the question ends");
+    await db.close();
+  });
+
   test("a PR whose reviews the landing could not read stays held on the backoff until a read succeeds, however many periods pass", () => {
     const covered = { ...pr().review, finalCovered: true };
     const at = "2026-11-29T09:00:00.000Z";
@@ -998,5 +1081,48 @@ describe("next() is total", () => {
       n++;
     }
     assert.ok(n > 1000);
+  });
+});
+
+describe("a task past its infra retries", () => {
+  const FAILED = "2026-11-29T09:00:00.000Z";
+  const at = (ms: number) => new Date(Date.parse(FAILED) + ms).toISOString();
+  const tries = (infra: number, lastLayer: "cluster" | "runner" = "cluster") => ({ review: { head: "aaa1111", since: null, work: 0, infra, lastLayer, lastEndedAt: FAILED } });
+  const hold = (o: { failures?: number; layer?: "cluster" | "runner"; now: string; check?: { healthy: boolean; at: string }; failing?: boolean }) => {
+    const failures = o.failures ?? 4;
+    const h = queuedHold(task("review", { infraFailures: failures }), pr({
+      now: o.now, tries: tries(failures, o.layer), ...(o.check && { layerChecks: { [o.layer ?? "cluster"]: o.check } }), ...(o.failing && { infra: { cluster: FAILED } }),
+    }));
+    return h === "harness" ? null : h;
+  };
+  const infraUntil = (h: ReturnType<typeof hold>): number => {
+    assert.ok(h?.kind === "infra" && h.detail.until !== undefined, JSON.stringify(h));
+    return Date.parse(h.detail.until);
+  };
+
+  test("runs again once its layer's check passed after the last failure and its backoff ended, without a deploy", () => {
+    const late = at(INFRA_RECHECK_MS - 60_000);
+    const before = hold({ now: late, check: { healthy: true, at: at(-60_000) } });
+    assert.ok(before?.kind === "infra" && before.ref === "cluster" && before.detail.ends === "check", "a pass from before the failure proves nothing");
+    const after = hold({ now: late, check: { healthy: true, at: at(INFRA_RECHECK_MS - 120_000) } });
+    assert.notEqual(after?.kind, "infra", JSON.stringify(after));
+    const soon = hold({ now: at(60_000), check: { healthy: true, at: at(30_000) } });
+    assert.ok(infraUntil(soon) > Date.parse(at(60_000)), "a pass inside the backoff waits for its end");
+  });
+
+  test("backs off longer on repeats, up to the hourly re-check", () => {
+    const now = at(30_000), check = { healthy: true, at: now };
+    const [fourth, fifth, sixth, seventh] = [4, 5, 6, 7].map((failures) => infraUntil(hold({ failures, now, check })));
+    assert.ok(fifth! > fourth!);
+    assert.equal(sixth, seventh);
+    assert.ok(seventh! <= Date.parse(FAILED) + INFRA_RECHECK_MS);
+  });
+
+  test("a layer with no check waits the hour, and a failing check holds whatever the time", () => {
+    const runner = hold({ layer: "runner", now: at(INFRA_RECHECK_MS - 60_000) });
+    assert.ok(runner?.kind === "infra" && runner.ref === "runner" && runner.detail.ends === "time", JSON.stringify(runner));
+    assert.notEqual(hold({ layer: "runner", now: at(INFRA_RECHECK_MS + 60_000) })?.kind, "infra");
+    const failing = hold({ now: at(24 * INFRA_RECHECK_MS), check: { healthy: false, at: at(24 * INFRA_RECHECK_MS) }, failing: true });
+    assert.ok(failing?.kind === "infra" && failing.ref === "cluster", JSON.stringify(failing));
   });
 });
