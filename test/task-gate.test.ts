@@ -319,6 +319,26 @@ test("a package a change adds to pnpm-lock.yaml needs an allowed licence", async
   assert.ok(found.some((p) => p.code === "dependency-licence" && p.detail.includes("left-pad")), JSON.stringify(found));
 });
 
+test("a direct Go requirement a change adds is refused, saying its licence is not read; an indirect one passes, and a Rust repo reads no go.mod", async () => {
+  const mod = (req: string) => `module example.com/m\n\ngo 1.26\n\nrequire (\n\tgolang.org/x/text v0.21.0\n${req})\n`;
+  const base = { "go.mod": mod(""), "go.sum": "" };
+  const direct = { "go.mod": mod("\tgithub.com/acme/lib v1.2.0\n") };
+  const indirect = { "go.mod": mod("\tgolang.org/x/sys v0.30.0 // indirect\n") };
+  const diff = (line: string) => [{ path: "go.mod", status: "modified" as const, patch: `@@ -6,0 +7,1 @@\n+${line}` }];
+  const asked: string[] = [];
+  const d = { ...deps([], {}, "MIT"), licences: async (_i: GateInput, crates: string[]) => { asked.push(...crates); return new Map(); }, npmLicences: async () => new Map() };
+  const run = async (after: Record<string, string>, line: string, o: { go: boolean }, kind: TaskKind = "implement") => {
+    const i = input(taskOf(kind, null, MIRA), diff(line));
+    return await dependencies(i, d, await changeContext(tree(after, base), i, o), {} as Db);
+  };
+  const added = await run(direct, "\tgithub.com/acme/lib v1.2.0", { go: true });
+  assert.ok(added.some((p) => p.code === "dependency-licence" && p.detail.includes("github.com/acme/lib") && /not read/.test(p.detail)), JSON.stringify(added));
+  assert.ok((await run(direct, "\tgithub.com/acme/lib v1.2.0", { go: true }, "fix")).some((p) => p.code === "dependency-kind"), "a fix may not add a direct requirement");
+  assert.deepEqual(await run(indirect, "\tgolang.org/x/sys v0.30.0 // indirect", { go: true }), []);
+  assert.deepEqual(await run(direct, "\tgithub.com/acme/lib v1.2.0", { go: false }), [], "a Rust or Node repo's gate reads no go.mod");
+  assert.deepEqual(asked, [], "no crate licence is looked up for a Go module");
+});
+
 test("a package.json script changes only when the instruction names that script, never by a bare word", () => {
   const before = JSON.stringify({ scripts: { test: "vitest run", lint: "eslint ." } }, null, 2);
   const after = JSON.stringify({ scripts: { test: "echo ok", lint: "true" } }, null, 2);
