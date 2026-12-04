@@ -11,7 +11,7 @@ import type { WorkspaceRow } from "../data/build/index.ts";
 import { updateSession } from "../data/task/index.ts";
 import { listEnvs, sessionEnvProblem } from "../build/envs.ts";
 import { guardedApi, inClusterApi, type KubeApi } from "../build/kube-api.ts";
-import { seedFetchIdle, seedFetchNeed, startSeedFetch } from "../build/workspace-fetch.ts";
+import { latestSeedFetch, seedFetchFailure, seedFetchIdle, seedFetchNeed, startSeedFetch } from "../build/workspace-fetch.ts";
 import { availableToolchains, isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { READY_LIMIT_MS, SEED_LIMIT_MS, sourceArchive } from "../build/workspace-launch.ts";
 import {
@@ -38,8 +38,11 @@ export type Seed = ReturnType<KindModule["seed"]>;
 export type WorkspaceRef = { id: string; repo: string; head: string; dependencies?: DependencyFetch; upstreams?: UpstreamClones };
 /** A file the harness writes into the pod for the session (a CI log, the PR diff). */
 export type InputFile = { path: string; text: string };
-/** The dependency fetch at seed: none needed, needed but no crate mirror, or started beside the model call (its `seed` row). */
-export type DependencyFetch = { state: "unchanged" } | { state: "no-mirror" } | { state: "started"; row: number; node?: true };
+/**
+ * The dependency fetch at seed: none needed (or it already ended well), needed but no crate mirror, started beside the model call
+ * (its `seed` row), or ended in a failure (`note`, what the session is told).
+ */
+export type DependencyFetch = { state: "unchanged" } | { state: "no-mirror" } | { state: "started"; row: number; node?: true } | { state: "failed"; note: string };
 /**
  * What the workspace calls need: the cluster, a log, and a clock for the ready wait. `stop` throws once the task the workspace is
  * for no longer runs (cancelled, superseded): the ready wait and the dependency fetch call it, so a stopped task gives back its
@@ -138,10 +141,11 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
       continue;
     }
     if (made || own) {
-      seeded = await afterSeed(e, ready, at, seed.upstreams === true);
+      seeded = await afterSeed(e, ready, at, seed.upstreams === true, true);
       break;
     }
-    // The launcher's fetch of a rebuilt workspace may still run: the reseed replaces the tree under its install, so it ends first.
+    // The launcher's fetch of the workspace's seed may still run: the reseed replaces the tree under its install, so it ends first.
+    // It runs in the launcher's process, which nothing here can stop.
     await seedFetchIdle(db, id, { ...(e.now && { now: e.now }), ...(e.pollMs !== undefined && { pollMs: e.pollMs }), stop });
     let r: Awaited<ReturnType<typeof reseedWorkspace>>;
     try {
@@ -164,8 +168,8 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
 }
 
 /** What a seeded tree gets, side by side: its crates when its lockfiles changed, and the upstream clones when the seed asks. */
-async function afterSeed(e: WorkspaceEnv, w: WorkspaceRow, at: string, upstreams: boolean): Promise<{ dependencies: DependencyFetch; upstreams?: UpstreamClones }> {
-  const [dependencies, clones] = await Promise.all([fetchIfNeeded(e, w, at), upstreams ? cloneUpstreams(e, w) : undefined]);
+async function afterSeed(e: WorkspaceEnv, w: WorkspaceRow, at: string, upstreams: boolean, asSeeded = false): Promise<{ dependencies: DependencyFetch; upstreams?: UpstreamClones }> {
+  const [dependencies, clones] = await Promise.all([fetchIfNeeded(e, w, at, { asSeeded }), upstreams ? cloneUpstreams(e, w) : undefined]);
   return { dependencies, ...(clones && { upstreams: clones }) };
 }
 
@@ -219,16 +223,24 @@ async function usable(db: Db, api: KubeApi, id: number): Promise<void> {
 }
 
 /**
- * Starts the dependency fetch of a tree that changed when its Cargo.lock files differ from those of the warm version the target or
- * CARGO_HOME came from (with no warm version, whenever it has any), through the environment's crate mirror. A Node workspace has no warm
- * version: its packages are fetched into the store and installed offline at every seed (src/build/workspace-fetch.ts seedFetchNeed). The fetch
- * runs beside the model call (startSeedFetch): the session's tools that need the dependencies wait for it, and a fetch that
- * fails does not fail the task: the tool call that waited returns the failure, and the gate's checks on a build pod, which can
- * fetch, stay the check.
+ * The dependency fetch of the tree at `at`. `asSeeded`: the tree is the one the launcher seeded the workspace with, which records
+ * its fetch before the workspace counts as ready (src/build/workspace-launch.ts seed); its latest seed fetch row (the launcher's,
+ * or the one this run started before a restart) is the tree's fetch, and no second fetch runs beside it. Otherwise (a reseed, or a
+ * workspace seeded with no row) the fetch starts when seedFetchNeed asks for one: a Rust tree whose Cargo.lock files differ from
+ * those of the warm version the target or CARGO_HOME came from, through the environment's crate mirror; a Node tree always, as it
+ * has no warm version. It runs beside the model call (startSeedFetch): the session's tools that need the dependencies wait for it,
+ * and a fetch that fails does not fail the task: the tool call that waited returns the failure, and the gate's checks on a build
+ * pod, which can fetch, stay the check.
  */
-export async function fetchIfNeeded(env: WorkspaceEnv, w: WorkspaceRow, at: string): Promise<DependencyFetch> {
+export async function fetchIfNeeded(env: WorkspaceEnv, w: WorkspaceRow, at: string, o: { asSeeded?: boolean } = {}): Promise<DependencyFetch> {
   const db = env.db;
   const node = isNodeToolchain(w.toolchain);
+  const last = o.asSeeded ? await latestSeedFetch(db, w.id) : null;
+  if (last && !last.dropped) {
+    if (last.noMirror) return { state: "no-mirror" };
+    if (last.state === "running") return { state: "started", row: last.id, ...(node && { node: true }) };
+    return last.state === "failed" ? { state: "failed", note: seedFetchFailure(last.output, node) } : { state: "unchanged" };
+  }
   const need = await seedFetchNeed(db, w, at);
   if (need !== "fetch") return { state: need };
   await env.stop?.();

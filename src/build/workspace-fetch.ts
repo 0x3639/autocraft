@@ -9,14 +9,18 @@
 // network `fetch` runs `pnpm fetch --frozen-lockfile` on a copy of the tree, scripts off and the pnpmfile removed, into the
 // pnpm store on the volume; then `pnpm install --offline --frozen-lockfile` runs in the workspace pod, which has no network.
 // When the session changed a package.json, the pod first runs `pnpm install --lockfile-only` (same hardening) and writes the
-// resolved pnpm-lock.yaml back to the tree. The harness runs the same at seed (src/task/workspace.ts fetchIfNeeded), and the
-// launcher when it rebuilds a parked workspace on a new volume (src/build/workspace-launch.ts seed), whose CARGO_HOME, target and
-// pnpm store start empty; both decide with seedFetchNeed.
+// resolved pnpm-lock.yaml back to the tree.
 //
-// The seed's fetch runs beside the session's model call (startSeedFetch): the call is made once the tree and the inputs are in
-// place, and the tools that need the dependencies (NEEDS_DEPENDENCIES) wait for the fetch first (seedFetchWait). A rebuild's
-// fetch row is recorded before the workspace counts as ready (recordSeedFetch, then startSeedFetchOn), so no call that needs
-// the dependencies runs in the rebuilt tree before it. Its running
+// Every fresh volume's CARGO_HOME, target and pnpm store start empty (or hold only a warm copy), so the launcher fetches at every
+// seed of one, first start or rebuild alike (src/build/workspace-launch.ts seed); it and the harness's reseed
+// (src/task/workspace.ts fetchIfNeeded) decide with seedFetchNeed. The launcher records the fetch's row before the workspace
+// counts as ready (recordSeedFetch, then startSeedFetchOn), so no call that needs the dependencies runs in the tree before it;
+// a Rust tree whose crates are missing and that has no crate mirror gets a failed row instead (recordNoMirror), which tells the
+// session's first command that needs them (noMirrorNoted). The harness takes the launcher's row as the seed's fetch
+// (latestSeedFetch) instead of starting another.
+//
+// The seed's fetch runs beside the session's model call: the call is made once the tree and the inputs are in place, and the
+// tools that need the dependencies (NEEDS_DEPENDENCIES) wait for the fetch first (seedFetchWait). Its running
 // `seed` row is the record that a fetch is in flight; a job that restarts takes the row over and fetches again on it
 // (adoptSeedFetches), which finds its fetch pod again when that still runs.
 import type { Db } from "../db/index.ts";
@@ -398,9 +402,28 @@ export function startSeedFetchOn(db: Db, api: KubeApi, w: Pick<WorkspaceRow, "id
   runSeedFetch(db, api, w, row, dir, o);
 }
 
+/** What a session is told about a Rust tree whose crates are missing and that has no crate mirror (recordNoMirror). */
+export const NO_MIRROR_NOTE = "Note: this workspace's CARGO_HOME does not hold the crates its Cargo.lock files need, and its environment has no crate mirror to fetch them through, so a cargo command that needs a missing crate fails offline. A build that fails on a missing crate is not a fault of the code.";
+const NO_MIRROR_OUTPUT = "not fetched: the environment has no crate mirror to fetch the crates through";
+
+/**
+ * Records that the tree at `dir` in workspace `workspaceId` needs crates it cannot get (seedFetchNeed `no-mirror`): a seed fetch
+ * row that failed at once, which the harness reads as the seed's (latestSeedFetch) and the tools tell the session about
+ * (src/build/workspace-tools.ts). No call waits for it.
+ */
+export async function recordNoMirror(db: Db, workspaceId: number, dir: string, o: { now?: () => number } = {}): Promise<void> {
+  const iso = new Date((o.now ?? Date.now)()).toISOString();
+  await addWorkspaceCalls(db, [{
+    workspace_id: workspaceId, n: null, tool: "seed", args: JSON.stringify({ fetch: dir, mirror: "none" }), state: "failed", result: JSON.stringify({ output: NO_MIRROR_OUTPUT }),
+    created_at: iso, started_at: iso, deadline_at: null, finished_at: iso, run_id: null, held_by: null,
+  }]);
+}
+
+const DROPPED = "failed: not started: ";
+
 /** Fails a recorded seed fetch row that will not run (its workspace did not get ready), so no call waits for it. */
 export async function dropSeedFetch(db: Db, row: number, why: string, o: { now?: () => number } = {}): Promise<void> {
-  await markCalls(db, [{ id: row, where: ["running"], set: { state: "failed", result: JSON.stringify({ output: `failed: not started: ${why}` }), finished_at: new Date((o.now ?? Date.now)()).toISOString() } }]);
+  await markCalls(db, [{ id: row, where: ["running"], set: { state: "failed", result: JSON.stringify({ output: `${DROPPED}${why}` }), finished_at: new Date((o.now ?? Date.now)()).toISOString() } }]);
 }
 
 /**
@@ -481,7 +504,7 @@ export async function seedFetchWait(db: Db, workspaceId: number, o: { pollMs?: n
   }
   if (!waited) return null;
   const w = await getWorkspace(db, workspaceId);
-  const last = await lastSeedFetch(db, workspaceId);
+  const last = await latestSeedFetch(db, workspaceId);
   return last?.state === "failed" ? failureResult(seedFetchFailure(last.output, !!w && isNodeToolchain(w.toolchain))) : null;
 }
 
@@ -500,8 +523,14 @@ export async function seedFetchIdle(db: Db, workspaceId: number, o: { pollMs?: n
   }
 }
 
-/** The workspace's latest seed fetch row: its state and output. */
-async function lastSeedFetch(db: Db, workspaceId: number): Promise<{ state: string; output: string } | null> {
+/**
+ * A seed fetch row as latestSeedFetch reads it. `noMirror`: recorded by recordNoMirror; `dropped`: recorded for a seed that did not
+ * make the workspace ready (dropSeedFetch). No fetch ran for either.
+ */
+export type SeedFetchRow = { id: number; state: string; output: string; noMirror: boolean; dropped: boolean };
+
+/** The workspace's latest seed fetch row, running or ended, or null when none was recorded. */
+export async function latestSeedFetch(db: Db, workspaceId: number): Promise<SeedFetchRow | null> {
   const row = (await loadToolCalls(db, workspaceId, { tool: "seed" })).filter((r) => seedFetchDir(r.args) !== null).at(-1);
   if (!row) return null;
   let output = "";
@@ -509,7 +538,11 @@ async function lastSeedFetch(db: Db, workspaceId: number): Promise<{ state: stri
     const o = JSON.parse(row.result ?? "{}") as { output?: unknown; text?: unknown };
     output = typeof o.output === "string" ? o.output : typeof o.text === "string" ? o.text : "";
   } catch { /* unreadable: no text */ }
-  return { state: row.state, output };
+  let noMirror = false;
+  try {
+    noMirror = (JSON.parse(row.args) as { mirror?: unknown }).mirror === "none";
+  } catch { /* seedFetchDir read it */ }
+  return { id: Number(row.id), state: row.state, output, noMirror, dropped: row.state === "failed" && output.startsWith(DROPPED) };
 }
 
 const failureResult = (note: string): string => `not run: AutoCraft's fetch of the workspace's dependencies failed; call it again to run it as the workspace is.\n\n${note}`;

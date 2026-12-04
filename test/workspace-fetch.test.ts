@@ -3,7 +3,8 @@
 // hostAliases, and the tool returns the Cargo.lock diff against the base commit (git run on a local checkout standing in
 // for /work/src) and deletes the pod. A Node workspace's seed fetches its packages in a pod of the fetch class, with or without a
 // crate mirror, and only then installs them offline in the workspace pod. The seed's fetch runs beside the model call: a shell
-// call waits for it and returns its failure, a read does not wait. A cold tree with a Cargo.lock needs its crates fetched.
+// call waits for it and returns its failure, a read does not wait. A cold tree with a Cargo.lock needs its crates fetched. The
+// harness takes the launcher's seed fetch as the seed's own, and a tree left without crates and a mirror says so once per run.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync, appendFileSync } from "node:fs";
@@ -13,7 +14,7 @@ import { createEnv } from "../src/build/envs.ts";
 import type { ExecOptions, ExecResult, KPod, KubeApi } from "../src/build/kube-api.ts";
 import { WorkspaceSession } from "../src/build/workspace-tools.ts";
 import { createWorkspace, getWorkspace, moveWorkspace } from "../src/build/workspaces.ts";
-import { seedFetchIdle, seedFetchNeed, seedFetchWait, startSeedFetch, touchesCargoLock } from "../src/build/workspace-fetch.ts";
+import { NO_MIRROR_NOTE, recordNoMirror, recordSeedFetch, seedFetchIdle, seedFetchNeed, seedFetchWait, startSeedFetch, touchesCargoLock } from "../src/build/workspace-fetch.ts";
 import { fetchIfNeeded } from "../src/task/workspace.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
@@ -241,4 +242,29 @@ test("before a reseed, the workspace's running seed fetch is waited for until it
   const stuck = await workspace("mirrored");
   await startSeedFetch(db, Object.assign(Object.create(api), { createPod: () => new Promise(() => {}) }) as KubeApi, (await getWorkspace(db, stuck))!, "/work/src");
   await seedFetchIdle(db, stuck, { pollMs: 10, now: () => Date.now() + 60 * 60_000 });
+});
+
+test("the harness takes the launcher's seed fetch as its own; a tree without its crates and a crate mirror says so at the run's first command that needs them", async () => {
+  const id = await workspace("mirrored");
+  const w = (await getWorkspace(db, id))!;
+  const row = await recordSeedFetch(db, id, "/work/src");
+  const env = { db, api, log: () => {} };
+  const pods = kube.created.length;
+  assert.deepEqual(await fetchIfNeeded(env, w, base, { asSeeded: true }), { state: "started", row }, "the launcher's running fetch is the seed's");
+  assert.equal(kube.created.length, pods, "no second fetch runs beside it");
+  await db.script(`UPDATE workspace_calls SET state = 'done', finished_at = '${new Date().toISOString()}' WHERE id = ${row}`);
+  assert.deepEqual(await fetchIfNeeded(env, w, base, { asSeeded: true }), { state: "unchanged" }, "nor after it ended");
+
+  const bare = await workspace("plain");
+  await recordNoMirror(db, bare, "/work/src");
+  assert.deepEqual(await fetchIfNeeded(env, (await getWorkspace(db, bare))!, base, { asSeeded: true }), { state: "no-mirror" });
+  const session = new WorkspaceSession(db, api, bare);
+  const texts: string[] = [];
+  for (let i = 0; i < 2; i++) {
+    const n = Number((await db.get(db.k.insertInto("workspace_calls")
+      .values({ workspace_id: bare, tool: "fetch_dependencies", args: "{}", state: "queued", created_at: new Date().toISOString() }).returning("id")))!.id);
+    texts.push((await session.call("fetch_dependencies", {}, n)).text);
+  }
+  assert.ok(texts[0]!.includes(NO_MIRROR_NOTE), texts[0]);
+  assert.ok(!texts[1]!.includes(NO_MIRROR_NOTE), "told once per run");
 });

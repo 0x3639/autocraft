@@ -15,7 +15,7 @@ import {
   ArgError, checkArgs, cutMiddle, FILE_MAX_BYTES, GLOB_LIMIT, IMAGE_EDGE, IMAGE_MAX_BYTES, imageMime, imageSize, isToolName, OUTPUT_CAP, podPath,
   READ_LINE_CHARS, seconds, SESSION_IMAGES, SRC_ROOT, TOOL_DEFINITIONS, WORK_ROOT, type Args, type Rect, type WorkspaceToolName,
 } from "./workspace-tool-specs.ts";
-import { adoptSeedFetches, DEPENDENCIES_CALL_MS, fetchDependencies, NEEDS_DEPENDENCIES, seedFetchWait } from "./workspace-fetch.ts";
+import { adoptSeedFetches, DEPENDENCIES_CALL_MS, fetchDependencies, latestSeedFetch, NEEDS_DEPENDENCIES, NO_MIRROR_NOTE, seedFetchWait } from "./workspace-fetch.ts";
 import { READY_LIMIT_MS } from "./workspace-launch.ts";
 import { isHeavyCommand, workspaceCpu, workspaceCpuIo } from "./workspace-cpu.ts";
 import { BUILD_CONTAINER } from "./workspace-pods.ts";
@@ -171,6 +171,8 @@ export class WorkspaceSession {
   private ready: Promise<void> | null = null;
   /** When each row started, so the row's settling keeps the first time. */
   private readonly startedAt = new Map<number, string | null>();
+  /** The model runs whose first call that needs the dependencies has been made: the missing-crates note goes to that call only. */
+  private readonly depsChecked = new Set<number | null>();
 
   constructor(db: Db, api: KubeApi, workspaceId: number) {
     this.db = db;
@@ -208,6 +210,7 @@ export class WorkspaceSession {
         // at once that the fetch still runs, so a review's passes never sit on it.
         const held = NEEDS_DEPENDENCIES.has(name) ? await seedFetchWait(this.db, this.workspaceId, { noWait: o.sibling === true }) : null;
         out = held !== null ? { text: held, isError: true } : await this.run(name, checked, row);
+        if (held === null && NEEDS_DEPENDENCIES.has(name) && checked.background !== true) out = await this.withCrateNote(out, row);
       } catch (e) {
         if (e instanceof Refused || e instanceof ArgError) out = { text: `refused: ${e.message}`, isError: true };
         else {
@@ -222,6 +225,17 @@ export class WorkspaceSession {
     this.startedAt.delete(row);
     await this.touch();
     return result;
+  }
+
+  /**
+   * `out` with NO_MIRROR_NOTE added when it is the run's first call that needs the dependencies and the workspace's tree has no
+   * crates to build with (the launcher found no crate mirror to fetch them through), so a cargo command failing offline is explained.
+   */
+  private async withCrateNote(out: Out, row: number): Promise<Out> {
+    const run = this.runs.get(row) ?? null;
+    if (this.depsChecked.has(run)) return out;
+    this.depsChecked.add(run);
+    return (await latestSeedFetch(this.db, this.workspaceId))?.noMirror ? { ...out, text: `${out.text}\n\n${NO_MIRROR_NOTE}` } : out;
   }
 
   /** Takes over the seed fetch of the workspace that a process that ended left running (adoptSeedFetches). */

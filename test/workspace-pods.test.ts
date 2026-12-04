@@ -2,8 +2,8 @@
 // clone over exec stdin, parks after it sits idle (checkpoint stored, pod deleted, volume kept), and its parked volume
 // goes after the keep time while the checkpoint stays. The build-task launcher leaves workspace pods alone. A background
 // command keeps a workspace from parking; a parked one comes back for its bound call, on its volume or rebuilt from the
-// base and the checkpoint; rebuilt on a new volume, it fetches its crates through the crate mirror before a call that needs them
-// runs. The cargo config seeding writes names only the workspace's own crates.
+// base and the checkpoint; on a new volume, at its first start or rebuilt, it fetches its crates through the crate mirror before a
+// call that needs them runs. The cargo config seeding writes names only the workspace's own crates.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -279,9 +279,24 @@ const seedFetchRows = async (id: number) =>
   (await db.all(db.k.selectFrom("workspace_calls").select(["id", "state", "args"]).where("workspace_id", "=", id).where("tool", "=", "seed").orderBy("id")))
     .filter((r) => seedFetchDir(r.args ?? "") !== null).map((r) => ({ id: r.id, state: r.state }));
 
-test("a workspace rebuilt on a new volume fetches its crates through the crate mirror before a call that needs them runs", async () => {
+/** Lets the fetch pod of workspace `id` (which its seed fetch makes in the background) succeed, and returns it. */
+async function fetchSucceeds(id: number) {
+  for (let i = 0; i < 200 && !fetchPods(id).length; i++) await new Promise((r) => setTimeout(r, 25));
+  const [pod] = fetchPods(id);
+  assert.ok(pod, "a fetch pod was made");
+  pod.status = { phase: "Succeeded", containerStatuses: [{ name: "fetch", state: { terminated: { exitCode: 0 } } }] };
+  assert.equal(await seedFetchWait(db, id), null, "a call that waited runs once the fetch succeeded");
+  return pod;
+}
+
+test("a workspace on a new volume, at its first start and rebuilt, fetches its crates through the crate mirror before a call that needs them runs", async () => {
+  // Started as the CLI starts one, with no item session to fetch for it.
   const id = await readyWorkspace({ baseSha: LOCK_SHA, envId: "mirrored" });
-  assert.deepEqual(await seedFetchRows(id), [], "a first seed's fetch is the harness's, not the launcher's");
+  assert.deepEqual((await seedFetchRows(id)).map((r) => r.state), ["running"], "the first seed's fetch is in flight once the workspace is ready");
+  assert.match(await seedFetchWait(db, id, { noWait: true }) ?? "", /still running/, "a call that needs the crates does not run in the cold tree before the fetch");
+  await fetchSucceeds(id);
+  assert.deepEqual((await seedFetchRows(id)).map((r) => r.state), ["done"]);
+
   clock += IDLE_PARK_MS + 60_000;
   await pass();
   clock += PARKED_VOLUME_MS + 60_000;
@@ -299,20 +314,14 @@ test("a workspace rebuilt on a new volume fetches its crates through the crate m
   await pass();
   w = (await getWorkspace(db, id))!;
   assert.equal(w.state, "ready");
-  const rows = await seedFetchRows(id);
-  assert.equal(rows.length, 1);
-  assert.equal(rows[0]!.state, "running", "the fetch is in flight once the workspace is ready");
+  assert.deepEqual((await seedFetchRows(id)).map((r) => r.state), ["done", "running"], "the rebuild's fetch is in flight once the workspace is ready");
   assert.match(await seedFetchWait(db, id, { noWait: true }) ?? "", /still running/, "a call that needs the crates does not run in the rebuilt tree before the fetch");
 
-  for (let i = 0; i < 200 && !fetchPods(id).length; i++) await new Promise((r) => setTimeout(r, 25));
-  const [pod] = fetchPods(id);
-  assert.ok(pod, "a fetch pod was made");
+  const pod = await fetchSucceeds(id);
   assert.equal(pod.metadata.labels!["craft.build/network"], "mirror");
   assert.ok((pod.spec.volumes as { persistentVolumeClaim?: { claimName: string } }[]).some((v) => v.persistentVolumeClaim?.claimName === w.pvc), "on the new volume");
-  pod.status = { phase: "Succeeded", containerStatuses: [{ name: "fetch", state: { terminated: { exitCode: 0 } } }] };
-  assert.equal(await seedFetchWait(db, id), null, "a call that waited runs once the fetch succeeded");
-  assert.deepEqual((await seedFetchRows(id)).map((r) => r.state), ["done"]);
-  assert.equal(fetchPods(id).length, 0, "the fetch pod is deleted");
+  assert.deepEqual((await seedFetchRows(id)).map((r) => r.state), ["done", "done"]);
+  assert.equal(fetchPods(id).length, 0, "the fetch pods are deleted");
 });
 
 /** A workspace parked after it sat idle, with a session call queued for it (so the launcher resumes it). */

@@ -3,6 +3,8 @@
 //   requested  → starting  volume and pod created when a workspace slot is free
 //   starting   → seeding   the pod runs and its container is ready; the node is recorded
 //   seeding    → ready     `git archive <base_sha>` from AutoCraft's clone streamed into `ws untar`, which commits it
+//                          and, when the tree needs its dependencies fetched, records that fetch before ready and starts
+//                          it after (freshVolumeFetch)
 //   ready      → parked    no call for IDLE_PARK_MS, or at once for a pushing item session whose item has no queued or
 //                          running task; no bound remote call queued or leased and no background command running:
 //                          checkpoint, pod deleted, volume kept (PARKED_VOLUME_MS, then deleted). With workspace_wait_park, also
@@ -15,7 +17,7 @@
 //                          pod uses the kept volume, which seeding only checks (never seeds again); without one, seeding
 //                          fills a new volume from the base and applies the checkpoint, and when the tree needs its
 //                          dependencies fetched (the new volume holds none), records that fetch before ready and starts it
-//                          after, so the calls that need them wait for it (rebuildFetch). A resume onto a volume whose node
+//                          after, so the calls that need them wait for it (freshVolumeFetch). A resume onto a volume whose node
 //                          is gone drops the volume and rebuilds, unless the last checkpoint failed.
 //   resuming   → parked    a resume that cannot start or seed goes back to parked with its kept volume and checkpoint, up to
 //                          RESUME_TRIES times; then it stays parked with the reason in its error.
@@ -973,7 +975,7 @@ async function seed(c: Ctx, id: number): Promise<void> {
   if (!w || w.state !== "seeding") return;
   const deadline = Date.parse(w.state_at) + SEED_LIMIT_MS;
   if (w.base_commit && w.volume_fresh === 0) return await seedKept(c, w, w.base_commit, deadline);
-  // A rebuild's fetch row recorded but not yet started or dropped.
+  // The fetch row recorded for this seed but not yet started or dropped.
   let fetchRow: number | null = null;
   try {
     // A volume made for this start: an earlier seed cut off by a restart may be wiped.
@@ -996,26 +998,26 @@ async function seed(c: Ctx, id: number): Promise<void> {
     const applied = checkpoint !== null;
     const restored = !w.base_commit ? null : applied && w.checkpoint_at ? `checkpoint ${w.checkpoint_at}` : "empty";
     await memberOptLevel(c, id);
-    // A rebuild's new volume holds none of the dependencies the tree had: their fetch is recorded before the workspace counts as
-    // ready, so the calls that need them wait for it. A first seed's fetch is the harness's (src/task/workspace.ts fetchIfNeeded).
-    fetchRow = w.base_commit ? await rebuildFetch(c, { ...w, ...ci }, checkpoint) : null;
+    // A fresh volume holds none of the tree's dependencies beyond a warm copy: their fetch is recorded before the workspace counts
+    // as ready, so the calls that need them wait for it, whoever started the workspace.
+    fetchRow = await freshVolumeFetch(c, { ...w, ...ci }, checkpoint);
     const at = new Date(c.now()).toISOString();
     const moved = await moveWorkspace(db, id, ["seeding"], "ready", { base_commit: commit, volume_fresh: 0, resume_tries: 0, ...(restored && { restored, restored_at: at }), ...ci }, c.now());
     const fetching = fetchRow !== null;
     if (fetchRow !== null && moved) {
-      (await import("./workspace-fetch.ts")).startSeedFetchOn(db, c.api, w, fetchRow, SRC_ROOT, { now: c.now, defaultImage: c.d.defaultImage, log: (line) => c.d.log(`workspace launcher: ${line} after its rebuild`) });
+      (await import("./workspace-fetch.ts")).startSeedFetchOn(db, c.api, w, fetchRow, SRC_ROOT, { now: c.now, defaultImage: c.d.defaultImage, log: (line) => c.d.log(`workspace launcher: ${line} after its ${w.base_commit ? "rebuild" : "seed"}`) });
       fetchRow = null;
     }
     if (moved) {
       await recordPodPhases(db, { kind: "workspace", refId: id, pod: w.pod ?? "", podCreatedAt: w.pod_created_at ?? w.state_at, phases: [{ phase: SEEDED_PHASE, startedAt: at, endedAt: null }] }, c.d.log);
-      c.d.log(`workspace launcher: workspace ${id} ${w.base_commit ? `rebuilt from base and ${applied ? `the checkpoint of ${w.checkpoint_at}` : "no checkpoint"}${fetching ? "; its dependencies are being fetched" : ""}` : "ready"} (base ${commit.slice(0, 8)})`);
+      c.d.log(`workspace launcher: workspace ${id} ${w.base_commit ? `rebuilt from base and ${applied ? `the checkpoint of ${w.checkpoint_at}` : "no checkpoint"}${fetching ? "; its dependencies are being fetched" : ""}` : `ready${fetching ? "; its dependencies are being fetched" : ""}`} (base ${commit.slice(0, 8)})`);
       await workspaceReady(db, w.repo);
     }
   } catch (e) {
     await giveUp(c, w, `Seeding failed: ${errText(e)}`);
   } finally {
     // The workspace did not become ready on this seed: no call waits for a fetch that will not run.
-    if (fetchRow !== null) await (await import("./workspace-fetch.ts")).dropSeedFetch(db, fetchRow, "the rebuilt workspace did not become ready", { now: c.now }).catch((e: unknown) => c.d.log(`workspace launcher: workspace ${id}: ${errText(e)}`));
+    if (fetchRow !== null) await (await import("./workspace-fetch.ts")).dropSeedFetch(db, fetchRow, "the workspace did not become ready on this seed", { now: c.now }).catch((e: unknown) => c.d.log(`workspace launcher: workspace ${id}: ${errText(e)}`));
   }
 }
 
@@ -1152,14 +1154,17 @@ async function cratesDone(c: Ctx, w: WorkspaceRow, warm: WorkspaceWarm, use: War
 }
 
 /**
- * The dependency fetch a rebuilt tree needs (src/build/workspace-fetch.ts seedFetchNeed, against the base commit and the
- * applied `checkpoint`): its running seed row, recorded now and started once the workspace is ready, or null when none is
- * needed or there is no crate mirror (logged). Loaded here: the fetch module imports this one.
+ * The dependency fetch a tree seeded on a fresh volume needs (src/build/workspace-fetch.ts seedFetchNeed, against the base commit
+ * and the applied `checkpoint`): its running seed row, recorded now and started once the workspace is ready, or null when none is
+ * needed or there is no crate mirror (recorded as such for the session, and logged). Loaded here: the fetch module imports this one.
  */
-async function rebuildFetch(c: Ctx, w: WorkspaceRow, checkpoint: Uint8Array | null): Promise<number | null> {
+async function freshVolumeFetch(c: Ctx, w: WorkspaceRow, checkpoint: Uint8Array | null): Promise<number | null> {
   const f = await import("./workspace-fetch.ts");
   const need = await f.seedFetchNeed(c.d.db, w, w.base_sha, { lockChanged: checkpoint !== null && f.touchesCargoLock(checkpoint) });
-  if (need === "no-mirror") c.d.log(`workspace launcher: workspace ${w.id}: rebuilt on a new volume without its crates: the environment has no crate mirror to fetch them through`);
+  if (need === "no-mirror") {
+    await f.recordNoMirror(c.d.db, w.id, SRC_ROOT, { now: c.now });
+    c.d.log(`workspace launcher: workspace ${w.id}: seeded on a new volume without its crates: the environment has no crate mirror to fetch them through`);
+  }
   if (need !== "fetch") return null;
   return await f.recordSeedFetch(c.d.db, w.id, SRC_ROOT, { now: c.now });
 }
