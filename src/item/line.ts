@@ -44,6 +44,7 @@ export function commandText(c: Command): string {
     case "ask-author": return c.words ? `ask author ${oneLine(c.words, 80)}` : "ask author";
     case "weight": return `weight ${c.weight}`;
     case "ignore": return `ignore ${c.target}`;
+    case "after": return `after ${c.on.map(itemName).join(", ")}`;
     case "close": return c.reason?.as === "duplicate" ? `close as duplicate of ${itemName(c.reason.of)}` : c.reason ? `close as ${c.reason.as}` : "close";
     default: return c.word;
   }
@@ -61,6 +62,10 @@ export function commandsText(commands: Command[]): string {
 export type Said = { line: string; head: string };
 
 const said = (line: string, head: string): Said => ({ line, head });
+
+/** A pod or infra wait while the volume provisioner creates no volumes (src/build/volumes.ts): the named wait, never a failure. */
+const volumesSaid = (provisioner: string): Said =>
+  said(t("Waiting for build volumes: the volume provisioner {provisioner} is not creating volumes; ends when it creates them again.", { provisioner }), t("Waiting for build volumes"));
 
 /** A merge car as people name it: "car <place>" (1 lands first) and its integration PR once open; the car's own id is not shown. */
 function carName(d: Extract<Wait, { kind: "ci" }>["detail"], capital = false): string {
@@ -232,6 +237,7 @@ function waitSaid(wait: Wait): Said {
     case "pod": {
       const repo = refTail(wait.ref);
       const env = wait.detail.unhealthy;
+      if (wait.detail.volumes) return volumesSaid(wait.detail.volumes);
       if (env) return said(t("Waiting for the workspace environment {env}, whose health check fails; ends when it passes.", { env }), t("Waiting for the workspace environment {env}, whose health check fails", { env }));
       return said(t("Waiting for a {pool} pod for {repo}; ends when the pod is ready.", { pool: wait.detail.pool, repo }), t("Waiting for a {pool} pod for {repo}", { pool: wait.detail.pool, repo }));
     }
@@ -296,7 +302,7 @@ function waitSaid(wait: Wait): Said {
     }
     case "item": {
       const d = wait.detail;
-      const other = d.hidden ? t("a private repository's PR") : d.item ? itemName(d.item) : d.batch !== undefined ? t("batch {n}", { n: d.batch }) : refTail(wait.ref);
+      const other = d.hidden ? (d.why === "blocker" ? t("a private repository's item") : t("a private repository's PR")) : d.item ? itemName(d.item) : d.batch !== undefined ? t("batch {n}", { n: d.batch }) : refTail(wait.ref);
       switch (d.why) {
         case "implementation-pr": return said(t("Waiting for the implementation PR {other}; ends when it merges or closes.", { other }), t("Waiting for the implementation PR {other}", { other }));
         case "blocker": return said(t("Blocked by {other}; ends when it merges, closes or moves.", { other }), t("Blocked by {other}", { other }));
@@ -346,11 +352,24 @@ function waitSaid(wait: Wait): Said {
       const layer = wait.detail.layer ? t(" in the {layer} layer", { layer: wait.detail.layer }) : "";
       return said(t("Retrying after a failure{layer}; ends at {until}.", { layer, until }), t("Retrying after a failure{layer}", { layer }));
     }
-    case "infra":
-      return said(t("Waiting for the {layer} layer{error}; ends when its health check passes (checked hourly).", {
-        layer: wait.detail.layer,
-        error: wait.detail.error ? ` (${oneLine(wait.detail.error, 120)})` : "",
-      }), t("Waiting for the {layer} layer", { layer: wait.detail.layer }));
+    case "infra": {
+      if (wait.detail.volumes) return volumesSaid(wait.detail.volumes);
+      const layer = wait.detail.layer;
+      const error = wait.detail.error ? ` (${oneLine(wait.detail.error, 120)})` : "";
+      const brief = t("Waiting for the {layer} layer", { layer });
+      const until = wait.detail.until;
+      switch (wait.detail.ends) {
+        case "check":
+          return said(until
+            ? t("Waiting for the {layer} layer{error}; ends when it answers again, not before {until}.", { layer, error, until: when(until) })
+            : t("Waiting for the {layer} layer{error}; ends when it answers again.", { layer, error }), brief);
+        case "deploy":
+          return said(t("Waiting for the {layer} layer{error}; ends when new code is deployed.", { layer, error }), brief);
+        case "time":
+          if (until) return said(t("Waiting for the {layer} layer{error}; ends at {until}, when the task is tried again.", { layer, error, until: when(until) }), brief);
+      }
+      return said(t("Waiting for the {layer} layer{error}; ends when its health check passes (checked hourly).", { layer, error }), brief);
+    }
   }
 }
 

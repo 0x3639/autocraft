@@ -28,6 +28,8 @@ export type NewCall = {
   lane?: CallLane;
   /** The workspace whose tools the call uses (remote_calls.workspace_id). */
   workspaceId?: number;
+  /** The repos a Task Runner's user needs write permission on, stored for the call (remote_calls.repos); absent: its items' repos and its job's repo. */
+  repos?: string[];
 };
 /**
  * What a follow-up turn's resume reads of its parent call: its end, its harness session id, the Task Runner login and credential
@@ -39,6 +41,8 @@ export type CallSummary = {
   runId: number | null; since: number; consumedAt: number | null; jobId: number | null;
   /** When the call last went into the queue (ms), while it is queued. */
   queuedSince: number | null;
+  /** When the call was last leased (ms). */
+  leasedAt: number | null;
 };
 /** A queued call as claims read it: items parsed, the repos it names, plus the fields the queue view shows. */
 export type QueuedCall = {
@@ -110,10 +114,14 @@ export type RunnerSnapshot = {
 };
 export type LiveLease = {
   id: number; jobId: number | null; runId: number | null; login: string; promptId: string; items: ItemRef[]; repo: string | null; root: string | null;
+  /** The repos the call names for eligibility (callRepos): its stored list, else its items' repos and its job's repo. */
+  repos: string[];
   secretHash: string; tokenId: number | null; tier: Tier; model: string | null; askedModel: string; step: string; attempt: number; maxAttempts: number;
   leasedAt: number | null; parentId: number | null; forLogin: string | null; refusals: number; setupRetries: number;
   /** The lease's own time limit when it was cut below the call's (LeaseRequest.timeoutMs), and when its run started. */
   leaseTimeoutMs: number | null; startedAt: number | null;
+  /** The call's own time limit (`timeout_ms`, the bundle's cap). */
+  timeoutMs: number;
 };
 export type HelperInfo = {
   tokenId: number; label: string | null; readiness: Readiness | null; until: string | null; reason: string | null; fresh: boolean; lastSeen: string | null;

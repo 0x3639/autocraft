@@ -192,6 +192,21 @@ export function takeFromQueueCache(db: Db, id: number): void {
   for (const h of dropHooks) h(db);
 }
 
+/**
+ * The repos a call names for eligibility (write permission, My repos): the list stored with it (`remote_calls.repos`, a discord.*
+ * call's private repos), else the distinct repos of its items and its job's repo. A stored list that does not parse counts as none
+ * stored. Pure.
+ */
+export function callRepos(c: { repos: string | null; refs: readonly { repo: string }[]; repo: string | null }): string[] {
+  if (c.repos !== null) {
+    try {
+      const v = JSON.parse(c.repos) as unknown;
+      if (Array.isArray(v) && v.every((x) => typeof x === "string")) return [...new Set(v as string[])];
+    } catch { /* the items' repos below */ }
+  }
+  return [...new Set([...c.refs.map((i) => i.repo), ...(c.repo ? [c.repo] : [])])];
+}
+
 /** The parsed texts of queued calls by id; they never change. */
 export type Parsed = { refs: import("./types.ts").QueuedCall["refs"]; repos: string[]; workspace: boolean };
 const parsedCalls = new WeakMap<Db, Map<number, Parsed>>();

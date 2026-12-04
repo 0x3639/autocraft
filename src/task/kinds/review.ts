@@ -8,6 +8,7 @@ import { REVIEW_SCOPES, type FailedEnd, type Finding, type FindingClass, type Ki
 import type { Command } from "../../commands/contract.ts";
 import { parse } from "../../commands/parse.ts";
 import { commandsOf } from "../../commands/request.ts";
+import { issueDecision } from "../../commands/apply.ts";
 import { RECOMMENDED } from "./report.ts";
 import { t } from "../../i18n/index.ts";
 import { knownOwner } from "../../owners.ts";
@@ -138,12 +139,28 @@ export function commandsFrom(v: unknown, repo: string): Command[] | null {
   return c.length && !c.some((x) => x.word === "yes") ? c : null;
 }
 
-function recommendationOf(v: unknown, repo: string): TaskResult["recommendation"] | undefined {
+/**
+ * The report's recommendation: its text and the commands a yes runs. An issue review's is read as one decision (issueDecision:
+ * no close beside the work it recommends).
+ */
+function recommendationOf(v: unknown, repo: string, scope: ReviewScope): TaskResult["recommendation"] | undefined {
   const o = v as Record<string, unknown> | null;
   if (!o || typeof o !== "object") return undefined;
-  const commands = commandsFrom(o.commands ?? o.command, repo);
+  const read = commandsFrom(o.commands ?? o.command, repo);
+  const commands = read && scope === "issue" ? issueDecision(read) : read;
   const words = text(o.text, TEXT_CHARS);
-  return commands && words ? { text: words, commands } : undefined;
+  return commands?.length && words ? { text: words, commands } : undefined;
+}
+
+/** Commands of an issue review's recommendation that start work on the issue. */
+const ISSUE_WORK: ReadonlySet<Command["word"]> = new Set(["implement", "plan"]);
+/** Commands that say not to work on an issue now: beside work in one recommendation, a yes could not run both. */
+const ISSUE_NOT_NOW: ReadonlySet<Command["word"]> = new Set(["backlog", "ask-author", "hold", "release"]);
+
+/** The command that an issue review's recommendation names beside the work it recommends and that contradicts it, if any. */
+function mixedIssueDecision(commands: readonly Command[]): Command["word"] | null {
+  if (!commands.some((c) => ISSUE_WORK.has(c.word))) return null;
+  return commands.find((c) => ISSUE_NOT_NOW.has(c.word))?.word ?? null;
 }
 
 /**
@@ -246,7 +263,8 @@ export function reviewPost(task: Task, r: TaskResult): string {
 /**
  * The run's end from the session's report. A review never pushes. `nothing-to-do` is read as a reply (a review that found
  * nothing has replied; for a delta review, unless it says otherwise, the commits are accepted). A delta review that does not
- * say whether the commits are accepted, or a decision without a readable question, fails the try.
+ * say whether the commits are accepted, a decision without a readable question, or an issue review whose recommendation names
+ * work beside a backlog, ask-author, hold or release, fails the try.
  */
 export function reviewEnd(task: Task, report: SessionReport, input?: SessionInput): RunEnd {
   const scope = scopeOf(task);
@@ -264,7 +282,9 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
     summary, ...(findings.length && { findings }), ...(scope === "delta" && accepted !== undefined && { accepted }), ...(conflicts.length && { conflicts }), ...(uncovered.length && { uncovered }),
   };
   if (scope === "full" || scope === "issue") {
-    const rec = recommendationOf(raw.recommendation, repo);
+    const rec = recommendationOf(raw.recommendation, repo, scope);
+    const mixed = scope === "issue" && rec ? mixedIssueDecision(rec.commands) : null;
+    if (mixed) return failed(`an issue review recommended both implementing and ${mixed}`, result);
     if (rec) result.recommendation = rec;
   }
   if (report.outcome === "needs-decision") {
