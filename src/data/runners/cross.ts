@@ -77,7 +77,7 @@ export async function loadRunnerRole(db: Db, tokenId: number, now: number): Prom
   return r ? { role: r.role, idleClaimAt: r.idle_claim_at, maxCalls: maxCallsOf(r.max_calls) } : null;
 }
 
-const LEASE_COLS = ["c.id", "c.job_id", "c.run_id", "c.user_login", "c.prompt_id", "c.items", "c.repo", "c.repos", "c.root", "c.lease_secret_hash", "c.token_id", "c.tier", "c.model", "c.asked_model", "c.step", "c.attempt", "c.max_attempts", "c.leased_at", "c.parent_id", "c.for_login", "c.refusals", "c.setup_retries", "c.lease_timeout_ms", "c.started_at"] as const;
+const LEASE_COLS = ["c.id", "c.job_id", "c.run_id", "c.user_login", "c.prompt_id", "c.items", "c.repo", "c.repos", "c.root", "c.lease_secret_hash", "c.token_id", "c.tier", "c.model", "c.asked_model", "c.step", "c.attempt", "c.max_attempts", "c.leased_at", "c.parent_id", "c.for_login", "c.refusals", "c.setup_retries", "c.lease_timeout_ms", "c.started_at", "c.timeout_ms"] as const;
 
 type Found = { lease: LiveLease; bundle: string | null; harness: string | null; harnessVersion: string | null; referenceRepo: string | null };
 
@@ -111,6 +111,7 @@ async function findLease(db: Db, secret: string, now: number, o: { bundle?: bool
     secretHash: hash, tokenId: r.token_id === null ? null : Number(r.token_id), tier: r.tier as Tier, model: r.model, askedModel: r.asked_model, step: r.step,
     attempt: Number(r.attempt), maxAttempts: Number(r.max_attempts), leasedAt: r.leased_at === null ? null : Number(r.leased_at), parentId: r.parent_id, forLogin: r.for_login, refusals: Number(r.refusals), setupRetries: Number(r.setup_retries),
     leaseTimeoutMs: r.lease_timeout_ms === null ? null : Number(r.lease_timeout_ms), startedAt: r.started_at === null ? null : Number(r.started_at),
+    timeoutMs: Number(r.timeout_ms),
   };
   return { lease, bundle: r.bundle ?? null, harness: r.harness ?? null, harnessVersion: r.harness_version ?? null, referenceRepo: r.reference_repo ?? null };
 }

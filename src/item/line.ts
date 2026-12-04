@@ -62,6 +62,10 @@ export type Said = { line: string; head: string };
 
 const said = (line: string, head: string): Said => ({ line, head });
 
+/** A pod or infra wait while the volume provisioner creates no volumes (src/build/volumes.ts): the named wait, never a failure. */
+const volumesSaid = (provisioner: string): Said =>
+  said(t("Waiting for build volumes: the volume provisioner {provisioner} is not creating volumes; ends when it creates them again.", { provisioner }), t("Waiting for build volumes"));
+
 /** A merge car as people name it: "car <place>" (1 lands first) and its integration PR once open; the car's own id is not shown. */
 function carName(d: Extract<Wait, { kind: "ci" }>["detail"], capital = false): string {
   const name = d.car ? `car ${d.car.index}${d.car.pr ? ` (#${d.car.pr.number})` : ""}` : "the merge car";
@@ -231,6 +235,7 @@ function waitSaid(wait: Wait): Said {
     case "pod": {
       const repo = refTail(wait.ref);
       const env = wait.detail.unhealthy;
+      if (wait.detail.volumes) return volumesSaid(wait.detail.volumes);
       if (env) return said(t("Waiting for the workspace environment {env}, whose health check fails; ends when it passes.", { env }), t("Waiting for the workspace environment {env}, whose health check fails", { env }));
       return said(t("Waiting for a {pool} pod for {repo}; ends when the pod is ready.", { pool: wait.detail.pool, repo }), t("Waiting for a {pool} pod for {repo}", { pool: wait.detail.pool, repo }));
     }
@@ -346,6 +351,7 @@ function waitSaid(wait: Wait): Said {
       return said(t("Retrying after a failure{layer}; ends at {until}.", { layer, until }), t("Retrying after a failure{layer}", { layer }));
     }
     case "infra":
+      if (wait.detail.volumes) return volumesSaid(wait.detail.volumes);
       return said(t("Waiting for the {layer} layer{error}; ends when its health check passes (checked hourly).", {
         layer: wait.detail.layer,
         error: wait.detail.error ? ` (${oneLine(wait.detail.error, 120)})` : "",
