@@ -954,7 +954,7 @@ function failingOf(lines: readonly EventLine[], car: number): FailingTest[] {
 }
 
 /** The environments item sessions may run in (src/task/workspace.ts sessionEnv): enabled, kubernetes, neither confidential nor a warm producer. */
-const sessionEnvs = (envs: readonly EnvRecord[]): EnvRecord[] =>
+export const sessionEnvs = (envs: readonly EnvRecord[]): EnvRecord[] =>
   envs.filter((e) => e.enabled && e.kind === "kubernetes" && !e.confidential && !envSettings(e).warmWriter);
 
 /**

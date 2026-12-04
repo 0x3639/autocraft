@@ -58,6 +58,7 @@ import { checkoutRefs, resolveGate } from "../worker/gate.ts";
 import { gateConfig } from "./gate-settings.ts";
 import { EXT_ARCHIVE_MAX_BYTES, gateStepEnv } from "../worker/environment.ts";
 import { CARGO_MARK_FILE, changedFrom, parseLsTree, type CopyMark } from "../worker/warm-copy.ts";
+import { launchOrder } from "./launch-order.ts";
 import { describeHeader, endWorkspace, execInWorkspace, execWs, getCheckpoint, getWorkspace, itemSessionOf, limitsOf, LIVE_STATES, moveWorkspace, POD_STATES, RESUME_TRIES, resumeWorkspace, type WorkspaceRow, type WorkspaceStateName, type WsCallResult } from "./workspaces.ts";
 import { effect } from "../db/effects.ts";
 import { liveSessions, liveTasks, liveTasksMany } from "../data/task/index.ts";
@@ -218,8 +219,7 @@ async function envPass(c: Ctx): Promise<void> {
   if (c.env.enabled && !(back && back > c.now())) {
     const rows = await liveRows(c);
     let active = rows.filter((w) => POD_STATES.includes(w.state as WorkspaceStateName)).length;
-    // With workspace_wait_park, a workspace whose call a Task Runner already leased starts first: its session waits for it.
-    const order = c.waitPark ? [...rows].sort((a, b) => Number(boundCall(c.pass, b) === "leased") - Number(boundCall(c.pass, a) === "leased")) : rows;
+    const order = launchOrder(rows, c.waitPark ? (w) => boundCall(c.pass, w) : null);
     // The requested workspaces left without a slot, a CI layout whose gate is still unread included: it starts once one is free.
     let waiting = 0;
     for (const w of order) {
