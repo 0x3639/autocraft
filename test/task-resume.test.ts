@@ -212,6 +212,7 @@ test("a review cut off while its passes run takes back their calls, asks none ag
   await writeSetting(db, "review_variant", JSON.stringify({ preset: "arm-c", specialists: { count: 2 }, parallel: true }));
   const seeds: string[] = [], turns: TurnRequest[] = [];
   let restores = 0;
+  const restoredAt: string[] = [];
   const workspace: WorkspaceDeps = {
     async workspaceFor(d, s, seed) {
       seeds.push(seed.ref!);
@@ -222,7 +223,8 @@ test("a review cut off while its passes run takes back their calls, asks none ag
     },
     async workspaceAsIs(_d, s, id) { return s.workspaceId === id && s.head ? { id, repo: s.item.repo, head: s.head } : null; },
     async placeInputs() {},
-    async restoreTree() { restores++; return true; },
+    async podCommit() { return "pod-commit"; },
+    async restoreTree(_d, _ws, base) { restores++; restoredAt.push(base); return true; },
     async readChange() { return null; },
     async releaseWorkspace() {},
   };
@@ -286,6 +288,7 @@ test("a review cut off while its passes run takes back their calls, asks none ag
   assert.equal(result?.passes?.calls.length, 3, "both passes and the integrator are on the record");
   assert.equal(result?.passes?.rejected, 1);
   assert.equal(restores, 1, "the tree the passes ran in is put back before the integrator, once");
+  assert.deepEqual(restoredAt, ["pod-commit"], "the pod's git holds its own commit, not the repository sha the workspace was seeded from");
   assert.equal((result?.passes as { treeChanged?: true } | undefined)?.treeChanged, true);
   await t.close();
 });
