@@ -6,13 +6,13 @@ import type { Db } from "../db/index.ts";
 import type { ItemRow } from "../item/contract.ts";
 import { loadEnvs, loadWorkspacePass, type EnvRecord } from "../data/build/index.ts";
 import { loadPaceRooms, readConfig, SETTINGS } from "../data/control/index.ts";
-import { loadWaitRows, type WaitRows } from "../data/sched/index.ts";
+import { loadWaitRows } from "../data/sched/index.ts";
 import { envSettings } from "../build/envs.ts";
 import { POD_STATES } from "../build/workspaces.ts";
 import { sessionEnvs, workspacePool } from "../item/facts.ts";
 import type { QueuedCall, ReadyRunner } from "../remote/queue-view.ts";
 import type { RemoteView } from "../remote/view.ts";
-import { aheadOf, cachedAhead, loadRouteView, queuedCands, type AheadView } from "../runner/core-route.ts";
+import { aheadOf, cachedAhead, keepAhead, loadRouteView, queuedCands, type AheadView } from "../runner/core-route.ts";
 import {
   budgetKey, buildRecord, callRecord, callRoom, claimRecord, githubRecord, launchRecord, routeRecord, type BuildRoom, type LaunchRow, type WaitRecord,
 } from "./wait-line.ts";
@@ -107,12 +107,14 @@ const sinceOf = (row: ItemRow): number | null => {
   return Number.isFinite(ms) ? ms : null;
 };
 
-/** This process's last routing pass, else one pass over the same inputs the runner's pass reads (primeAhead's, without keeping it). */
+/** This process's last routing pass, else one pass over the same inputs the runner's pass reads (primeAhead's), kept for AHEAD_KEEP_MS so the next item page reuses it. */
 async function routingPass(db: Db, nowMs: number): Promise<AheadView> {
   const kept = cachedAhead(db, nowMs);
   if (kept) return kept;
   const [v, cands] = await Promise.all([loadRouteView(db, nowMs), queuedCands(db, new Date(nowMs).toISOString())]);
-  return aheadOf(v, cands);
+  const ahead = aheadOf(v, cands);
+  keepAhead(db, nowMs, ahead);
+  return ahead;
 }
 
 /** The build slots of the enabled environments that take builds (not the warm producer's), and the tasks they run. */

@@ -2,8 +2,8 @@
 // result is one of the five variants, and a wait always names its kind, ref and start.
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { AUTO_RULE, WAIT_KINDS, type Facts, type IssueFacts, type ItemRow, type Next, type PrFacts, type Question } from "../src/item/contract.ts";
-import { causeHolds, next } from "../src/item/next.ts";
+import { AUTO_RULE, INFRA_RECHECK_MS, WAIT_KINDS, type Facts, type IssueFacts, type ItemRow, type Next, type PrFacts, type Question } from "../src/item/contract.ts";
+import { causeHolds, next, queuedHold } from "../src/item/next.ts";
 import { pausesOf, podsOf, pushesBetween, reviewFacts } from "../src/item/facts.ts";
 import type { EnvRecord } from "../src/data/build/index.ts";
 import { applyIntent } from "../src/item/reduce.ts";
@@ -998,5 +998,48 @@ describe("next() is total", () => {
       n++;
     }
     assert.ok(n > 1000);
+  });
+});
+
+describe("a task past its infra retries", () => {
+  const FAILED = "2026-11-29T09:00:00.000Z";
+  const at = (ms: number) => new Date(Date.parse(FAILED) + ms).toISOString();
+  const tries = (infra: number, lastLayer: "cluster" | "runner" = "cluster") => ({ review: { head: "aaa1111", since: null, work: 0, infra, lastLayer, lastEndedAt: FAILED } });
+  const hold = (o: { failures?: number; layer?: "cluster" | "runner"; now: string; check?: { healthy: boolean; at: string }; failing?: boolean }) => {
+    const failures = o.failures ?? 4;
+    const h = queuedHold(task("review", { infraFailures: failures }), pr({
+      now: o.now, tries: tries(failures, o.layer), ...(o.check && { layerChecks: { [o.layer ?? "cluster"]: o.check } }), ...(o.failing && { infra: { cluster: FAILED } }),
+    }));
+    return h === "harness" ? null : h;
+  };
+  const infraUntil = (h: ReturnType<typeof hold>): number => {
+    assert.ok(h?.kind === "infra" && h.detail.until !== undefined, JSON.stringify(h));
+    return Date.parse(h.detail.until);
+  };
+
+  test("runs again once its layer's check passed after the last failure and its backoff ended, without a deploy", () => {
+    const late = at(INFRA_RECHECK_MS - 60_000);
+    const before = hold({ now: late, check: { healthy: true, at: at(-60_000) } });
+    assert.ok(before?.kind === "infra" && before.ref === "cluster" && before.detail.ends === "check", "a pass from before the failure proves nothing");
+    const after = hold({ now: late, check: { healthy: true, at: at(INFRA_RECHECK_MS - 120_000) } });
+    assert.notEqual(after?.kind, "infra", JSON.stringify(after));
+    const soon = hold({ now: at(60_000), check: { healthy: true, at: at(30_000) } });
+    assert.ok(infraUntil(soon) > Date.parse(at(60_000)), "a pass inside the backoff waits for its end");
+  });
+
+  test("backs off longer on repeats, up to the hourly re-check", () => {
+    const now = at(30_000), check = { healthy: true, at: now };
+    const [fourth, fifth, sixth, seventh] = [4, 5, 6, 7].map((failures) => infraUntil(hold({ failures, now, check })));
+    assert.ok(fifth! > fourth!);
+    assert.equal(sixth, seventh);
+    assert.ok(seventh! <= Date.parse(FAILED) + INFRA_RECHECK_MS);
+  });
+
+  test("a layer with no check waits the hour, and a failing check holds whatever the time", () => {
+    const runner = hold({ layer: "runner", now: at(INFRA_RECHECK_MS - 60_000) });
+    assert.ok(runner?.kind === "infra" && runner.ref === "runner" && runner.detail.ends === "time", JSON.stringify(runner));
+    assert.notEqual(hold({ layer: "runner", now: at(INFRA_RECHECK_MS + 60_000) })?.kind, "infra");
+    const failing = hold({ now: at(24 * INFRA_RECHECK_MS), check: { healthy: false, at: at(24 * INFRA_RECHECK_MS) }, failing: true });
+    assert.ok(failing?.kind === "infra" && failing.ref === "cluster", JSON.stringify(failing));
   });
 });

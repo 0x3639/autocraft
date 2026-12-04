@@ -10,9 +10,10 @@ import { join } from "node:path";
 import { after, beforeEach, test } from "node:test";
 import { decodeManifest, encodeManifest, makeHeader } from "../src/warm/manifest.ts";
 import { authenticate, createEnv, kubeReport } from "../src/build/envs.ts";
-import type { CapacityApi, ExecResult, KNode, KPod, KResourceQuota, KubeApi } from "../src/build/kube-api.ts";
+import type { CapacityApi, ExecResult, KNode, KPod, KPvc, KResourceQuota, KubeApi } from "../src/build/kube-api.ts";
 import { launcherPass, LauncherState, MAX_RESTARTS } from "../src/build/launcher.ts";
-import { DEFAULT_SETTINGS, groupsOf, PREFER_WORKERS, preferWorkers, kubeCapabilities, parseSettings, quantity, stepPod, type Prepared } from "../src/build/pods.ts";
+import { computeChecks } from "../src/health-checks.ts";
+import { DEFAULT_SETTINGS, groupsOf, PENDING_LIMIT_MS, PREFER_WORKERS, preferWorkers, kubeCapabilities, parseSettings, quantity, stepPod, type Prepared } from "../src/build/pods.ts";
 import { claim, createTask, getTask } from "../src/build/tasks.ts";
 import { queueWarm, WARM_PRODUCER_REV } from "../src/build/warm-queue.ts";
 import { createWorkspace } from "../src/build/workspaces.ts";
@@ -41,7 +42,7 @@ const matches = (labels: Record<string, string> | undefined, selector: string) =
 
 class FakeKube implements KubeApi, CapacityApi {
   pods = new Map<string, Pod>();
-  pvcs = new Map<string, { metadata: { name: string; labels?: Record<string, string> } }>();
+  pvcs = new Map<string, KPvc>();
   /** Makes the next creates that match throw, as a rate limit or quota would. */
   refuse: ((kind: "pod" | "pvc", labels: Record<string, string>) => boolean) | null = null;
   #refused(kind: "pod" | "pvc", o: object) {
@@ -67,7 +68,7 @@ class FakeKube implements KubeApi, CapacityApi {
     return Buffer.from(lines.join("")).subarray(0, limitBytes).toString("utf8");
   }
   async listPvcs(_ns: string, sel: string) { return [...this.pvcs.values()].filter((v) => matches(v.metadata.labels, sel)); }
-  async createPvc(_ns: string, pvc: object) { this.#refused("pvc", pvc); const v = structuredClone(pvc) as { metadata: { name: string } }; this.pvcs.set(v.metadata.name, v); }
+  async createPvc(_ns: string, pvc: object) { this.#refused("pvc", pvc); const v = structuredClone(pvc) as KPvc; this.pvcs.set(v.metadata.name, v); }
   async deletePvc(_ns: string, name: string) { this.pvcs.delete(name); }
   async getNode() { return null; }
   /** What the capacity reads return; `forbidden` makes them throw as a 403 would. */
@@ -176,7 +177,7 @@ test("a task runs through its pods and its results come from pod status", async 
   assert.deepEqual(offline.spec.containers.map((x: { name: string }) => x.name), ["step-2"]);
   assert.equal(envOf(offline.spec.containers[0]).GATE_FLAG, "1");
 
-  kube.end(offline);
+  kube.end(offline, { "step-1": { exitCode: 0, message: "autocraft-peak-anon 123456789\nautocraft-cpu-usec 2500000\n" } });
   await pass();
   const upload = kube.only(id);
   assert.equal(upload.metadata.labels!["craft.build/network"], "api");
@@ -187,6 +188,7 @@ test("a task runs through its pods and its results come from pod status", async 
   const t = (await getTask(db, id))!;
   assert.equal(t.state, "done");
   assert.deepEqual(t.results.map((r) => [r.step, r.exitCode]), [["fetch deps", 0], ["build", 0], ["test", 0]]);
+  assert.deepEqual(t.results.map((r) => [r.peakMemBytes, r.cpuMs]), [[undefined, undefined], [123456789, 2500], [undefined, undefined]], "a step's memory and CPU time come from its termination message");
   assert.equal(kube.pods.size, 0);
   assert.equal(kube.pvcs.size, 0);
   assert.equal(await authenticate(db, envOf(upload.spec.containers[0]).AUTOCRAFT_POD_KEY!), null);
@@ -248,6 +250,41 @@ test("claims that cannot start go back to the queue without using an attempt", a
   assert.equal((await queued(a)).state, "running");
   assert.equal((await queued(b)).state, "running");
   await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "in", [a, b]));
+  await pass();
+  assert.equal(kube.pods.size, 0);
+});
+
+test("a build pod whose claim times out on volume binding leaves the task waiting, with its attempt count unchanged, and re-runs it once the claim binds", async () => {
+  const id = await simple();
+  await pass();
+  const pod = kube.only(id);
+  const claim = [...kube.pvcs.values()].find((v) => v.metadata.labels?.["craft.build/task"] === String(id))!;
+  const attempts = (await queued(id)).attempts;
+  pod.status = { phase: "Pending", conditions: [{ type: "PodScheduled", status: "False", reason: "SchedulerError", message: 'running PreBind plugin "VolumeBinding": binding volumes: context deadline exceeded' }] };
+  claim.metadata.annotations = { "volume.kubernetes.io/storage-provisioner": "rancher.io/local-path" };
+  claim.metadata.creationTimestamp = new Date(clock).toISOString();
+  claim.status = { phase: "Pending" };
+  clock += PENDING_LIMIT_MS + 60_000;
+  await pass();
+  assert.equal(kube.only(id).metadata.name, pod.metadata.name, "the pod keeps waiting for its volume");
+  assert.deepEqual({ ...await queued(id) }, { state: "running", attempts });
+  const other = await simple();
+  await pass();
+  assert.equal((await queued(other)).state, "queued", "no new task is claimed while the provisioner creates no volumes");
+  const volumes = async () => (await computeChecks(db, clock)).find((c) => c.id === "build-volumes")!;
+  const stalled = await volumes();
+  assert.equal(stalled.state, "fail");
+  assert.match(stalled.text, /rancher\.io\/local-path/);
+
+  claim.status = { phase: "Bound" };
+  pod.status = { phase: "Running" };
+  for (let i = 0; i < 5 && (await queued(id)).state !== "done"; i++) {
+    kube.end(kube.only(id), { source: { exitCode: 0, message: SOURCE_OK } });
+    await pass();
+  }
+  assert.deepEqual({ ...await queued(id) }, { state: "done", attempts });
+  assert.equal((await volumes()).state, "ok");
+  await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", other));
   await pass();
   assert.equal(kube.pods.size, 0);
 });

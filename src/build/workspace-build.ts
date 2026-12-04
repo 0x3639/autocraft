@@ -1,0 +1,321 @@
+// A session's heavy shell commands (workspace-cpu.ts isHeavyCommand) run in build pods of their own, so the workspace pod keeps
+// its idle size for its whole life. The build pod (workspace-pods.ts workspaceBuildPodSpec) mounts the workspace's volume at
+// the workspace's paths, on the workspace's node (the volume is local-path), and runs the command through the helper as
+// `ws run <n> ... --build-pod`: the call's files (start, log, exit) are on the volume, so the workspace pod's helper reads the
+// command's status and output exactly as for a command of its own, and the session's tool result is the same. The pod
+// requests the repository's build size (buildSize) and ends when the command does.
+//
+// A command waits for its pod while the node has no room: the scheduler places it when room frees, and the wait is named in
+// the call's progress and in its result ("waiting for build room on <node>"); no limit of the job's fails it. One workspace
+// runs one build pod at a time: a heavy command waits for the workspace's other one to end. A command that starts an app or a
+// server (`cargo run`) stays in the workspace pod, raised in place as before (workspace-cpu.ts), since the session reaches what
+// it starts from the workspace: windows on its display, ports on its localhost. So does every heavy command while the setting
+// workspace_build_pods is off, in a workspace pod whose helper predates build pods, and when the session passes in_workspace.
+//
+// Placement on another node from a snapshot of the tree (a temporary commit checked out over that node's warm cache) is not
+// here: startBuildPod is where it would choose the node.
+import type { Db } from "../db/index.ts";
+import { envVar } from "../env.ts";
+import { loadEnvs } from "../data/build/index.ts";
+import type { RepoSizing } from "../data/build/index.ts";
+import { readConfig, SETTINGS } from "../data/control/index.ts";
+import { effect } from "../db/effects.ts";
+import { envSettings } from "./envs.ts";
+import { KubeError, type KPod, type KubeApi } from "./kube-api.ts";
+import { PULL_LIMIT_MS, PULL_REASONS, quantity, stepMemory, type KubeSettings } from "./pods.ts";
+import { repoSizing } from "./sizing.ts";
+import { WS_POD_PATH } from "./workspace.ts";
+import { heavyCpuM, isHeavyCommand } from "./workspace-cpu.ts";
+import { ciLayoutOf, workspaceImages } from "./workspace-launch.ts";
+import { BUILD_CALL_LABEL, BUILD_CONTAINER, buildPodName, buildReseeds, buildSelector, workspaceBuildPodSpec, type BuildPodSize } from "./workspace-pods.ts";
+import { cleanOutput, execHelper, getWorkspace, splitHeader, type WsRaw } from "./workspaces.ts";
+
+const POLL_MS = 2000;
+
+// Commands that start an app or a server, which the session reaches from the workspace (windows on its display, ports on its
+// localhost), and commands that send something to the shell's background (`&`, not `&&`, `>&` or `&>`).
+const STARTS_APP: readonly RegExp[] = [
+  /\bcargo(?:\s+(?:\+\S+|-\S+))*\s+(?:run|r)\b/,
+  /\b(?:npm|pnpm|yarn|bun)(?:\s+-\S+)*\s+(?:run\s+)?(?:start|dev|serve|preview|watch)\b/,
+  /(?:^|[\s;&|(])(?:make|just)(?:\s+-\S+)*\s+(?:run|serve|dev|start|watch)\b/,
+  /\bgo\s+run\b/,
+  /(?:^|[^&>|<0-9])&(?![&>])/,
+];
+
+/**
+ * Whether a shell command runs in a build pod: a heavy one that starts no app or server and sends nothing to the background,
+ * unless the session asked for the workspace (`in_workspace`).
+ */
+export const runsInBuildPod = (command: string, inWorkspace = false): boolean =>
+  !inWorkspace && isHeavyCommand(command) && !STARTS_APP.some((re) => re.test(command));
+
+/** Whether heavy commands run in build pods now (the setting workspace_build_pods). */
+export async function buildPodsOn(db: Db): Promise<boolean> {
+  return (await readConfig(db, [SETTINGS.workspaceBuildPods.name])).workspaceBuildPods;
+}
+
+/**
+ * A build pod's size from the repository's measured builds: the CPU request is heavyCpuM (its largest measured step, at least
+ * the environment's step cpuRequest), the limit twice that, at most the environment's cpuLimit; the memory request is the
+ * repository's step memory and the limit the larger of its step limit and the workspace's memory limit, so a command has at
+ * least the room it had in the workspace. Jobs and test threads: the request's cores.
+ */
+export function buildSize(s: KubeSettings, sizing: Pick<RepoSizing, "cpu" | "memory">): BuildPodSize {
+  const cpuM = heavyCpuM(s, sizing.cpu);
+  const cpuLimitM = Math.max(cpuM, Math.min(2 * cpuM, Math.ceil(quantity(s.cpuLimit) * 1000)));
+  const mem = stepMemory(s, sizing.memory ?? { requestBytes: quantity(s.memoryRequest), limitBytes: quantity(s.memoryLimit) });
+  const limit = Math.max(quantity(mem.limit), quantity(s.workspaceMemoryLimit), quantity(mem.request));
+  return { cpuM, cpuLimitM, memoryRequest: mem.request, memoryLimit: String(Math.ceil(limit)), threads: Math.max(1, Math.ceil(cpuM / 1000)) };
+}
+
+export type BuildIo = { db: Db; api: KubeApi; workspaceId: number };
+/** Called with what a command waits for, each time the job looks; the caller records it (the call's progress). */
+export type OnWait = (why: string) => Promise<void>;
+/** A failure before the command ran: `infra` when AutoCraft's systems failed, not the session's command. */
+export type BuildFailure = { text: string; isError: true; infra?: true };
+
+const failed = (text: string, infra = true): BuildFailure => ({ text: `failed: ${text}`, isError: true, ...(infra && { infra: true as const }) });
+const errText = (e: unknown): string => cleanOutput(Buffer.from(e instanceof Error ? e.message : String(e))).slice(0, 300);
+const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const live = (p: KPod): boolean => !p.metadata.deletionTimestamp && p.status?.phase !== "Succeeded" && p.status?.phase !== "Failed";
+
+/** The namespace of workspace `id`'s environment, its row, and the build pod of call `n`, or null. */
+async function where(io: BuildIo) {
+  const w = await getWorkspace(io.db, io.workspaceId);
+  if (!w) return null;
+  const s = envSettings((await loadEnvs(io.db, { ids: [w.env_id] }))[0] ?? { settings: null });
+  return { w, s, ns: s.namespace };
+}
+
+/** The build pod of call `n` of the workspace, or null (none, or one being deleted). */
+export async function buildPodOf(io: BuildIo, n: number): Promise<{ ns: string; pod: KPod; node: string | null } | null> {
+  const at = await where(io);
+  if (!at) return null;
+  const pod = (await io.api.listPods(at.ns, buildSelector(io.workspaceId, n))).find((p) => !p.metadata.deletionTimestamp);
+  return pod ? { ns: at.ns, pod, node: pod.spec?.nodeName ?? at.w.node } : null;
+}
+
+/** What a build pod that has not started its command waits for, or null once its main container runs or it ended. */
+export function buildWait(p: KPod, node: string | null): string | null {
+  if (p.status?.phase !== "Pending") return null;
+  const sched = p.status.conditions?.find((c) => c.type === "PodScheduled");
+  if (!p.spec?.nodeName && sched?.status !== "True") {
+    const why = sched?.message ? ` (${cleanOutput(Buffer.from(sched.message)).slice(0, 200)})` : "";
+    return `waiting for build room on ${node ?? "the workspace's node"}${why}`;
+  }
+  return `the build pod is starting on ${p.spec?.nodeName ?? node ?? "the workspace's node"}`;
+}
+
+// One heavy command of a workspace at a time: the cluster check in startBuildPod, the lane that keeps this process's check and
+// create together, and the call per workspace whose create the namespace's quota holds back (it has no pod yet).
+const lanes = new Map<number, Promise<unknown>>();
+const quotaHeld = new Map<number, number>();
+async function inLane<T>(id: number, f: () => Promise<T>): Promise<T> {
+  const prev = lanes.get(id) ?? Promise.resolve();
+  const mine = prev.catch(() => {}).then(f);
+  lanes.set(id, mine);
+  try {
+    return await mine;
+  } finally {
+    if (lanes.get(id) === mine) lanes.delete(id);
+  }
+}
+
+/** A pod create the namespace's ResourceQuota refused: a wait for capacity, as the build launcher counts it. */
+const quotaRefused = (e: unknown): boolean => e instanceof KubeError && e.status === 403 && /exceeded quota/i.test(e.message);
+
+/** A heavy shell command: call number, limit, working directory, command text and stdin, as the shell tool got them. */
+export type BuildCommand = { n: number; limitSec: number; cwd: string; command: string; stdin?: string };
+
+/**
+ * A wait handed back at its bound: what it waits for; behind the workspace's other build command, `behind` holds that command's
+ * call numbers; for quota, `quota` is set and the caller may go on creating the pod (startBuildPod with no bound).
+ */
+export type Bounded = { bound: string; behind?: number[]; quota?: true };
+
+/**
+ * Starts the build pod of command `c` (or finds the one a job that restarted made). Waits first, naming each wait, while another
+ * build pod of the workspace has not ended, and while the namespace's quota refuses the pod (the create is tried again at each
+ * look). At `until` (ms) such a wait ends without a pod (Bounded); `stop` ends it at once. Returns once the pod exists;
+ * awaitBuildStart waits for it to run.
+ */
+export async function startBuildPod(io: BuildIo, c: BuildCommand, onWait: OnWait, until = Infinity, stop: () => boolean = () => false): Promise<{ ns: string; name: string } | BuildFailure | Bounded> {
+  const at = await where(io);
+  if (!at) return failed(`there is no workspace ${io.workspaceId}`);
+  const { w, s, ns } = at;
+  if (w.state !== "ready" || !w.pod || !w.pvc) return failed(`the workspace is ${w.state}`);
+  const images = workspaceImages(s, envVar("IMAGE") ?? null, w.toolchain);
+  if (typeof images === "string") return failed(images);
+  const name = buildPodName(w.pod, c.n);
+  const size = buildSize(s, await repoSizing(io.db, w.repo));
+  let stdinFile: string | null = null;
+  if (c.stdin !== undefined) {
+    stdinFile = `/work/.ws/tmp/build-${c.n}.in`;
+    const put = await execHelper(io.db, io.api, w.id, ["put", stdinFile], { stdin: Buffer.from(c.stdin), maxOut: 64 * 1024, timeoutMs: 60_000 });
+    if (put.header?.kind !== "ok") return failed(`the command's stdin could not be written for its build pod: ${put.header?.kind === "error" ? put.header.message : put.error ?? "no answer"}`);
+  }
+  const spec = workspaceBuildPodSpec({ s, envId: w.env_id, id: w.id, ...images, toolchain: w.toolchain, name, pvc: w.pvc, ...(ciLayoutOf(w) ? { ci: ciLayoutOf(w)! } : {}), ...c, stdinFile, size });
+  const reseed = buildReseeds.get(w.id) ?? 0;
+  let out: { ns: string; name: string } | BuildFailure | Bounded | null = null;
+  let readFailing: number | null = null;
+  try {
+    for (;;) {
+      if (stop()) {
+        out = { text: "killed before its build pod was made; it never started", isError: true };
+        break;
+      }
+      if ((buildReseeds.get(w.id) ?? 0) !== reseed) {
+        out = { text: "not run: the workspace was set to a new commit before the command's build pod was made", isError: true };
+        break;
+      }
+      let step: { ns: string; name: string } | BuildFailure | { others: number[] } | { quota: true };
+      try {
+        step = await inLane(w.id, async (): Promise<typeof step> => {
+          const pods = await io.api.listPods(ns, buildSelector(w.id));
+          if ((buildReseeds.get(w.id) ?? 0) !== reseed) return { text: "not run: the workspace was set to a new commit before the command's build pod was made", isError: true };
+          if (pods.some((p) => p.metadata.name === name && !p.metadata.deletionTimestamp)) return { ns, name };
+          const held = quotaHeld.get(w.id);
+          const others = pods.filter((p) => live(p) && p.metadata.name !== name).map((p) => Number(p.metadata.labels?.[BUILD_CALL_LABEL]));
+          if (held !== undefined && held !== c.n) others.push(held);
+          if (others.length) return { others: others.filter((x) => x > 0) };
+          effect("build-launch");
+          try {
+            await io.api.createPod(ns, spec);
+          } catch (e) {
+            if (quotaRefused(e)) {
+              quotaHeld.set(w.id, c.n);
+              return { quota: true };
+            }
+            if (!(e instanceof KubeError && e.status === 409)) return failed(`the build pod could not be started: ${errText(e)}`);
+          }
+          return { ns, name };
+        });
+        readFailing = null;
+      } catch (e) {
+        // A failed read (the API server or the database busy or restarting) is read again; ten minutes of failures end the wait.
+        readFailing ??= Date.now();
+        if (Date.now() - readFailing > 10 * 60_000) {
+          out = failed(`the build pods could not be read: ${errText(e)}`);
+          break;
+        }
+        await pause(POLL_MS);
+        continue;
+      }
+      if ("name" in step || "text" in step) {
+        out = step;
+        break;
+      }
+      const why = "quota" in step ? "waiting for build quota (the namespace's resource quota is used up)" : "waiting for the workspace's other build command to end";
+      if (Date.now() >= until) {
+        out = "quota" in step ? { bound: why, quota: true } : { bound: why, behind: step.others };
+        break;
+      }
+      await onWait(why);
+      const cur = await getWorkspace(io.db, w.id).catch(() => w);
+      if (cur?.state !== "ready" || cur.pod !== w.pod) {
+        out = failed(`the workspace was ${cur?.state ?? "removed"} while the command waited`);
+        break;
+      }
+      await pause(POLL_MS);
+    }
+  } finally {
+    // Kept only for a quota handoff, whose caller goes on creating; anything else (a result, a throw) lets the next command in.
+    if (!(out && "quota" in out) && quotaHeld.get(w.id) === c.n) quotaHeld.delete(w.id);
+  }
+  return out;
+}
+
+/**
+ * Waits until build pod `name` runs its command (or ended), naming each wait through `onWait`. No limit of its own: a pod the
+ * node has no room for waits until the scheduler places it. Fails when the pod is gone, its image cannot be pulled, or the
+ * workspace left the pod the build pod was made for. `waitedMs`: how long it waited, 0 when it was already running. At `until`
+ * (ms) a pod still waiting is left to start on its own and the wait is handed back (Bounded).
+ */
+export async function awaitBuildStart(io: BuildIo, n: number, onWait: OnWait, until = Infinity, now: () => number = Date.now): Promise<{ waitedMs: number; lastWait: string | null } | BuildFailure | Bounded> {
+  const from = now();
+  let lastWait: string | null = null;
+  let readFailing: number | null = null;
+  for (;;) {
+    let found: Awaited<ReturnType<typeof buildPodOf>>;
+    let w: Awaited<ReturnType<typeof getWorkspace>>;
+    try {
+      found = await buildPodOf(io, n);
+      w = await getWorkspace(io.db, io.workspaceId);
+      readFailing = null;
+    } catch (e) {
+      // A failed read (the API server or the database busy or restarting) is read again; ten minutes of failures end the wait.
+      readFailing ??= now();
+      if (now() - readFailing > 10 * 60_000) return failed(`the build pod could not be read: ${errText(e)}`);
+      await pause(POLL_MS);
+      continue;
+    }
+    if (!found) return failed("the build pod is gone before the command started (the workspace was parked or ended, or the pod was deleted)");
+    const why = buildWait(found.pod, found.node);
+    if (why === null) return { waitedMs: lastWait === null ? 0 : now() - from, lastWait };
+    const pull = [...(found.pod.status?.initContainerStatuses ?? []), ...(found.pod.status?.containerStatuses ?? [])].find((x) => PULL_REASONS.has(x.state?.waiting?.reason ?? ""));
+    const startedAt = Date.parse(found.pod.status?.startTime ?? "");
+    if (pull && Number.isFinite(startedAt) && now() - startedAt > PULL_LIMIT_MS) {
+      await io.api.deletePod(found.ns, found.pod.metadata.name).catch(() => {});
+      return failed(`the build pod's container ${pull.name} could not start: ${pull.state!.waiting!.reason}`);
+    }
+    if (w?.state !== "ready" || !w.pod || !found.pod.metadata.name.startsWith(`${w.pod}-build-`)) {
+      await io.api.deletePod(found.ns, found.pod.metadata.name).catch(() => {});
+      return failed(`the workspace was ${w?.state ?? "removed"} while the command waited for its build pod`);
+    }
+    lastWait = why;
+    if (now() >= until) return { bound: why };
+    await onWait(why);
+    await pause(POLL_MS);
+  }
+}
+
+/** Why build pod `p` ended or is ending, for a command it did not finish. */
+export const buildEnd = (p: KPod | undefined): string =>
+  !p ? "the build pod is gone" : p.status?.reason === "DeadlineExceeded" ? "the build pod passed its deadline"
+    : p.status?.reason === "Evicted" ? `the build pod was evicted${p.status.message ? ` (${cleanOutput(Buffer.from(p.status.message)).slice(0, 200)})` : ""}`
+      : [...(p.status?.containerStatuses ?? [])].some((s) => s.state?.terminated?.reason === "OOMKilled") ? "the build pod ran out of memory (OOMKilled)"
+        : p.metadata.deletionTimestamp ? "the build pod was deleted" : `the build pod ended (${p.status?.phase ?? "unknown"})`;
+
+/** Marks call `n` killed on the volume unless it has an exit (`ws mark-killed` in the workspace pod), and returns its status. */
+export async function markKilled(io: BuildIo, n: number): Promise<WsRaw> {
+  return await execHelper(io.db, io.api, io.workspaceId, ["mark-killed", String(n)], { maxOut: 64 * 1024, timeoutMs: 30_000 });
+}
+
+/**
+ * Stops the command of call `n` in its build pod: `ws kill` there while the pod runs. When the pod still waits, or its helper
+ * gives no status (the call not started yet, a lost exec), the pod is deleted at once and the call marked killed on the volume,
+ * so it never runs on and its status says so. "none": the call has no live build pod.
+ */
+export async function stopBuildCall(io: BuildIo, n: number): Promise<WsRaw | "none"> {
+  const found = await buildPodOf(io, n);
+  if (!found || !live(found.pod)) return "none";
+  if (found.pod.status?.phase === "Running") {
+    try {
+      const r = await io.api.exec(found.ns, found.pod.metadata.name, BUILD_CONTAINER, [WS_POD_PATH, "kill", String(n)], { maxOut: 64 * 1024, timeoutMs: 30_000 });
+      const raw: WsRaw = { ...splitHeader(r.stdout), stderr: cleanOutput(r.stderr).slice(0, 8192), truncated: r.truncated, ...(r.error !== undefined ? { error: r.error } : {}) };
+      if (raw.header?.kind === "status") return raw;
+    } catch {
+      // Deleted below.
+    }
+  }
+  // One second of grace: the pod object stays until its containers have stopped, so it is gone only when the command is.
+  await io.api.deletePod(found.ns, found.pod.metadata.name, { graceSec: 1 });
+  return await markKilled(io, n);
+}
+
+// The workspace pods whose helper runs build pods' calls (`ws features` names build-pod), by pod name. A pod made before the
+// helper had them keeps its commands in place: its helper could not mark a gone build pod's call ended.
+const helperBuilds = new Map<string, boolean>();
+
+/** Whether the helper in workspace `io`'s pod supports build pods; asked once per pod. */
+export async function workspaceHelperBuilds(io: BuildIo): Promise<boolean> {
+  const w = await getWorkspace(io.db, io.workspaceId);
+  if (!w?.pod) return false;
+  const known = helperBuilds.get(w.pod);
+  if (known !== undefined) return known;
+  const r = await execHelper(io.db, io.api, w.id, ["features"], { maxOut: 4096, timeoutMs: 30_000 });
+  const yes = r.header?.kind === "ok" && r.header.fields.includes("build-pod");
+  // A transport failure is asked again next time; a helper's answer (an old one refuses the subcommand) is kept.
+  if (r.header) helperBuilds.set(w.pod, yes);
+  return yes;
+}
