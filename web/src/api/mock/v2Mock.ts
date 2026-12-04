@@ -78,11 +78,20 @@ const PLAN: NonNullable<ItemResponse["plan"]> = {
   },
 };
 
+const MOCK_RUNNERS: NonNullable<ItemResponse["runners"]> = [
+  { task: 7, kind: "review", since: "2026-11-29T09:10:00Z", login: "dylan", place: "shared", takes: false, why: "reserved", text: "dylan (shared Task Runner): its free slots are held for tasks starting on it; 40 slots, 14 free, 26 leased (0 background), 14 runs bound without a call; Max calls at once 20, 10 leased" },
+  { task: 7, kind: "review", since: "2026-11-29T09:10:00Z", login: "aiden", place: "shared", takes: false, why: "manual-only", text: "aiden (shared Task Runner): set to Manual only" },
+  { task: 7, kind: "review", since: "2026-11-29T09:10:00Z", login: "ben", place: "shared", takes: false, why: "version", text: "ben (shared Task Runner): its Task Runner is too old for workspace sessions: update it; laptop: helper too old for workspace sessions (1.3.2)" },
+  { task: 7, kind: "review", since: "2026-11-29T09:10:00Z", login: "mira", place: "approver", takes: false, why: "offline", text: "mira (approver's Task Runner): offline" },
+];
+
 const detail = (r: ItemsRow): ItemResponse => ({
   ...r, head: r.kind === "pr" ? "3f2a1c0" : null, parts: [{ n: 1, title: "Read the trailing byte", state: "planned" }, { n: 2, title: "Add a regression test", state: "planned" }] as never, link: null, canAct: mockRole() !== "viewer", heldOutside: r.item.number === 12040,
   plan: r.kind === "issue" ? PLAN : null, planned: r.kind === "issue",
   // One item of each composer state: a runner of the sender's own, other users' Interactive slots all in use, and none. Viewers get none.
   talk: mockRole() === "viewer" ? null : r.item.number === 12025 ? { state: "none", changes: false } : r.item.number === 12040 ? { state: "busy", ahead: 3, changes: false } : { state: "own", changes: true },
+  // Staff see why each Task Runner does or does not take a queued task: one item whose review waits for a runner.
+  ...(mockRole() !== "viewer" && r.item.number === 12025 && { runners: MOCK_RUNNERS }),
   duplicates: r.item.number === 12031 ? [
     { item: { repo: "photocraft", number: 11987 }, kind: "pr", title: "PNG reader drops the last byte of a chunk", state: "open", draft: false, main: true },
     { item: { repo: "photocraft", number: 12044 }, kind: "pr", title: "Fix off-by-one in chunk length", state: "closed", draft: false, main: false },
@@ -247,6 +256,8 @@ function mockHeadline(days: number): HeadlineResponse {
   return { now: new Date().toISOString(), days, from: new Date(start).toISOString(), perDay, merged: ours + perDay.reduce((a, d) => a + d.others, 0), mergedOurs: ours, reviewed: 14 * days, implemented: 3 * days, backlog: 25_308, backlogChange: days === 7 ? -38 : 21 };
 }
 
+const MOCK_STEPS = [["review", "Review", 0.41], ["fixup", "Fix-up", 0.27], ["implement", "Implement", 0.18], ["premerge", "Pre-merge check", 0.08], ["read", "Read a message", 0.04], ["triage", "Triage", 0.02]] as const;
+
 function mockCost(days: number): CostResponse {
   const DAY = 86_400_000;
   const start = Math.floor(Date.now() / DAY) * DAY - (days - 1) * DAY;
@@ -257,18 +268,22 @@ function mockCost(days: number): CostResponse {
       m.calls += calls;
       return { model: m.model, usd: Math.round(calls * m.usd * 100) / 100, calls };
     });
-    return { day: new Date(start + i * DAY).toISOString().slice(0, 10), usd: models.reduce((a, m) => a + m.usd, 0), calls: models.reduce((a, m) => a + m.calls, 0), models: models.filter((m) => m.usd > 0).map(({ model, usd }) => ({ model, usd })).sort((a, b) => b.usd - a.usd) };
+    const usd = models.reduce((a, m) => a + m.usd, 0);
+    // That day's spend spread over the steps, with some wobble so the stack changes from day to day.
+    const weights = MOCK_STEPS.map(([, , f], k) => f * wobble(i, k + 4));
+    const w = weights.reduce((a, x) => a + x, 0);
+    const steps = MOCK_STEPS.map(([step], k) => ({ step: step as string, usd: Math.round((usd * weights[k]!) / w * 100) / 100 })).filter((x) => x.usd > 0).sort((a, b) => b.usd - a.usd);
+    return { day: new Date(start + i * DAY).toISOString().slice(0, 10), usd, calls: models.reduce((a, m) => a + m.calls, 0), models: models.filter((m) => m.usd > 0).map(({ model, usd }) => ({ model, usd })).sort((a, b) => b.usd - a.usd), steps };
   });
   const models = perModel.map((m) => ({ model: m.model, ...spend(m.calls, m.usd, m.tok, m.model === "jev-1" ? 12 : 0) }));
   const sum = (rows: SpendTotals[]): SpendTotals => rows.reduce((a, r) => ({ calls: a.calls + r.calls, input: a.input + r.input, output: a.output + r.output, cacheRead: a.cacheRead + r.cacheRead, cacheWrite: a.cacheWrite + r.cacheWrite, usd: a.usd + r.usd, unpriced: a.unpriced + r.unpriced }), { calls: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, usd: 0, unpriced: 0 });
   const total = sum(models);
   const share = (f: number): SpendTotals => ({ calls: Math.round(total.calls * f), input: Math.round(total.input * f), output: Math.round(total.output * f), cacheRead: Math.round(total.cacheRead * f), cacheWrite: Math.round(total.cacheWrite * f), usd: Math.round(total.usd * f * 100) / 100, unpriced: 0 });
-  const steps = [["review", "Review", 0.41], ["fixup", "Fix-up", 0.27], ["implement", "Implement", 0.18], ["premerge", "Pre-merge check", 0.08], ["read", "Read a message", 0.04], ["triage", "Triage", 0.02]] as const;
   const repos = [["photocraft", 0.46], ["designcraft", 0.22], ["craft-libs", 0.17], ["wordcraft", 0.1], [null, 0.05]] as const;
   return {
     now: new Date().toISOString(), days, from: new Date(start).toISOString(), total, perDay,
     models: models.sort((a, b) => b.usd - a.usd),
-    steps: steps.map(([step, title, f]) => ({ step, title, ...share(f) })),
+    steps: MOCK_STEPS.map(([step, title, f]) => ({ step, title, ...share(f) })),
     repos: repos.map(([repo, f]) => ({ repo, ...share(f) })),
   };
 }

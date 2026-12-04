@@ -21,7 +21,7 @@ import {
 import { gateStage, inStage, stageRef, type GateStageData, type GateStageRow } from "./journal.ts";
 import { PARK_LEASED_RECHECK_MS, PARK_RECHECK_MS, ParkedError, parkPoint, wakeKey } from "../runner/park.ts";
 import { adoptCall, ASK_PROMPT, loadCalls, loadSessionParents, withdrawCalls } from "../data/runners/index.ts";
-import { liveBoundCalls, loadWorkspaces } from "../data/build/index.ts";
+import { liveBoundCalls, loadLastCallOf, loadWorkspaces } from "../data/build/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { awaitCall, resumeRefusal, type Outcome as CallOutcome } from "../remote/calls.ts";
 import { queueWorkspaceCall, type WorkspaceCallRequest } from "../build/workspace-call.ts";
@@ -576,6 +576,8 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
   // follow-up or a call taken back goes to the runner and model of its call. One given back because its runner went away is
   // routed again over a fresh view that counts the passes still placed.
   let passTurns = 0;
+  // The tree is put back at the pod's own commit; a workspace without one fails here, before the passes spend any call.
+  const podBase = async (at: WorkspaceRef, ref: string | null | undefined): Promise<string> => (w.podCommit ? await w.podCommit(db, at) : ref ?? "");
   const passContext = (at: WorkspaceRef, s: ItemSession, input: SessionInput, files: InputFile[], base: string, book: PassBook): PassCtx => {
     const docs = files.filter(isDocFile), placedFiles: InputFile[] = [];
     // The passes whose calls are queued count against a runner's room; a leased one is already in the view's leases.
@@ -586,6 +588,8 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       for (const x of placedCalls.values()) if (states.get(Number(x.call))?.state === "queued") n.set(x.login, (n.get(x.login) ?? 0) + 1);
       return n;
     };
+    // Passes withdrawn at the passes' time bound, with the reason: a call one of them queues later is withdrawn at once.
+    const cut = new Map<string, string>();
     const own = run.runner?.login ?? null;
     let router: ReturnType<typeof loadPassRouter> | null = null;
     const routed = async (as: TurnAs, fresh: boolean): Promise<{ login: string; as: TurnAs } | null> => {
@@ -600,6 +604,26 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
         await w.placeInputs(db, at, input, more);
       },
       treeChanged: () => book.record.treeChanged === true,
+      stalled: async (key) => {
+        const noted = book.record.calls[key];
+        if (!noted) return null;
+        const id = Number(noted.call);
+        const call = (await loadCalls(db, [id])).get(id);
+        if (!call) return `its call ${id} is gone`;
+        const now = Date.now(), on = noted.login ? `${noted.login}'s Task Runner` : "its Task Runner";
+        if (call.state === "queued") return `its call ${id} waited ${minutesOf(now - (call.queuedSince ?? call.since))} in the queue for ${on}`;
+        if (call.state !== "leased") return `its call ${id} had ended (${call.state}${call.error ? `: ${call.error.slice(0, 120)}` : ""}) but its turn had not returned`;
+        const last = await loadLastCallOf(db, Number(at.id), id);
+        if (!last) return `its call ${id} on ${on} made no workspace tool call in ${minutesOf(now - (call.leasedAt ?? call.since))}`;
+        const from = (iso: string | null): number => (iso ? Date.parse(iso) : now);
+        if (last.state === "queued" || last.state === "running") return `its last workspace tool call (${last.tool}) was ${last.state} for ${minutesOf(now - from(last.startedAt ?? last.createdAt))}`;
+        return `its call ${id} on ${on} made no workspace tool call for ${minutesOf(now - from(last.finishedAt))} after its last one (${last.tool}, ${last.state})`;
+      },
+      withdraw: async (keys, reason) => {
+        for (const k of keys) cut.set(k, reason);
+        const ids = keys.flatMap((k) => [book.record.calls[k]?.call, placedCalls.get(k)?.call]).filter((x): x is string => x !== undefined);
+        await withdrawCalls(db, [...new Set(ids)].map((id) => ({ id: Number(id), reason })));
+      },
       // Once per try whose passes ran (here, or before a restart): the record says when it was done.
       restoreTree: async () => {
         if (book.record.restored || (passTurns === 0 && !Object.keys(book.record.calls).length)) return false;
@@ -636,10 +660,16 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
         let r: TurnReply;
         for (let reroutes = 0; ; reroutes++) {
           const where = to;
+          // A pass cut at the passes' time bound while it was being routed queues nothing.
+          const cutWhy = key === undefined ? undefined : cut.get(key);
+          if (cutWhy !== undefined) throw new InfraError("call", cutWhy);
           if (key !== undefined && where && adopt !== undefined) placedCalls.set(key, { call: adopt, login: where.login });
           const queued = key === undefined ? undefined : async (id: string): Promise<void> => {
             await book.note(key, id, where?.login, where?.as.model);
             if (where) placedCalls.set(key, { call: id, login: where.login });
+            // Queued after the pass was cut: its turn ends at the call's first poll.
+            const why = cut.get(key);
+            if (why !== undefined) await withdrawCalls(db, [{ id: Number(id), reason: why }]);
           };
           try {
             r = await deps.turn({
@@ -693,7 +723,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       const docs = files.filter(isDocFile);
       const own = await taskPrompt(input, ws);
       // Cut off in the passes, the try takes back their calls; cut off in the plan's loop, the plan is rebuilt from its record.
-      const pc = cut.record && kind.passes ? passContext(ws, session, input, files, resumed.ref, passBook(db, run.id, cut.record, true)) : null;
+      const pc = cut.record && kind.passes ? passContext(ws, session, input, files, await podBase(ws, resumed.ref), passBook(db, run.id, cut.record, true)) : null;
       const plan = pc && kind.passes ? await kind.passes(db, pc) : null;
       return await loop(plan, pc, { task, run, kind, session, ws, seed: resumed, ...(cut.go.first && { first: cut.go.first }), quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs }, own, (p) => p);
     }
@@ -713,7 +743,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       if (kept?.plan != null && kind.passes) {
         const book = passBook(db, run.id, { plan: kept.plan, calls: {}, ...(kept.restored && { restored: true }), ...(kept.treeChanged && { treeChanged: true }) });
         await book.flush();
-        pc = passContext(ws, session, input, files, cont.seed.ref, book);
+        pc = passContext(ws, session, input, files, await podBase(ws, cont.seed.ref), book);
         plan = await kind.passes(db, pc);
       }
       return await loop(plan, pc, { task, run, kind, session, ws, seed: cont.seed, fromStop: true, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs }, own,
@@ -735,7 +765,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     // A fresh try runs the kind's passes from the start, keeping them on the run as they go; a record an earlier executor of the
     // run kept is dropped, so a later restart does not rebuild a plan the tree no longer matches.
     if (kind.passes && run.workspaceId !== null) await savePassRecord(db, run.id, null);
-    const pc = kind.passes ? passContext(ws, session, input, files, seed.ref, passBook(db, run.id, { plan: null, calls: {} })) : null;
+    const pc = kind.passes ? passContext(ws, session, input, files, await podBase(ws, seed.ref), passBook(db, run.id, { plan: null, calls: {} })) : null;
     const plan = pc && kind.passes ? await kind.passes(db, pc) : null;
     return await loop(plan, pc, { task, run, kind, session, ws, seed, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs }, prompt, (p) => p);
   } catch (e) {
@@ -763,6 +793,9 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     }
   }
 }
+
+/** A span in whole minutes, at least 1, for the reason a pass is cut. */
+const minutesOf = (ms: number): string => `${Math.max(1, Math.round(ms / 60_000))} min`;
 
 /** The times a sibling pass whose runner went away is routed again before its review fails as infra. */
 const PASS_REROUTES = 3;

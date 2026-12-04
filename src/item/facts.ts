@@ -27,6 +27,7 @@ import { readBuildTest, readKnownBuild, type BuildTestRead, type KnownBuildRead 
 import { buildManifestOf, repoToolchain } from "../build/toolchain-choice.ts";
 import type { MadePush } from "../data/control/types.ts";
 import { envSettings, sessionEnvProblem } from "../build/envs.ts";
+import { idleReady } from "../build/workspace-idle.ts";
 import { isOutsideAuthor, loadInsiders } from "../data/intake/index.ts";
 import { optionalChecksOf } from "../optional-checks.ts";
 import { optionalMatcher } from "../core/optional-checks.ts";
@@ -958,9 +959,9 @@ const sessionEnvs = (envs: readonly EnvRecord[]): EnvRecord[] =>
 
 /**
  * Whether pods can start. Every repo's workspace runs in the one session environment: a workspace can start while it is the
- * only one, its health check does not fail, and it has a free workspace slot (`pool.active`, the workspaces starting, seeding
- * or ready, below its `workspaceSlots`), or the item's live pushing session already holds a ready workspace (`pool.holds`),
- * which its next task reuses. A read-only task always takes a new workspace, and only while a slot stays free after it for
+ * only one, its health check does not fail, and it has a free workspace slot (`pool.active`, the workspaces requested, starting,
+ * seeding or ready and running or about to run something, below its `workspaceSlots`), or the item's live pushing session
+ * already holds a ready workspace (`pool.holds`), which its next task reuses. A read-only task always takes a new workspace, and only while a slot stays free after it for
  * pushing tasks (with one slot, while it is free). A build pod (lint) runs on any enabled environment that takes PR code.
  * `readyAt`: when a workspace of the item's repo got ready.
  */
@@ -979,17 +980,21 @@ export function podsOf(envs: readonly EnvRecord[], pool: { active: number; holds
   };
 }
 
-/** The workspace states that hold a slot of the session environment: requested ones too, which start as soon as they can. */
+/**
+ * The workspace states that hold a slot of the session environment: requested ones too, which start as soon as they can. A ready
+ * one holds it only while it runs or is about to run something (src/build/workspace-idle.ts): the launcher parks an idle one when
+ * another waits for its slot.
+ */
 const SLOT_STATES: WorkspaceStateName[] = ["requested", ...POD_STATES];
 
 /**
- * The session environment's slot use for podsOf: the workspaces that hold a slot, plus the claimed model runs that have none
- * yet (a run's workspace is recorded only once it is ready) and whose session holds no workspace counted already; and, only
- * when no slot is free, the items whose live pushing session holds a ready one (by `<repo>#<n>`). Availability is a read: a
+ * The session environment's slot use for podsOf at `nowMs`: the workspaces that hold a slot (SLOT_STATES, less the idle ready
+ * ones), plus the claimed model runs that have none yet (a run's workspace is recorded only once it is ready) and whose session
+ * holds no workspace counted already; and, only when no slot is free, the items whose live pushing session holds a ready one (by `<repo>#<n>`). Availability is a read: a
  * claim checks it again inside its write transaction (workspaceSlotFree), so task jobs claiming at once cannot over-claim.
  * `readyAt`: per repo, when its newest ready workspace got ready.
  */
-export async function workspacePool(db: Db, envs: readonly EnvRecord[]): Promise<{ active: number; holders: Set<string>; readyAt: Map<string, string> }> {
+export async function workspacePool(db: Db, envs: readonly EnvRecord[], nowMs: number): Promise<{ active: number; holders: Set<string>; readyAt: Map<string, string> }> {
   const session = sessionEnvs(envs);
   if (session.length !== 1) return { active: 0, holders: new Set(), readyAt: new Map() };
   const env = session[0]!;
@@ -998,17 +1003,20 @@ export async function workspacePool(db: Db, envs: readonly EnvRecord[]): Promise
   const [workspaces, runs, sessions, runTasks] = await db.together(() => Promise.all([
     loadWorkspaces(db, { env: env.id, states: SLOT_STATES }), liveRuns(db), liveSessions(db), unplacedRunTasks(db),
   ]));
-  const rows = [...workspaces.values()];
+  const all = [...workspaces.values()];
   const readyAt = new Map<string, string>();
-  for (const w of rows) if (w.state === "ready" && w.state_at && w.state_at > (readyAt.get(w.repo) ?? "")) readyAt.set(w.repo, w.state_at);
-  // The items whose live pushing session holds a ready workspace among the rows: their next task reuses it.
+  for (const w of all) if (w.state === "ready" && w.state_at && w.state_at > (readyAt.get(w.repo) ?? "")) readyAt.set(w.repo, w.state_at);
+  // The items whose live pushing session holds a ready workspace among all the rows (idle ones too): their next task reuses it.
   const holders = (): Set<string> => {
-    const ready = new Set(rows.filter((w) => w.state === "ready").map((w) => String(w.id)));
+    const ready = new Set(all.filter((w) => w.state === "ready").map((w) => String(w.id)));
     return new Set(sessions.filter((s) => s.form === "push" && s.workspaceId !== null && ready.has(s.workspaceId)).map((s) => keyOf(s.item)));
   };
+  const unplaced = runs.filter((r) => r.runner !== null && r.workspaceId === null);
+  // Leaving idle ready workspaces out matters only once the count could reach the slots: below that, skip the idle check.
+  const idle = all.some((w) => w.state === "ready") && all.length + unplaced.length >= slots ? await idleReady(db, env.id, nowMs) : new Set<number>();
+  const rows = all.filter((w) => !idle.has(w.id));
   let active = rows.length;
   if (active >= slots) return { active, holders: holders(), readyAt };
-  const unplaced = runs.filter((r) => r.runner !== null && r.workspaceId === null);
   if (active + unplaced.length < slots) return { active: active + unplaced.length, holders: new Set(), readyAt };
   const counted = new Set(rows.map((w) => String(w.id)));
   const holding = new Set(sessions.filter((s) => s.workspaceId !== null && counted.has(s.workspaceId)).map((s) => s.id));
@@ -1031,7 +1039,7 @@ export async function workspacePool(db: Db, envs: readonly EnvRecord[]): Promise
  */
 export async function workspaceSlotFree(db: Db, item: ItemKey, nowMs: number, pushes = true, envs?: readonly EnvRecord[]): Promise<boolean> {
   envs ??= await sessionEnvironments(db, nowMs);
-  const pool = await workspacePool(db, envs);
+  const pool = await workspacePool(db, envs, nowMs);
   const pods = podsOf(envs, { active: pool.active, holds: pool.holders.has(keyOf(item)) });
   return pushes ? pods.workspace : pods.readOnly ?? pods.workspace;
 }
@@ -1104,6 +1112,13 @@ const repinsOf = (specs: readonly (Task | TaskSpec)[]): RepinOf[] =>
   specs.flatMap((s) => (s.kind === "do" && s.trigger.preset === "autorepin" && s.trigger.upstream && (!("state" in s) || s.state === "queued" || s.state === "running")
     ? [{ upstream: s.trigger.upstream, via: s.trigger.via ?? null }] : []));
 const prState = (s: string | null | undefined): "open" | "merged" | "closed" => (s === "OPEN" ? "open" : s === "MERGED" ? "merged" : "closed");
+
+/**
+ * Whether an item a link names has landed, as the mirror has it (WaitLink.state): a PR merged, or an issue closed as completed;
+ * an issue closed as not planned, as a duplicate or with no reason is `closed`. `unknown`: the mirror does not have it.
+ */
+const linkState = (it: { kind: string; state: string; state_reason?: string | null } | undefined): WaitLink["state"] =>
+  it === undefined ? "unknown" : it.kind === "issue" && it.state === "CLOSED" ? (it.state_reason === "COMPLETED" ? "merged" : "closed") : prState(it.state);
 
 /**
  * The red-main PRs among `prs`, by `<repo>#<n>`, with the default-branch head each was cut from. A PR is one only when AutoCraft
@@ -1189,20 +1204,25 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   const foundOf = (k: ItemKey): ItemLink[] => (links.from.get(keyOf(k)) ?? []).filter((l) => l.source !== "command" && !linkIgnored(rowOf(k).ignored, l));
   const dependentKeys = [...new Map(present.flatMap((k) => (links.to.get(keyOf(k)) ?? []).filter((l) => l.source !== "command").map((l) => [keyOf(l.item), l.item] as const))).values()];
   // The other repos the links name: an item of one that is not public is shown without its name.
-  const linkRepos = [...new Set(present.flatMap((k) => [...(links.from.get(keyOf(k)) ?? []).map((l) => l.on.repo), ...(links.to.get(keyOf(k)) ?? []).map((l) => l.item.repo)]))];
+  const afterOf = (k: ItemKey): ItemKey[] => (rowOf(k).after ?? []).filter((on) => !rowOf(k).ignored.some((x) => x.item && keyOf(x.item) === keyOf(on)));
+  const linkRepos = [...new Set(present.flatMap((k) => [...(links.from.get(keyOf(k)) ?? []).map((l) => l.on.repo), ...(links.to.get(keyOf(k)) ?? []).map((l) => l.item.repo), ...afterOf(k).map((on) => on.repo)]))];
   const upKeys = [...new Map([
     ...[...repinOf.values()].flat().map((r) => [keyOf(r.upstream), r.upstream] as const),
     ...present.flatMap((k) => foundOf(k).map((l) => [keyOf(l.on), l.on] as const)),
+    ...present.flatMap((k) => afterOf(k).map((on) => [keyOf(on), on] as const)),
   ]).values()];
-  // A cycle of waits is followed only for a PR with goal merge that waits on a link; the wait graph is read once for all of them.
-  const cycleCandidates = present.some((k) => rowOf(k).kind === "pr" && rowOf(k).goal === "merge" && foundOf(k).length > 0);
+  // What holds an item's work: its text's `Depends on` links and a person's `after` (WaitLink.hold).
+  const holdsWork = (k: ItemKey): boolean => afterOf(k).length > 0 || foundOf(k).some((l) => l.hold);
+  // A cycle of waits is followed only for a PR with goal merge that waits on a link, or a started item whose work a dependency
+  // holds; the wait graph is read once for all of them.
+  const cycleCandidates = present.some((k) => (rowOf(k).kind === "pr" && rowOf(k).goal === "merge" && foundOf(k).length > 0) || (rowOf(k).goal !== null && holdsWork(k)));
   const mergeLimit = limits.get("merge")?.perDay ?? null;
   const limitSince = maxIso(dayStartOf(now), limits.get("merge")?.resetAt) ?? dayStartOf(now);
 
   // Wave 2: the mirror, the item's own records, merge state and resources. The runner routing reads no started work: it
   // routes by the row's approver and starter.
   const [prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, perms, ahead, envs, merged, own, reads, quiet, dependents, prDeps, waitGraph, linkRepoRows, gates] = await db.together(() => Promise.all([
-    loadPrMirror(db, prKeys), loadItems(db, issueKeys, "card"), loadItems(db, implKeys, "ref"), loadItems(db, upKeys, "ref"), loadChecks(db, prKeys), loadCommits(db, prKeys), loadFiles(db, prKeys),
+    loadPrMirror(db, prKeys), loadItems(db, issueKeys, "card"), loadItems(db, implKeys, "ref"), loadItems(db, upKeys, "card"), loadChecks(db, prKeys), loadCommits(db, prKeys), loadFiles(db, prKeys),
     loadMadePushes(db, prKeys), loadRunApprovals(db, prKeys), loadBatchMembership(db, prKeys),
     loadPermissions(db, permPairs),
     aheadFor(db, nowMs),
@@ -1264,7 +1284,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     })).then((xs) => new Map(xs)),
     Promise.all(present.map(async (k) => [keyOf(k), await triesAt(db, k, headOfItem(k), rowOf(k).triesSince, releasedAt)] as const)).then((xs) => new Map(xs)),
     surgeOn ? outsideItems(db, present.filter((k) => automatic(rowOf(k)))) : Promise.resolve(new Set<string>()),
-    workspacePool(db, envs),
+    workspacePool(db, envs, nowMs),
     loadLanding(db, prHeads),
     prKeys.length ? githubIdentity(db) : Promise.resolve(null),
     loadEjectionsAt(db, prHeads),
@@ -1353,7 +1373,8 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const neededBy = new Map<string, ItemKey>();
     const people = new Map<string, string>();
     for (const l of links.to.get(key) ?? []) {
-      if (l.source === "command") continue;
+      // A dependency within one repo (a `Depends on #N` line) asks nobody to start this item: only another repo's PRs do.
+      if (l.source === "command" || (l.hold && l.item.repo === k.repo)) continue;
       const r = dependents.get(keyOf(l.item));
       if (!r || r.goal !== "merge" || r.parked || r.state === "merged" || r.state === "closed" || linkIgnored(r.ignored, l)) continue;
       neededBy.set(keyOf(l.item), l.item);
@@ -1362,10 +1383,16 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     // Once per item and upstream: a repin that left the pin as it was is not tried again; the PR goes on with the pin it has.
     const repinRan = (on: ItemKey): boolean => tasks.some((x) => x.kind === "do" && x.trigger.preset === "autorepin" && x.requestedBy === null && x.trigger.upstream && keyOf(x.trigger.upstream) === keyOf(on) && x.state === "done");
     const waitsOn = foundOf(k).map((l): WaitLink => {
-      const st = upstreams.get(keyOf(l.on))?.state;
       const ran = repinRan(l.on);
-      return { item: l.on, source: l.source === "manifest" ? "manifest" : "body", state: st === undefined ? "unknown" : prState(st), pin: l.pin, head: l.source === "manifest" ? l.head : null, atHead: l.source !== "manifest" || l.head === itemHead, repinRan: ran };
+      return {
+        item: l.on, source: l.source === "manifest" ? "manifest" : "body", state: linkState(upstreams.get(keyOf(l.on))), pin: l.pin, head: l.source === "manifest" ? l.head : null,
+        atHead: l.source !== "manifest" || l.head === itemHead, repinRan: ran, ...(l.hold ? { hold: true as const } : {}),
+      };
     });
+    for (const on of afterOf(k)) {
+      if (waitsOn.some((l) => l.hold && keyOf(l.item) === keyOf(on))) continue;
+      waitsOn.push({ item: on, source: "after", state: linkState(upstreams.get(keyOf(on))), pin: null, head: null, atHead: true, repinRan: false, hold: true });
+    }
     // The same rule as the reader's (src/deps/links.ts): a goal-merge PR that changes a manifest is read in any repo.
     const changes = !depRepos.has(k.repo) && row.goal === "merge" && touchesManifests((files.get(key) ?? []).map((f) => f.path));
     const reads = itemHead !== null && row.kind === "pr" && readsDeps(k.repo, depRepos.has(k.repo), depSlugs, changes);
@@ -1373,7 +1400,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const readState = reads ? depsReadState(stored, itemHead!, nowMs) : "read";
     const offDefault = (itemHead !== null && stored?.head === itemHead ? offDefaultPins(stored.pins, itemHead, row.ignored, links.from.get(key) ?? [], basePins.get(k.repo) ?? []) : [])
       .map((p) => (p.merged ? { ...p, repinRan: repinRan({ repo: p.upstream, number: p.merged.number }) } : p));
-    const chain = row.kind === "pr" && row.goal === "merge" && waitsOn.length ? findCycle(waitGraph, k) : null;
+    const chain = (row.kind === "pr" && row.goal === "merge" && waitsOn.length) || (row.goal !== null && waitsOn.some((l) => l.hold)) ? findCycle(waitGraph, k) : null;
     const cycle = chain ? { chain, asks: chain.every((x) => x.repo > k.repo || (x.repo === k.repo && x.number >= k.number)) } : null;
     const named = [...waitsOn.map((l) => l.item), ...neededBy.values(), ...(chain ?? []), ...offDefault.map((p) => ({ repo: p.upstream, number: 0 }))];
     const hidden = [...new Set(named.map((x) => x.repo).filter((r) => r !== k.repo && namedRepoRows.get(r)?.visibility?.toLowerCase() !== "public"))];
