@@ -2,12 +2,13 @@
 // whatever the pipeline switch says (the switches gate only automatic work, which the facts read). One `item` job when a
 // wait comes due by time, new code is to release faults or a layer's health check is due; one `effects` job when writes
 // are due, or a merge queue or batch is waiting or a PR's CI read is due (at most once a minute for those alone: CI and
-// mergeable state move outside AutoCraft); a `sweep` job every SWEEP_EVERY_MS; and one `task` job per task a Task Runner may
-// take now or whose run is open.
+// mergeable state move outside AutoCraft); a `sweep` job every SWEEP_EVERY_MS; an `estimates` job every ESTIMATES_EVERY_MS
+// (src/sched/estimates.ts); and one `task` job per task a Task Runner may take now or whose run is open.
 import type { Db } from "../db/index.ts";
 import { enqueueJobs, loadLastJobPerStep, loadLiveJobs, type NewJob } from "../data/jobs/index.ts";
 import { SWEEP_EVERY_MS } from "../item/sweep.ts";
 import { CI_READ_MS } from "../item/ci-poll.ts";
+import { ESTIMATES_EVERY_MS } from "../sched/estimates.ts";
 import { coreOn, effectsWork, itemWork, taskWork } from "./core-steps.ts";
 import { APPROVED_LANE } from "./steps.ts";
 
@@ -24,7 +25,7 @@ export async function scheduleCore(db: Db, nowMs: number = Date.now()): Promise<
   const now = new Date(nowMs).toISOString();
   const live = await loadLiveJobs(db);
   const has = (step: string) => live.some((j) => j.step === step);
-  const last = await loadLastJobPerStep(db, ["effects", "sweep"]);
+  const last = await loadLastJobPerStep(db, ["effects", "sweep", "estimates"]);
   const ago = (step: string) => {
     const at = last.get(step)?.requested_at;
     return at ? nowMs - Date.parse(at) : Infinity;
@@ -38,6 +39,7 @@ export async function scheduleCore(db: Db, nowMs: number = Date.now()): Promise<
     if (await effectsWork(db, now, { queues: since >= QUEUE_POLL_MS, ci: since >= CI_READ_MS })) job("effects");
   }
   if (!has("sweep") && ago("sweep") >= SWEEP_EVERY_MS) job("sweep");
+  if (!has("estimates") && ago("estimates") >= ESTIMATES_EVERY_MS) job("estimates");
   const taken = new Set(live.filter((j) => j.step === "task").map((j) => taskOfParams(j.params)));
   for (const t of await taskWork(db, now)) {
     if (taken.has(t.id)) continue;

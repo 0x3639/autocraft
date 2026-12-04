@@ -627,6 +627,11 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["item_state", "weight_auto", "INTEGER NOT NULL DEFAULT 0"],
   // 1 when a person's `weight` command set the row's weight, so the automatic rule keeps it (src/item/contract.ts ItemRow.weightGiven).
   ["item_state", "weight_given", "INTEGER NOT NULL DEFAULT 0"],
+  // JSON ItemKey[]: the items a person's `after #N` holds the item's work behind until they land (src/item/contract.ts ItemRow.after).
+  ["item_state", "after_items", "TEXT NOT NULL DEFAULT '[]'"],
+  // 1 for a dependency the item's text states on a line of its own (`Depends on #N`, src/deps/text.ts holdRefs): its work holds
+  // until the other item lands, not only its merge.
+  ["item_links", "hold", "INTEGER NOT NULL DEFAULT 0"],
   // Whose fault a run's failure was: 'own' for AutoCraft's own (FaultEnd, FailedEnd.own), null otherwise.
   ["task_runs", "fault", "TEXT"],
   // The lane a call runs on: 'interactive' on its user's Interactive slots (CallLane), null in the ordinary slots.
@@ -661,6 +666,14 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // The task run stage that read a gate build task's result (src/task/build-check.ts, `<run id>/<stage>`): only that stage,
   // resumed, gets the ended task back.
   ["build_tasks", "read_by", "TEXT"],
+  // A running job's lease (src/data/jobs/leases.ts): the process that runs it (`<machine>:<pid>`, src/build/holder.ts), the time it
+  // holds it until unless renewed, and the claim number each claim raises, so a holder whose lease was taken over can tell.
+  ["jobs", "held_by", "TEXT"],
+  ["jobs", "held_until", "TEXT"],
+  ["jobs", "hold_epoch", "INTEGER NOT NULL DEFAULT 0"],
+  // A discord.* call's repos that need write permission (src/remote/calls.ts enqueueCall): the private repos its data comes from, a
+  // JSON list; NULL: its items' repos and its job's repo (data/runners callRepos).
+  ["remote_calls", "repos", "TEXT"],
 ];
 
 const STATE_INDEXES = [
@@ -690,6 +703,8 @@ const STATE_INDEXES = [
   // A gate build task's earlier tasks of the same input (createTaskOnce), and at most one open task per input.
   "CREATE INDEX IF NOT EXISTS main.build_tasks_input ON build_tasks(input_key, id) WHERE input_key IS NOT NULL",
   "CREATE UNIQUE INDEX IF NOT EXISTS main.build_tasks_input_open ON build_tasks(input_key) WHERE input_key IS NOT NULL AND state IN ('queued', 'claimed', 'running')",
+  // The running jobs whose lease ran out (src/data/jobs/leases.ts expiredHolds).
+  "CREATE INDEX IF NOT EXISTS main.jobs_held_until ON jobs(held_until) WHERE state = 'running'",
 ];
 
 // Columns added to existing tables after their first release. CREATE TABLE IF NOT EXISTS leaves an older table as it was, so these are added here.

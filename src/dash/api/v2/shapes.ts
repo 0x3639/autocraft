@@ -107,6 +107,11 @@ export type ItemResponse = ItemFacts & StateFields & {
   duplicates: ItemDuplicate[];
   /** The outside-author budget holds the item: its author is over the daily limit or it came in during a surge, and no operator released it. */
   heldOutside: boolean;
+  /**
+   * The waiting task's place in its resource's queue (View.wait): `text` the line, `order` the dispatcher's order key for staff (null
+   * for other readers). Null when nothing it waits for has a queue, or the item is veiled.
+   */
+  wait: { text: string; order: string | null } | null;
   /** Staff only, for an item with a queued model task: for each Task Runner login its route considers, whether it takes the task now and why not. */
   runners?: ItemRunnerReason[];
 };

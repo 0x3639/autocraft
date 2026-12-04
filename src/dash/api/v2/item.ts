@@ -50,7 +50,7 @@ export async function notesRead(db: Db, req: Req): Promise<{ read: number }> {
 /** The item page's response for the reader of `req`; 404 when the repo is not visible to them or the item is not on the core. */
 export async function itemResponse(db: Db, req: Req, item: ItemKey): Promise<ItemResponse> {
   await needVisible(db, req, item.repo);
-  const v = await view(db, item);
+  const v = await view(db, item, { waits: true });
   if (!v) throw new HttpError(404, `no item ${refOf(item)} on the core`);
   const [r, cards, canAct, duplicates, holds] = await Promise.all([reader(db, req), loadCards(db, [item]), mayRunRepo(req.user, item.repo), duplicatesOf(db, item), loadHoldStatus(db, [item])]);
   const [talk, runners] = await Promise.all([canAct ? talkFor(db, req.user.login, item) : null, r.staff ? itemRunnerReasons(db, item) : undefined]);
