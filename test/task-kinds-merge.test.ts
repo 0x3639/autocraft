@@ -16,6 +16,7 @@ import { resolvedRef, runConflict } from "../src/task/kinds/conflict.ts";
 import { runCiFix } from "../src/task/kinds/ci-fix.ts";
 import type { TreeReader } from "../src/task/protected.ts";
 import { reportEnd, runUpdate, type MergeSide } from "../src/task/kinds/update.ts";
+import { TAKEOVER_BEHIND_COMMITS } from "../src/task/takeover-text.ts";
 import type { Facts, ItemKey } from "../src/item/contract.ts";
 import { recheckItem, reduceItem, type ReduceDeps } from "../src/item/reduce.ts";
 import { ownEdges, reviewFacts } from "../src/item/facts.ts";
@@ -109,6 +110,41 @@ test("a clean update needs no model and pushes a merge commit; a conflict fails 
     assert.ok(denied.end === "outcome" && denied.outcome === "nothing-to-do" && denied.result.landing?.why === "push-denied", "a push a fork's branch refuses for good leaves the merge to a batch");
     const lint = await runUpdate(db, task("update", r.clean), run, { ...deps, gate: { ...deps.gate, lint: async () => [{ step: "lint", code: "clippy", detail: "unused import" }] }, source: async () => r.side(r.clean) });
     assert.ok(lint.end === "outcome" && lint.outcome === "failed" && !lint.own && !lint.cannot);
+  } finally {
+    await t.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a review takeover's update merges only a branch far behind the default branch, and a conflict leaves the branch as it is", async () => {
+  const root = mkdtempSync(join(tmpdir(), "merge-kinds-"));
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    const r = await repo(root);
+    await putRepos(db, { name: "demo" });
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(r.clean);
+    await leased(db, "update", r.clean);
+    const checked: GateInput[] = [], pushed: GateInput[] = [];
+    const deps = { gate: gateSeams(checked, pushed, r.git), recordGate: async () => {}, identity: async () => who };
+    const takeover = (head: string): Task => ({ ...task("update", head), trigger: { takeover: { reviews: [{ id: "PRR_1", login: "dana", at: "2026-01-01T00:00:00Z" }], clock: "2026-01-01T00:00:00Z" } } });
+
+    // A branch one commit behind is left as it is: the takeover works on it.
+    const near = await runUpdate(db, takeover(r.clean), run, { ...deps, source: async () => r.side(r.clean) });
+    assert.equal(near.end === "outcome" && near.outcome, "nothing-to-do");
+    const conflict = await runUpdate(db, takeover(r.conflicting), run, { ...deps, source: async () => r.side(r.conflicting) });
+    assert.equal(conflict.end === "outcome" && conflict.outcome, "nothing-to-do", "a conflict is no failed try of the takeover's update");
+    assert.equal(pushed.length, 0);
+
+    // The default branch far ahead (main is one commit past the base already): the takeover's update merges it like any update.
+    let tip = r.main;
+    for (let i = 1; i < TAKEOVER_BEHIND_COMMITS; i++) {
+      const tree = await r.git.withFiles(EMPTY_TREE, [{ path: "a.txt", mode: "100644", content: "ONE\ntwo\nthree\n" }, { path: "b.txt", mode: "100644", content: "x\n" }, { path: "c.txt", mode: "100644", content: `${i}\n` }], join(root, `index-${i}`));
+      tip = await r.git.commitMerge(tree, [tip], `c${i}\n`, who);
+    }
+    const far = await runUpdate(db, takeover(r.clean), run, { ...deps, source: async () => ({ ...r.side(r.clean), defaultHead: tip }) });
+    assert.equal(far.end === "outcome" && far.outcome, "pushed");
+    assert.equal(pushed.length, 1);
   } finally {
     await t.close();
     rmSync(root, { recursive: true, force: true });

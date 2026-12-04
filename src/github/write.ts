@@ -487,6 +487,7 @@ const UNASSIGN = `mutation($id: ID!, $user: ID!) {
 }`;
 const TRANSFER_ISSUE = `mutation($id: ID!, $repo: ID!) { transferIssue(input: { issueId: $id, repositoryId: $repo }) { issue { url number } } }`;
 const CREATE_LABEL = `mutation($input: CreateLabelInput!) { createLabel(input: $input) { label { id } } }`;
+const DISMISS_REVIEW = `mutation($id: ID!, $message: String!) { dismissPullRequestReview(input: { pullRequestReviewId: $id, message: $message }) { pullRequestReview { state } } }`;
 
 /** One aliased `addLabelsToLabelable` per item, with variables `i<k>` (node id) and `l<k>` (label ids). */
 export function addLabelsMutation(count: number): string {
@@ -552,6 +553,27 @@ export async function transferIssue(w: Writer, g: Grant, gTo: Grant, q: Querier,
     (x) => ({ url: x.transferIssue?.issue?.url ?? undefined }), undefined,
     { key: onceKey(to.repo), replay: (d) => ({ transferIssue: { issue: { url: typeof d.url === "string" ? d.url : "" } } }) });
   return r.transferIssue?.issue?.url ?? "";
+}
+
+/**
+ * Dismisses a review on a PR with a message (GraphQL dismissPullRequestReview), under a grant for that PR at `head`: a live read
+ * that finds the PR anywhere else refuses it, so a dismissal never lands on code its proof did not read. Made once per job and
+ * review (a review already dismissed is not dismissed again). Audited as `core-dismiss-review`.
+ */
+export async function ghDismissReview(w: Writer, g: Guarded<"dismiss-review">, q: Querier, live: Live, o: { repo: string; number: number; reviewId: string; head: string; message: string }, note: Note, details: Details = {}): Promise<{ state: string | null } | { refused: string }> {
+  covers(g, o.repo, o.number);
+  if (g.action.kind !== "dismiss-review") throw new Error(`a grant for ${g.action.kind} does not allow dismissing a review`);
+  if (g.head !== o.head) throw new Error(`the grant holds ${o.repo}#${o.number} at ${g.head.slice(0, 7)}, not ${o.head.slice(0, 7)}`);
+  const read = await live(o.repo, o.number);
+  if (!read || read.state !== "OPEN") return { refused: `${o.repo}#${o.number}: ${read ? `no longer open on GitHub (${read.state.toLowerCase()})` : "GitHub returned no such PR"}` };
+  if (read.head !== o.head) return { refused: `${o.repo}#${o.number}: the head moved from ${o.head.slice(0, 7)} to ${read.head.slice(0, 7)}` };
+  const message = posted(note, o.message);
+  q = await laneQuery(w, g, q);
+  const r = await recorded(w, idOf(w, g), "core-dismiss-review", refOf(o.repo, o.number), { ...details, review: o.reviewId, head: o.head, text: message },
+    () => q.query(DISMISS_REVIEW, { id: o.reviewId, message }) as Promise<{ dismissPullRequestReview?: { pullRequestReview?: { state?: string } | null } | null }>,
+    (x) => ({ state: x.dismissPullRequestReview?.pullRequestReview?.state ?? null }), undefined,
+    { key: onceKey(o.reviewId), replay: (d) => ({ dismissPullRequestReview: { pullRequestReview: { state: typeof d.state === "string" ? d.state : "DISMISSED" } } }) });
+  return { state: r.dismissPullRequestReview?.pullRequestReview?.state ?? null };
 }
 
 export async function createLabel(w: Writer, g: GuardedRepo, q: Querier, repo: string, repoId: string, label: { name: string; color: string; description: string }, retry: Retry = direct, details: Details = {}): Promise<void> {

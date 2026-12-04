@@ -1,6 +1,6 @@
 // Core v2 contract: tasks (design 3). Every model step is a task on one primitive, the item session; eight kinds; five
 // outcomes; one gate for every push; one retry rule. Types only, plus the constant tables the design fixes.
-import type { By, CannotRule, ItemKey, ItemRow, Part, Question } from "../item/contract.ts";
+import type { By, CannotRule, ItemKey, ItemRow, Part, Question, StandingReview } from "../item/contract.ts";
 import type { Command } from "../commands/contract.ts";
 import type { Db } from "../db/index.ts";
 import type { GateDeps } from "./gate.ts";
@@ -119,8 +119,8 @@ export type TaskTrigger = {
   redMain?: true;
   /** `implement`: the plan task whose plan the implementation follows (IssueFacts.plan). */
   plan?: number;
-  /** A preset of `do` (autorepin). */
-  preset?: "autorepin";
+  /** A preset of `do`: autorepin, or the takeover of a standing changes-requested review (src/task/takeover.ts). */
+  preset?: "autorepin" | "takeover";
   /**
    * An autorepin's upstream pull request in a tracked repo and the branch its merge must reach (`via`), set where the task is
    * made: from the command's target, or by next() for a found link. Absent: the target names no tracked repo, or is `off`.
@@ -155,6 +155,11 @@ export type TaskTrigger = {
    * (PrFacts.afterUpdate, src/item/reduce.ts afterUpdateDropped).
    */
   afterUpdate?: string;
+  /**
+   * A review takeover (src/task/takeover.ts): the standing changes-requested reviews it takes over and the clock they were due by
+   * (MergeFacts.changesRequested). On the `update` next() starts first, and on the `do` with preset `takeover` after it.
+   */
+  takeover?: { reviews: StandingReview[]; clock: string };
   /** The surface and message a `do` reply goes back to. */
   replyTo?: { via: By["via"]; ref?: string };
   /** The event key of the person's command or answer that asked for the task (`read:<message key>` for a message read later): a withdraw of it names it. */
@@ -337,12 +342,30 @@ export type TaskResult = {
   unreadQuestion?: unknown;
   /** Outcome `failed` on a person-only blocker (`FailedEnd.cannot`), kept for the reducer's `cannot` question. */
   cannot?: CannotBlock;
+  /** A review takeover's `do` (TaskTrigger.takeover): how it read the reviews, and what its proof found (TakeoverResult). */
+  takeover?: TakeoverResult;
   /**
    * `update`, `conflict` on the PR's branch: the default branch's head the branch holds after this try, which it held already
    * (`nothing-to-do`, at the start head) or the pushed merge commit holds (`pushed`).
    */
   mergedDefault?: string;
 };
+
+/**
+ * What a review takeover found (src/task/takeover.ts). `classification`: the reviews asked for concrete code changes, or object to
+ * the scope or design (`why`). For changes: the points they asked for, each proven or not with path:line evidence at `commit`, the
+ * head the proof read (the pushed head, or the start head when nothing needed a push), and `error` when the proof could not run.
+ */
+export type TakeoverResult = {
+  reviews: StandingReview[];
+  classification: "changes" | "objection";
+  why?: string;
+  points: TakeoverPoint[];
+  commit: string | null;
+  error?: string;
+};
+/** One requested change and its proof: `evidence` are the places at the head that show it made, each checked to exist there. */
+export type TakeoverPoint = { text: string; proven: boolean; evidence: { path: string; line: number }[]; why?: string };
 
 export type Task = {
   id: number;
