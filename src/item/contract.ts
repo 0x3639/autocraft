@@ -1158,6 +1158,12 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
   | { kind: "run-claimed"; taskId: number; runId: number; runner: string | null }
   | { kind: "run-ended"; taskId: number; runId: number }
   | { kind: "run-lost"; taskId: number; runId: number; layer: InfraLayer; error: string }
+  /**
+   * The sweep's correction of a task left running with no open run (src/item/sweep.ts): `runId` is its newest run, which ended
+   * (null: it has none). Applied only while that still holds, it ends the task's try as the runner layer's failure: the retry
+   * rule queues its next try or ends it.
+   */
+  | { kind: "task-stranded"; taskId: number; runId: number | null }
   | { kind: "merge-event"; event: MergeEvent }
   /**
    * An effect failed past its retries: a history line only; it never changes the state (design 3.6). A refused merge and a

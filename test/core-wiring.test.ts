@@ -15,7 +15,8 @@ import type { Exec } from "../src/github/git.ts";
 import { saveSettings, SETTINGS } from "../src/data/control/index.ts";
 import { effectsOf, ensureItemRow, statusCandidates, writeItemRow } from "../src/data/item/index.ts";
 import { layerHealthy } from "../src/effects/infra.ts";
-import { endRun, insertRun, insertTask, loadTask, moveTask } from "../src/data/task/index.ts";
+import { endRun, insertRun, insertTask, loadRun, loadTask, moveTask } from "../src/data/task/index.ts";
+import { reduceItem } from "../src/item/reduce.ts";
 import { enqueue, installEffectWriters } from "../src/effects/outbox.ts";
 import { coreWriters } from "../src/effects/writers.ts";
 import { replyRef } from "../src/discord/request-v2.ts";
@@ -107,6 +108,27 @@ test("a run whose end was written but whose event was lost still ends its task",
     assert.equal((await loadTask(db, task.id))?.state, "running");
     await taskStep(db, START, {}, { taskId: task.id });
     assert.notEqual((await loadTask(db, task.id))?.state, "running");
+  } finally {
+    await t.close();
+  }
+});
+
+test("a late end of a task's older run moves nothing while a newer run of the task is open", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const { db, item } = await startedPr(t);
+    const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, START);
+    assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: START }));
+    const older = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: START });
+    assert.ok(await endRun(db, older.id, { end: "outcome", outcome: "failed", why: "the session failed" }, { at: START }));
+    // The task was queued again without that end, and a Task Runner claimed it before the end's event arrived.
+    const at = "2026-12-01T08:40:00.000Z";
+    const newer = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: at });
+    await reduceItem(db, { item, at, kind: "run-ended", taskId: task.id, runId: older.id });
+    const after = await loadTask(db, task.id);
+    assert.equal(after?.state, "running", "the newer run's try goes on");
+    assert.equal(after?.tries, task.tries, "the older run's failure is not counted again");
+    assert.equal((await loadRun(db, newer.id))?.endedAt, null);
   } finally {
     await t.close();
   }
