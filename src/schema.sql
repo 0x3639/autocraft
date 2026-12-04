@@ -970,6 +970,7 @@ CREATE TABLE IF NOT EXISTS remote_calls (
   state TEXT NOT NULL,                -- queued | leased | done | failed
   items TEXT NOT NULL DEFAULT '[]',   -- JSON [{repo, number}]: eligibility and the lease title
   repo TEXT,                          -- the job's repo: queue fairness and eligibility
+  repos TEXT,                         -- a discord.* call: JSON list of the repos a Task Runner's user needs write permission on (the private repos its data comes from); NULL: its items' repos and its job's repo
   class INTEGER NOT NULL DEFAULT 0,   -- queue class, as model_waits
   level INTEGER NOT NULL DEFAULT 2,   -- urgency band, as model_waits
   since INTEGER NOT NULL,             -- when the call was made

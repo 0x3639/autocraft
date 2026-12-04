@@ -10,7 +10,8 @@ import { FOREIGN_WARN_MS } from "./github/allowed-owners.ts";
 import { PROBE_HEADERS } from "./health.ts";
 import { CALLER_STALE_MS } from "./remote/room.ts";
 import { NO_TAKER_MS } from "./remote/takers.ts";
-import { interactiveSlotsOf } from "./remote/interactive-slots.ts";
+import { slotsOf } from "./remote/interactive-slots.ts";
+import { skipsIn, taskOfStep } from "./remote/my-tasks.ts";
 import { acceptedModels, familyOf } from "./remote/mode.ts";
 import { envVar } from "./env.ts";
 import type { Db } from "./db/index.ts";
@@ -556,19 +557,26 @@ async function remoteNoTakerCheck({ f }: CheckCtx): Promise<Check[]> {
 
 const READINESS_WORDS: Record<string, string> = { "quota-held": "holding for its reserve", paused: "paused", "cooled-off": "cooling off", "sandbox-failed": "failing its sandbox check", "version-refused": "too old to run calls", "harness-missing": "missing its model tool", failing: "failing", "login-refresh": "waiting for its Claude login to refresh" };
 
-/** Whether a Task Runner can take Discord calls now, from the operators' runner rows, and when not, why. */
+/**
+ * Whether a Task Runner can take Discord calls now, from the runner rows of maintainers and operators, and when not, why. A runner
+ * counts when its user has Interactive slots (slotsOf) and settings that let it take a Discord call: not Manual only, Other ticked
+ * in My tasks (a Discord call's task), every item (a Discord call is about no item, or one nobody started).
+ */
 async function takersOf(db: Db, rows: TakerRow[], nowMs: number): Promise<{ ready: boolean; why: string | null }> {
   const accepted = await acceptedModels(db);
-  const withSlots = rows.filter((r) => interactiveSlotsOf(r.slots ?? undefined, r.role as never) > 0);
+  const withSlots = rows.filter((r) => slotsOf(r.settings, r.role) > 0);
+  const setting = (r: TakerRow): string | null => r.settings.manualOnly ? "set to Manual only"
+    : skipsIn(r.settings.skipTasks).has(taskOfStep("discord-signal")) ? "set to skip Other tasks"
+    : r.settings.taskItems !== "all" ? "set to take only some items" : null;
   const offersSmall = (models: string | null): boolean => {
     try { const m = JSON.parse(models ?? "{}") as Record<string, unknown>; return typeof m.small === "string" && familyOf(m.small, accepted.small) !== null; } catch { return false; }
   };
-  const state = (r: TakerRow): string => r.reported_at === null || Number(r.reported_at) < nowMs - STATUS_FRESH_MS ? "not connected"
+  const state = (r: TakerRow): string => setting(r) ?? (r.reported_at === null || Number(r.reported_at) < nowMs - STATUS_FRESH_MS ? "not connected"
     : r.cooled ? READINESS_WORDS["cooled-off"]! : r.readiness !== "ready" ? (READINESS_WORDS[r.readiness ?? ""] ?? "not ready") + (r.readiness === "quota-held" && r.until ? ` until ${r.until.slice(11, 16)} UTC` : "")
-    : !offersSmall(r.models) ? "offering no small-tier model" : "ready";
+    : !offersSmall(r.models) ? "offering no small-tier model" : "ready");
   const states = withSlots.map(state);
   if (states.includes("ready")) return { ready: true, why: null };
-  const why = !withSlots.length ? "no operator's Task Runner has Interactive slots"
+  const why = !withSlots.length ? "no Task Runner has Interactive slots"
     : `${withSlots.length} Task Runner${withSlots.length === 1 ? " has" : "s have"} Interactive slots, ${states.length === 1 ? "and it is" : "but they are"} ${[...new Set(states)].join(" / ")}`;
   return { ready: false, why };
 }
@@ -580,8 +588,8 @@ export async function interactiveTakers(db: Db, nowMs: number): Promise<{ applie
 }
 
 /**
- * With Discord configured, Discord calls run only in operators' Interactive slots (src/remote/interactive-slots.ts)
- * on a Task Runner that is ready and offers the small tier. Warns when none can take them now, or when a Discord call has waited
+ * With Discord configured, Discord calls run in the Interactive slots (src/remote/interactive-slots.ts) of any maintainer's or
+ * operator's Task Runner whose settings take them (takersOf), when it is ready and offers the small tier. Warns when none can take them now, or when a Discord call has waited
  * past THRESHOLDS.interactiveWaitMs (claims failing although a taker looks ready). The text names no login.
  */
 async function interactiveNoTakerCheck({ db, nowMs, f }: CheckCtx): Promise<Check[]> {
