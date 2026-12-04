@@ -50,6 +50,8 @@ export type ReduceDeps = {
   insertTask: typeof taskData.insertTask;
   loadTask: typeof taskData.loadTask;
   loadRun: typeof taskData.loadRun;
+  /** For a run's end and the sweep's correction: the task's newest run, which alone may end its try. */
+  newestRunOf: typeof taskData.newestRunOf;
   /** For a run's end: the task's progress stops before it (whether one went on, and one its next run goes on from). */
   taskStops: typeof taskData.taskStops;
   moveTask: typeof taskData.moveTask;
@@ -113,7 +115,7 @@ export const REDUCE_DEPS: ReduceDeps = {
   lockItemRow: itemData.lockItemRow, ensureItemRow: itemData.ensureItemRow, writeItemRow: itemData.writeItemRow,
   itemsWaitingOn: itemData.itemsWaitingOn, itemsInStates: itemData.itemsInStates, itemsWithOpenQuestion: itemData.itemsWithOpenQuestion, waitsDue: itemData.waitsDue, eventApplied: itemData.eventApplied,
   insertEventLine: itemData.insertEventLine, insertTask: taskData.insertTask,
-  loadTask: taskData.loadTask, loadRun: taskData.loadRun, taskStops: taskData.taskStops, moveTask: taskData.moveTask, insertRun: taskData.insertRun,
+  loadTask: taskData.loadTask, loadRun: taskData.loadRun, newestRunOf: taskData.newestRunOf, taskStops: taskData.taskStops, moveTask: taskData.moveTask, insertRun: taskData.insertRun,
   itemKindOf: mirrorKind,
   loadFacts, headAccepted, droppedPushes, resolutionBranches, carFixesEnded, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
   tripForPostMerge, liftMergeBreakers,
@@ -169,9 +171,13 @@ async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: strin
   return out;
 }
 
-/** Applies one item event to its item in one transaction. An event whose key was applied before changes nothing. */
-export async function reduceItem(db: Db, event: ItemEvent, deps?: Partial<ReduceDeps>): Promise<Reduced> {
-  return await step(db, event.item, event.at, event, event.kind, depsOf(deps));
+/**
+ * Applies one item event to its item in one transaction. An event whose key was applied before changes nothing. With
+ * `afterCommit: "background"` (a person's command, who waits for the answer) it returns once the transaction committed, and what
+ * the commit queued (re-checks of other items, the step's late reads) runs after it (Db.settled).
+ */
+export async function reduceItem(db: Db, event: ItemEvent, deps?: Partial<ReduceDeps>, o?: { afterCommit?: "background" }): Promise<Reduced> {
+  return await step(db, event.item, event.at, event, event.kind, depsOf(deps), undefined, true, o?.afterCommit);
 }
 
 /** Re-runs next() for one item with no new event (re-checks and the sweep). `event` names the re-check in the history line. */
@@ -231,6 +237,11 @@ export type ApplyCtx = {
   end?: RunEnd | null;
   /** For a run's end: the task's start head was accepted (I8). Absent: only when it is the row's accepted head itself. */
   startAccepted?: boolean;
+  /**
+   * For a run's end and a stranded task: the task's newest run (null: none). An end applies only to the newest run of a running
+   * task, so an end sent late or again never moves a task the sweep corrected or a runner claimed since. Absent: not checked.
+   */
+  newest?: { id: number; open: boolean } | null;
   /** For a run's end: the task's progress stops before this run (src/data/task/stops.ts). Absent: none. */
   stops?: taskData.TaskStops | null;
   /** For an answer: the task its question's cause names (a failed-twice question's task). */
@@ -465,7 +476,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
     case "run-ended": {
       const task = ctx.task;
       const end = ctx.end;
-      if (!task || !end || !LIVE.includes(task.state)) break;
+      if (!task || !end || !endsTry(task, event.runId, ctx.newest)) break;
       onRunEnd(it, task, end, triesOf(f, task), event.at, fns, ctx.startAccepted ?? (task.headAtStart !== null && task.headAtStart === row0.acceptedHead), ctx.stops ?? NO_STOPS, prDefaultHead(f), carryCtx(f));
       // A ci-fix for a batch the PR failed alone in that found nothing of the PR's to fix (notThePrs, or nothing to do): the
       // batch is set aside once per head (no ci-fix try counted at it before), so the queue tests the PR again. A second one
@@ -479,8 +490,17 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
     }
     case "run-lost": {
       const task = ctx.task;
-      if (!task || !LIVE.includes(task.state)) break;
+      if (!task || !endsTry(task, event.runId, ctx.newest)) break;
       onRunEnd(it, task, { end: "infra", layer: event.layer, error: event.error }, triesOf(f, task), event.at, fns, false, ctx.stops ?? NO_STOPS, prDefaultHead(f), carryCtx(f));
+      break;
+    }
+    // A task the sweep found running with no open run: its try ended on the runner layer, and the retry rule queues the next
+    // one in a fresh session (or ends the task), so the item shows that wait or that run. Only while that still holds.
+    case "task-stranded": {
+      const task = ctx.task;
+      const newest = ctx.newest ?? null;
+      if (!task || task.state !== "running" || newest?.open || (newest?.id ?? null) !== event.runId) break;
+      onRunEnd(it, task, { end: "infra", layer: "runner", error: "the task was running with no run; the sweep ended its try" }, triesOf(f, task), event.at, fns, false, NO_STOPS, prDefaultHead(f), carryCtx(f));
       break;
     }
     case "merge-event": {
@@ -600,6 +620,10 @@ function liveList(f: Facts | null): Task[] {
   if (!f) return [];
   return [...(f.live.pushing ? [f.live.pushing.task] : []), ...f.live.readOnly.map((l) => l.task)];
 }
+
+/** Whether run `runId`'s end ends the task's try: the task runs, and the run is its newest (when `newest` was read). */
+const endsTry = (task: Task, runId: number, newest: { id: number } | null | undefined): boolean =>
+  task.state === "running" && (newest === undefined || newest?.id === runId);
 
 const cancelMove = (id: number, at: string): TaskMove => ({ id, from: LIVE, patch: { state: "cancelled", at } });
 
@@ -1126,12 +1150,15 @@ function dryDeps(d: ReduceDeps): ReduceDeps {
  *
  * A re-check (no event) or a READ_FIRST event first runs on a read snapshot, without the write lock: most of them (the sweep,
  * re-check keys, due waits, repeated CI readings) change nothing, and those end there. One that would write runs again in the write transaction, on facts read there.
+ *
+ * With `afterCommit` "background" (a command) the step returns once its transaction committed: what the commit queued (the
+ * late reads and the step they start, the re-checks its emits apply, a stopped task's gate build cancel) may run after it.
  */
 function step(...args: Parameters<typeof stepNow>): Promise<Reduced> {
   return section(`reduce ${itemId(args[1])}`, () => stepNow(...args));
 }
 
-async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | null, lineKind: EventKind, d: ReduceDeps, pins?: ReadonlyMap<string, string | null>, again = true): Promise<Reduced> {
+async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | null, lineKind: EventKind, d: ReduceDeps, pins?: ReadonlyMap<string, string | null>, again = true, afterCommit?: "background"): Promise<Reduced> {
   // An event applied before changes nothing (a reading sent again, an inbox row left behind): found by one read outside a
   // transaction, it ends here, before the prefetches and the write lock; only then is the row read, for the answer. The locked
   // run checks again for one applied in between.
@@ -1181,7 +1208,11 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     // 1. The event's intent.
     let task: Task | null = null;
     let end: RunEnd | null = null;
-    if (event?.kind === "run-ended" || event?.kind === "run-lost") task = await d.loadTask(db, event.taskId);
+    let newest: { id: number; open: boolean } | null = null;
+    if (event?.kind === "run-ended" || event?.kind === "run-lost" || event?.kind === "task-stranded") {
+      task = await d.loadTask(db, event.taskId);
+      newest = await d.newestRunOf(db, event.taskId);
+    }
     if (event?.kind === "run-ended") end = (await d.loadRun(db, event.runId))?.end ?? null;
     const stops = task && (event?.kind === "run-ended" || event?.kind === "run-lost") ? await d.taskStops(db, task.id, event.runId) : null;
     const dropped = event?.kind === "head-moved" && !event.own && original.kind === "pr" ? await d.droppedPushes(db, original, event.head) : null;
@@ -1192,7 +1223,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     const q0 = facts0.question;
     const causeTask = event?.kind === "answer" && q0?.id === event.questionId && q0.cause.kind === "failed-twice" ? await d.loadTask(db, q0.cause.taskId) : null;
     const tracked = event?.kind === "command" || event?.kind === "answer" ? await d.trackedRepos(db) : undefined;
-    let it = event ? applyIntent(original, event, { facts: facts0, task, end, startAccepted, stops, causeTask, dropped, fns: d, ...(tracked ? { tracked } : {}) }) : blank(original);
+    let it = event ? applyIntent(original, event, { facts: facts0, task, end, newest, startAccepted, stops, causeTask, dropped, fns: d, ...(tracked ? { tracked } : {}) }) : blank(original);
     let wrote = false;
     if (event?.kind === "answer" && !it.refused) {
       const answered = await d.answer(db, event.questionId, event.by, event.text, event.commands ?? []);
@@ -1454,7 +1485,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
   const out = await db.write(async () => {
     db.afterCommit(after);
     return await apply(d);
-  }, { locks: [itemDomain(item)] });
+  }, { locks: [itemDomain(item)], ...(afterCommit ? { afterCommit } : {}) });
   noteStep(lineKind, appliedBefore ? "applied" : "locked", out.changed);
   return out;
 }

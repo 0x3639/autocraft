@@ -1,7 +1,7 @@
 // next(facts): the one pure, total decision for an item (design 2.7 for a PR, 2.8 for an issue). Every path returns one of
 // the five Next variants (I6); nothing here reads a clock other than `facts.now` or writes anything.
 import {
-  AUTO_RULE, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, INFRA_RECHECK_MS, OFF_DEFAULT_MOVES, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, runsAs, startedByPerson, triesKey,
+  AUTO_RULE, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, INFRA_RECHECK_MS, infraRetryMs, OFF_DEFAULT_MOVES, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, runsAs, startedByPerson, triesKey,
   type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type LinkRule, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type OffDefaultPin, type Part, type Pause, type RepinFacts,
   type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type Wait, type WaitKind,
 } from "./contract.ts";
@@ -662,9 +662,14 @@ function layersOf(kind: TaskKind): InfraLayer[] {
  * otherwise `runner` (the requester's own runner for a person's task, else the item's route), until a runner claims it.
  * `"harness"` for a harness kind (HARNESS_KINDS) that nothing holds: the reducer claims it at once. Pure.
  *
- * Past the last infra retry the task waits `infra` while the failing layer is unhealthy, and, when its health check finds
- * nothing wrong, until INFRA_RECHECK_MS after the last failure or until new code is deployed; then it is tried again. A last end
- * on AutoCraft's own fault (Tries.lastFault) waits `infra` on `harness` at once while it stands, which only new code (a deploy) clears.
+ * Past the last infra retry the task waits `infra` on the layer it last failed on while that layer's stored health check fails.
+ * Once it passes, a layer with a stored check (Facts.layerChecks) holds the task until both its backoff after the last failure
+ * has ended (infraRetryMs, longer for each repeat) and its check passed after that failure (for the workspace and pod layers, a
+ * workspace that got ready since also counts, readySince): the layer answers again, so the task runs again with its failure
+ * count kept. A layer with no stored check (runner, call, or no checks at all) is tried again INFRA_RECHECK_MS after the last
+ * failure (or once a workspace got ready, as above). New code deployed since the last failure tries again at once. A last
+ * end on AutoCraft's own fault (Tries.lastFault) waits `infra` on `harness` at once while it stands, which only new code (a
+ * deploy) clears.
  */
 export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness" {
   const f = facts;
@@ -678,14 +683,28 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
   // infra. AutoCraft's own fault has no backoff series: the task waits until a deploy releases it.
   const failures = Math.max("infraFailures" in task ? task.infraFailures : 0, tries?.infra ?? 0);
   if (tries?.lastFault) {
-    if (f.infra.harness) return infraWait(f, "harness", id, "AutoCraft's own fault; a deploy re-checks it");
+    if (f.infra.harness) return infraWait(f, "harness", id, "AutoCraft's own fault; a deploy re-checks it", { ends: "deploy" });
   } else if (failures >= INFRA_FAILURES_MAX) {
     const layer = tries?.lastLayer ?? "runner";
+    if (f.infra[layer]) return infraWait(f, layer, id, "Its health check fails");
     // New code deployed since the last failure tries again at once: the failure may have been its own (owner unknown, a ref it
     // could not fetch). Its tries under the old code still do not count.
-    const newCode = tries?.lastEndedAt !== undefined && f.released !== undefined && f.released > tries.lastEndedAt;
-    const recent = tries?.lastEndedAt && !newCode ? Date.parse(f.now) - Date.parse(tries.lastEndedAt) < INFRA_RECHECK_MS && !readySince(f, layer, tries.lastEndedAt) : false;
-    if (f.infra[layer] || recent) return infraWait(f, layer, id, f.infra[layer] ? "Its health check fails" : `${failures} infra failures at this head`);
+    const last = tries?.lastEndedAt;
+    const newCode = last !== undefined && f.released !== undefined && f.released > last;
+    if (last !== undefined && !newCode) {
+      const check = f.layerChecks?.[layer];
+      const error = `${failures} infra failures at this head`;
+      const nowMs = Date.parse(f.now), lastMs = Date.parse(last);
+      if (!check) {
+        const until = lastMs + INFRA_RECHECK_MS;
+        if (nowMs < until && !readySince(f, layer, last)) return infraWait(f, layer, id, error, { ends: "time", until: iso(until) });
+      } else {
+        const until = lastMs + infraRetryMs(failures);
+        const answered = (check.healthy && Date.parse(check.at) > lastMs) || readySince(f, layer, last);
+        // Once the backoff has ended the wait names no time: only the layer's answer ends it.
+        if (nowMs < until || !answered) return infraWait(f, layer, id, error, { ends: "check", ...(nowMs < until && { until: iso(until) }) });
+      }
+    }
   }
   const unhealthy = layersOf(task.kind).find((l) => f.infra[l]);
   if (unhealthy) return infraWait(f, unhealthy, id, "Its health check fails");
@@ -711,7 +730,7 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
   // A read-only task leaves one slot free for pushing tasks; the workspace that frees a slot re-checks both (capacity-freed).
   if (!(task.pushes ? f.pods.workspace : f.pods.readOnly ?? f.pods.workspace)) {
     const ref = refs.pool("workspace", f.item.repo);
-    return { kind: "pod", ref, since: since(f, "pod", ref), detail: { pool: "workspace", ...(f.pods.unhealthy ? { unhealthy: f.pods.unhealthy } : {}) } };
+    return { kind: "pod", ref, since: since(f, "pod", ref), detail: { pool: "workspace", ...(f.pods.unhealthy ? { unhealthy: f.pods.unhealthy } : {}), ...(f.pods.volumes ? { volumes: f.pods.volumes } : {}) } };
   }
   if (HARNESS_KINDS.includes(task.kind)) return "harness";
   // runner: a person's `do` goes to their own runner (or a question on another user's Interactive slots, which ownRunners
@@ -1426,8 +1445,13 @@ function requestBuild(f: PrFacts, b: BuildCheck): Next {
 
 const iso = (ms: number): string => new Date(ms).toISOString();
 
-function infraWait(f: Facts, layer: HealthLayer, taskId: number | undefined, error: string): Wait {
-  return { kind: "infra", ref: layer, since: f.infra[layer] ?? since(f, "infra", layer), detail: { layer, taskId, error } };
+/** On the pod or workspace layer, a stalled volume provisioner (PodFacts.volumes) is named: the wait is for build volumes. */
+function infraWait(f: Facts, layer: HealthLayer, taskId: number | undefined, error: string, o?: { ends: "check" | "deploy" | "time"; until?: string }): Wait {
+  const volumes = (layer === "pod" || layer === "workspace") && f.pods.volumes ? { volumes: f.pods.volumes } : {};
+  return {
+    kind: "infra", ref: layer, since: f.infra[layer] ?? since(f, "infra", layer),
+    detail: { layer, taskId, error, ...volumes, ...(o && { ends: o.ends }), ...(o?.until !== undefined && { until: o.until }) },
+  };
 }
 
 function pausedWait(f: Facts, p: Pause): PausedWait {

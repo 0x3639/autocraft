@@ -82,9 +82,19 @@ export function reviewedOf(f: Facts | null): Reviewed | undefined {
 /** Commands in an issue review's recommendation that say not to implement it now, whatever else it names. */
 const STOPS_IMPLEMENT: ReadonlySet<Command["word"]> = new Set(["close", "backlog", "hold", "ask-author", "release"]);
 
+/**
+ * An issue review's recommendation as one decision: beside an `implement` or `plan`, a `close` only says the issue ends when the
+ * work does, which the merged pull request does anyway, so it is dropped; a yes then never closes an issue it starts work on.
+ * Everything else is kept as it is.
+ */
+export function issueDecision(commands: readonly Command[]): Command[] {
+  const works = commands.some((c) => c.word === "implement" || c.word === "plan");
+  return works ? commands.filter((c) => c.word !== "close") : [...commands];
+}
+
 /** The implement an issue review's recommendation runs, or null when it recommends anything else (`review and implement`). */
 export function recommendedImplement(rec: Recommendation | null | undefined): Extract<Command, { word: "implement" }> | null {
-  const commands = rec?.commands ?? [];
+  const commands = issueDecision(rec?.commands ?? []);
   const implement = commands.find((c): c is Extract<Command, { word: "implement" }> => c.word === "implement");
   return implement && !commands.some((c) => STOPS_IMPLEMENT.has(c.word)) ? implement : null;
 }
@@ -126,8 +136,9 @@ const WORK: ReadonlySet<Command["word"]> = new Set(["fix", "drop", "do", "implem
 export function expandAnswer(commands: readonly Command[], q: Question | null): Command[] {
   if (!q) return commands.filter((c) => c.word !== "yes");
   // A proposal is the router's reading of a person's own message: its instructions are their words. Any other recommendation is
-  // a model's, so its instructions are chosen, not said (Command `chosen`).
-  const rec = proposalOf(q) ? q.recommendation : q.recommendation.map(chosen);
+  // a model's, so its instructions are chosen, not said (Command `chosen`), and it is read as one decision (issueDecision), as
+  // questions stored before reviews were read that way still hold a close beside the work.
+  const rec = proposalOf(q) ? q.recommendation : issueDecision(q.recommendation).map(chosen);
   const out = commands.flatMap((c) => (c.word === "yes" ? rec : [c]));
   const deciding = commands.filter((c) => c.word !== "weight" && c.word !== "after");
   if (q.kind === "recommendation" && !proposalOf(q) && deciding.length === 1 && deciding[0]!.word === "merge") return [...rec.filter((c) => WORK.has(c.word)), ...out];
@@ -626,6 +637,10 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           ...(c.reason?.as === "duplicate" ? { duplicateOf: c.reason.of } : {}),
           ...(c.comment ? { comment: `${by.login}: ${c.comment}` } : {}),
         });
+        // A closed item has no goal work: nothing is left for next() to start behind the close.
+        r.goal = null;
+        r.afterReview = null;
+        r.approved = null;
         clearWork();
         lines.push(c.reason?.as === "duplicate"
           ? t("Closing as a duplicate of {of}, as {login}.", { of: `${c.reason.of.repo}#${c.reason.of.number}`, login: by.login })
