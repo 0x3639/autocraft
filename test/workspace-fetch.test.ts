@@ -13,7 +13,7 @@ import { createEnv } from "../src/build/envs.ts";
 import type { ExecOptions, ExecResult, KPod, KubeApi } from "../src/build/kube-api.ts";
 import { WorkspaceSession } from "../src/build/workspace-tools.ts";
 import { createWorkspace, getWorkspace, moveWorkspace } from "../src/build/workspaces.ts";
-import { seedFetchNeed, seedFetchWait, startSeedFetch, touchesCargoLock } from "../src/build/workspace-fetch.ts";
+import { seedFetchIdle, seedFetchNeed, seedFetchWait, startSeedFetch, touchesCargoLock } from "../src/build/workspace-fetch.ts";
 import { fetchIfNeeded } from "../src/task/workspace.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
@@ -225,4 +225,20 @@ test("a cold tree with a Cargo.lock needs its crates fetched; one warm at the sa
   assert.ok(touchesCargoLock("diff --git a/crates/x/Cargo.lock b/crates/x/Cargo.lock\nnew file mode 100644\n--- /dev/null\n+++ b/crates/x/Cargo.lock\n"));
   assert.ok(!touchesCargoLock(readmeDiff), "a file that only mentions Cargo.lock is not one");
   assert.equal(await seedFetchNeed(db, warm, base, { lockChanged: touchesCargoLock(lockDiff) }), "fetch", "a checkpoint that changed a Cargo.lock needs a fetch");
+});
+
+test("before a reseed, the workspace's running seed fetch is waited for until it ends or passes its deadline", async () => {
+  const id = await workspace("mirrored");
+  const row = await startSeedFetch(db, Object.assign(Object.create(api), { createPod: () => new Promise(() => {}) }) as KubeApi, (await getWorkspace(db, id))!, "/work/src");
+  let idle = false;
+  const waiting = seedFetchIdle(db, id, { pollMs: 10 }).then(() => { idle = true; });
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(idle, false, "the fetch still runs");
+  await db.script(`UPDATE workspace_calls SET state = 'done', finished_at = '${new Date().toISOString()}' WHERE id = ${row}`);
+  await waiting;
+  assert.equal(idle, true);
+
+  const stuck = await workspace("mirrored");
+  await startSeedFetch(db, Object.assign(Object.create(api), { createPod: () => new Promise(() => {}) }) as KubeApi, (await getWorkspace(db, stuck))!, "/work/src");
+  await seedFetchIdle(db, stuck, { pollMs: 10, now: () => Date.now() + 60 * 60_000 });
 });

@@ -21,7 +21,7 @@
 // (adoptSeedFetches), which finds its fetch pod again when that still runs.
 import type { Db } from "../db/index.ts";
 import { envVar } from "../env.ts";
-import { holderId, mayTakeOver } from "./holder.ts";
+import { holderGone, holderId, mayTakeOver } from "./holder.ts";
 import type { ExecResult, KPod, KubeApi } from "./kube-api.ts";
 import { addWorkspaceCalls, loadEnvs, loadRunningSeeds, loadToolCalls, markCalls } from "../data/build/index.ts";
 import { envSettings } from "./envs.ts";
@@ -483,6 +483,21 @@ export async function seedFetchWait(db: Db, workspaceId: number, o: { pollMs?: n
   const w = await getWorkspace(db, workspaceId);
   const last = await lastSeedFetch(db, workspaceId);
   return last?.state === "failed" ? failureResult(seedFetchFailure(last.output, !!w && isNodeToolchain(w.toolchain))) : null;
+}
+
+/**
+ * Waits until no seed fetch of the workspace runs, before something replaces its tree (a reseed): the launcher starts the fetch of
+ * a rebuilt workspace in its own process, and its install, which no `ws` call stops, must not run under a reseed or beside the
+ * fetch that follows it. A row whose holder has exited is not waited for (adoptSeedFetches takes it over), nor one past its deadline.
+ */
+export async function seedFetchIdle(db: Db, workspaceId: number, o: { pollMs?: number; now?: () => number; stop?: () => Promise<void> } = {}): Promise<void> {
+  const now = o.now ?? Date.now;
+  for (;;) {
+    const row = (await loadRunningSeeds(db, [workspaceId])).find((r) => seedFetchDir(r.args) !== null && !(r.held_by !== null && holderGone(r.held_by)));
+    if (!row || (row.deadline_at !== null && row.deadline_at < new Date(now()).toISOString())) return;
+    await o.stop?.();
+    await new Promise((r) => setTimeout(r, o.pollMs ?? SEED_POLL_MS));
+  }
 }
 
 /** The workspace's latest seed fetch row: its state and output. */

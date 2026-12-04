@@ -11,7 +11,7 @@ import type { WorkspaceRow } from "../data/build/index.ts";
 import { updateSession } from "../data/task/index.ts";
 import { listEnvs, sessionEnvProblem } from "../build/envs.ts";
 import { guardedApi, inClusterApi, type KubeApi } from "../build/kube-api.ts";
-import { seedFetchNeed, startSeedFetch } from "../build/workspace-fetch.ts";
+import { seedFetchIdle, seedFetchNeed, startSeedFetch } from "../build/workspace-fetch.ts";
 import { availableToolchains, isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { READY_LIMIT_MS, SEED_LIMIT_MS, sourceArchive } from "../build/workspace-launch.ts";
 import {
@@ -141,6 +141,8 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
       seeded = await afterSeed(e, ready, at, seed.upstreams === true);
       break;
     }
+    // The launcher's fetch of a rebuilt workspace may still run: the reseed replaces the tree under its install, so it ends first.
+    await seedFetchIdle(db, id, { ...(e.now && { now: e.now }), ...(e.pollMs !== undefined && { pollMs: e.pollMs }), stop });
     let r: Awaited<ReturnType<typeof reseedWorkspace>>;
     try {
       r = await reseedWorkspace(db, e.api, id, at, await sourceArchive(repo, at), SEED_LIMIT_MS, now);
