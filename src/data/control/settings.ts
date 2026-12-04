@@ -115,6 +115,11 @@ export const SETTINGS = {
    * the pod until its idle time. Read at every launcher pass.
    */
   workspaceWaitPark: reg("workspace_wait_park", "bool", false, { live: true, owner: "build", shown: false }, (r) => r === "1"),
+  /**
+   * Whether a session's heavy shell commands run in build pods of their own on the workspace's volume (src/build/workspace-build.ts).
+   * "off" runs them in the workspace pod, raised in place to the build size (src/build/workspace-cpu.ts). Read at each command.
+   */
+  workspaceBuildPods: reg("workspace_build_pods", "bool", true, { live: true, owner: "build", shown: false }, (r) => r !== "off"),
   /** With workspace_wait_park: how long the workspace has been idle and its wait has lasted before it parks, in seconds. */
   workspaceWaitParkGraceSec: reg("workspace_wait_park_grace_sec", "int", 60, { live: true, owner: "build", shown: false }, (r) => intIn(r, 0, 3600, 60)),
   /**

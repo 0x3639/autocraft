@@ -9,7 +9,8 @@ import { test } from "node:test";
 import { insertRun, insertSession, insertTask, loadRun, loadTask, noteRun, sessionsOf, updateSession } from "../src/data/task/index.ts";
 import type { EarlierCall, SessionDeps, TurnRequest } from "../src/task/session.ts";
 import { LOST_REPLY_MESSAGE, runTask, sessionDeps } from "../src/task/session.ts";
-import type { KindModule, SessionReport, Task } from "../src/task/contract.ts";
+import { REPORT_LOST, type KindModule, type SessionReport, type Task } from "../src/task/contract.ts";
+import { InfraError } from "../src/effects/infra.ts";
 import type { Seed, WorkspaceDeps } from "../src/task/workspace.ts";
 import { writeSetting } from "../src/data/control/index.ts";
 import { reviewPasses } from "../src/task/review/variant.ts";
@@ -212,6 +213,7 @@ test("a review cut off while its passes run takes back their calls, asks none ag
   await writeSetting(db, "review_variant", JSON.stringify({ preset: "arm-c", specialists: { count: 2 }, parallel: true }));
   const seeds: string[] = [], turns: TurnRequest[] = [];
   let restores = 0;
+  const restoredAt: string[] = [];
   const workspace: WorkspaceDeps = {
     async workspaceFor(d, s, seed) {
       seeds.push(seed.ref!);
@@ -222,7 +224,8 @@ test("a review cut off while its passes run takes back their calls, asks none ag
     },
     async workspaceAsIs(_d, s, id) { return s.workspaceId === id && s.head ? { id, repo: s.item.repo, head: s.head } : null; },
     async placeInputs() {},
-    async restoreTree() { restores++; return true; },
+    async podCommit() { return "pod-commit"; },
+    async restoreTree(_d, _ws, base) { restores++; restoredAt.push(base); return true; },
     async readChange() { return null; },
     async releaseWorkspace() {},
   };
@@ -286,6 +289,7 @@ test("a review cut off while its passes run takes back their calls, asks none ag
   assert.equal(result?.passes?.calls.length, 3, "both passes and the integrator are on the record");
   assert.equal(result?.passes?.rejected, 1);
   assert.equal(restores, 1, "the tree the passes ran in is put back before the integrator, once");
+  assert.deepEqual(restoredAt, ["pod-commit"], "the pod's git holds its own commit, not the repository sha the workspace was seeded from");
   assert.equal((result?.passes as { treeChanged?: true } | undefined)?.treeChanged, true);
   await t.close();
 });
@@ -463,5 +467,34 @@ test("a resume its runner could never take starts a fresh session at once, and o
   assert.ok(asked[0]!.error?.startsWith(SESSION_FALLBACK_PREFIX), asked[0]!.error ?? "");
   assert.equal(firstCallId, String(ran), "the run's first call is the one that ran");
   assert.deepEqual((await db.all(db.k.selectFrom("remote_calls").select("error").where("state", "=", "failed"))).filter((c) => !c.error?.startsWith(SESSION_FALLBACK_PREFIX)), [], "no call failed");
+
+  // A report asked again of a session after a restart: neither fallback, since a fresh call holds neither the task nor the
+  // report. The report is lost, and the try ends on the runner layer with no fresh call queued.
+  const askAgain = async (resume: string): Promise<unknown> => {
+    const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "bob", helper: null }, callId: null, workspaceId: String(ws), claimedAt: now });
+    return await sessionDeps.turn({ db, session, task, run, workspace: { id: String(ws), repo: item.repo, head: HEAD }, prompt: LOST_REPLY_MESSAGE, resume, askAgain: true, readOnly: false, queued: async (id) => await noteRun(db, run.id, { callId: id }) })
+      .then(() => null, (e: unknown) => e);
+  };
+  const freshAfter = async (id: string) => await db.all(db.k.selectFrom("remote_calls").select("id").where("id", ">", Number(id)).where("parent_id", "is", null));
+  const reportLost = (e: unknown) => e instanceof InfraError && e.layer === "runner" && e.message.startsWith(REPORT_LOST);
+  const alice = await parent("alice", 60_000);
+  const refused = await askAgain(alice);
+  assert.ok(reportLost(refused), String(refused));
+  assert.deepEqual(await freshAfter(alice), [], "a session the runner could never resume is not asked in a fresh call");
+  const gone = await parent("bob", 10 * 60_000);
+  /** Bob's Task Runner claims until it has withdrawn the follow-up of the session it lost; it is offered nothing else. */
+  const withdraws = async (): Promise<void> => {
+    for (const deadline = Date.now() + 30_000; Date.now() < deadline;) {
+      const r = await claimCall(db, bob, { requestId: `ask-${Math.random().toString(36).slice(2, 12)}`, protocol: PROTOCOL_VERSION, helperVersion: "1.6.0", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus", mid: "sonnet", small: "haiku" }, sessions: [] }, async () => true);
+      assert.ok(!r.lease, "no call is offered");
+      const asked = await db.get(db.k.selectFrom("remote_calls").select("state").where("parent_id", "=", Number(gone)));
+      if (asked?.state === "failed") return;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    throw new Error("the follow-up was never withdrawn");
+  };
+  const [withdrawn] = await Promise.all([askAgain(gone), withdraws()]);
+  assert.ok(reportLost(withdrawn), String(withdrawn));
+  assert.deepEqual(await freshAfter(gone), [], "a session the runner no longer holds is not asked in a fresh call");
   await t.close();
 });

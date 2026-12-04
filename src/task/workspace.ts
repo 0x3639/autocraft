@@ -293,6 +293,13 @@ export async function restoreTree(db: Db, ws: WorkspaceRef, base: string, api?: 
   return was;
 }
 
+/** The commit the workspace's pod holds for its tree: the pod's git does not know the repository sha the archive was cut at. */
+export async function podCommit(db: Db, ws: WorkspaceRef): Promise<string> {
+  const row = await getWorkspace(db, Number(ws.id));
+  if (!row?.base_commit) throw new InfraError("workspace", `workspace ${ws.id} has no base commit, so its tree cannot be put back`);
+  return row.base_commit;
+}
+
 type DiffEntry = GateInput["diff"][number];
 /**
  * The change read from the pod: the commit and its diff, or why the change cannot be taken: `unusable`, which the session is
@@ -403,7 +410,9 @@ export type WorkspaceDeps = {
   /** The session's workspace as its tree is (`workspaceAsIs`); a fake without it has none to go on in. */
   workspaceAsIs?(db: Db, session: ItemSession, id: string): Promise<WorkspaceRef | null>;
   placeInputs(db: Db, ws: WorkspaceRef, input: SessionInput, files: InputFile[]): Promise<void>;
-  /** Puts the tree back at `base` and says whether it had changed (restoreTree); a fake without it has a tree nothing changes. */
+  /** The commit the pod's own git holds for the workspace's tree (its `base_commit`, not the repository sha it was archived from); throws an InfraError when there is none. A fake without it uses the seed's ref. */
+  podCommit?(db: Db, ws: WorkspaceRef): Promise<string>;
+  /** Puts the tree back at `base` (the pod's commit, podCommit) and says whether it had changed (restoreTree); a fake without it has a tree nothing changes. */
   restoreTree?(db: Db, ws: WorkspaceRef, base: string, changed?: () => Promise<void>): Promise<boolean>;
   readChange(db: Db, ws: WorkspaceRef, base: string, message: string): Promise<ReadChange | null>;
   /** Whether AutoCraft's clone of `repo` holds `commit` (a change readChange made, in this pod's clone); a fake without it holds every one. */
@@ -414,6 +423,7 @@ export const workspaceDeps: WorkspaceDeps = {
   workspaceFor: (db, s, seed, stop, run) => workspaceFor(db, s, seed, { db, api: clusterApi(db), log: (line) => console.log(line), ...(stop && { stop }) }, run),
   workspaceAsIs: (db, s, id) => workspaceAsIs(db, s, id),
   placeInputs: (db, ws, input, files) => placeInputs(db, ws, input, files),
+  podCommit: (db, ws) => podCommit(db, ws),
   restoreTree: (db, ws, base, changed) => restoreTree(db, ws, base, undefined, changed),
   readChange: (db, ws, base, message) => readChange(db, ws, base, message),
   hasChange: (repo, commit) => hasChange(repo, commit),

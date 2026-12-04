@@ -5,7 +5,7 @@ import { MARKER, QUEUE_EXACT, statusText } from "../src/prstatus/status.ts";
 
 const base: View = {
   item: { repo: "r", number: 7 }, kind: "pr", state: "waiting", label: "Waiting", line: "Waiting for CI.", headline: "Waiting for CI.", delayed: false, goal: "merge", fullReview: false,
-  weight: 5, reviewed: false, people: { startedBy: "ann", approvedBy: "ann", heldBy: null, answeredBy: null }, question: null, parts: [], task: null, queue: null, link: null, plan: null, planned: false, history: [],
+  weight: 5, reviewed: false, people: { startedBy: "ann", approvedBy: "ann", heldBy: null, answeredBy: null }, question: null, parts: [], task: null, queue: null, wait: null, link: null, plan: null, planned: false, history: [],
 };
 const o = { slug: "bot", base: null };
 
@@ -15,8 +15,14 @@ test("a place past the exact range does not change the comment, a place inside i
   assert.notEqual(at(1), at(2));
 });
 
+test("a move of the waiting task's place in its resource's queue does not change the comment", () => {
+  const at = (place: number) => statusText({ ...base, wait: { resource: "build", text: `Waiting for a build pod: #${place} of 31, all 80 busy.`, order: "Order: priority 0." } }, o);
+  assert.deepEqual(at(7), at(2));
+  assert.deepEqual(at(7), statusText(base, o));
+});
+
 test("an open question shows what a yes runs and how to answer", () => {
-  const v: View = { ...base, state: "asking", label: "Needs answer", question: { id: 1, kind: "recommendation", text: "Merge?", yesRuns: [{ word: "merge", fullReview: false }], yesLine: "merge", options: [] } };
+  const v: View = { ...base, state: "asking", label: "Needs answer", question: { id: 1, askedAt: "2026-12-01T00:00:00Z", kind: "recommendation", text: "Merge?", yesRuns: [{ word: "merge", fullReview: false }], yesLine: "merge", options: [] } };
   const s = statusText(v, o);
   assert.match(s.body, /@bot yes/);
   assert.ok(s.body.endsWith(MARKER));
