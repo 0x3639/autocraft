@@ -1,10 +1,11 @@
 // The one retry rule (design 3.5): infra failures 1–3 at a head retry after 1, 5, 15 minutes and do not count as tries; the
-// fourth is wait infra (a call given back by its bound Task Runner retries at once and counts as neither); a fault of AutoCraft's own (FaultEnd) waits for new code at once and counts as neither. Work
+// fourth is wait infra (a call given back by its bound Task Runner, or a report lost with its session after a restart, retries at
+// once and counts as neither); a fault of AutoCraft's own (FaultEnd) waits for new code at once and counts as neither. Work
 // failures start try 2 at once in a fresh session; two at one head ask failed-twice. A diff that could not be read backs off
 // on the infra series and its third failure at one head asks cannot. A session stopped at its progress limits
 // goes on once per task from its workspace; the task's next stop is a work failure. T1.7.
 import type { Tries } from "../item/contract.ts";
-import { DIFF_UNREAD_MAX, GIVEN_BACK, INFRA_BACKOFF_MS, INFRA_FAILURES_MAX, STOPS_CONTINUED_MAX, WORK_TRIES_MAX, type FailedEnd, type FaultEnd, type InfraEnd, type RetryDecision, type StoppedEnd, type UnreadEnd } from "./contract.ts";
+import { DIFF_UNREAD_MAX, GIVEN_BACK, INFRA_BACKOFF_MS, REPORT_LOST, INFRA_FAILURES_MAX, STOPS_CONTINUED_MAX, WORK_TRIES_MAX, type FailedEnd, type FaultEnd, type InfraEnd, type RetryDecision, type StoppedEnd, type UnreadEnd } from "./contract.ts";
 
 /**
  * The rule for a run that ended without a usable outcome: `end` is the run's end (outcome `failed`, infra, or a progress
@@ -22,7 +23,8 @@ export function retryRule(tries: Tries, end: FailedEnd | InfraEnd | StoppedEnd |
   }
   // A call its bound Task Runner gave back (the runner went offline, asleep or not ready) says nothing about the task or a layer:
   // it is bound again at once to a runner that can take it, without a backoff and without counting toward wait infra.
-  if (end.end === "infra" && end.layer === "runner" && end.error.startsWith(GIVEN_BACK)) return { type: "backoff", until: now, infraFailures: tries.infra };
+  // So is a report a restart lost whose session no longer holds it: the task tries again at once, from the item as it is.
+  if (end.end === "infra" && end.layer === "runner" && (end.error.startsWith(GIVEN_BACK) || end.error.startsWith(REPORT_LOST))) return { type: "backoff", until: now, infraFailures: tries.infra };
   if (end.end === "infra") {
     const n = tries.infra + 1;
     if (n >= INFRA_FAILURES_MAX) return { type: "infra", layer: end.layer, infraFailures: n };

@@ -4,7 +4,7 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { triesKey, type By, type ItemKey, type RouteRow, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
-import { GIVEN_BACK, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type RunEnd, type SessionLimit, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
+import { GIVEN_BACK, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type RunEnd, type SessionLimit, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
 import { isStopLayer, STOP_LAYERS, STOPPED_LAYERS, stopsOfRuns, wentOnOfLayer, type TaskStops } from "./stops.ts";
 
 const parse = <T>(text: string | null | undefined, fallback: T): T => {
@@ -287,8 +287,9 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     if (stopped && wentOnOfLayer(r.layer as string) === true) wentOn.set(taskId, before + 1);
     // A stop that could not go on ended the try as a failed one, which raised the task's `tries` as a failed end does.
     const countedStop = stopped && before >= STOPS_CONTINUED_MAX;
-    // A call its bound Task Runner gave back says nothing about the task or a layer (retry.ts): it never counts, also for runs before this rule.
-    const givenBack = r.end_kind === "infra" && r.layer === "runner" && String(r.error ?? "").startsWith(GIVEN_BACK);
+    // A call its bound Task Runner gave back, or a report lost with its session, says nothing about the task or a layer
+    // (retry.ts): it never counts, also for runs before this rule.
+    const givenBack = r.end_kind === "infra" && r.layer === "runner" && (String(r.error ?? "").startsWith(GIVEN_BACK) || String(r.error ?? "").startsWith(REPORT_LOST));
     if (r.end_kind === "infra" && !stopped && !own && !givenBack && (since === null || ended >= since) && !applying) {
       if (unread) e.unread = (e.unread ?? 0) + 1;
       else e.infra += 1;
@@ -546,6 +547,36 @@ export async function endedRunsOfRunningTasks(db: Db, o?: { taskId?: number }): 
     .where((eb: any) => eb.not(eb.exists(eb.selectFrom("task_runs as n").select(eb.lit(1).as("one")).whereRef("n.task_id", "=", "r.task_id").whereRef("n.id", ">", "r.id"))));
   if (o?.taskId !== undefined) sel = sel.where("r.task_id", "=", o.taskId);
   return (await q.all(sel.orderBy("r.id"))).map((r: unknown) => runOf(r as RunDbRow));
+}
+
+/** A task's newest run: its id and whether it is open; null when the task has none. */
+export async function newestRunOf(db: Db, taskId: number): Promise<{ id: number; open: boolean } | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("task_runs").select(["id", "ended_at"]).where("task_id", "=", taskId).orderBy("id", "desc").limit(1));
+  return r ? { id: Number(r.id), open: r.ended_at === null } : null;
+}
+
+/**
+ * Running tasks with no open run whose newest run ended before `endedBefore`, or that never had one: no executor ends them, and
+ * no end the reducer applied moved them (the sweep corrects them, src/item/sweep.ts). Each with its item and its newest run.
+ */
+export async function strandedTasks(db: Db, endedBefore: string): Promise<{ taskId: number; item: ItemKey; runId: number | null }[]> {
+  const q = queryDb(db);
+  const running = await q.all(q.k.selectFrom("main.tasks").select(["id", "repo", "number"]).where("state", "=", "running").orderBy("id"));
+  if (!running.length) return [];
+  const runs = await q.all(q.k.selectFrom("task_runs").select(["id", "task_id", "ended_at"]).where(kx.inList(db, "task_id", running.map((r) => Number(r.id)), "bigint")));
+  const newest = new Map<number, { id: number; endedAt: string | null }>();
+  for (const r of runs) {
+    const id = Number(r.id), taskId = Number(r.task_id);
+    if ((newest.get(taskId)?.id ?? -1) < id) newest.set(taskId, { id, endedAt: r.ended_at === null ? null : String(r.ended_at) });
+  }
+  const out: { taskId: number; item: ItemKey; runId: number | null }[] = [];
+  for (const t of running) {
+    const n = newest.get(Number(t.id));
+    if (n && (n.endedAt === null || n.endedAt >= endedBefore)) continue;
+    out.push({ taskId: Number(t.id), item: { repo: t.repo, number: Number(t.number) }, runId: n?.id ?? null });
+  }
+  return out;
 }
 export * from "./sessions.ts";
 export * from "./stops.ts";

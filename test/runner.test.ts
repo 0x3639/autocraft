@@ -23,7 +23,8 @@ const { STEPS } = await import("../src/runner/steps.ts");
 const { FAKE_TOKEN } = await import("./runner-steps.ts");
 const { inputHash } = await import("../src/runner/classify.ts");
 const { RUNNER_STOPPED, endJob } = await import("../src/runner/jobs.ts");
-const { noteStopping } = await import("../src/runner/lifecycle.ts");
+const { noteStopping, reclaimExpired, resumeJob } = await import("../src/runner/lifecycle.ts");
+const { claimJob } = await import("../src/data/jobs/index.ts");
 const { createToken } = await import("../src/dash/mcp/tokens.ts");
 const { claimCall, submitCall } = await import("../src/remote/calls.ts");
 const { PROTOCOL_VERSION } = await import("../src/remote/protocol.ts");
@@ -182,6 +183,36 @@ describe("runner", () => {
     assert.equal((await getJob(db, id)).error, RUNNER_STOPPED, "with no stop begun, a runner that is gone crashed");
   });
 
+  test("a runner start leaves a job another live process holds, with its work leases, and the runner takes it back once its lease runs out", async () => {
+    const at = new Date().toISOString();
+    const id = Number((await db.get(db.k.insertInto("jobs").values({ step: "test-echo", params: "{}", requested_by: "boss", requested_at: at, state: "running", started_at: at, held_by: "other-pod:1", held_until: new Date(Date.now() + 60_000).toISOString(), hold_epoch: 1 }).returning("id")))!.id);
+    await db.run(db.k.insertInto("work_leases").values({ key: `held:${id}`, job_id: id, step: "test-echo", taken_at: at }));
+    await new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 2000, log: () => {} }).recover();
+    assert.equal((await getJob(db, id)).state, "running", "a live holder keeps its job");
+    assert.equal((await db.all(db.k.selectFrom("work_leases").select("key").where("job_id", "=", id))).length, 1, "and its work leases");
+    const free = { skip: () => false, stop: () => {}, log: () => {} };
+    assert.deepEqual(await reclaimExpired(db, free), [], "a lease that has not run out is not taken back");
+    // The holder is gone and renews nothing: its lease runs out.
+    await db.run(db.k.updateTable("jobs").set({ held_until: new Date(Date.now() - 1000).toISOString() }).where("id", "=", id));
+    assert.deepEqual(await reclaimExpired(db, free), [id]);
+    const row = (await db.get(db.k.selectFrom("jobs").select(["state", "held_by", "crash_resumes"]).where("id", "=", id)))!;
+    assert.deepEqual([row.state, row.held_by, Number(row.crash_resumes)], ["queued", null, 1], "a lease that ran out is a crash resume");
+    assert.equal((await db.all(db.k.selectFrom("work_leases").select("key").where("job_id", "=", id))).length, 0);
+    await db.run(db.k.updateTable("jobs").set({ state: "cancelled" }).where("id", "=", id));
+  });
+
+  test("a process whose job lease another process took records no end for the job", async () => {
+    const at = new Date().toISOString();
+    const id = Number((await db.get(db.k.insertInto("jobs").values({ step: "test-echo", params: "{}", requested_by: "boss", requested_at: at, state: "queued" }).returning("id")))!.id);
+    const rules = { id, step: "test-echo", repo: null, number: null, cap: null, mutexSteps: [], logPath: join(dir, `job-${id}.log`) };
+    const first = (await claimJob(db, { ...rules, holder: "pod-a:1" }))!;
+    assert.ok(await resumeJob(db, id, "the worker stopped", "handover"));
+    const second = (await claimJob(db, { ...rules, holder: "pod-b:1" }))!;
+    assert.equal(await endJob(db, id, 0, null, null, false, { holder: "pod-a:1", epoch: first }), null);
+    assert.equal((await getJob(db, id)).state, "running", "the job runs on under its new holder");
+    assert.equal((await endJob(db, id, 0, null, null, false, { holder: "pod-b:1", epoch: second }))?.state, "done");
+  });
+
   test("a graceful stop resumes a job at the resume cap that only waits for a Task Runner to take its queued call, and fails one whose call runs", async () => {
     const mk = async (callState: string) => {
       const id = Number((await db.get(db.k.insertInto("jobs").values({ step: "test-echo", params: "{}", requested_by: "boss", requested_at: new Date().toISOString(), state: "running", started_at: new Date().toISOString(), resumes: 12 }).returning("id")))!.id);
@@ -246,7 +277,7 @@ describe("runner", () => {
     assert.equal((await check()).state, "ok");
     // A job whose end could not be recorded when its process exited.
     const left = Number((await db.get(db.k.insertInto("jobs").values({ step: "test-other", params: "{}", requested_by: "boss", requested_at: new Date().toISOString(), state: "running", started_at: new Date().toISOString() }).returning("id")))!.id);
-    (r as unknown as { unrecorded: Map<number, object> }).unrecorded.set(left, { code: 0, signal: null, spawnError: null });
+    (r as unknown as { unrecorded: Map<number, object> }).unrecorded.set(left, { e: { code: 0, signal: null, spawnError: null }, epoch: 0 });
     const broken = t.mock.method(db, "seqs", async () => { throw new Error("no such column"); });
     try {
       await requestCancel(db, job.id, "boss");

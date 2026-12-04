@@ -129,6 +129,7 @@ export async function enqueueCalls(db: Db, calls: NewCall[], now: number = Date.
           since: now, seen_at: now, queued_since: now, max_attempts: Math.max(1, c.maxAttempts), timeout_ms: (c.bundle.capSeconds ?? c.bundle.timeoutSeconds) * 1000, parent_id: c.parentId ?? null,
           sticky_login: parent?.user_login ?? null, reference_repo: c.referenceRepo ?? null, for_login: forLogin, bound_slot: boundSlot ? 1 : 0, lane,
           fallback_login: forLogin === null ? c.fallbackLogin ?? null : null, workspace_id: c.workspaceId ?? null,
+          repos: c.repos === undefined ? null : JSON.stringify([...new Set(c.repos)].sort()),
         };
       });
       const inserted: number[] = [];
@@ -197,12 +198,13 @@ export async function withdrawCalls(db: Db, rows: { id: number; reason: string }
 }
 
 /**
- * Withdraws the open calls of a job, or of every job except resuming ones, and finishes their runs. With `keepOpenRuns` (the job
+ * Withdraws the open calls of a job, or of every job except resuming ones and the jobs `exceptJobs`, and finishes their runs. With `keepOpenRuns` (the job
  * ended for the runner's sake, not its own) the calls open task runs wait on stay (openRunCall): the task's next job takes them.
  */
-export async function withdrawJobCalls(db: Db, reason: string, jobId?: number, o: { keepOpenRuns?: boolean } = {}): Promise<number> {
+export async function withdrawJobCalls(db: Db, reason: string, jobId?: number, o: { keepOpenRuns?: boolean; exceptJobs?: readonly number[] } = {}): Promise<number> {
   return (await withdrawWhere(db, reason, Date.now(), (eb) => eb.and([eb("state", "in", ["queued", "leased"]),
     jobId === undefined ? eb("job_id", "is not", null) : eb("job_id", "=", jobId), eb("job_id", "not in", resumingJobs(db)),
+    ...(o.exceptJobs?.length ? [inList(db, "job_id", [...o.exceptJobs], "bigint", true)] : []),
     ...(o.keepOpenRuns ? [eb.not(openRunCall(db, eb, "remote_calls.id"))] : [])]))).length;
 }
 
