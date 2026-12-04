@@ -11,6 +11,7 @@ import { LIVE_JOB_STATES } from "./fragments.ts";
 import { onMergePath, type Goal, type ItemKind } from "../../item/contract.ts";
 import type { TaskKind, TaskScope } from "../../task/contract.ts";
 import { hasFilter, nowIso, numberOf, octets, perItemOf, repoVisible } from "./sql.ts";
+import { holdUntil } from "./leases.ts";
 import type { CliJob, HiddenRepos, JobRow, JobState, LiveJob, LogCursor, NewJob, QueuedJob, RunningState } from "./types.ts";
 
 /** Longest a Task Runner caller may go unseen and still count as polling; the runner passes `CALLER_STALE_MS` of the remote protocol. */
@@ -151,11 +152,13 @@ function limitOf(params: string): number | null {
  * `number`, outside the repo count, and an `item` job also clashes with a job of its repo without a lane. A core `task` job is
  * one per `task`. Under the job queue's domain: under READ COMMITTED two claims whose rules clash would each find the other's
  * job still queued.
+ * The claim takes the job's lease for `holder` (src/data/jobs/leases.ts): `held_by`, `held_until` JOB_HOLD_MS ahead, and the next
+ * claim number, which it returns; null when no row changed.
  */
-export async function claimJob(db: Db, c: { id: number; step: string; repo: string | null; number: number | null; task?: number | null; lane?: string | null; cap: number | null; mutexSteps: string[]; logPath: string }): Promise<boolean> {
+export async function claimJob(db: Db, c: ClaimRules & { id: number; holder: string }): Promise<number | null> {
   const q = queryDb(db);
   const running = (eb: kx.AnyEb, alias: string): any => (kx.schemaEb(eb) as any).selectFrom(`jobs as ${alias}`).where(`${alias}.state`, "=", "running");
-  const [res] = await jobsBatch(db, [q.k.updateTable("jobs").set({ state: "running", started_at: nowIso(), log_path: c.logPath })
+  const [res] = await jobsBatch(db, [q.k.updateTable("jobs").set((eb) => ({ state: "running", started_at: nowIso(), log_path: c.logPath, held_by: c.holder, held_until: holdUntil(), hold_epoch: eb("hold_epoch", "+", 1) }))
     .where("id", "=", c.id).where("state", "=", "queued")
     .where((eb) => {
       // The claimed row's own step and repo, not values: the batch's text carries no job parameters.
@@ -183,8 +186,47 @@ export async function claimJob(db: Db, c: { id: number; step: string; repo: stri
       }
       if (c.mutexSteps.length) conds.push(eb.not(eb.exists(running(eb, "m").where("m.step", "in", c.mutexSteps).select(eb.lit(1).as("one")))));
       return eb.and(conds);
-    })]);
-  return res!.changes > 0;
+    }).returning("hold_epoch")]);
+  const row = res!.rows[0];
+  return row ? Number(row.hold_epoch) : null;
+}
+
+/**
+ * What claimJob checks of a job beside its row: its step, repo, item, task and lane, its step's repo cap and mutex steps, and the
+ * log file it gets.
+ */
+export type ClaimRules = { step: string; repo: string | null; number: number | null; task?: number | null; lane?: string | null; cap: number | null; mutexSteps: string[]; logPath: string };
+
+/** A queued job as claimReady offers it to its caller's rules. */
+export type ReadyJob = Pick<QueuedJob, "id" | "step" | "repo" | "params" | "requested_by" | "resumes">;
+
+/** How many queued rows claimReady looks at for each job it may claim: some of them are blocked by a job that runs. */
+const READY_SCAN = 4;
+
+/**
+ * Claims up to `limit` queued jobs for `holder`, oldest first, in one transaction under the job queue's domain. On Postgres the
+ * queued rows are read `FOR UPDATE SKIP LOCKED`, so a row another transaction holds is passed over, not waited for; SQLite runs
+ * every write alone and reads them plainly. `rules` gives each row's ClaimRules, or null to leave it queued (a step this
+ * process does not run); each row then takes claimJob's guarded update, which applies its block rules and takes its lease, so a
+ * row a claim earlier in the same transaction blocks stays queued. Returns the jobs claimed with their claim numbers.
+ */
+export async function claimReady(db: Db, o: { holder: string; limit: number; rules: (job: ReadyJob) => ClaimRules | null }): Promise<(ReadyJob & { epoch: number })[]> {
+  if (o.limit <= 0) return [];
+  const q = queryDb(db);
+  return await jobsWrite(db, async () => {
+    const rows = await q.all(q.k.selectFrom("jobs").select(["id", "step", "repo", "params", "requested_by", "resumes"]).where("state", "=", "queued")
+      .orderBy("id").limit(o.limit * READY_SCAN).$if(db.dialect === "postgres", (b) => b.forUpdate().skipLocked()));
+    const out: (ReadyJob & { epoch: number })[] = [];
+    for (const r of rows) {
+      if (out.length >= o.limit) break;
+      const job: ReadyJob = { id: Number(r.id), step: r.step, repo: r.repo, params: r.params, requested_by: r.requested_by, resumes: Number(r.resumes) };
+      const rules = o.rules(job);
+      if (!rules) continue;
+      const epoch = await claimJob(db, { ...rules, id: job.id, holder: o.holder });
+      if (epoch !== null) out.push({ ...job, epoch });
+    }
+    return out;
+  });
 }
 
 /**
