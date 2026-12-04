@@ -15,7 +15,7 @@ import {
   ArgError, checkArgs, cutMiddle, FILE_MAX_BYTES, GLOB_LIMIT, IMAGE_EDGE, IMAGE_MAX_BYTES, imageMime, imageSize, isToolName, OUTPUT_CAP, podPath,
   READ_LINE_CHARS, seconds, SESSION_IMAGES, SRC_ROOT, TOOL_DEFINITIONS, WORK_ROOT, type Args, type Rect, type WorkspaceToolName,
 } from "./workspace-tool-specs.ts";
-import { adoptSeedFetches, DEPENDENCIES_CALL_MS, fetchDependencies, latestSeedFetch, NEEDS_DEPENDENCIES, NO_MIRROR_NOTE, seedFetchWait } from "./workspace-fetch.ts";
+import { adoptSeedFetches, DEPENDENCIES_CALL_MS, fetchDependencies, latestSeedFetch, NEEDS_DEPENDENCIES, NO_MIRROR_NOTE, seedFetchWait, STILL_FETCHING } from "./workspace-fetch.ts";
 import { READY_LIMIT_MS } from "./workspace-launch.ts";
 import { isHeavyCommand, workspaceCpu, workspaceCpuIo } from "./workspace-cpu.ts";
 import { BUILD_CONTAINER } from "./workspace-pods.ts";
@@ -267,6 +267,8 @@ export class WorkspaceSession {
         // A tool that needs the dependencies waits for the seed's fetch, which runs beside the model call; a sibling's is told
         // at once that the fetch still runs, so a review's passes never sit on it.
         const held = NEEDS_DEPENDENCIES.has(name) ? await seedFetchWait(this.db, this.workspaceId, { noWait: o.sibling === true, signal: waits.signal }) : null;
+        // The wait ran out: settled like the other waits (a failed row, the wait named, the wait time said).
+        if (held === STILL_FETCHING) throw new NotRun("the workspace's dependencies are still being fetched");
         out = held !== null ? { text: held, isError: true } : await this.run(name, checked, row, waits.signal);
         if (held === null && NEEDS_DEPENDENCIES.has(name) && checked.background !== true) out = await this.withCrateNote(out, row);
       } catch (e) {
@@ -394,13 +396,15 @@ export class WorkspaceSession {
 
   /**
    * Marks the row running once its exec starts. Its deadline is the exec's time limit, plus CALL_GRACE_MS, plus both tries of
-   * the exec's start (EXEC_START).
+   * the start (EXEC_START) of each of the call's `execs` (its `timeoutMs` covers all of them). Throws when the row is no longer open: the relay already failed it at its deadline, so the
+   * call stops instead of running a command the model was told did not run.
    */
-  private async begin(row: number, timeoutMs: number, n: number | null = null): Promise<void> {
+  private async begin(row: number, timeoutMs: number, n: number | null = null, execs = 1): Promise<void> {
     const at = new Date();
     const started = this.startedAt.get(row) ?? at.toISOString();
     this.startedAt.set(row, started);
-    await markCalls(this.db, [{ id: row, set: { state: "running", ...(n !== null ? { n } : {}), started_at: started, deadline_at: new Date(at.getTime() + timeoutMs + CALL_GRACE_MS + 2 * EXEC_START.ms).toISOString() } }]);
+    const changed = await markCalls(this.db, [{ id: row, where: ["queued", "running"], set: { state: "running", ...(n !== null ? { n } : {}), started_at: started, deadline_at: new Date(at.getTime() + timeoutMs + CALL_GRACE_MS + 2 * execs * EXEC_START.ms).toISOString() } }]);
+    if (!changed.has(row)) throw new Error("the call's deadline passed before its exec started, and it was already answered; it was not run");
     await this.touch();
   }
 
@@ -971,8 +975,8 @@ export class WorkspaceSession {
     const to = a.new_string as string;
     if (!from) throw new Refused("old_string is empty; use write to create or replace a whole file");
     if (from === to) throw new Refused("old_string and new_string are the same");
-    // Two execs: the read and the write.
-    await this.begin(row, 120_000);
+    // Up to three execs, each with its own time limit and start tries: the read, the write, and the read after a conflict on a retried write.
+    await this.begin(row, 3 * 60_000, null, 3);
     const cur = await this.exec(["cat", p, String(FILE_MAX_BYTES)], { maxOut: FILE_MAX_BYTES + SMALL_OUT, timeoutMs: 60_000 });
     const h = cur.header;
     if (h?.kind === "error" && h.code === "nofile") throw new Refused(`${h.message}; create it with write`);
