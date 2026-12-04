@@ -181,6 +181,21 @@ function wrongEndpoint(f: HealthFacts, nowMs: number): { text: string; since: st
 
 const seenRecently = (e: HealthEnv, nowMs: number): boolean => e.last_seen_at !== null && nowMs - Date.parse(e.last_seen_at) <= THRESHOLDS.workerStaleMs;
 
+type StoredHealth = { state?: unknown; text?: unknown; since?: unknown; volumes?: unknown };
+const healthOf = (e: HealthEnv): StoredHealth | null => {
+  try {
+    return e.health ? (JSON.parse(e.health) as StoredHealth) : null;
+  } catch {
+    return null;
+  }
+};
+/** The stalled volume provisioner a stored health names (src/build/volumes.ts VolumeStall), or null. */
+function volumesOf(h: StoredHealth): { provisioner: string; claims: number; since: string; namespace: string } | null {
+  const v = h.volumes as Record<string, unknown> | null | undefined;
+  if (!v || typeof v !== "object" || typeof v.provisioner !== "string" || typeof v.claims !== "number" || typeof v.since !== "string" || typeof v.namespace !== "string") return null;
+  return { provisioner: v.provisioner, claims: v.claims, since: v.since, namespace: v.namespace };
+}
+
 /** A kubernetes environment: the runner's pod launcher reports for it each pass (src/build/launcher.ts). */
 function kubeCheck(e: HealthEnv, nowMs: number): Check {
   const id = `worker:${e.id}`;
@@ -189,14 +204,9 @@ function kubeCheck(e: HealthEnv, nowMs: number): Check {
     const text = Number.isNaN(at) ? `The runner has not started build pods for ${e.label} yet` : `The runner has not checked the build pods of ${e.label} for ${minutes(nowMs - at)}`;
     return { id, state: "fail", text, brief: "A build environment is not reporting", since: e.health_at ?? e.created_at, to: "/envs", group: "workers" };
   }
-  const h = ((): { state?: unknown; text?: unknown; since?: unknown } | null => {
-    try {
-      return e.health ? (JSON.parse(e.health) as { state?: unknown }) : null;
-    } catch {
-      return null;
-    }
-  })();
-  if (!h || (h.state !== "warn" && h.state !== "fail") || typeof h.text !== "string") return ok(id, "/envs", { group: "workers" });
+  const h = healthOf(e);
+  // A stalled volume provisioner is the `build-volumes` check's, so the header shows it once.
+  if (!h || (h.state !== "warn" && h.state !== "fail") || typeof h.text !== "string" || volumesOf(h)) return ok(id, "/envs", { group: "workers" });
   return { id, state: h.state, text: `${e.label}: ${clip(h.text, 300)}`, brief: "A build environment has a problem", since: typeof h.since === "string" ? h.since : null, to: "/envs", group: "workers" };
 }
 
@@ -208,6 +218,27 @@ async function workerChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
     const text = e.last_seen_at ? `Build worker ${e.label} has not reported for ${minutes(nowMs - Date.parse(e.last_seen_at))}` : `Build worker ${e.label} has never reported`;
     return { id, state: "fail", text, brief: "A build worker is not reporting", since: e.last_seen_at ?? e.created_at, to: "/envs", group: "workers" };
   });
+}
+
+/**
+ * `build-volumes`: fails while a kubernetes environment's fresh health (src/build/launcher.ts) says its volume claims have waited
+ * on the volume provisioner for over VOLUME_STALL_MS (src/build/volumes.ts), so no build or workspace pod can start; `since` is
+ * when the oldest claim was made. Ok otherwise; a stale health is the `worker:<env id>` check's.
+ */
+async function volumesCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
+  const out: Check[] = [];
+  for (const e of f.envs) {
+    if (e.kind !== "kubernetes" || !e.health_at || nowMs - Date.parse(e.health_at) > THRESHOLDS.workerStaleMs) continue;
+    const h = healthOf(e);
+    const v = h?.state === "fail" ? volumesOf(h) : null;
+    if (!v) continue;
+    const claims = v.claims === 1 ? "1 volume claim" : `${v.claims} volume claims`;
+    const text = `${claims} in ${v.namespace} ${v.claims === 1 ? "has" : "have"} waited on the volume provisioner ${v.provisioner}, the oldest for ${minutes(nowMs - Date.parse(v.since))}; it is not creating volumes, so build and workspace pods cannot start`;
+    out.push({ id: "build-volumes", state: "fail", text: clip(text, 300), brief: "Build and workspace volumes are not being created", since: v.since, count: v.claims, to: "/envs" });
+  }
+  // One entry: the oldest stall names the outage.
+  out.sort((a, b) => (a.since ?? "").localeCompare(b.since ?? ""));
+  return out.length ? [out[0]!] : [ok("build-volumes", "/envs")];
 }
 
 async function queueCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
@@ -647,7 +678,7 @@ async function trainChecksCheck({ db, f }: CheckCtx): Promise<Check[]> {
 }
 
 /** Every check, in the order the lists show them. */
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, leaderChecks, workerChecks, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck];
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, leaderChecks, workerChecks, volumesCheck, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({

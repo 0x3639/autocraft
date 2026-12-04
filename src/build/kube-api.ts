@@ -37,7 +37,11 @@ export type KPod = {
     containerStatuses?: ContainerStatus[];
   };
 };
-export type KPvc = { metadata: { name: string; labels?: Record<string, string>; deletionTimestamp?: string } };
+export type KPvc = {
+  metadata: { name: string; labels?: Record<string, string>; annotations?: Record<string, string>; creationTimestamp?: string; deletionTimestamp?: string };
+  spec?: { storageClassName?: string; resources?: { requests?: Record<string, string> } };
+  status?: { phase?: "Pending" | "Bound" | "Lost" };
+};
 export type KNode = {
   metadata: { name: string; labels?: Record<string, string> };
   spec?: { unschedulable?: boolean; taints?: { key: string; value?: string; effect: string }[] };

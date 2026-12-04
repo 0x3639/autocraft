@@ -40,7 +40,8 @@ import { failStuckCalls, loadEnvPass, loadWorkspaces, loadWorkspacePass, patchWo
 import type { WorkspacePass } from "../data/build/index.ts";
 import { nodeRefusal } from "./capacity.ts";
 import { envSettings } from "./envs.ts";
-import { KubeError, type KPod, type KubeApi } from "./kube-api.ts";
+import { KubeError, type KPod, type KPvc, type KubeApi } from "./kube-api.ts";
+import { waitsOnVolume } from "./volumes.ts";
 import { podPhases, recordPodPhases, SEEDED_PHASE } from "./pod-phases.ts";
 import type { LauncherDeps } from "./launcher.ts";
 import { CREATE_TRIES, ciCheckout, LIST_GRACE_MS, PENDING_LIMIT_MS, PULL_LIMIT_MS, PULL_REASONS, quantity, STUCK_MS, type KubeSettings } from "./pods.ts";
@@ -210,7 +211,7 @@ async function envPass(c: Ctx): Promise<void> {
   c.pass = await loadWorkspacePass(c.d.db, c.env.id, c.now());
   c.release = await sessionRelease(c);
   c.waitPark = await waitParkOf(c);
-  for (const w of c.pass.rows) if (!c.state.busy.has(w.id)) await advance(c, w, pods);
+  for (const w of c.pass.rows) if (!c.state.busy.has(w.id)) await advance(c, w, pods, pvcs);
   for (const w of c.pass.rows) if (w.state === "ready" && !c.state.busy.has(w.id)) await cpuPass(c, w, pods);
 
   const back = c.state.backoff.get(c.env.id);
@@ -666,7 +667,7 @@ async function reviewWorkspaceDone(c: Ctx, w: WorkspaceRow): Promise<string | nu
   return !j || !(j.state === "running" || (j.state === "queued" && j.resumes > 0)) ? "its job is gone" : null;
 }
 
-async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[]): Promise<void> {
+async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[], pvcs: KPvc[]): Promise<void> {
   const now = c.now();
   const age = now - Date.parse(w.state_at);
   const done = await reviewWorkspaceDone(c, w);
@@ -752,6 +753,9 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[]): Promise<void> {
       if (gone && w.checkpoint_error !== null) return giveUp(c, w, `${gone}, and the last checkpoint failed (${w.checkpoint_error}): the latest work is only on its volume`);
       if (gone) return dropVolume(c, w, gone);
     }
+    // Its volume waits on the cluster's storage, not on room: given up, it would use a resume try. The build launcher's
+    // health names a stalled provisioner (src/build/volumes.ts), and the workspace waits until the volume is there.
+    if (waitsOnVolume(pod, pvcs.find((v) => v.metadata.name === w.pvc))) return;
     if (age > PENDING_LIMIT_MS) {
       const unscheduled = sched?.status === "False";
       const why = unscheduled ? clean(sched.message ?? sched.reason ?? "not scheduled") : pull ? pull.state!.waiting!.reason! : "its container did not become ready";
