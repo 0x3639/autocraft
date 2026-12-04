@@ -3,6 +3,8 @@
 //   requested  → starting  volume and pod created when a workspace slot is free
 //   starting   → seeding   the pod runs and its container is ready; the node is recorded
 //   seeding    → ready     `git archive <base_sha>` from AutoCraft's clone streamed into `ws untar`, which commits it
+//                          and, when the tree needs its dependencies fetched, records that fetch before ready and starts
+//                          it after (freshVolumeFetch)
 //   ready      → parked    no call for IDLE_PARK_MS, or at once for a pushing item session whose item has no queued or
 //                          running task; no bound remote call queued or leased and no background command running:
 //                          checkpoint, pod deleted, volume kept (PARKED_VOLUME_MS, then deleted). With workspace_wait_park, also
@@ -13,7 +15,9 @@
 //                          workspace_wait_park, an item session's workspace whose call is only queued waits while the pool has
 //                          requests waiting (waitHolds), and comes back when the call is leased. The new
 //                          pod uses the kept volume, which seeding only checks (never seeds again); without one, seeding
-//                          fills a new volume from the base and applies the checkpoint. A resume onto a volume whose node
+//                          fills a new volume from the base and applies the checkpoint, and when the tree needs its
+//                          dependencies fetched (the new volume holds none), records that fetch before ready and starts it
+//                          after, so the calls that need them wait for it (freshVolumeFetch). A resume onto a volume whose node
 //                          is gone drops the volume and rebuilds, unless the last checkpoint failed.
 //   resuming   → parked    a resume that cannot start or seed goes back to parked with its kept volume and checkpoint, up to
 //                          RESUME_TRIES times; then it stays parked with the reason in its error.
@@ -971,6 +975,8 @@ async function seed(c: Ctx, id: number): Promise<void> {
   if (!w || w.state !== "seeding") return;
   const deadline = Date.parse(w.state_at) + SEED_LIMIT_MS;
   if (w.base_commit && w.volume_fresh === 0) return await seedKept(c, w, w.base_commit, deadline);
+  // The fetch row recorded for this seed but not yet started or dropped.
+  let fetchRow: number | null = null;
   try {
     // A volume made for this start: an earlier seed cut off by a restart may be wiped.
     const src = await sourceArchive(w.repo, w.base_sha);
@@ -988,17 +994,30 @@ async function seed(c: Ctx, id: number): Promise<void> {
     if (!commit) throw new Error(`ws untar: ${r.error ?? describeHeader(r.header)}${r.stderr ? `: ${r.stderr.trim().split("\n").pop()}` : ""}`);
     // Before the checkpoint: the files it changes get newer mtimes when it applies.
     const ci = w.layout === LAYOUT_CI ? await seedCi(c, w, deadline) : {};
-    const applied = w.base_commit ? await applyCheckpoint(c, id) : false;
+    const checkpoint = w.base_commit ? await applyCheckpoint(c, id) : null;
+    const applied = checkpoint !== null;
     const restored = !w.base_commit ? null : applied && w.checkpoint_at ? `checkpoint ${w.checkpoint_at}` : "empty";
     await memberOptLevel(c, id);
+    // A fresh volume holds none of the tree's dependencies beyond a warm copy: their fetch is recorded before the workspace counts
+    // as ready, so the calls that need them wait for it, whoever started the workspace.
+    fetchRow = await freshVolumeFetch(c, { ...w, ...ci }, checkpoint);
     const at = new Date(c.now()).toISOString();
-    if (await moveWorkspace(db, id, ["seeding"], "ready", { base_commit: commit, volume_fresh: 0, resume_tries: 0, ...(restored && { restored, restored_at: at }), ...ci }, c.now())) {
+    const moved = await moveWorkspace(db, id, ["seeding"], "ready", { base_commit: commit, volume_fresh: 0, resume_tries: 0, ...(restored && { restored, restored_at: at }), ...ci }, c.now());
+    const fetching = fetchRow !== null;
+    if (fetchRow !== null && moved) {
+      (await import("./workspace-fetch.ts")).startSeedFetchOn(db, c.api, w, fetchRow, SRC_ROOT, { now: c.now, defaultImage: c.d.defaultImage, log: (line) => c.d.log(`workspace launcher: ${line} after its ${w.base_commit ? "rebuild" : "seed"}`) });
+      fetchRow = null;
+    }
+    if (moved) {
       await recordPodPhases(db, { kind: "workspace", refId: id, pod: w.pod ?? "", podCreatedAt: w.pod_created_at ?? w.state_at, phases: [{ phase: SEEDED_PHASE, startedAt: at, endedAt: null }] }, c.d.log);
-      c.d.log(`workspace launcher: workspace ${id} ${w.base_commit ? `rebuilt from base and ${applied ? `the checkpoint of ${w.checkpoint_at}` : "no checkpoint"}` : "ready"} (base ${commit.slice(0, 8)})`);
+      c.d.log(`workspace launcher: workspace ${id} ${w.base_commit ? `rebuilt from base and ${applied ? `the checkpoint of ${w.checkpoint_at}` : "no checkpoint"}${fetching ? "; its dependencies are being fetched" : ""}` : `ready${fetching ? "; its dependencies are being fetched" : ""}`} (base ${commit.slice(0, 8)})`);
       await workspaceReady(db, w.repo);
     }
   } catch (e) {
     await giveUp(c, w, `Seeding failed: ${errText(e)}`);
+  } finally {
+    // The workspace did not become ready on this seed: no call waits for a fetch that will not run.
+    if (fetchRow !== null) await (await import("./workspace-fetch.ts")).dropSeedFetch(db, fetchRow, "the workspace did not become ready on this seed", { now: c.now }).catch((e: unknown) => c.d.log(`workspace launcher: workspace ${id}: ${errText(e)}`));
   }
 }
 
@@ -1134,18 +1153,34 @@ async function cratesDone(c: Ctx, w: WorkspaceRow, warm: WorkspaceWarm, use: War
   return done(`${cold}; CARGO_HOME copied from ${use.key}@${use.commit.slice(0, 12)} on ${use.node}`, null, use.sameToolchain ? { crates: use.commit } : {});
 }
 
-/** Applies the stored checkpoint to a rebuilt tree; false when there is none. Throws when it does not apply. */
-async function applyCheckpoint(c: Ctx, id: number): Promise<boolean> {
+/**
+ * The dependency fetch a tree seeded on a fresh volume needs (src/build/workspace-fetch.ts seedFetchNeed, against the base commit
+ * and the applied `checkpoint`): its running seed row, recorded now and started once the workspace is ready, or null when none is
+ * needed or there is no crate mirror (recorded as such for the session, and logged). Loaded here: the fetch module imports this one.
+ */
+async function freshVolumeFetch(c: Ctx, w: WorkspaceRow, checkpoint: Uint8Array | null): Promise<number | null> {
+  const f = await import("./workspace-fetch.ts");
+  const need = await f.seedFetchNeed(c.d.db, w, w.base_sha, { lockChanged: checkpoint !== null && f.touchesCargoLock(checkpoint) });
+  if (need === "no-mirror") {
+    await f.recordNoMirror(c.d.db, w.id, SRC_ROOT, { now: c.now });
+    c.d.log(`workspace launcher: workspace ${w.id}: seeded on a new volume without its crates: the environment has no crate mirror to fetch them through`);
+  }
+  if (need !== "fetch") return null;
+  return await f.recordSeedFetch(c.d.db, w.id, SRC_ROOT, { now: c.now });
+}
+
+/** Applies the stored checkpoint to a rebuilt tree: the diff applied, or null when there is none. Throws when it does not apply. */
+async function applyCheckpoint(c: Ctx, id: number): Promise<Uint8Array | null> {
   const { db } = c.d;
   const diff = await getCheckpoint(db, id);
-  if (!diff?.length) return false;
+  if (!diff?.length) return null;
   const put = await execWs(db, c.api, id, ["put", RESUME_FILE], { tool: "seed", args: { resume: "checkpoint", bytes: diff.length }, stdin: Buffer.from(diff), timeoutMs: 120_000 }, c.now);
   if (put.header?.kind !== "ok") throw new Error(`the checkpoint could not be copied in: ${put.error ?? describeHeader(put.header)}`);
   const r = await execWs(db, c.api, id, ["run", "300", "--", "git", "apply", "--binary", "--whitespace=nowarn", RESUME_FILE], { tool: "seed", args: { resume: "apply" }, timeoutMs: 310_000 }, c.now);
   if (r.header?.kind !== "status" || r.header.state !== "exited" || r.header.exit !== 0) {
     throw new Error(`the checkpoint does not apply (${r.error ?? describeHeader(r.header)})${r.output.trim() ? `: ${clean(r.output.trim().split("\n").pop())}` : ""}`);
   }
-  return true;
+  return diff;
 }
 
 // ---- checkpoints and parking -------------------------------------------------------

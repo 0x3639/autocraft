@@ -26,6 +26,7 @@ import { loadQuiet } from "../data/security/index.ts";
 import { awaitCall, resumeRefusal, type Outcome as CallOutcome } from "../remote/calls.ts";
 import { queueWorkspaceCall, type WorkspaceCallRequest } from "../build/workspace-call.ts";
 import { dependencyFetchDownFor, STOPPED_STREAK, workspaceStoppedFor } from "../build/workspace-relay.ts";
+import { NO_MIRROR_NOTE } from "../build/workspace-fetch.ts";
 import { BuildError } from "../build/envs.ts";
 import { isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { finishCallRun } from "../agents/runs.ts";
@@ -451,11 +452,12 @@ export function unusableMessage(why: string): string {
 }
 
 /**
- * The note a session gets about its tree's dependencies: the crates a changed Cargo.lock needs could not be fetched (no crate
- * mirror), or they are being fetched beside the call, which a command that needs them waits for.
+ * The note a session gets about its tree's dependencies: the crates its Cargo.lock files need could not be fetched (no crate
+ * mirror), the seed's fetch failed, or they are being fetched beside the call, which a command that needs them waits for.
  */
 export function dependencyNote(f: DependencyFetch | undefined): string | null {
-  if (f?.state === "no-mirror") return "Note: the Cargo.lock files changed since the workspace's warm cache was built, and this workspace has no crate mirror, so the new crates were not fetched. A build that fails on a missing crate is not a fault of the code.";
+  if (f?.state === "no-mirror") return NO_MIRROR_NOTE;
+  if (f?.state === "failed") return f.note;
   if (f?.state === "started") return `Note: AutoCraft is ${f.node ? "fetching and installing the packages of pnpm-lock.yaml" : "fetching the crates of the changed Cargo.lock files"} while you start. Reading files works at once; shell, app_start and fetch_dependencies wait until the fetch ends, and if it failed, they return what it said instead of running once; call them again after that.`;
   return null;
 }
