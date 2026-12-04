@@ -52,7 +52,7 @@ import { COPY_MARK_FILE, type WarmTarget, type WarmUse } from "./warm-mount.ts";
 import { warmBytes } from "./warm-queue.ts";
 import type { WarmStatus } from "./warm-status.ts";
 import { chooseWarm, LAYOUT_CI, sha256, warmOf, WARM_CHANGED_DIRS, WARM_CHANGED_FILES, WARM_MTIMES_SH, workspacePreparedOf, workspaceStorageBytes, type WorkspacePrepared, type WorkspaceWarm } from "./workspace-layout.ts";
-import { fetchPodKept, MEMBER_OPT_MARK, MEMBER_OPT_SH, memberOptConfig, workspaceEnvSelector, workspaceName, workspacePodSpec, workspacePvcSpec, workspaceSelector, WS_CONTAINER, type WorkspaceCiLayout } from "./workspace-pods.ts";
+import { buildPodKept, fetchPodKept, MEMBER_OPT_MARK, MEMBER_OPT_SH, memberOptConfig, workspaceEnvSelector, workspaceName, workspacePodSpec, workspacePvcSpec, workspaceSelector, WS_CONTAINER, type WorkspaceCiLayout } from "./workspace-pods.ts";
 import { SRC_ROOT } from "./workspace-tool-specs.ts";
 import { checkoutRefs, resolveGate } from "../worker/gate.ts";
 import { gateConfig } from "./gate-settings.ts";
@@ -240,11 +240,12 @@ async function envPass(c: Ctx): Promise<void> {
   }
 
   // Pods and volumes no live row owns: ended and failed workspaces, a parked one's old pod, a create that failed late, and
-  // fetch pods whose workspace is no longer ready on the pod they were made for, or that outlived any fetch.
+  // fetch and build pods whose workspace is no longer ready on the pod they were made for, fetch pods that outlived any fetch,
+  // and build pods that ended.
   const owned = await liveRows(c);
   const podNames = new Set(owned.filter((w) => POD_STATES.includes(w.state as WorkspaceStateName)).map((w) => w.pod));
   const pvcNames = new Set(owned.map((w) => w.pvc));
-  const kept = (p: KPod): boolean => podNames.has(p.metadata.name) || fetchPodKept(p, owned, c.now());
+  const kept = (p: KPod): boolean => podNames.has(p.metadata.name) || fetchPodKept(p, owned, c.now()) || buildPodKept(p, owned);
   for (const p of pods) if (!kept(p) && !p.metadata.deletionTimestamp) await api.deletePod(ns, p.metadata.name).catch((e: Error) => c.d.log(`workspace launcher: delete pod ${p.metadata.name}: ${e.message}`));
   for (const v of pvcs) if (!pvcNames.has(v.metadata.name)) await api.deletePvc(ns, v.metadata.name).catch((e: Error) => c.d.log(`workspace launcher: delete volume ${v.metadata.name}: ${e.message}`));
   for (const m of [c.state.unknownSince, c.state.checkpointTried, c.state.prepareTries, c.state.resizeNoted, c.state.lowerFailed]) for (const id of m.keys()) if (!owned.some((w) => w.id === id)) m.delete(id);

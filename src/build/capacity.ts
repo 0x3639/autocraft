@@ -6,6 +6,7 @@
  */
 import type { KContainerSpec, KNode, KPod, KResourceQuota } from "./kube-api.ts";
 import { APP_LABEL, quantity } from "./pods.ts";
+import { BUILD_LABEL } from "./workspace-pods.ts";
 
 /**
  * CPU in millicores, memory in bytes: requests. The optional fields are what quotas may also count: limits of CPU and
@@ -25,6 +26,8 @@ export type CapPod = {
   ours: boolean;
   /** PodScheduled=False with reason Unschedulable. */
   unschedulable: boolean;
+  /** A workspace's build pod (src/build/workspace-build.ts): it waits for room on its workspace's node only, which builds cannot give it. */
+  sessionBuild?: boolean;
 };
 
 export type CapacitySettings = {
@@ -96,6 +99,7 @@ export function toCapPod(p: KPod): CapPod {
     name: p.metadata.name, node: p.spec?.nodeName || null, phase: p.status?.phase ?? "Unknown", priority: p.spec?.priority ?? 0,
     request: podRequest(p.spec), ours: p.metadata.labels?.["app.kubernetes.io/name"] === APP_LABEL["app.kubernetes.io/name"],
     unschedulable: sched?.status === "False" && sched.reason === "Unschedulable",
+    sessionBuild: p.metadata.labels?.[BUILD_LABEL] !== undefined,
   };
 }
 
@@ -158,7 +162,7 @@ export function computeCapacity(input: CapacityInput): Capacity {
   for (const p of input.pods) {
     if (p.phase === "Succeeded" || p.phase === "Failed") continue;
     if (!p.ours && p.node) add(p.node, p.request);
-    if (!p.ours && p.phase === "Pending" && p.unschedulable && p.priority > settings.buildPriority) yielding = true;
+    if (!p.ours && !p.sessionBuild && p.phase === "Pending" && p.unschedulable && p.priority > settings.buildPriority) yielding = true;
   }
   for (const [node, r] of input.reservations) add(node, r);
 
