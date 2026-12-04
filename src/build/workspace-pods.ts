@@ -98,17 +98,22 @@ const ciMounts = (ci: WorkspaceCiLayout | undefined): object[] => (ci ? [
 const podEnv = (s: KubeSettings, ci: WorkspaceCiLayout | undefined, toolchain: string): Record<string, string> =>
   ({ ...(ci ? workspaceEnvCi(s.arch, ci.prepared, ci.checkout) : workspaceEnv(s.arch)), ...(isNodeToolchain(toolchain) ? nodeWorkspaceEnv() : {}) });
 
+/** The init container that copies the helper `ws` from the AutoCraft image to the pod's ws-bin volume. */
+const helperContainer = (appImage: string) => ({
+  name: COPY_CONTAINER, image: appImage, imagePullPolicy: "IfNotPresent",
+  command: ["cp", WS_IMAGE_PATH, WS_POD_PATH],
+  resources: { requests: { cpu: "100m", memory: "64Mi", "ephemeral-storage": "64Mi" }, limits: { cpu: "1", memory: "256Mi", "ephemeral-storage": "256Mi" } },
+  securityContext: SECURITY,
+  volumeMounts: [{ name: "ws-bin", mountPath: "/opt/ws" }],
+});
+
+const podSecurity = { runAsNonRoot: true, runAsUser: POD_UID, runAsGroup: POD_UID, fsGroup: POD_UID, seccompProfile: { type: "RuntimeDefault" } };
+
 export function workspacePodSpec(c: WorkspacePodCtx) {
   const { s, ci } = c;
   const target = ci ? { name: "work", subPath: "cargo-target" } : null;
   const env = podEnv(s, ci, c.toolchain);
-  const helper = {
-    name: COPY_CONTAINER, image: c.appImage, imagePullPolicy: "IfNotPresent",
-    command: ["cp", WS_IMAGE_PATH, WS_POD_PATH],
-    resources: { requests: { cpu: "100m", memory: "64Mi", "ephemeral-storage": "64Mi" }, limits: { cpu: "1", memory: "256Mi", "ephemeral-storage": "256Mi" } },
-    securityContext: SECURITY,
-    volumeMounts: [{ name: "ws-bin", mountPath: "/opt/ws" }],
-  };
+  const helper = helperContainer(c.appImage);
   const layout = ci ? [{
     name: LAYOUT_CONTAINER, image: c.toolchainImage, imagePullPolicy: "IfNotPresent",
     command: ["/bin/sh", "-c", LAYOUT_SH, "layout", ci.checkout, ...ci.prepared.checkouts.filter((x) => x.ref).map((x) => x.repo)],
@@ -142,7 +147,7 @@ export function workspacePodSpec(c: WorkspacePodCtx) {
       priorityClassName: "craft-workspace-shared",
       nodeSelector: { "kubernetes.io/arch": s.arch === "aarch64" ? "arm64" : "amd64" },
       ...(s.runtimeClassName ? { runtimeClassName: s.runtimeClassName } : {}),
-      securityContext: { runAsNonRoot: true, runAsUser: POD_UID, runAsGroup: POD_UID, fsGroup: POD_UID, seccompProfile: { type: "RuntimeDefault" } },
+      securityContext: podSecurity,
       // A parked workspace's next pod lands on its volume's node by itself: local-path pins the volume there. A pod that
       // copies a warm version mounts that node's warm claim, which pins it to that node.
       affinity: preferWorkers({
@@ -288,7 +293,7 @@ export function workspaceFetchPodSpec(c: FetchPodCtx) {
       nodeSelector: { "kubernetes.io/arch": s.arch === "aarch64" ? "arm64" : "amd64" },
       affinity: preferWorkers(),
       ...(s.runtimeClassName ? { runtimeClassName: s.runtimeClassName } : {}),
-      securityContext: { runAsNonRoot: true, runAsUser: POD_UID, runAsGroup: POD_UID, fsGroup: POD_UID, seccompProfile: { type: "RuntimeDefault" } },
+      securityContext: podSecurity,
       volumes: [{ name: "work", persistentVolumeClaim: { claimName: c.pvc } }, { name: "tmp", emptyDir: { sizeLimit: "2Gi" } }, ...(m.volume ? [m.volume] : [])],
       ...(m.wait.length ? { initContainers: m.wait } : {}),
       containers: [{
@@ -308,4 +313,114 @@ export function workspaceFetchPodSpec(c: FetchPodCtx) {
       ...m.spec,
     },
   };
+}
+
+
+// ---- build pods ---------------------------------------------------------------------------------------------------
+
+export const BUILD_CONTAINER = "build";
+export const BUILD_LABEL = "craft.build/workspace-build";
+export const BUILD_CALL_LABEL = "craft.build/build-call";
+/** How far past its command's own limit a build pod's deadline lies: the helper's kill grace, the image pull and the display. */
+export const BUILD_DEADLINE_ROOM_SEC = 600;
+
+/** The build pod of `ws run` call `n` of the workspace whose pod is `pod`: a job that restarts finds it again by name. */
+export const buildPodName = (pod: string, n: number): string => `${pod}-build-${n}`;
+/** The build pods of workspace `id`, or the one of its call `n`. */
+export const buildSelector = (id: number, n?: number): string =>
+  `app.kubernetes.io/name=${WORKSPACE_APP},${BUILD_LABEL}=${id}${n !== undefined ? `,${BUILD_CALL_LABEL}=${n}` : ""}`;
+
+/**
+ * The build pod's command, `$1` the helper, `$2` the file its stdin comes from (/dev/null without one) and the rest `ws run`'s
+ * arguments. A display of its own starts first when the image has Xvfb, as the workspace pod's `ws init` starts one, so tests
+ * that open a window run as they do in the workspace. `ws run` runs the call in the foreground, so the pod ends when the
+ * command does; its own exit status is non-zero only when it could not run the call.
+ */
+export const BUILD_SH = `ws=$1; in=$2; shift 2
+if command -v Xvfb >/dev/null 2>&1; then
+  setsid Xvfb :0 -screen 0 2880x1800x24 -dpi 96 -nolisten tcp -noreset </dev/null >/dev/null 2>&1 &
+  i=0; while [ ! -S /tmp/.X11-unix/X0 ] && [ $i -lt 40 ]; do sleep 0.05; i=$((i + 1)); done
+fi
+"$ws" run "$@" <"$in"
+rc=$?
+[ "$in" = /dev/null ] || rm -f "$in"
+exit $rc`;
+
+/** A build pod's size: CPU in millicores, memory as quantities, and the jobs and test threads its commands get. */
+export type BuildPodSize = { cpuM: number; cpuLimitM: number; memoryRequest: string; memoryLimit: string; threads: number };
+
+/**
+ * `n`: the call number; `limitSec`, `cwd`, `command`: what `ws run` gets; `stdinFile`: a file on the volume with the command's
+ * stdin, or null.
+ */
+export type BuildPodCtx = {
+  s: KubeSettings; envId: string; id: number; appImage: string; toolchainImage: string; toolchain: string; name: string; pvc: string; ci?: WorkspaceCiLayout;
+  n: number; limitSec: number; cwd: string; command: string; stdinFile: string | null; size: BuildPodSize;
+};
+
+/**
+ * A short-lived pod on the workspace's volume that runs one heavy shell command of its session (src/build/workspace-build.ts):
+ * the workspace pod's mounts, working directory, env, uid, network class (none) and priority, no credentials and no service
+ * account token, with a CPU and memory request of its own (the repository's build size), so the workspace keeps its idle
+ * size. The volume is local-path, so the scheduler puts it on the workspace's node, beside its pod. The command's call
+ * files are on the volume, where the workspace pod's helper reads its status and output as for a command of its own.
+ * CARGO_BUILD_JOBS and the test threads follow the request, unless the workspace's env sets them (a repository's CI that
+ * runs its tests on one thread keeps that).
+ */
+export function workspaceBuildPodSpec(c: BuildPodCtx) {
+  const { s, ci, size } = c;
+  const threads = String(size.threads);
+  const env = { CARGO_BUILD_JOBS: threads, RUST_TEST_THREADS: threads, NEXTEST_TEST_THREADS: threads, ...podEnv(s, ci, c.toolchain) };
+  return {
+    apiVersion: "v1", kind: "Pod",
+    metadata: {
+      name: c.name, namespace: s.namespace,
+      labels: { "app.kubernetes.io/name": WORKSPACE_APP, "craft.build/env": c.envId, [BUILD_LABEL]: String(c.id), [BUILD_CALL_LABEL]: String(c.n), "craft.build/network": "none" },
+    },
+    spec: {
+      restartPolicy: "Never", automountServiceAccountToken: false, enableServiceLinks: false,
+      activeDeadlineSeconds: c.limitSec + BUILD_DEADLINE_ROOM_SEC, terminationGracePeriodSeconds: 10,
+      priorityClassName: "craft-workspace-shared",
+      nodeSelector: { "kubernetes.io/arch": s.arch === "aarch64" ? "arm64" : "amd64" },
+      affinity: preferWorkers(),
+      ...(s.runtimeClassName ? { runtimeClassName: s.runtimeClassName } : {}),
+      securityContext: podSecurity,
+      volumes: [
+        { name: "work", persistentVolumeClaim: { claimName: c.pvc } },
+        { name: "ws-bin", emptyDir: { sizeLimit: "16Mi" } },
+        { name: "tmp", emptyDir: { sizeLimit: s.workspaceEphemeralLimit } },
+        { name: "run-user", emptyDir: { medium: "Memory", sizeLimit: "64Mi" } },
+      ],
+      initContainers: [helperContainer(c.appImage)],
+      containers: [{
+        name: BUILD_CONTAINER, image: c.toolchainImage, imagePullPolicy: "IfNotPresent",
+        command: ["/bin/sh", "-c", BUILD_SH, "build", WS_POD_PATH, c.stdinFile ?? "/dev/null", String(c.n), String(c.limitSec), "--cwd", c.cwd, "--build-pod", "--", "bash", "-c", c.command],
+        workingDir: "/work",
+        env: Object.entries(env).map(([name, value]) => ({ name, value })),
+        resources: {
+          requests: { cpu: `${size.cpuM}m`, memory: size.memoryRequest, "ephemeral-storage": s.workspaceEphemeralRequest },
+          limits: { cpu: `${size.cpuLimitM}m`, memory: size.memoryLimit, "ephemeral-storage": s.workspaceEphemeralLimit },
+        },
+        securityContext: SECURITY,
+        volumeMounts: [
+          { name: "work", mountPath: "/work" },
+          { name: "ws-bin", mountPath: "/opt/ws", readOnly: true },
+          { name: "tmp", mountPath: "/tmp" },
+          { name: "run-user", mountPath: "/run/user" },
+          ...ciMounts(ci),
+        ],
+      }],
+    },
+  };
+}
+
+/**
+ * Whether the launcher keeps build pod `p`: its workspace is ready on the pod it is named after and the pod has not ended. A
+ * workspace parked, ended or resumed on a new pod loses its build pods at the next pass, and an ended one is removed.
+ */
+export function buildPodKept(p: { metadata: { name: string; labels?: Record<string, string> }; status?: { phase?: string } }, rows: { id: number; state: string; pod: string | null }[]): boolean {
+  const id = p.metadata.labels?.[BUILD_LABEL];
+  const w = id ? rows.find((r) => String(r.id) === id && r.state === "ready") : undefined;
+  const ended = p.status?.phase === "Succeeded" || p.status?.phase === "Failed";
+  return !!w?.pod && p.metadata.name.startsWith(`${w.pod}-build-`) && !ended;
 }
