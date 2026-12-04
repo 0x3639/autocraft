@@ -104,7 +104,7 @@ function waitsOnWorkspace(detail: string | null): boolean {
   } catch { return false; }
 }
 
-/** The one environment item sessions run in (src/item/facts.ts sessionEnvs), or null when not exactly one. */
+/** The one environment item sessions run in (src/build/slot-promises.ts sessionEnvs), or null when not exactly one. */
 function sessionEnv(envs: readonly EnvRecord[]): EnvRecord | null {
   const s = envs.filter((x) => x.enabled && x.kind === "kubernetes" && !x.confidential && !envSettings(x).warmWriter);
   return s.length === 1 ? s[0]! : null;
