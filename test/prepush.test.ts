@@ -35,6 +35,8 @@ describe("prepush", () => {
     const f = goVetFindings(vet, 1, patch);
     assert.deepEqual(f.map((x) => [x.file, x.line, x.typeError]), [["pkg/a.go", 3, false], ["pkg/b.go", 9, true]]);
     assert.equal(goVetFindings("pkg/a.go:1:2: an old finding\n", 1, patch).length, 0, "red main: a finding on an untouched line is not the change's");
+    assert.equal(goVetFindings("a.go:3:1: another file's finding\nsub/pkg/a.go:3:1: and another's\n", 1, patch).length, 0, "the same line of another file is not the change's");
+    assert.equal(goVetFindings("./pkg/a.go:3:20: x\n/src/pkg/a.go:3:20: y\n", 1, patch).length, 2, "go vet's ./ and /src/ names are the repository's paths");
     assert.equal(goVetFindings("go: inconsistent vendoring in /src\n", 1, patch).length, 1);
     assert.equal(goVetFindings("", 0, patch).length, 0);
   });

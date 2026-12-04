@@ -20,10 +20,8 @@ const VET_LINE = /^(vet: )?(?:\.\/)?(\S+?\.go):(\d+):(?:\d+:)? (.*)$/;
  */
 export function goVetFindings(output: string, exitCode: number, patch: string): GoFinding[] {
   const lines = patchLines(patch);
-  const touched = (file: string, n: number): boolean => {
-    for (const [p, set] of lines) if ((p === file || file.endsWith(`/${p}`) || p.endsWith(`/${file}`)) && set.has(n)) return true;
-    return false;
-  };
+  // go vet runs in /src, the repository root, and names files from there (pkg/a.go, ./pkg/a.go or /src/pkg/a.go).
+  const touched = (file: string, n: number): boolean => lines.get(file)?.has(n) ?? false;
   const out: GoFinding[] = [];
   let read = 0;
   for (const l of output.split("\n")) {

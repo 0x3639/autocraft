@@ -33,6 +33,9 @@ function goEnv(d: GoDirs, o: { online: boolean; goflags: string; goroot?: string
   return `env -i ${vars.map((v) => (v.includes("$mod") ? `"${v}"` : `'${v}'`)).join(" ")}`;
 }
 
+/** A backquote, which go.mod quotes raw strings with, for the shell text below (a template literal). */
+const BQ = "`";
+
 /** The exit code of a fetch the source check (GO_SOURCE_CHECK_SH) refused; the same as Node's, so one classifier reads both. */
 export const GO_SOURCE_EXIT = 4;
 
@@ -41,36 +44,65 @@ export const GO_SOURCE_EXIT = 4;
  * `sh -c GO_SOURCE_CHECK_SH check <repository root> <the image's Go version, e.g. go1.27.4; empty: not compared>`. It reads the
  * root go.mod, a root go.work and the go.mod of each module go.work uses, and refuses:
  * - a `replace` (in go.mod or go.work) whose target is a file system path outside the repository root, or a go.work `use`
- *   outside it (symbolic links resolved);
- * - a missing root go.mod, and a missing root go.sum while go.mod requires a module and the tree has no vendor/modules.txt;
+ *   outside it (symbolic links resolved), and such a path quoted with an escape or a space, which Go decodes and this check
+ *   does not;
+ * - a missing root go.mod, and a missing root go.sum while go.mod requires a module that no file system replace stands in for
+ *   and the tree has no vendor/modules.txt;
  * - a `go` line newer than the image's Go, which GOTOOLCHAIN=local refuses to build with.
  * A refusal prints AUTOCRAFT-REFUSED<tab>file<tab>value<tab>why lines on stderr, as Node's check does, and exits
  * GO_SOURCE_EXIT. Module (non-path) replacements are fetched through the proxy and checked against the checksum database
  * like any other module, so they pass.
  */
-export const GO_SOURCE_CHECK_SH = String.raw`root=$(realpath -m -- "$1") || exit 2
+export const GO_SOURCE_CHECK_SH = String.raw`set -f
+root=$(realpath -m -- "$1") || exit 2
 have=$2
 refusals=""
-refuse() { refusals="$refusals$(printf 'AUTOCRAFT-REFUSED\t%s\t%s\t%s' "$1" "$2" "$3" | tr '\n' ' ')
+refuse() { refusals="$refusals$(printf 'AUTOCRAFT-REFUSED\t%s\t%s\t%s' "$1" "$2" "$3" | tr '\n\001' '  ')
 "; }
 inside() { p=$(realpath -m -- "$1") || return 1; case "$p" in "$root"|"$root"/*) return 0;; *) return 1;; esac; }
-# One line per directive of a go.mod or go.work: "<verb><tab><args>", comments and quotes dropped, blocks opened.
+# One line per directive of a go.mod or go.work: "<verb><tab><args>", blocks opened. A comment is a // outside a quoted
+# string ("…" or ${BQ}…${BQ}); quotes are dropped, a space or tab inside one becomes \001 and an escape stays as written, so
+# the path checks below see a quoted path whole and refuse what they cannot read.
 directives() {
-  awk '{ sub(/\/\/.*/, ""); gsub(/\r/, ""); gsub(/"/, ""); gsub(/\t/, " "); sub(/^ +/, ""); sub(/ +$/, "") }
+  awk 'function clean(s,   out, i, c, q) {
+      out = ""; q = ""
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (q == "" && c == "/" && substr(s, i + 1, 1) == "/") break
+        if (q == "" && (c == "\"" || c == "${BQ}")) { q = c; continue }
+        if (q != "" && c == q) { q = ""; continue }
+        if (q == "\"" && c == "\\") { out = out c substr(s, i + 1, 1); i++; continue }
+        if (q != "" && (c == " " || c == "\t")) c = "\001"
+        out = out c
+      }
+      return out
+    }
+    { $0 = clean($0); gsub(/\r/, ""); gsub(/\t/, " "); sub(/^ +/, ""); sub(/ +$/, "") }
     NF == 0 { next }
     block != "" { if ($1 == ")") { block = ""; next } print block "\t" $0; next }
     $NF == "(" || $1 ~ /\($/ { b = $1; sub(/\($/, "", b); block = b; next }
     { v = $1; $1 = ""; print v "\t" $0 }' "$1"
 }
-# The target of each replace in file $1 that is a file system path (./, ../ or absolute), one per line.
-paths() { directives "$1" | awk -F '\t' '$1 == "replace" { n = split($2, a, "=>"); split(a[n], t, " "); if (t[1] ~ /^(\.\.?(\/|$)|\/)/) print t[1] }'; }
+# The target of each replace in file $1 that is a file system path (./, ../ or absolute), or that was quoted with an escape or
+# a space (which Go decodes, and this check does not), one per line.
+paths() { directives "$1" | awk -F '\t' '$1 == "replace" { n = split($2, a, "=>"); split(a[n], t, " "); if (t[1] ~ /^(\.\.?(\/|$)|\/)/ || t[1] ~ /[\\\001]/) print t[1] }'; }
 rel() { printf '%s\n' "$1" | awk -v r="$root/" 'index($0, r) == 1 { $0 = substr($0, length(r) + 1) } { printf "%s", $0 }'; }
+# Whether a path from go.mod or go.work is one this check can read: no escape and no space.
+plain() { case "$1" in *\\*|*$(printf '\001')*) return 1;; *) return 0;; esac; }
 check_replaces() {
   dir=$(dirname -- "$1")
   for t in $(paths "$1"); do
+    if ! plain "$t"; then refuse "$(rel "$1")" "$t" "a quoted replace path with an escape or a space, which AutoCraft does not read"; continue; fi
     case "$t" in /*) abs=$t;; *) abs=$dir/$t;; esac
     inside "$abs" || refuse "$(rel "$1")" "$t" "a replace path outside the repository"
   done
+}
+# Whether go.mod $1 requires a module that no file system replace stands in for, so its checksum must be in go.sum.
+needs_sum() {
+  directives "$1" | awk -F '\t' '
+    $1 == "require" { split($2, r, " "); req[r[1]] = r[2] }
+    $1 == "replace" { n = split($2, a, "=>"); split(a[1], f, " "); split(a[n], t, " "); if (t[1] ~ /^(\.\.?(\/|$)|\/)/) local[f[1]] = f[2] }
+    END { for (m in req) if (!(m in local) || (local[m] != "" && local[m] != req[m])) exit 0; exit 1 }'
 }
 # Whether version $1 (1.27, 1.27.4, 1.27rc1) is newer than $2 (go1.27.4).
 newer() { awk -v a="$1" -v b="$2" 'function parts(v, o,  n, i) { sub(/^go/, "", v); sub(/[^0-9.].*$/, "", v); n = split(v, o, "."); for (i = n + 1; i <= 3; i++) o[i] = 0 }
@@ -86,8 +118,8 @@ if [ ! -f "$mod" ]; then
 else
   check_replaces "$mod"
   check_go_line "$mod"
-  if [ ! -f "$root/go.sum" ] && [ ! -f "$root/vendor/modules.txt" ] && directives "$mod" | grep -q '^require	'; then
-    refuse "go.sum" "" "go.mod requires modules but the repository root has no go.sum"
+  if [ ! -f "$root/go.sum" ] && [ ! -f "$root/vendor/modules.txt" ] && needs_sum "$mod"; then
+    refuse "go.sum" "" "go.mod requires modules from outside the repository but the repository root has no go.sum"
   fi
 fi
 work=$root/go.work
@@ -95,6 +127,7 @@ if [ -f "$work" ]; then
   check_replaces "$work"
   check_go_line "$work"
   for u in $(directives "$work" | awk -F '\t' '$1 == "use" { split($2, t, " "); print t[1] }'); do
+    if ! plain "$u"; then refuse "go.work" "$u" "a quoted go.work use path with an escape or a space, which AutoCraft does not read"; continue; fi
     case "$u" in /*) abs=$u;; *) abs=$root/$u;; esac
     if ! inside "$abs"; then refuse "go.work" "$u" "a go.work use outside the repository"; continue; fi
     [ -f "$abs/go.mod" ] && check_replaces "$abs/go.mod"
@@ -173,7 +206,8 @@ export function goPlan(o: GoPlanOptions = {}): TaskStep[] {
     { name: "build", cmd: ["sh", "-c", offline("go build ./...", o.goroot)], network: "none", timeoutSec: o.buildTimeoutSec ?? 3600 },
   ];
   if (o.vet ?? true) steps.push({ name: "vet", cmd: ["sh", "-c", offline("go vet ./...", o.goroot)], network: "none", timeoutSec: o.buildTimeoutSec ?? 3600 });
-  if (o.test ?? true) steps.push({ name: "test", cmd: ["sh", "-c", offline("go test ./...", o.goroot)], network: "none", timeoutSec: o.testTimeoutSec ?? 3600, artifacts: o.testArtifacts });
+  // go test runs part of go vet by itself; without a vet step that part is off too, so the lint step alone judges vet findings.
+  if (o.test ?? true) steps.push({ name: "test", cmd: ["sh", "-c", offline(`go test${o.vet === false ? " -vet=off" : ""} ./...`, o.goroot)], network: "none", timeoutSec: o.testTimeoutSec ?? 3600, artifacts: o.testArtifacts });
   return steps;
 }
 

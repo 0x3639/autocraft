@@ -424,6 +424,11 @@ test("the Go plan reaches the network only in its fetch, and every go command ru
     assert.equal(c.env.get("GOINSECURE"), "", c.args);
   }
   for (const c of offline) assert.equal(c.env.get("GOPROXY"), "off", c.args);
+  assert.doesNotMatch(offline.find((c) => c.args.startsWith("test"))!.args, /-vet=off/, "with a vet step, go test keeps its own vet checks");
+  // The gate's build and test leaves vet to the lint step, which judges it by line; go test must not run part of it unfiltered.
+  const gateTest = goPlan({ goroot: t.goroot, vet: false }).find((s) => s.name === "test")!;
+  assert.equal(spawnSync("sh", ["-c", gateTest.cmd[2]!], { cwd: t.root, encoding: "utf8", env: HOSTILE }).status, 0);
+  assert.match(t.calls().at(-1)!.args, /^test -vet=off /);
 });
 
 test("the Go fetch's source check refuses a replace path outside the repository and accepts one inside it", () => {
@@ -440,8 +445,18 @@ test("the Go fetch's source check refuses a replace path outside the repository 
   const work = check({ "go.mod": MOD, ...sum, "go.work": "go 1.26\n\nuse (\n\t.\n\t../other\n)\n" });
   assert.equal(work.status, GO_SOURCE_EXIT);
   assert.match(work.stderr, /^AUTOCRAFT-REFUSED\tgo\.work\t\.\.\/other\t/m);
+  const quotedInside = check({ "go.mod": `${MOD}\nreplace example.com/sub => "./sub" // local\n`, "sub/go.mod": "module example.com/sub\n", ...sum });
+  assert.equal(quotedInside.status, 0, quotedInside.stderr);
+  // Go reads a quoted path whole and decodes it: a // or a space inside it is the path's, and . is a dot.
+  for (const target of ['"./sub//../../outside"', "`../outside`", '"\\u002e\\u002e/outside"', '"sub /../../outside"']) {
+    const r = check({ "go.mod": `${MOD}\nreplace example.com/sub => ${target}\n`, ...sum });
+    assert.equal(r.status, GO_SOURCE_EXIT, `${target}: ${r.stderr}`);
+    assert.match(r.stderr, /^AUTOCRAFT-REFUSED\tgo\.mod\t/m, target);
+  }
   const unsummed = check({ "go.mod": MOD });
   assert.equal(unsummed.status, GO_SOURCE_EXIT, "go.mod requires a module, and there is no go.sum to check it against");
+  const local = check({ "go.mod": "module example.com/m\n\ngo 1.26\n\nrequire example.com/sub v0.0.0\n\nreplace example.com/sub => ./sub\n", "sub/go.mod": "module example.com/sub\n" });
+  assert.equal(local.status, 0, `a module the repository holds needs no checksum: ${local.stderr}`);
   const newer = check({ "go.mod": MOD.replace("go 1.26", "go 1.29"), ...sum });
   assert.equal(newer.status, GO_SOURCE_EXIT, "a go line the image's Go refuses under GOTOOLCHAIN=local is the tree's, not the network's");
 });

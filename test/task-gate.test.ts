@@ -16,6 +16,7 @@ import { createTask, MAX_PATCH_BYTES } from "../src/build/tasks.ts";
 import { cancelTasks, failQueuedTasks, loadTasks } from "../src/data/build/index.ts";
 import { awaitBuildTask, errorLines, licencesOnPod, LINT_STEP, lintOnPod, newErrors } from "../src/task/build-check.ts";
 import { lintPlan } from "../src/task/lint/index.ts";
+import { goModChanges } from "../src/task/go-mod.ts";
 import type { Exec } from "../src/github/git.ts";
 import { FORK_WORKFLOWS_REASON } from "../src/github/push-error.ts";
 import { reloadRepoOwners } from "../src/repos.ts";
@@ -337,6 +338,18 @@ test("a direct Go requirement a change adds is refused, saying its licence is no
   assert.deepEqual(await run(indirect, "\tgolang.org/x/sys v0.30.0 // indirect", { go: true }), []);
   assert.deepEqual(await run(direct, "\tgithub.com/acme/lib v1.2.0", { go: false }), [], "a Rust or Node repo's gate reads no go.mod");
   assert.deepEqual(asked, [], "no crate licence is looked up for a Go module");
+});
+
+test("go.mod is read as Go reads it: only its indirect marker exempts a requirement, a // inside a quoted path is the path's, and each versioned replace is its own", () => {
+  const mod = (body: string) => `module example.com/m\n\ngo 1.26\n\n${body}\n`;
+  const changed = (before: string, after: string) => goModChanges(mod(before), mod(after)).map((c) => c.module);
+  assert.deepEqual(changed("", "require golang.org/x/sys v0.30.0 // indirect"), []);
+  assert.deepEqual(changed("", "require golang.org/x/sys v0.30.0 // indirect; needed by x/net"), []);
+  assert.deepEqual(changed("", "require github.com/acme/lib v1.2.0 // indirect dependency"), ["github.com/acme/lib"], "Go reads this comment as no marker");
+  assert.deepEqual(changed('replace example.com/lib => "./fork//old"', 'replace example.com/lib => "./fork//new"'), ["example.com/lib"]);
+  const both = (first: string) => `replace (\n\texample.com/lib v1.0.0 => ${first}\n\texample.com/lib v1.1.0 => ./fork-b\n)`;
+  assert.deepEqual(changed(both("./fork-a"), both("./fork-c")), ["example.com/lib"], "the v1.0.0 replacement changed though v1.1.0's did not");
+  assert.deepEqual(changed(both("./fork-a"), both("./fork-a")), []);
 });
 
 test("a package.json script changes only when the instruction names that script, never by a bare word", () => {
