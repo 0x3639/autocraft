@@ -8,6 +8,7 @@ import { INFRA_BACKOFF_MS } from "../task/contract.ts";
 export const EFFECT_KINDS = [
   "comment", "comment-edit", "status-comment", "merge-check", "reply", "approve-runs", "rerun-failed", "restart-ci", "build-check", "close", "delete-branch",
   "open-issue", "open-red-main-pr", "close-red-main-pr", "carry-pr", "ask-author", "notify", "request-merge", "assignment",
+  "dismiss-review",
 ] as const;
 export type EffectKind = (typeof EFFECT_KINDS)[number];
 
@@ -73,6 +74,12 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
    * may pick it up (src/effects/assignment.ts). The writer acts only while the item is still that way.
    */
   | { kind: "assignment"; assign: boolean }
+  /**
+   * Dismisses a writer's changes-requested review after a review takeover proved every change it asked for (src/task/takeover.ts):
+   * `reviewId` is its node id, `head` the head the proof read, `body` the dismissal message. The writer reads the reviews live first
+   * and skips a review that no longer requests changes; the write refuses at any other head (src/github/write.ts ghDismissReview).
+   */
+  | { kind: "dismiss-review"; reviewId: string; reviewer: string; head: string; body: string }
 );
 
 export type EffectState = "pending" | "done" | "failed";

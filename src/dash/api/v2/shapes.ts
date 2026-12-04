@@ -2,7 +2,7 @@
 // "why isn't this moving" is `line` on every page. Pages that showed jobs, lanes and plans read `tasks` and `task_runs`.
 // Types only; the web app (T2.11) reads this file. It imports contract types and nothing from the old core.
 import type { Command, RequestResult } from "../../../commands/contract.ts";
-import type { EventKind, Goal, ItemKey, ItemKind, Part, QuestionKind, QuestionOption, State, Talk, Via, View, ViewLabel, ViewPlan, WaitKind } from "../../../item/contract.ts";
+import type { EventKind, Goal, ItemKey, ItemKind, Part, QuestionKind, QuestionOption, State, Talk, Via, View, ViewInvestigation, ViewLabel, ViewPlan, WaitKind } from "../../../item/contract.ts";
 import type { InfraLayer, Outcome, TaskKind, TaskState } from "../../../task/contract.ts";
 import type { Rates } from "../../../../web/src/api/types.ts";
 import type { CarFeedEntry, CarWait } from "../../../merge/car-feed.ts";
@@ -11,7 +11,7 @@ import type { CarFeedEntry, CarWait } from "../../../merge/car-feed.ts";
 export type StateFields = Pick<View, "label" | "line" | "delayed" | "state" | "goal" | "fullReview" | "weight" | "people" | "queue" | "task">;
 
 /** A person's question as the pages draw it; `yesLine` is the sentence of what a yes runs. */
-export type QuestionShape = { id: number; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; options: QuestionOption[] };
+export type QuestionShape = { id: number; askedAt: string; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; options: QuestionOption[] };
 
 /** The mirror's facts about the item that the core row does not hold. */
 export type ItemFacts = { title: string; author: string | null; url: string | null; githubState: string; draft: boolean; createdAt: string | null; updatedAt: string | null };
@@ -81,7 +81,7 @@ export type ItemTaskShape = {
   conflicts: { statement: string; reason: string }[];
   runs: ItemRunShape[];
 };
-export type ItemQuestionShape = QuestionShape & { state: "open" | "answered" | "withdrawn"; askedAt: string; answeredBy: string | null; answerText: string | null; withdrawnWhy: string | null };
+export type ItemQuestionShape = QuestionShape & { state: "open" | "answered" | "withdrawn"; answeredBy: string | null; answerText: string | null; withdrawnWhy: string | null };
 
 /**
  * `GET /api/v2/items/:repo/:n`: the item's state, its open question and what the reader may do. Its log (tasks, runs, questions,
@@ -99,6 +99,8 @@ export type ItemResponse = ItemFacts & StateFields & {
   plan: ViewPlan | null;
   /** A started issue whose plan waits for implement or for changes to it (View.planned). */
   planned: boolean;
+  /** An issue's newest investigation of its bug (View.investigation); null when it has none or is veiled. */
+  investigation: ViewInvestigation | null;
   /** The reader may answer and command in this repo. */
   canAct: boolean;
   /** For a reader who may act: whether a model can read what they write here now (own, opted-in, busy, none), and whether a change can run. */
@@ -107,6 +109,11 @@ export type ItemResponse = ItemFacts & StateFields & {
   duplicates: ItemDuplicate[];
   /** The outside-author budget holds the item: its author is over the daily limit or it came in during a surge, and no operator released it. */
   heldOutside: boolean;
+  /**
+   * The waiting task's place in its resource's queue (View.wait): `text` the line, `order` the dispatcher's order key for staff (null
+   * for other readers). Null when nothing it waits for has a queue, or the item is veiled.
+   */
+  wait: { text: string; order: string | null } | null;
 };
 
 /** A duplicate of an item; `main`: the duplicate check keeps it as the main item of the pair. */

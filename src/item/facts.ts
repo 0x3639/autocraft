@@ -6,10 +6,10 @@ import { currentPlan } from "../task/plan.ts";
 import { MERGE_LIMIT_DEFAULTS } from "../merge/day-limit.ts";
 import type { Db } from "../db/index.ts";
 import {
-  AUTO_RULE, automatic, BUILD_CHECK_NAME, itemId, refs, runsAs, type AfterUpdate, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
+  AUTO_RULE, automatic, startedByPerson, BUILD_CHECK_NAME, itemId, refs, runsAs, type AfterUpdate, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
   type Ignored, type Landing, type LinkFacts, type OffDefaultPin, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Wait,
 } from "./contract.ts";
-import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
+import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, isIssueReview, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
 import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
@@ -17,6 +17,9 @@ import { ciMedianMsOf, effectsOf, eventApplied, eventLines, latestInstructions, 
 import { liveRuns, liveSessions, liveTasksMany, tasksOf, triesAt, unplacedRunTasks } from "../data/task/index.ts";
 import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import type { MainHeadSummary } from "../data/mirror/types.ts";
+import { classifyRun, loadSettled } from "../data/triage/index.ts";
+import type { Settled } from "../data/triage/types.ts";
+import { isTypeLabel, sameLabel } from "../core/item-rules.ts";
 import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig, REPO_SETTINGS, settingKey } from "../data/control/index.ts";
 import { endsMergeBreaker, mergeBreakerEnds, mergeBreakerKey, type BreakerEnds } from "./merge-breaker.ts";
 import { countMerges, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRunApprovals, RUNS_DENIED, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
@@ -40,7 +43,8 @@ import { SHARED_NAME } from "../sandbox/command.ts";
 import { readTested, type TestedRead } from "../task/kinds/ci-fix.ts";
 import { sensitiveReader, type SensitiveRead } from "../core/sensitive-read.ts";
 import { mergeCallLive } from "../merge/adapter.ts";
-import { heldBy, instructionsOf, instructs, REVIEW_READ_FAILURES, type WriterReview } from "../merge/changes-requested.ts";
+import { heldBy, instructionsOf, instructs, REVIEW_READ_FAILURES, standingReviews, takeoverClock, type WriterReview } from "../merge/changes-requested.ts";
+import { takeoverAtOf, takeoverRan } from "../task/takeover-text.ts";
 import { roundOwnDiffs, type OwnDiffReader } from "../task/review/own-diffs.ts";
 import { headReadKey, knownHeadRead, noNewFailures, readHead, type HeadRead } from "../mainci/no-new.ts";
 import { infraOnly, unrelatedTests } from "../task/ci-triage.ts";
@@ -464,7 +468,7 @@ export function issueReviewDone(row: ItemRow, tasks: readonly Task[]): boolean {
 /** An issue review since the item was started gave its recommendation, whatever the goal is now. */
 export function issueReviewEnded(row: ItemRow, tasks: readonly Task[]): boolean {
   const since = row.started?.at ?? null;
-  return tasks.some((t) => readCode(t) && t.scope === "issue" && t.outcome === "replied" && (since === null || t.createdAt >= since));
+  return tasks.some((t) => readCode(t) && isIssueReview(t) && t.outcome === "replied" && (since === null || t.createdAt >= since));
 }
 
 /** The issue's current plan: what its implementation follows (IssueFacts.plan). */
@@ -473,9 +477,35 @@ export function issuePlan(tasks: readonly Task[]): IssueFacts["plan"] {
   return p ? { taskId: p.taskId, rev: p.rev, head: p.head, size: p.plan.size } : null;
 }
 
+/** The type label that marks a bug, on GitHub and in the classification (src/classify/rules.ts). */
+export const BUG_LABEL = "bugfix";
+
+/**
+ * Whether the issue's review is an investigation (IssueFacts.investigates): a type label on the GitHub issue decides first (the bug
+ * label is a bug, any other type label is not), else the settled label of the current classification run; and whatever the labels
+ * say, an investigation a person asked for since the item was started keeps the item investigating (its retries, a failed twice).
+ */
+export function issueInvestigates(o: { labels: readonly string[]; settled: string | null; row: ItemRow; tasks: readonly Task[] }): boolean {
+  const since = o.row.started?.at ?? null;
+  if (o.tasks.some((t) => t.kind === "review" && t.scope === "investigate" && t.requestedBy !== null && (since === null || t.createdAt >= since))) return true;
+  const typed = o.labels.find(isTypeLabel);
+  if (typed) return sameLabel(typed, BUG_LABEL);
+  return o.settled !== null && sameLabel(o.settled, BUG_LABEL);
+}
+
+/** The label names of a mirrored item (its JSON `labels` column); none when it cannot be read. */
+export function labelNames(labels: string | null | undefined): string[] {
+  try {
+    const v = JSON.parse(labels ?? "[]") as unknown;
+    return Array.isArray(v) ? v.flatMap((x) => (typeof x === "string" ? [x] : x && typeof x === "object" && typeof (x as { name?: unknown }).name === "string" ? [(x as { name: string }).name] : [])) : [];
+  } catch {
+    return [];
+  }
+}
+
 /** The newest issue review task and its recommendation. */
 export function issueReview(tasks: readonly Task[]): IssueFacts["review"] {
-  const t = tasks.filter((x) => readCode(x) && x.scope === "issue").sort((a, b) => b.id - a.id)[0];
+  const t = tasks.filter((x) => readCode(x) && isIssueReview(x)).sort((a, b) => b.id - a.id)[0];
   return t ? { taskId: t.id, recommendation: t.result?.recommendation ?? null } : null;
 }
 
@@ -954,7 +984,7 @@ function failingOf(lines: readonly EventLine[], car: number): FailingTest[] {
 }
 
 /** The environments item sessions may run in (src/task/workspace.ts sessionEnv): enabled, kubernetes, neither confidential nor a warm producer. */
-const sessionEnvs = (envs: readonly EnvRecord[]): EnvRecord[] =>
+export const sessionEnvs = (envs: readonly EnvRecord[]): EnvRecord[] =>
   envs.filter((e) => e.enabled && e.kind === "kubernetes" && !e.confidential && !envSettings(e).warmWriter);
 
 /**
@@ -976,7 +1006,8 @@ export function podsOf(envs: readonly EnvRecord[], pool: { active: number; holds
   const slots = envSettings(env).workspaceSlots;
   return {
     workspace: ok(env) && (pool.active < slots || !!pool.holds), readOnly: ok(env) && pool.active < Math.max(1, slots - 1), build,
-    ...(env.enabled && env.health?.state === "fail" ? { unhealthy: env.label || env.id } : {}), ...(pool.readyAt !== undefined && { readyAt: pool.readyAt }),
+    ...(env.enabled && env.health?.state === "fail" ? { unhealthy: env.label || env.id, ...(env.health.volumes && { volumes: env.health.volumes.provisioner }) } : {}),
+    ...(pool.readyAt !== undefined && { readyAt: pool.readyAt }),
   };
 }
 
@@ -1114,6 +1145,13 @@ const repinsOf = (specs: readonly (Task | TaskSpec)[]): RepinOf[] =>
 const prState = (s: string | null | undefined): "open" | "merged" | "closed" => (s === "OPEN" ? "open" : s === "MERGED" ? "merged" : "closed");
 
 /**
+ * Whether an item a link names has landed, as the mirror has it (WaitLink.state): a PR merged, or an issue closed as completed;
+ * an issue closed as not planned, as a duplicate or with no reason is `closed`. `unknown`: the mirror does not have it.
+ */
+const linkState = (it: { kind: string; state: string; state_reason?: string | null } | undefined): WaitLink["state"] =>
+  it === undefined ? "unknown" : it.kind === "issue" && it.state === "CLOSED" ? (it.state_reason === "COMPLETED" ? "merged" : "closed") : prState(it.state);
+
+/**
  * The red-main PRs among `prs`, by `<repo>#<n>`, with the default-branch head each was cut from. A PR is one only when AutoCraft
  * opened it, its branch is a red-main branch, and its head lives in the repo itself or in the pipeline account's fork: anyone can
  * open a fork PR from a branch with that name. AutoCraft opened it when the repo's done open-red-main-pr effect names it
@@ -1177,7 +1215,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   // Wave 1: the rows and what every item reads.
   const [rows, tracked, repoRows, latestMain, live, optionalOf, noCi, trips, limits, cfg, links, repoDeps] = await db.together(() => Promise.all([
     loadItemRows(db, uniq), loadTrackedRepos(db, repoNames), loadRepos(db, { names: repoNames }), loadLatestMainHeads(db, repoNames),
-    liveTasksMany(db, uniq), optionalChecksOf(db), reposWithNoCi(db, repoNames), loadTrips(db, { active: true }), loadStageLimits(db, MERGE_LIMIT_DEFAULTS), readConfig(db, ["pipeline_enabled", "pipeline_login", ...repoNames.map((r) => settingKey(REPO_SETTINGS.mergeDryRun.name, r))]),
+    liveTasksMany(db, uniq), optionalChecksOf(db), reposWithNoCi(db, repoNames), loadTrips(db, { active: true }), loadStageLimits(db, MERGE_LIMIT_DEFAULTS), readConfig(db, ["pipeline_enabled", "pipeline_login", ...repoNames.flatMap((r) => [settingKey(REPO_SETTINGS.mergeDryRun.name, r), settingKey(REPO_SETTINGS.reviewTakeoverDays.name, r)])]),
     loadLinks(db, uniq), loadRepoDeps(db, { repos: repoNames }),
   ]));
   const depRepos = new Set(repoDeps.map((d) => d.repo));
@@ -1197,20 +1235,25 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   const foundOf = (k: ItemKey): ItemLink[] => (links.from.get(keyOf(k)) ?? []).filter((l) => l.source !== "command" && !linkIgnored(rowOf(k).ignored, l));
   const dependentKeys = [...new Map(present.flatMap((k) => (links.to.get(keyOf(k)) ?? []).filter((l) => l.source !== "command").map((l) => [keyOf(l.item), l.item] as const))).values()];
   // The other repos the links name: an item of one that is not public is shown without its name.
-  const linkRepos = [...new Set(present.flatMap((k) => [...(links.from.get(keyOf(k)) ?? []).map((l) => l.on.repo), ...(links.to.get(keyOf(k)) ?? []).map((l) => l.item.repo)]))];
+  const afterOf = (k: ItemKey): ItemKey[] => (rowOf(k).after ?? []).filter((on) => !rowOf(k).ignored.some((x) => x.item && keyOf(x.item) === keyOf(on)));
+  const linkRepos = [...new Set(present.flatMap((k) => [...(links.from.get(keyOf(k)) ?? []).map((l) => l.on.repo), ...(links.to.get(keyOf(k)) ?? []).map((l) => l.item.repo), ...afterOf(k).map((on) => on.repo)]))];
   const upKeys = [...new Map([
     ...[...repinOf.values()].flat().map((r) => [keyOf(r.upstream), r.upstream] as const),
     ...present.flatMap((k) => foundOf(k).map((l) => [keyOf(l.on), l.on] as const)),
+    ...present.flatMap((k) => afterOf(k).map((on) => [keyOf(on), on] as const)),
   ]).values()];
-  // A cycle of waits is followed only for a PR with goal merge that waits on a link; the wait graph is read once for all of them.
-  const cycleCandidates = present.some((k) => rowOf(k).kind === "pr" && rowOf(k).goal === "merge" && foundOf(k).length > 0);
+  // What holds an item's work: its text's `Depends on` links and a person's `after` (WaitLink.hold).
+  const holdsWork = (k: ItemKey): boolean => afterOf(k).length > 0 || foundOf(k).some((l) => l.hold);
+  // A cycle of waits is followed only for a PR with goal merge that waits on a link, or a started item whose work a dependency
+  // holds; the wait graph is read once for all of them.
+  const cycleCandidates = present.some((k) => (rowOf(k).kind === "pr" && rowOf(k).goal === "merge" && foundOf(k).length > 0) || (rowOf(k).goal !== null && holdsWork(k)));
   const mergeLimit = limits.get("merge")?.perDay ?? null;
   const limitSince = maxIso(dayStartOf(now), limits.get("merge")?.resetAt) ?? dayStartOf(now);
 
   // Wave 2: the mirror, the item's own records, merge state and resources. The runner routing reads no started work: it
   // routes by the row's approver and starter.
-  const [prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, perms, ahead, envs, merged, own, reads, quiet, dependents, prDeps, waitGraph, linkRepoRows, gates] = await db.together(() => Promise.all([
-    loadPrMirror(db, prKeys), loadItems(db, issueKeys, "card"), loadItems(db, implKeys, "ref"), loadItems(db, upKeys, "ref"), loadChecks(db, prKeys), loadCommits(db, prKeys), loadFiles(db, prKeys),
+  const [prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, perms, ahead, envs, merged, own, reads, quiet, dependents, prDeps, waitGraph, linkRepoRows, gates, settled] = await db.together(() => Promise.all([
+    loadPrMirror(db, prKeys), loadItems(db, issueKeys, "card"), loadItems(db, implKeys, "ref"), loadItems(db, upKeys, "card"), loadChecks(db, prKeys), loadCommits(db, prKeys), loadFiles(db, prKeys),
     loadMadePushes(db, prKeys), loadRunApprovals(db, prKeys), loadBatchMembership(db, prKeys),
     loadPermissions(db, permPairs),
     aheadFor(db, nowMs),
@@ -1227,6 +1270,8 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     cycleCandidates ? loadWaitGraph(db) : Promise.resolve([] as WaitEdge[]),
     linkRepos.length ? loadRepos(db, { names: linkRepos, all: true }) : Promise.resolve(new Map<string, { visibility: string | null }>()),
     loadGates(db, prKeys),
+    // An issue classified as a bug is investigated (IssueFacts.investigates): the current run's settled labels, as the auto rule reads them.
+    issueKeys.length ? classifyRun(db).then((run) => loadSettled(db, issueKeys, run)) : Promise.resolve(new Map<string, Settled>()),
   ]));
   // The repos of the head pins not known to be on their default branch are named too (LinkFacts.offDefault); their rows can
   // only be read once the pins are.
@@ -1251,7 +1296,10 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   // The surge breaker pauses automatic work on outside authors' items only: who is outside is read only while it is tripped.
   const surgeOn = trips.has(OUTSIDE_SURGE_KEY);
   // Failed tries of AutoCraft's own fault count only under the code they failed on: new code's release of own faults ends them.
-  const releasedAt = (await loadCoreHealth(db)).releasedAt ?? null;
+  // The layers' stored health checks: a pass after a task's last infra failure ends its infra wait (next.ts queuedHold).
+  const coreHealth = await loadCoreHealth(db);
+  const releasedAt = coreHealth.releasedAt ?? null;
+  const layerChecks = coreHealth.layers;
   // A red-main PR's targets follow the default branch: while it is red, the failures stored for its settled red head; else
   // (or while that head's are unread) those of the head the branch was cut from.
   const mainNows = new Map(await db.together(() => Promise.all(redRepos.map(async (r) => [r, await mainNow(db, r, nowMs)] as const))));
@@ -1308,9 +1356,18 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   };
   const crKeys = prKeys.filter((k) => reviewsOf(k).some((r) => r.state === "CHANGES_REQUESTED"));
   const instructions = crKeys.length ? await latestInstructions(db, crKeys, instructs) : new Map<string, never>();
-  const changesRequestedOf = (k: ItemKey, row: ItemRow): MergeFacts["changesRequested"] => {
-    const by = heldBy(reviewsOf(k), instructionsOf(instructions.get(keyOf(k)), row));
-    return by.length ? { by } : null;
+  // The review takeover (src/task/takeover.ts) of the standing reviews: due review_takeover_days after the latest of them and the
+  // author's last activity, for an item in the workflow (a person started or approved it, or the automatic rule took it up in a repo
+  // whose switch is on).
+  const changesRequestedOf = (k: ItemKey, row: ItemRow, authorActiveAt: string | null, tasks: readonly Task[]): MergeFacts["changesRequested"] => {
+    const instructed = instructionsOf(instructions.get(keyOf(k)), row);
+    const by = heldBy(reviewsOf(k), instructed);
+    if (!by.length) return null;
+    const reviews = standingReviews(reviewsOf(k), instructed);
+    const clock = takeoverClock(reviews, authorActiveAt);
+    const inWorkflow = startedByPerson(row) || (automatic(row) && (tracked.get(k.repo)?.on ?? false));
+    const takeoverAt = inWorkflow && reviews.length === by.length ? takeoverAtOf(clock, cfg.repo(k.repo).reviewTakeoverDays) : null;
+    return { by, reviews, clock, takeoverAt, takeover: takeoverRan(tasks, reviews, clock) };
   };
   const reviewsUnreadOf = (k: ItemKey): MergeFacts["reviewsUnread"] => {
     const g = gates.get(keyOf(k));
@@ -1361,7 +1418,8 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const neededBy = new Map<string, ItemKey>();
     const people = new Map<string, string>();
     for (const l of links.to.get(key) ?? []) {
-      if (l.source === "command") continue;
+      // A dependency within one repo (a `Depends on #N` line) asks nobody to start this item: only another repo's PRs do.
+      if (l.source === "command" || (l.hold && l.item.repo === k.repo)) continue;
       const r = dependents.get(keyOf(l.item));
       if (!r || r.goal !== "merge" || r.parked || r.state === "merged" || r.state === "closed" || linkIgnored(r.ignored, l)) continue;
       neededBy.set(keyOf(l.item), l.item);
@@ -1370,10 +1428,16 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     // Once per item and upstream: a repin that left the pin as it was is not tried again; the PR goes on with the pin it has.
     const repinRan = (on: ItemKey): boolean => tasks.some((x) => x.kind === "do" && x.trigger.preset === "autorepin" && x.requestedBy === null && x.trigger.upstream && keyOf(x.trigger.upstream) === keyOf(on) && x.state === "done");
     const waitsOn = foundOf(k).map((l): WaitLink => {
-      const st = upstreams.get(keyOf(l.on))?.state;
       const ran = repinRan(l.on);
-      return { item: l.on, source: l.source === "manifest" ? "manifest" : "body", state: st === undefined ? "unknown" : prState(st), pin: l.pin, head: l.source === "manifest" ? l.head : null, atHead: l.source !== "manifest" || l.head === itemHead, repinRan: ran };
+      return {
+        item: l.on, source: l.source === "manifest" ? "manifest" : "body", state: linkState(upstreams.get(keyOf(l.on))), pin: l.pin, head: l.source === "manifest" ? l.head : null,
+        atHead: l.source !== "manifest" || l.head === itemHead, repinRan: ran, ...(l.hold ? { hold: true as const } : {}),
+      };
     });
+    for (const on of afterOf(k)) {
+      if (waitsOn.some((l) => l.hold && keyOf(l.item) === keyOf(on))) continue;
+      waitsOn.push({ item: on, source: "after", state: linkState(upstreams.get(keyOf(on))), pin: null, head: null, atHead: true, repinRan: false, hold: true });
+    }
     // The same rule as the reader's (src/deps/links.ts): a goal-merge PR that changes a manifest is read in any repo.
     const changes = !depRepos.has(k.repo) && row.goal === "merge" && touchesManifests((files.get(key) ?? []).map((f) => f.path));
     const reads = itemHead !== null && row.kind === "pr" && readsDeps(k.repo, depRepos.has(k.repo), depSlugs, changes);
@@ -1381,7 +1445,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const readState = reads ? depsReadState(stored, itemHead!, nowMs) : "read";
     const offDefault = (itemHead !== null && stored?.head === itemHead ? offDefaultPins(stored.pins, itemHead, row.ignored, links.from.get(key) ?? [], basePins.get(k.repo) ?? []) : [])
       .map((p) => (p.merged ? { ...p, repinRan: repinRan({ repo: p.upstream, number: p.merged.number }) } : p));
-    const chain = row.kind === "pr" && row.goal === "merge" && waitsOn.length ? findCycle(waitGraph, k) : null;
+    const chain = (row.kind === "pr" && row.goal === "merge" && waitsOn.length) || (row.goal !== null && waitsOn.some((l) => l.hold)) ? findCycle(waitGraph, k) : null;
     const cycle = chain ? { chain, asks: chain.every((x) => x.repo > k.repo || (x.repo === k.repo && x.number >= k.number)) } : null;
     const named = [...waitsOn.map((l) => l.item), ...neededBy.values(), ...(chain ?? []), ...offDefault.map((p) => ({ repo: p.upstream, number: 0 }))];
     const hidden = [...new Set(named.map((x) => x.repo).filter((r) => r !== k.repo && namedRepoRows.get(r)?.visibility?.toLowerCase() !== "public"))];
@@ -1417,7 +1481,8 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       }
     const isRedMain = redHeads.has(key);
     const runner: Partial<Record<TaskKind, RunnerFacts>> = {};
-    // A `do` next() starts is the automatic autorepin of a found link (a person's own `do` reads ownRunners).
+    // A `do` next() starts is the automatic autorepin of a found link or a review takeover, both routed as fix-ups (a person's own
+    // `do` reads ownRunners).
     for (const kind of MODEL_KINDS) runner[kind] = runnerRoute(snapshot, { row, repo: k.repo, kind, redMain: isRedMain, asker: askers[kind] ?? null, ...(kind === "do" && AUTOREPIN_TRIGGER.routeAs ? { routeAs: AUTOREPIN_TRIGGER.routeAs } : {}) });
     const paused = pausesOf({ row, repo: k.repo, repoOn: tracked.get(k.repo)?.on ?? false, pipelineOn: cfg.pipelineEnabled, outside: outside.has(key), trips: tripSet, mergeLimit: mergeLimitHit, endsBreaker: endsBreaker(k, isRedMain) });
     const defaultBranch = repoRows.get(k.repo)?.default_branch ?? "";
@@ -1428,7 +1493,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const linkFacts = linkFactsOf(k, row, tasks, itemHead);
     const pods = podsOf(envs, { active: pool.active, holds: pool.holders.has(key), readyAt: pool.readyAt.get(k.repo) });
     const asker = question?.taskId != null ? tasks.find((x) => x.id === question.taskId) ?? null : null;
-    const base = { item: k, row, now, question, asker, live: liveTasks, tries: t, runner, ownRunners, pods, paused, infra, ...(releasedAt !== null && { released: releasedAt }), repins, links: linkFacts, paced: pacedOf(effects) };
+    const base = { item: k, row, now, question, asker, live: liveTasks, tries: t, runner, ownRunners, pods, paused, infra, ...(releasedAt !== null && { released: releasedAt }), layerChecks, repins, links: linkFacts, paced: pacedOf(effects) };
 
     if (row.kind === "issue") {
       const it = issues.get(key);
@@ -1440,6 +1505,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
         reviewDone: issueReviewDone(row, tasks),
         reviewEnded: issueReviewEnded(row, tasks),
         review: issueReview(tasks),
+        investigates: issueInvestigates({ labels: labelNames(it.labels), settled: settled.get(key)?.label ?? null, row, tasks }),
         plan: issuePlan(tasks),
         implementationPr: row.prNumber === null || !impl ? null : { number: row.prNumber, state: prState(impl.state) },
         closeRefused: closeRefused(effects, k, row.prNumber),
@@ -1512,6 +1578,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       // A refusal of a car's landing holds only while the PR is in that car.
       && (row.mergeRefused.batch === undefined || row.mergeRefused.batch === membership?.batchId) ? row.mergeRefused : null;
     const mergeable = atHead?.mergeable ?? it.mergeable;
+    const pushedAt = maxIso(...(commits.get(key) ?? []).filter((c) => c.author === author).map((c) => c.first_seen_at ?? c.committed_at));
     const batchRow = membership ? batchRows.get(membership.batchId) : undefined;
     const merge: MergeFacts = {
       batch: membership ? {
@@ -1528,10 +1595,9 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       ejected: ejectedOf.get(key) ?? null,
       carFix: r?.carFix && !tasks.some((t) => t.kind === "ci-fix" && t.trigger.carFix?.car === r.carFix!.car) ? r.carFix : null,
       ...(cfg.repo(k.repo).mergeDryRun ? { dryRun: true } : {}),
-      changesRequested: changesRequestedOf(k, row),
+      changesRequested: changesRequestedOf(k, row, maxIso(pushedAt, commented), tasks),
       reviewsUnread: reviewsUnreadOf(k),
     };
-    const pushedAt = maxIso(...(commits.get(key) ?? []).filter((c) => c.author === author).map((c) => c.first_seen_at ?? c.committed_at));
     const afterUpdate = afterUpdateOf(row, tasks, edges, head, readAt, question?.state === "open" ? question.taskId ?? null : null);
     const facts: PrFacts = {
       ...base, kind: "pr",

@@ -18,7 +18,6 @@ import { Columns, type Column } from "../progress/charts";
 const POLL_MS = 15_000;
 const OURS = "var(--st-c1)";
 const OTHERS = "rgb(var(--st-fg-rgb) / 0.35)";
-const STAFF_ONLY = tk("Operators and maintainers only.");
 
 const STATE_LABEL: Record<OverviewResponse["flow"]["states"][number]["state"], string> = {
   working: tk("Working"), waiting: tk("Waiting"), asking: tk("Needs an answer"), held: tk("On hold"),
@@ -92,7 +91,6 @@ function Capacity({ c }: { c: OverviewResponse["capacity"] }) {
           <N c={c.waiting} what={t("model calls waiting for a slot")} />
         </Row>
       </Facts>
-      {!c.runners && <Note>{t("Task Runners and call slots: {note}", { note: t(STAFF_ONLY) })}</Note>}
       {c.families && c.families.length > 0 && (
         <>
           <Sub>{t("By model family")}</Sub>
@@ -231,8 +229,8 @@ function Queues({ q }: { q: OverviewResponse["queues"] }) {
           <span className="num font-semibold">{num(q.effects.n)}</span>
         </Row>
       </Facts>
-      <Sub>{t("GitHub write budget, last hour")}</Sub>
-      {q.writeBudget === null ? <Note>{t(STAFF_ONLY)}</Note> : q.writeBudget.length === 0 ? <Note>{t("No paced writes.")}</Note> : (
+      {q.writeBudget !== null && <Sub>{t("GitHub write budget, last hour")}</Sub>}
+      {q.writeBudget === null ? null : q.writeBudget.length === 0 ? <Note>{t("No paced writes.")}</Note> : (
         <Facts>
           {q.writeBudget.map((w) => (
             <Row key={`${w.identity}:${w.owner}`} label={`${w.owner} · ${w.identity}`}>
@@ -263,10 +261,10 @@ function Queues({ q }: { q: OverviewResponse["queues"] }) {
 }
 
 function Service({ s }: { s: OverviewResponse["service"] }) {
+  if (!s) return null;
   return (
     <Block title={t("Service")}>
-      {!s ? <Note>{t(STAFF_ONLY)}</Note> : (
-        <Facts>
+      <Facts>
           <Row label={t("Runner copies")} sub={s.runnerPods ? undefined : t("no leader lease (SQLite)")}>
             <span className="num font-semibold">{s.runnerPods ? t("{leader} leading · {n} standby", { leader: s.runnerPods.leader ? 1 : 0, n: s.runnerPods.standbys }) : "–"}</span>
           </Row>
@@ -285,8 +283,7 @@ function Service({ s }: { s: OverviewResponse["service"] }) {
           <Row label={t("Runner started")} sub={t("the last deploy or failover")}>
             {s.runnerStarted ? <TimeAgo iso={s.runnerStarted} className="font-semibold" /> : <span>–</span>}
           </Row>
-        </Facts>
-      )}
+      </Facts>
     </Block>
   );
 }

@@ -53,7 +53,7 @@ const PROMPT_STEP: Record<string, { step: string; stage: number }> = {
   "discord.result.haiku": { step: "discord-result", stage: 3 },
   "command.read": { step: "command-read", stage: 3 }, "interactive.command-read": { step: "command-read", stage: 3 }, "command.read.jev": { step: "command-read", stage: 3 },
   "lint.reference.jev": TASK_STEP, "lint.reference.haiku": TASK_STEP,
-  "item.session": TASK_STEP, "task.push-check": TASK_STEP, "interactive.ask": TASK_STEP,
+  "item.session": TASK_STEP, "task.push-check": TASK_STEP, "interactive.ask": TASK_STEP, "takeover.classify": TASK_STEP, "takeover.proof": TASK_STEP,
   // Queued by a merge pass with no job (it outlives the pass): the item core's effects step.
   "merge.culprit": { step: "effects", stage: 6 },
   ...Object.fromEntries(TASK_PROMPT_IDS.map((id) => [id, TASK_STEP])),

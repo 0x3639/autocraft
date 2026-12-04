@@ -95,3 +95,16 @@ test("a maintainer's edit of a review scope and the repo's guidance reach the re
   assert.equal(ours.system, plain.system, "the system prompt is item.session's, the same for every task");
   await db.close();
 });
+
+test("an issue review's recommendation is one decision: a close beside the implementation is dropped, a backlog beside it fails the try", () => {
+  const issueTask: Task = { ...task, scope: "issue", trigger: {}, headAtStart: null };
+  // The session's JSON as written: its commands are text, read by reviewEnd.
+  const report = (commands: string) => JSON.parse(JSON.stringify({ outcome: "replied", summary: "The bug is real.", recommendation: { text: "Implement a smaller fix.", commands } })) as SessionReport;
+  const implement = reviewKind.end(issueTask, report("close as completed, then implement: (1) read the lease, (2) store the cut"));
+  assert.ok(implement.end === "outcome" && implement.outcome === "replied");
+  assert.deepEqual(implement.result?.recommendation?.commands, [{ word: "implement", thenMerge: false, instructions: "(1) read the lease, (2) store the cut" }], "a yes runs only the implementation, with its instructions");
+  const closed = reviewKind.end(issueTask, report("close as not planned"));
+  assert.ok(closed.end === "outcome" && closed.result?.recommendation?.commands.some((c) => c.word === "close"), "a close alone stays a close");
+  const mixed = reviewKind.end(issueTask, report("implement, backlog"));
+  assert.ok(mixed.end === "outcome" && mixed.outcome === "failed", "work beside a backlog is no single decision: the review runs again");
+});

@@ -37,7 +37,10 @@ import { loadRouteView, ownRunner, talkFor } from "../runner/core-route.ts";
 import { view } from "../item/view.ts";
 import { itemId, proposalOf, type By, type Facts, type ItemEvent, type ItemKey, type ItemRow, type Part, type Question, type Reduced, type ReplyLine, type RunnerFacts, type RunnerWhy, type Surface, type Talk, type View } from "../item/contract.ts";
 import type { CommandPart, Parsed } from "./parsed.ts";
-import { answersQuestion, applicable, applyCommands, expandAnswer, reviewedOf, taskAgain, type Applied } from "./apply.ts";
+import { answersQuestion, applicable, applyCommands, expandAnswer, holdsOf, linkedOf, reviewedOf, taskAgain, type Applied } from "./apply.ts";
+import { findCycle, loadWaitGraph, type WaitEdge } from "../data/deps/index.ts";
+import { loadItems, loadRepos } from "../data/mirror/index.ts";
+import { trackedDep } from "../owners.ts";
 import type { Command, ItemResult, ReadRecord, Reading, RefusedCode, Request, RequestResult } from "./contract.ts";
 import { classifyText, type Classified } from "./classify.ts";
 import { parse, withoutMention } from "./parse.ts";
@@ -87,6 +90,11 @@ export type RequestStore = {
   write<T>(db: Db, fn: () => Promise<T>): Promise<T>;
   /** The app's mention names, for a reading that runs without its surface. */
   slug(db: Db): Promise<readonly string[]>;
+  /**
+   * What an `after` is checked against (afterRefusal): which of `items` the mirror has (`<repo>#<n>`), which of their repos are
+   * public, and the wait graph of the open items (loadWaitGraph).
+   */
+  afterGraph(db: Db, items: readonly ItemKey[]): Promise<{ known: ReadonlySet<string>; publicRepos: ReadonlySet<string>; edges: readonly WaitEdge[] }>;
 };
 
 export type RequestOptions = {
@@ -144,7 +152,12 @@ const STORE: RequestStore = {
     if (!why) return null;
     return { code: why === "no-login" ? "not-signed-in" : "no-write-access", line: refusalLines[why]!(login, repo) };
   },
-  reduce: reduceItem,
+  // The person waits for the answer, not for what the commit started (re-checks of the items waiting on freed workspaces,
+  // a stopped gate's build cancel, the step's late reads and the re-step of this item they start): that runs after the step
+  // returns. So the view request() reads right after the reduce may show the item before that re-step; do not rely on the
+  // answer's view including it. Inside a caller's write it runs after that one commits. A process that exits right after
+  // (the read job) must await db.settled() first.
+  reduce: (db, event) => reduceItem(db, event, undefined, { afterCommit: "background" }),
   view,
   ownRunner: async (db, login, item, form, quiet) => ownRunner(await loadRouteView(db, Date.now()), login, item.repo, "do", form, { quiet, row: item.row }),
   talk: talkFor,
@@ -158,6 +171,13 @@ const STORE: RequestStore = {
   said: saidEventOf,
   write: async (db, fn) => await db.write(fn),
   slug: mentionNames,
+  afterGraph: async (db, items) => {
+    const [known, repos, edges] = await Promise.all([loadItems(db, [...items], "ref"), loadRepos(db, { names: [...new Set(items.map((k) => k.repo))], all: true }), loadWaitGraph(db)]);
+    return {
+      known: new Set(known.keys()), edges,
+      publicRepos: new Set([...repos].flatMap(([name, r]) => (r.visibility?.toLowerCase() === "public" ? [name] : []))),
+    };
+  },
 };
 
 /** The job step that reads a message (src/runner/steps.ts `read`), and the prefix of a message's event key before its id. */
@@ -216,14 +236,18 @@ function trackedRepo(tracked: ReadonlySet<string>, written: string): string | nu
  * instructions, run as a `do` task, beside `implement` the implementation's instructions, and on a planned issue (`planned`) the
  * changes to its plan, a new revision of it. `review` beside `merge` is
  * `review and merge`; `implement` beside it is `implement and merge`, and after `review` it is `review and implement`. `plan` is
- * `review and plan`, and beside `merge` it carries the merge approval to the plan's question.
+ * `review and plan`, and beside `merge` it carries the merge approval to the plan's question. `investigate` is a review that
+ * investigates a bug: alone a review, beside implement or plan their review first, and beside merge alone `investigate, implement
+ * and merge`.
  */
 export function commandsOf(p: Exclude<Parsed, { kind: "ambiguous" }>, o: { repo: string; parts: readonly Part[] | null; planned?: boolean }): Command[] {
   if (p.kind === "yes") return [{ word: "yes" }, ...(p.weight === undefined ? [] : [{ word: "weight", weight: p.weight } as const])];
   const words = new Set(p.parts.map((x) => x.word));
-  const implementing = words.has("implement");
   const order = p.parts.map((x) => x.word);
-  const reviewFirst = words.has("review") && order.indexOf("review") < order.indexOf("implement");
+  const investigate = words.has("investigate");
+  // `investigate and merge` on an issue is `investigate, implement and merge`: an issue merges through its implementation.
+  const implementing = words.has("implement") || (investigate && words.has("merge") && !words.has("plan"));
+  const reviewFirst = investigate || (words.has("review") && order.indexOf("review") < order.indexOf("implement"));
   // `review and plan`: the plan takes the review, and a merge beside it the plan's approval, so the review still runs; with
   // implement beside it, implement already plans first.
   const planning = words.has("plan") && !implementing;
@@ -238,13 +262,18 @@ export function commandsOf(p: Exclude<Parsed, { kind: "ambiguous" }>, o: { repo:
   const instructions: string[] = [];
   for (const x of p.parts as CommandPart[]) {
     switch (x.word) {
-      case "review": if (!words.has("merge") && !implementing && !planning && !fixUpReviews) out.push({ word: "review" }); break;
-      case "plan": if (planning) out.push({ word: "plan", reviewFirst: true, ...(words.has("merge") ? { thenMerge: true as const } : {}) }); break;
-      case "no-merge": if (!words.has("review") && !implementing && !planning) out.push({ word: "review" }); break;
+      case "review": if (!investigate && !words.has("merge") && !implementing && !planning && !fixUpReviews) out.push({ word: "review" }); break;
+      case "investigate":
+        if (planning) break;
+        if (!implementing) out.push({ word: "review", investigate: true });
+        else if (!words.has("implement")) out.push({ word: "implement", thenMerge: true, reviewFirst: true, investigate: true });
+        break;
+      case "plan": if (planning) out.push({ word: "plan", reviewFirst: true, ...(investigate ? { investigate: true as const } : {}), ...(words.has("merge") ? { thenMerge: true as const } : {}) }); break;
+      case "no-merge": if (!words.has("review") && !investigate && !implementing && !planning) out.push({ word: "review" }); break;
       case "merge": if (!implementing && !planning) out.push({ word: "merge", fullReview: words.has("review") }); break;
       case "implement":
         if (x.args) instructions.push(x.args);
-        out.push({ word: "implement", thenMerge: words.has("merge"), ...(reviewFirst ? { reviewFirst: true as const } : {}) });
+        out.push({ word: "implement", thenMerge: words.has("merge"), ...(reviewFirst ? { reviewFirst: true as const } : {}), ...(investigate ? { investigate: true as const } : {}) });
         break;
       case "fix-up": out.push({ word: "fix", parts: null }); break;
       case "fix": {
@@ -252,7 +281,7 @@ export function commandsOf(p: Exclude<Parsed, { kind: "ambiguous" }>, o: { repo:
         // `plan: <words>`: the words are the plan's own, as `implement: <words>` are the implementation's.
         if (planning && x.colon) {
           const at = out.findIndex((c) => c.word === "plan");
-          const plan: Command = { word: "plan", instructions: x.text ?? x.part, ...(words.has("merge") ? { thenMerge: true as const } : {}) };
+          const plan: Command = { word: "plan", instructions: x.text ?? x.part, ...(investigate ? { reviewFirst: true as const, investigate: true as const } : {}), ...(words.has("merge") ? { thenMerge: true as const } : {}) };
           if (at >= 0) out[at] = plan; else out.push(plan);
           break;
         }
@@ -280,6 +309,8 @@ export function commandsOf(p: Exclude<Parsed, { kind: "ambiguous" }>, o: { repo:
         break;
       }
       case "ignore": if (x.args) out.push({ word: "ignore", target: x.args }); break;
+      // A written `owner/repo` is resolved to a tracked repo, and `#n` (an empty repo here) to each item's own, before it applies (resolveAfter).
+      case "after": out.push({ word: "after", on: x.on.map((k) => ({ repo: k.repo ?? "", number: k.number })) }); break;
       case "backlog": case "hold": case "resume": case "take": case "release": case "update": out.push({ word: x.word }); break;
     }
   }
@@ -587,7 +618,7 @@ async function proposalLine(db: Db, s: RequestStore, x: Target, p: NonNullable<E
   const f = x.facts;
   const open = f.question?.state === "open" ? f.question : null;
   if (open && !proposalOf(open)) return null;
-  const linked = (f.links?.waitsOn ?? []).map((l) => ({ item: l.item, head: l.head }));
+  const linked = linkedOf(f);
   const offDefault = f.links?.offDefault ?? [];
   if (!applicable(f.row, p.commands, linked, branchesOf(f), offDefault).ok) return null;
   const head = f.kind === "pr" ? f.github.head : null;
@@ -628,6 +659,45 @@ async function noteOn(db: Db, req: Request, s: RequestStore, o: RequestOptions, 
   return { kind: "noted", said, to, line: [t("Sent to {people}. AutoCraft runs nothing for a note.", { people: peopleText(to) }), r.cannot].filter(Boolean).join(" ") };
 }
 
+/**
+ * The commands with each `after` resolved for `item`: an empty repo is the item's own, a written `owner/repo` or `repo` the tracked
+ * repo it names. A line refusing it when one names no tracked repo. Pure.
+ */
+export function resolveAfter(commands: readonly Command[], item: ItemKey, tracked: ReadonlySet<string>): { commands: Command[] } | { line: string } {
+  const out: Command[] = [];
+  for (const c of commands) {
+    if (c.word !== "after") { out.push(c); continue; }
+    const on: ItemKey[] = [];
+    for (const k of c.on) {
+      if (!k.repo) { on.push({ repo: item.repo, number: k.number }); continue; }
+      const [owner, name] = k.repo.includes("/") ? k.repo.split("/", 2) as [string, string] : [null, k.repo];
+      const found = tracked.has(k.repo) ? { repo: k.repo, number: k.number } : trackedDep([...tracked], { owner, name, number: k.number });
+      if (!found) return { line: t("AutoCraft does not track {repo}, so {ref} cannot wait for {other}.", { repo: k.repo, ref: refOf(item), other: `${k.repo}#${k.number}` }) };
+      on.push(found);
+    }
+    out.push({ word: "after", on });
+  }
+  return { commands: out };
+}
+
+/**
+ * Why `item` cannot wait for the items an `after` names, or null when it can: an item the mirror does not have, an item of a repo
+ * that is not public which the sender may not see (`canSee`: they can write to it), or a wait that comes back to the item
+ * (itself, or a chain through the open items' waits, the item's earlier `after` replaced by this one). The line names the chain.
+ */
+export async function afterRefusal(item: ItemKey, row: ItemRow, on: readonly ItemKey[], g: { known: ReadonlySet<string>; publicRepos: ReadonlySet<string>; edges: readonly WaitEdge[] }, canSee: (repo: string) => Promise<boolean>): Promise<string | null> {
+  for (const k of on) {
+    const hidden = k.repo !== item.repo && !g.publicRepos.has(k.repo) && !(await canSee(k.repo));
+    if (hidden || !g.known.has(refOf(k))) return t("AutoCraft has not read {other}, so {ref} cannot wait for it.", { other: refOf(k), ref: refOf(item) });
+  }
+  if (on.some((k) => sameItem(k, item))) return t("{ref} cannot wait for itself.", { ref: refOf(item) });
+  const earlier = new Set((row.after ?? []).map(refOf));
+  const edges = [...g.edges.filter((e) => !(sameItem(e.item, item) && earlier.has(refOf(e.on)))), ...on.map((k) => ({ item, on: k }))];
+  const chain = findCycle(edges, item);
+  if (!chain) return null;
+  return t("{ref} cannot wait for {other}: the waits would come back to it ({chain}).", { ref: refOf(item), other: on.map(refOf).join(", "), chain: [...chain, item].map(refOf).join(" → ") });
+}
+
 /** How the message was read, for its item event: the model reading's record, else the reader that read it (the parser for text nobody read closer). */
 const readOf = (r: Reading): ReadRecord => r.read ?? { reader: r.kind === "commands" ? r.reader : "parser" };
 
@@ -647,16 +717,26 @@ function quietOnce(db: Db, s: RequestStore, targets: Target[]): () => Promise<Re
 /** One item's check of the commands, which changes nothing: why it refuses them, or what applying them gives. */
 type ItemCheck =
   | { ok: false; code: RefusedCode; line: string }
-  | { ok: true; applied: Applied; question: Question | null; seen: string | null };
+  | { ok: true; applied: Applied; question: Question | null; seen: string | null; commands: Command[] };
 
 /**
  * Checks the commands on one item as a request applies them, and applies them to a copy of its row (applyCommands is pure): an
  * open question they cannot answer, no runner route for a `do` when the sender waits for the outcome, commands that do not apply.
  * Writes nothing; applyReading records what it gives, previewRequest only shows it.
  */
-async function checkItem(db: Db, req: Request, by: By, s: RequestStore, o: RequestOptions, x: Target, commands: Command[], quietOf: () => Promise<ReadonlySet<string>>): Promise<ItemCheck> {
+async function checkItem(db: Db, req: Request, by: By, s: RequestStore, o: RequestOptions, x: Target, asked: Command[], quietOf: () => Promise<ReadonlySet<string>>): Promise<ItemCheck> {
   const { key, facts } = x;
   const row = facts.row;
+  // `after`: resolved for this item, and refused when it cannot hold the work (afterRefusal).
+  let commands = asked;
+  if (asked.some((c) => c.word === "after")) {
+    const resolved = resolveAfter(commands, key, await s.tracked(db));
+    if ("line" in resolved) return { ok: false, code: "not-applicable", line: resolved.line };
+    commands = resolved.commands;
+    const on = commands.flatMap((c) => (c.word === "after" ? c.on : []));
+    const why = await afterRefusal(key, row, on, await s.afterGraph(db, on), async (repo) => (await s.refusal(db, by.login, repo, by.at, o.canWrite)) === null);
+    if (why) return { ok: false, code: "not-applicable", line: why };
+  }
   const no = await questionRefusal(db, s, req, facts, commands);
   if (no) return { ok: false, ...no };
   // An answer to a proposal is checked as the commands it runs, so a yes needs what typing them needs.
@@ -671,7 +751,7 @@ async function checkItem(db: Db, req: Request, by: By, s: RequestStore, o: Reque
     const { route } = taskRoute({ kind: "do", requestedBy: by }, { ownRunners: { [by.login]: own }, runner: facts.runner ?? {} });
     if (!route?.ready && route?.why !== "busy") return { ok: false, code: "no-runner", line: noRunnerLine(form, route?.why) };
   }
-  const linked = (facts.links?.waitsOn ?? []).map((l) => ({ item: l.item, head: l.head }));
+  const linked = linkedOf(facts);
   const offDefault = facts.links?.offDefault ?? [];
   const ok = applicable(row, runs, linked, branchesOf(facts), offDefault);
   if (!ok.ok) return { ok: false, code: "not-applicable", line: ok.line };
@@ -682,9 +762,9 @@ async function checkItem(db: Db, req: Request, by: By, s: RequestStore, o: Reque
   const seen = facts.kind === "pr" ? req.head ?? null : null;
   const applied = applyCommands(row, commands, by, {
     question, head, seenHead: seen, live: facts.live, author: facts.github.author, linked, offDefault, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(facts), asker: facts.asker ?? null,
-    ...(req.replyTo ? { replyRef: req.replyTo } : {}),
+    holds: holdsOf(facts), ...(req.replyTo ? { replyRef: req.replyTo } : {}),
   });
-  return { ok: true, applied, question, seen };
+  return { ok: true, applied, question, seen, commands };
 }
 
 /** One item of a dry run: the commands that would run and the line a real send gives, or why it would be refused. */
@@ -728,7 +808,7 @@ export async function previewRequest(db: Db, req: Request, o: RequestOptions = {
   const quietOf = quietOnce(db, s, targets);
   for (const x of targets) {
     const c = await checkItem(db, req, by, s, o, x, reading.commands, quietOf);
-    items.push(c.ok ? { item: x.key, ok: true, commands: reading.commands, line: c.applied.line + note } : { item: x.key, ok: false, code: c.code, line: c.line });
+    items.push(c.ok ? { item: x.key, ok: true, commands: c.commands, line: c.applied.line + note } : { item: x.key, ok: false, code: c.code, line: c.line });
   }
   return { kind: "commands", reading, items };
 }
@@ -761,10 +841,10 @@ async function applyReading(db: Db, req: Request, by: By, s: RequestStore, o: Re
     const c = await checkItem(db, req, by, s, o, x, reading.commands, quietOf);
     if (!c.ok) { results.push({ item: x.key, ok: false, code: c.code, line: c.line }); continue; }
     const { key } = x;
-    const base = { item: key, at: now, key: said, ...(c.seen ? { head: c.seen } : {}), by, text: req.text, commands: reading.commands, read: readOf(reading) };
-    await s.reduce(db, c.question && answersQuestion(reading.commands) ? { ...base, kind: "answer", questionId: c.question.id } : { ...base, kind: "command" });
+    const base = { item: key, at: now, key: said, ...(c.seen ? { head: c.seen } : {}), by, text: req.text, commands: c.commands, read: readOf(reading) };
+    await s.reduce(db, c.question && answersQuestion(c.commands) ? { ...base, kind: "answer", questionId: c.question.id } : { ...base, kind: "command" });
     const v = await s.view(db, key);
-    results.push(v ? { item: key, ok: true, commands: reading.commands, line: c.applied.line + note, view: v } : { item: key, ok: false, code: "not-found", line: noRecordLine(key) });
+    results.push(v ? { item: key, ok: true, commands: c.commands, line: c.applied.line + note, view: v } : { item: key, ok: false, code: "not-found", line: noRecordLine(key) });
   }
   if (!results.some((x) => x.ok)) return refused((results[0] as Extract<ItemResult, { ok: false }>).code, results.map((x) => x.line).join(" "));
   return { kind: "applied", said, reading, items: results };

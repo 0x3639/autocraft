@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { clearLeases, loadHeldLeaseKeys, releaseLeases, takeLeases } from "../../src/data/jobs/index.ts";
+import { claimJob, claimReady, clearLeases, expiredHolds, loadHeldLeaseKeys, loadJobs, markResumed, releaseJobHold, releaseLeases, renewJobHolds, takeLeases, type ClaimRules, type ReadyJob } from "../../src/data/jobs/index.ts";
+import { queryDb } from "../../src/db/query-db.ts";
 import { expectFlat } from "../helpers/query-count.ts";
 import { both, flat, seedJobs } from "./jobs-fixture.ts";
 
@@ -23,4 +24,56 @@ test("taking leases is one statement for 2 or 12 keys", async () => {
     const [id] = await seedJobs(db, [{ state: "running" }]);
     return async () => { assert.equal((await takeLeases(db, Array.from({ length: size }, (_, i) => `k${i}`), { id: id!, step: "review" })).size, size); };
   }), 2, 12);
+});
+
+both("a claim takes the job's lease under a new claim number; once another process claims the job, the old holder's renewal finds it lost", async (db) => {
+  const [id] = await seedJobs(db, [{ step: "review", repo: "app" }]);
+  const rules = { step: "review", repo: "app", number: null, cap: null, mutexSteps: [], logPath: "/tmp/x.log" };
+  const first = await claimJob(db, { ...rules, id: id!, holder: "pod-a:1" });
+  assert.notEqual(first, null);
+  const held = (await loadJobs(db, [id!])).get(id!)!;
+  assert.equal(held.held_by, "pod-a:1");
+  assert.deepEqual(await renewJobHolds(db, "pod-a:1", [{ id: id!, epoch: first! }], Date.now() + 60_000), [], "the holder renews its own lease");
+  assert.ok((await loadJobs(db, [id!])).get(id!)!.held_until! > held.held_until!, "the renewal moved the lease's end later");
+  assert.deepEqual(await renewJobHolds(db, "pod-b:1", [{ id: id!, epoch: first! }]), [id], "another process renews nothing");
+  // The holder gives the job up at its stop; another process claims it.
+  assert.equal((await markResumed(db, [{ id: id!, kind: "handover" }])).length, 1);
+  const handed = (await loadJobs(db, [id!])).get(id!)!;
+  assert.deepEqual([handed.state, handed.held_by, handed.held_until, Number(handed.crash_resumes)], ["queued", null, null, 0], "a handover gives the lease up and is no crash");
+  const second = await claimJob(db, { ...rules, id: id!, holder: "pod-b:1" });
+  assert.ok(second !== null && second > first!, "the next claim raises the claim number");
+  assert.deepEqual(await renewJobHolds(db, "pod-a:1", [{ id: id!, epoch: first! }]), [id], "the first holder's lease is lost");
+  assert.equal(await releaseJobHold(db, "pod-a:1", { id: id!, epoch: first! }), false, "nor can it give the lease up");
+  assert.deepEqual(await renewJobHolds(db, "pod-b:1", [{ id: id!, epoch: second! }]), []);
+  assert.equal(await releaseJobHold(db, "pod-b:1", { id: id!, epoch: second! }), true);
+  return null;
+});
+
+both("expiredHolds finds running jobs whose lease ran out, not one still held or one with no lease", async (db) => {
+  // The third, a command-line run, has no lease.
+  const [expired, live, , parked] = await seedJobs(db, [{ state: "running" }, { state: "running" }, { state: "running", requested_by: "cli" }, { state: "waiting" }]);
+  const q = queryDb(db);
+  const past = new Date(Date.now() - 1000).toISOString(), later = new Date(Date.now() + 60_000).toISOString();
+  await q.run(q.k.updateTable("jobs").set({ held_by: "pod-a:1", held_until: past }).where("id", "in", [expired!, parked!]));
+  await q.run(q.k.updateTable("jobs").set({ held_by: "pod-a:1", held_until: later }).where("id", "=", live!));
+  assert.deepEqual((await expiredHolds(db)).map((r) => r.id), [expired]);
+  return null;
+});
+
+both("claimReady: two holders claim disjoint jobs, at once too, and a job whose work another claim took stays queued", async (db) => {
+  const ids = await seedJobs(db, [
+    { step: "review", repo: "app" }, { step: "review", repo: "app" }, { step: "review", repo: "lib" }, { step: "review", repo: "web" }, { step: "sync", repo: null }, { step: "review", repo: "doc" },
+  ]);
+  const rules = (j: ReadyJob): ClaimRules | null => ({ step: j.step, repo: j.repo, number: null, cap: null, mutexSteps: [], logPath: `/tmp/job-${j.id}.log` });
+  const [a, b] = await Promise.all([claimReady(db, { holder: "pod-a:1", limit: 3, rules }), claimReady(db, { holder: "pod-b:1", limit: 3, rules })]);
+  const claimed = [...a, ...b].map((j) => j.id);
+  assert.equal(new Set(claimed).size, claimed.length, "no job is claimed twice");
+  const rows = await loadJobs(db, ids);
+  for (const j of a) assert.equal(rows.get(j.id)!.held_by, "pod-a:1");
+  for (const j of b) assert.equal(rows.get(j.id)!.held_by, "pod-b:1");
+  // The two reviews of `app` are the same work: one runs, the other stays queued.
+  assert.equal([ids[0], ids[1]].filter((id) => rows.get(id!)!.state === "running").length, 1);
+  assert.equal(claimed.length, ids.length - 1);
+  assert.deepEqual(await claimReady(db, { holder: "pod-c:1", limit: 3, rules: () => null }), [], "a holder that runs none of the steps claims nothing");
+  return claimed.length;
 });
