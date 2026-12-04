@@ -28,7 +28,7 @@ import { carFixesByIds, retireCarFixes } from "../../data/landing/index.ts";
 import { loadTask, tasksOf } from "../../data/task/index.ts";
 import { CAR_FIX_WAIT_MIN_MS } from "../../stages/registry.ts";
 import { loadCars, loadEjections, loadPrHeadFailures, loadTrain, openBurst, recordEjections, settleEjections, updateCars, type CarUpdate } from "../../data/merge/index.ts";
-import { ACTIVE_BATCH } from "../../data/merge/types.ts";
+import { ACTIVE_BATCH, type RebuildReason } from "../../data/merge/types.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import type { FailingTest } from "../../item/contract.ts";
 import { checkFamily } from "../../mainci/no-new.ts";
@@ -395,9 +395,9 @@ export async function startLayers(ctx: PassCtx, input: StartInput): Promise<Car[
 }
 
 /** Ends cars: closes their integration PRs (which cancels their runs) and records their end state. */
-async function endCars(ctx: PassCtx, cars: readonly { car: Car; state: "failed" | "split" | "superseded"; summary: string }[]): Promise<void> {
+async function endCars(ctx: PassCtx, cars: readonly { car: Car; state: "failed" | "split" | "superseded"; summary: string; rebuildReason?: RebuildReason }[]): Promise<void> {
   for (const c of cars) await ctx.ci.close(c.car, c.summary);
-  await updateCars(ctx.db, ctx.repo, cars.map((c): CarUpdate => ({ id: c.car.id, at: ctx.now.toISOString(), set: { state: c.state, summary: c.summary }, onlyIf: ACTIVE_BATCH })));
+  await updateCars(ctx.db, ctx.repo, cars.map((c): CarUpdate => ({ id: c.car.id, at: ctx.now.toISOString(), set: { state: c.state, summary: c.summary, ...(c.rebuildReason ? { rebuildReason: c.rebuildReason } : {}) }, onlyIf: ACTIVE_BATCH })));
 }
 
 /** The wrongly ejected PRs go back to the queue, and their ejections are settled `wrong`. */
@@ -476,7 +476,7 @@ async function carFixed(ctx: PassCtx, train: Train, car: Car, o: FailureOptions)
   if (!ctx.queue.some((w) => w.item.number === last.number && w.head === last.head)) return await wait(`#${last.number} to be back in the merge queue with the fix from task #${task.id}`);
   const reason = `${CAR_FIX_NOTE}; AutoCraft's CI fix from task #${task.id} is in, and the car is rebuilt with it`;
   ctx.log(`  ${car.branch}: ${reason}`);
-  const after = await rebuildFrom(ctx, train, stackOf(train).findIndex((c) => c.id === car.id), car.base, `Closing: ${reason}.`, o.rebuild ?? {});
+  const after = await rebuildFrom(ctx, train, stackOf(train).findIndex((c) => c.id === car.id), car.base, { text: `Closing: ${reason}.`, cause: "ejected" }, o.rebuild ?? {});
   await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { fixTask: task.id, summary: reason } }]);
   return after;
 }
@@ -567,7 +567,7 @@ async function resumePaused(ctx: PassCtx, train: Train, readings: ReadonlyMap<nu
   for (const c of below) if (await holdsPause(ctx, c, readings)) return null;
   const reason = "the car below it is no longer in its model triage, so the cars paused for it run their CI again";
   ctx.log(`  ${stack[from]!.branch}: ${reason}`);
-  return await rebuildFrom(ctx, train, from, stack[from]!.base, `Closing: ${reason}.`, o.rebuild ?? {});
+  return await rebuildFrom(ctx, train, from, stack[from]!.base, { text: `Closing: ${reason}.`, cause: "below" }, o.rebuild ?? {});
 }
 
 /** Carries out `verdict` for red car `car`. Returns the train after. */
@@ -629,7 +629,7 @@ export async function applyVerdict(ctx: PassCtx, train: Train, car: Car, reading
     // through their `ejected` event, not as PRs back in the queue.
     const drop = new Set(names);
     const quiet: PassCtx = { ...ctx, emit: (e) => (e.kind === "left-car" && drop.has(e.item.number) ? Promise.resolve() : ctx.emit(e)) };
-    await rebuildFrom(quiet, train, stackOf(train).findIndex((c) => c.id === car.id), car.base, `Closing: ${summary}.`, { ...o.rebuild, drop });
+    await rebuildFrom(quiet, train, stackOf(train).findIndex((c) => c.id === car.id), car.base, { text: `Closing: ${summary}.`, cause: "ejected" }, { ...o.rebuild, drop });
     await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { state: "failed", summary } }]);
     return await loadTrain(ctx.db, ctx.repo);
   }
@@ -641,7 +641,7 @@ export async function applyVerdict(ctx: PassCtx, train: Train, car: Car, reading
   const summary = `its CI failed and no PR was named; split into ${parts.length} stacked parts`;
   await endCars(ctx, [
     { car, state: "split", summary },
-    ...above.map((c) => ({ car: c, state: "superseded" as const, summary: `the car below it (${car.branch}) failed and was split` })),
+    ...above.map((c) => ({ car: c, state: "superseded" as const, summary: `the car below it (${car.branch}) failed and was split`, rebuildReason: "below" as const })),
   ]);
   const byNumber = new Map(ctx.queue.map((w) => [w.item.number, w]));
   const still = (m: CarMember): boolean => byNumber.get(m.number)?.head === m.head;

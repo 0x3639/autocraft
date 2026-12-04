@@ -192,6 +192,8 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["merge_batches", "run_ids", "TEXT"],
   ["merge_batches", "burst_id", "INTEGER"],
   ["merge_batches", "split_of", "INTEGER"],
+  // Why a superseded car was rebuilt (outside, left, ejected, silent, below); null for any other end.
+  ["merge_batches", "rebuild_reason", "TEXT"],
   // A red car's triage (a ci-fix of the car that judges the failure and fixes it where clear): when it was asked, and its task.
   ["merge_batches", "fix_at", "TEXT"],
   ["merge_batches", "fix_task", "INTEGER"],
@@ -705,6 +707,8 @@ const STATE_INDEXES = [
   "CREATE UNIQUE INDEX IF NOT EXISTS main.build_tasks_input_open ON build_tasks(input_key) WHERE input_key IS NOT NULL AND state IN ('queued', 'claimed', 'running')",
   // The running jobs whose lease ran out (src/data/jobs/leases.ts expiredHolds).
   "CREATE INDEX IF NOT EXISTS main.jobs_held_until ON jobs(held_until) WHERE state = 'running'",
+  // The tasks finished in the last day (the Overview count): the finished ones are a small part of the table.
+  "CREATE INDEX IF NOT EXISTS main.tasks_done_ended ON tasks(ended_at) WHERE state = 'done'",
 ];
 
 // Columns added to existing tables after their first release. CREATE TABLE IF NOT EXISTS leaves an older table as it was, so these are added here.
